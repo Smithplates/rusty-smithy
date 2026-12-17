@@ -6,6 +6,8 @@ use super::{Kind, ParseError, Parser, next_token};
 use crate::lexer::{after_trivia, has_known_tagged_literal_prefix, tagged_literal_name};
 use crate::literal::decode_string;
 
+pub(super) const MAX_RETRIES: usize = 64;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum NodeContext {
     ArrayElement,
@@ -63,6 +65,16 @@ impl BlockChoices {
 }
 
 impl Parser<'_> {
+    pub(super) fn retry_statement(&mut self) -> bool {
+        while let Some(mut entry) = self.alternatives.last_entry() {
+            if entry.get_mut().retry() {
+                return true;
+            }
+            drop(entry.remove());
+        }
+        false
+    }
+
     pub(super) fn parse_metadata(&mut self) -> Result<Statement, ParseError> {
         let start = self.advance().start;
         let _ = self.expect(Kind::Space, "expected space after metadata")?;
@@ -124,14 +136,13 @@ impl Parser<'_> {
         &mut self,
         parse: impl Fn(&mut Self, &mut BlockChoices) -> Result<T, ParseError>,
     ) -> Result<T, ParseError> {
-        const MAX_RETRIES: usize = 64;
         let start = self.current.span.start;
         let docs = self.documentation.len();
         // An annotation can consume the last pending documentation group.
         let dangling = self.dangling_documentation.len().saturating_sub(1);
         let last = self.dangling_documentation.last().cloned();
         let adjacent = self.adjacent_documentation;
-        let mut choices = BlockChoices::default();
+        let mut choices = self.alternatives.remove(&start).unwrap_or_default();
         let mut first_error = None;
         let mut retries = 0;
         loop {
@@ -145,7 +156,15 @@ impl Parser<'_> {
                 Ok(value)
             });
             let error = match result {
-                Ok(value) => return Ok(value),
+                Ok(value) => {
+                    if choices.alternative.is_some()
+                        || !choices.deferred.is_empty()
+                        || !choices.splits.is_empty()
+                    {
+                        drop(self.alternatives.insert(start, choices));
+                    }
+                    return Ok(value);
+                }
                 Err(error) => error,
             };
             if retries == MAX_RETRIES || !choices.retry() {
