@@ -3,7 +3,8 @@
 use std::fmt::Write as _;
 
 use rusty_smithy_ast::{
-    Document, OperationIo, OperationPropertyKind as Property, ShapeKind, SpannedText, StatementKind,
+    Document, NodeKind, OperationIo, OperationPropertyKind as Property, ShapeKind, SpannedText,
+    StatementKind,
 };
 use rusty_smithy_interpreter::{
     DiagnosticKind, MetadataValue, ResolvedShape, assemble, assemble_with_diagnostics,
@@ -382,6 +383,52 @@ fn coalesces_matching_indexes(annotation: &str) {
     assert_eq!(
         model.traits["example#Record$name"]["smithy.protocols#idx"],
         MetadataValue::Number("1".into())
+    );
+}
+
+#[test_case("01", false, "@idx(1)"; "leading zero after declaration")]
+#[test_case("01", true, "@idx(1)"; "leading zero before declaration")]
+#[test_case("+1", false, "@idx(1)"; "leading plus after declaration")]
+#[test_case("+1", true, "@idx(1)"; "leading plus before declaration")]
+#[test_case("1e", false, "@idx(1)"; "incomplete exponent after declaration")]
+#[test_case("1e", true, "@idx(1)"; "incomplete exponent before declaration")]
+#[test_case("01", false, ""; "failed application suppresses missing index and gap")]
+fn rejects_malformed_index_before_merge(spelling: &str, apply_first: bool, annotation: &str) {
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let declaration = parse_document(&format!(
+        "namespace example\nuse smithy.protocols#idx\n\
+         structure Record {{ {annotation} name: String, @idx(2) other: String }}"
+    ))
+    .unwrap();
+    let source =
+        format!("namespace example\nuse smithy.protocols#idx\napply Record$name @idx({spelling})");
+    let mut applied = parse_document(&source.replace(spelling, "10")).unwrap();
+    let StatementKind::Apply { traits, .. } = &mut applied.statements.last_mut().unwrap().kind
+    else {
+        panic!("expected apply");
+    };
+    traits[0].value.as_mut().unwrap().kind = NodeKind::Number(spelling.into());
+    let mut files = [
+        ("protocol", &protocol),
+        ("declaration", &declaration),
+        ("apply", &applied),
+    ];
+    if apply_first {
+        files.swap(1, 2);
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::IndexRange("example#Record$name".into())
+    );
+    assert_eq!(error.primary.source, "apply");
+    assert_eq!(
+        &source[error.primary.span.clone()],
+        format!("@idx({spelling})")
     );
 }
 

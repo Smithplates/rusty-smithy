@@ -663,6 +663,7 @@ struct ValidationSources {
     defaults: defaults::Sources,
     enum_values: BTreeMap<String, SourceRange>,
     io_uses: operation::IoUses,
+    failed_indexes: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -715,7 +716,7 @@ fn prepare_mixin_roots(
                         }
                     },
                     declarations,
-                    &mut roots.sources.defaults,
+                    &mut roots.sources,
                     &mut roots.syntax[file_index],
                 );
             }
@@ -907,7 +908,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 self.early,
                 rejected,
                 &mut remaining,
-                &mut sources.defaults,
+                &mut sources,
                 &mut syntax,
             );
             expansion.locate_member_trait_diagnostics(declarations, rejected, &mut syntax);
@@ -1052,9 +1053,8 @@ fn validate_relationships<'a, E>(
     )?;
     model.check_indexes(
         |id| expansion.target_range(id, declarations, rejected),
-        &sources.origins,
+        sources,
         &checks.case_conflicts,
-        &sources.defaults.incomplete_mixins,
         emit,
     )?;
     model.check_trait_values(&sources.origins, checks.enums, emit)?;
@@ -1182,7 +1182,7 @@ impl<'d> FileResolver<'_, 'd> {
         early: &traits::EarlyRoots<'_>,
         rejected: &HashSet<String>,
         remaining: &mut traits::Applications,
-        defaults: &mut defaults::Sources,
+        sources: &mut ValidationSources,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         let applications = traits::Applications::collect(
@@ -1203,7 +1203,7 @@ impl<'d> FileResolver<'_, 'd> {
             }),
             |id| self.has_trait(id, TRAIT_ID),
             self.declarations,
-            defaults,
+            sources,
             diagnostics,
         );
         self.check_trait_definitions(diagnostics);
