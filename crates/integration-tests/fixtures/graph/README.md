@@ -54,8 +54,12 @@ operation must still match without invalid entity, operation, or map-key
 relationships. For a selector from `Api` through `Read` to a marked integer
 map key, pinned Java reports `TraitTarget` after the map key is changed to
 `String` and the missing operation is defined.
+An illegal `Unit` map key and relationships declared on a resource mixin
+also cannot supply this evidence.
 Targets that match without declared service operations keep their original
 result, even for another application of the same selector.
+Probing excluded edges under negation does not change the choices for an
+unresolved error's `@error` value.
 Excluded edges can still defeat negation during evidence checks. For
 `service:is(:test(-[operation]-> operation):test(-[resource]-> string), :not(-[operation]-> operation))`,
 an unresolved operation and a string in `resources` cannot make either

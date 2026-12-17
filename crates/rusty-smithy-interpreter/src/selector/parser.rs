@@ -114,11 +114,13 @@ impl<'a> Parser<'a> {
         (!steps.is_empty()).then(|| Selector {
             steps,
             continuations: Default::default(),
-            error_continuations: super::ErrorCache {
-                position,
-                ..super::ErrorCache::default()
-            }
-            .into(),
+            error_continuations: [position; 2].map(|position| {
+                super::ErrorCache {
+                    position,
+                    ..super::ErrorCache::default()
+                }
+                .into()
+            }),
         })
     }
 

@@ -500,7 +500,7 @@ impl Model {
             .is_some_and(is_string_kind)
     }
 
-    pub(super) fn non_string_target<'target>(
+    fn non_string_target<'target>(
         &self,
         namespace: &str,
         target: &'target str,

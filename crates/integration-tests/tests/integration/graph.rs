@@ -306,6 +306,83 @@ string Text
     check_errors(&source, &errors);
 }
 
+#[test_case("[trait|error=client]", false; "no excluded relationship")]
+#[test_case("[trait|error=client]", true; "unrelated excluded relationship")]
+#[test_case(":is([trait|error=client])", true; "layered unrelated excluded relationship")]
+fn excluded_relationship_preserves_missing_error_choices(predicate: &str, invalid_resource: bool) {
+    let extra = if invalid_resource {
+        "service Other { resources: [Text] }\nstring Text"
+    } else {
+        ""
+    };
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "operation:not(-[error]-> {predicate})") structure mark {{}}
+service Api {{ operations: [Missing] }}
+@mark operation Read {{ errors: [Absent] }}
+{extra}
+"#
+    );
+    let mut errors = vec![
+        (Kind::UnknownTarget("example#Absent".into()), "Absent"),
+        missing_operation(),
+    ];
+    if invalid_resource {
+        errors.push((
+            Kind::InvalidRelationship {
+                property: "resources",
+                target: "example#Text".into(),
+            },
+            "Text",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
+#[test_case("string", true; "excluded input still defeats nested negation")]
+#[test_case("structure", false; "valid input supports the positive alternative")]
+fn missing_error_predicate_keeps_edge_polarity(kind: &str, rejected: bool) {
+    let selector = format!(
+        "operation:test(:root(service -[operation]-> operation[id|name=Missing])) :is(:test(-[error]-> :test(<-[error]- operation -[input]-> {kind})), :test(-[error]-> :not(<-[error]- operation -[input]-> {kind})))"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing] }}
+@mark operation Read {{ input: Input, errors: [Absent] }}
+{kind} Input{body}
+"#,
+        body = if rejected { "" } else { " {}" },
+    );
+    let mut errors = Vec::new();
+    if rejected {
+        errors.push((
+            Kind::InvalidOperationTarget {
+                property: "input",
+                target: "example#Input".into(),
+            },
+            "Input",
+        ));
+    }
+    errors.extend([
+        (Kind::UnknownTarget("example#Absent".into()), "Absent"),
+        missing_operation(),
+    ]);
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#Read".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
 #[test]
 fn same_selector_checks_placeholder_dependence_per_target() {
     let selector = "service:test(-[operation]-> operation) -[resource]-> string";
@@ -500,6 +577,83 @@ map Table {{ key: Number, value: {value} }}
             },
             "@mark",
         ));
+    }
+    check_errors(&source, &errors);
+}
+
+#[test_case("Unit", true; "unit is not evidence for a map key")]
+#[test_case("String", false; "string is evidence for a map key")]
+fn declared_operation_evidence_requires_eligible_map_key(key: &str, rejected: bool) {
+    let selector = format!(
+        "service{MISSING_OPERATION_TEST} -[operation]-> operation -[input]-> structure > member > map > member:test(> [id=smithy.api#{key}])"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing, Read] }}
+operation Read {{ input: Request }}
+structure Request {{ table: Table }}
+map Table {{ @mark key: {key}, value: String }}
+"#
+    );
+    let mut errors = Vec::new();
+    if rejected {
+        errors.push((Kind::UnitTarget("example#Table$key".into()), "Unit"));
+    }
+    errors.push(missing_operation());
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#Table$key".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
+#[test_case("@mixin ", "operations: [Read]", "-[operation]-> operation", true; "mixin operation")]
+#[test_case("@mixin ", "collectionOperations: [Read]", "-[collectionOperation]-> operation", true; "mixin collection operation")]
+#[test_case("@mixin ", "read: Read", "-[read]-> operation", true; "mixin lifecycle operation")]
+#[test_case("", "operations: [Read]", "-[operation]-> operation", false; "ordinary resource operation")]
+#[test_case(
+    "@mixin ", "operations: [Read]",
+    ":is(-[operation]-> operation, :not(-[operation]-> operation) :root(operation[id|name=Read]))",
+    true; "mixin relationship still defeats negation"
+)]
+fn declared_operation_evidence_checks_resource_owner(
+    mixin: &str,
+    binding: &str,
+    suffix: &str,
+    rejected: bool,
+) {
+    let selector =
+        format!("service:test(-[operation]-> operation) :root(resource[id|name=Base]) {suffix}");
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+{mixin}resource Base {{ {binding} }}
+service Api {{ operations: [Missing] }}
+@mark @readonly operation Read {{}}
+"#
+    );
+    let mut errors = vec![missing_operation()];
+    if rejected {
+        errors.extend([
+            (Kind::MixinResource("example#Base".into()), "Read"),
+            (
+                Kind::InvalidTraitTarget {
+                    target: "example#Read".into(),
+                    trait_id: "example#mark".into(),
+                    selector,
+                },
+                "@mark",
+            ),
+        ]);
     }
     check_errors(&source, &errors);
 }

@@ -165,7 +165,7 @@ impl<'a> Graph<'a> {
             // effective members all have string values. It has no model edge.
             if graph.nodes[index].kind == "enum"
                 && let Some(items) = graph
-                    .neighbors(index, false, &["member"], Evidence::Definite)
+                    .neighbors(index, false, &["member"], Evidence::ORDINARY)
                     .map(|i| enum_definition(&graph.nodes[i]))
                     .collect::<Option<Vec<_>>>()
             {
@@ -207,8 +207,8 @@ impl<'a> Graph<'a> {
         }
         let mut valid = None;
         for (id, shape) in &model.shapes {
-            let mut mark_uncertain = |source, label, target: &str| {
-                if let Some(&dest) = self.ids.get(target) {
+            let mut mark_uncertain = |source, label, dest| {
+                if let Some(dest) = dest {
                     let _ = valid
                         .get_or_insert_with(|| self.clone())
                         .uncertain_edges
@@ -217,12 +217,25 @@ impl<'a> Graph<'a> {
             };
             let namespace = crate::mixins::namespace(id);
             if let Some(entity) = shape.entity() {
+                if model.forbids_entity_relationships(id, entity) {
+                    let source = self.ids[id];
+                    for &(label, dest) in self.nodes[source].edges(false) {
+                        if label != "trait" {
+                            mark_uncertain(source, label, Some(dest));
+                        }
+                    }
+                    continue;
+                }
                 for edge in entity.relationships() {
                     if model
                         .check_relationship(id, edge.role, edge.target)
                         .is_err()
                     {
-                        mark_uncertain(self.ids[id], relationship_label(edge.role), edge.target);
+                        mark_uncertain(
+                            self.ids[id],
+                            relationship_label(edge.role),
+                            self.ids.get(edge.target).copied(),
+                        );
                     }
                 }
             } else if let ResolvedShape::Operation(op) = shape {
@@ -232,16 +245,25 @@ impl<'a> Graph<'a> {
                         .check_operation_target(namespace, role, target, is_mixin)
                         .is_err()
                     {
-                        mark_uncertain(self.ids[id], relationship_label(role), target);
+                        mark_uncertain(
+                            self.ids[id],
+                            relationship_label(role),
+                            self.ids.get(target).copied(),
+                        );
                     }
                 }
             } else if let ResolvedShape::Map(members) = shape {
                 for member in members {
                     if shape.is_map_key(&member.name)
-                        && let Some(target) =
-                            model.non_string_target(namespace, &member.target, None)
+                        && model
+                            .eligible_member_target_kind(id, shape, member)
+                            .is_none()
                     {
-                        mark_uncertain(self.ids[&format!("{id}${}", member.name)], "", target);
+                        mark_uncertain(
+                            self.ids[&format!("{id}${}", member.name)],
+                            "",
+                            self.ids.get(&member.target).copied(),
+                        );
                     }
                 }
             }
@@ -268,7 +290,7 @@ impl<'a> Graph<'a> {
             .iter()
             .filter(move |&&(label, next)| {
                 is_selected_label(label, labels)
-                    && (evidence.is_possible()
+                    && (evidence.include_excluded_edges
                         || self.uncertain_edges.is_empty()
                         || !self.uncertain_edges.contains(&if reverse {
                             (next, label, index)

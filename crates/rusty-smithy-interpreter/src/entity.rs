@@ -270,6 +270,10 @@ impl Locations {
 type Report<'a, E> = dyn FnMut(&str, Relationship<'_>, DiagnosticKind) -> Result<(), E> + 'a;
 
 impl Model {
+    pub(super) fn forbids_entity_relationships(&self, id: &str, entity: EntityRef<'_>) -> bool {
+        matches!(entity, EntityRef::Resource(_)) && self.is_mixin(id)
+    }
+
     /// Validate service and resource targets, bindings, cycles and contextual names.
     ///
     /// # Errors
@@ -299,8 +303,7 @@ impl Model {
                     )?;
                 }
                 let relationships = entity.relationships();
-                if matches!(entity, EntityRef::Resource(_))
-                    && self.is_mixin(id)
+                if self.forbids_entity_relationships(id, entity)
                     && let Some(&edge) = relationships.first()
                 {
                     report(id, edge, DiagnosticKind::MixinResource(id.clone()))?;
@@ -328,7 +331,7 @@ impl Model {
             .flat_map(EntityRef::relationships)
             .collect();
         let edges = entity.relationships();
-        if matches!(entity, EntityRef::Resource(_)) && self.is_mixin(id) {
+        if self.forbids_entity_relationships(id, entity) {
             if canonical.is_empty()
                 && let Some(&edge) = edges.first()
             {
