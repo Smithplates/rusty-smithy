@@ -32,11 +32,19 @@ on separate lines before each body:
 | `service S { operations: [Missing] }` | `SyntacticShapeIdTarget` and `Target.UnresolvedShape` | One unknown-target error |
 | `service S { bogus: true }` | Model accepted | Reject unknown fields to avoid lossy interchange |
 
-Rust sorts resolved field maps by key, preserves explicit blank service
-versions and omits advisory diagnostics. Java omits blank versions.
+Rust sorts resolved field maps by key, preserves explicit empty service
+versions through mixin inheritance, and omits advisory diagnostics. Pinned
+Java treats empty service versions as unset. The
+[mixin specification](https://smithy.io/2.0/spec/mixins.html#mixins-on-shapes-with-non-member-properties)
+keeps defined scalars. Pinned Java also accepts a collection operation
+that names an undeclared identifier. Rust rejects it as required by the
+[`resourceIdentifier` trait](https://smithy.io/2.0/spec/resource-traits.html#resourceidentifier-trait).
+
 Resource state checks cover direct, renamed, nested and list-element
-properties. Custom lifecycle association traits and general trait selector
-validation are outside this increment.
+properties. A collection `@nestedProperties` marker targeting a plain
+structure suppresses inference and binds no properties; Java warns.
+Custom lifecycle association traits and general trait selector validation
+are outside this increment.
 
 ## Entity mixins
 

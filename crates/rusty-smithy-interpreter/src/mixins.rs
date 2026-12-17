@@ -1,21 +1,21 @@
-//! Only `with` edges participate in the dependency order, never data targets.
+//! Expand compatible mixins in `with` order.
 
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    ops::Range,
-};
-
-use rusty_smithy_ast::{Member, Shape, Target};
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Model,
-    ResolvedMember, ResolvedService, ResolvedShape, SourceRange, Traits, reconcile,
+    ResolvedMember, ResolvedService, ResolvedShape, SourceRange, Traits,
+    indexes::{IDX, INDEXED, is_valid_indexed_value},
+    traits::{Origin, Origins},
 };
+use rusty_smithy_ast::{Member, Shape};
 
-const MIXIN: &str = "smithy.api#mixin";
+mod idl;
+pub(super) use idl::{Expansion, select_idl_parents};
+
+pub(super) const MIXIN: &str = "smithy.api#mixin";
 pub(super) type Parents = BTreeMap<String, Vec<String>>;
 
-// Keep every source position until diagnostics have been emitted.
 pub(super) fn direct_parents(parents: &Parents) -> Parents {
     parents
         .iter()
@@ -23,93 +23,28 @@ pub(super) fn direct_parents(parents: &Parents) -> Parents {
         .map(|(id, ids)| {
             (
                 id.clone(),
-                reconcile::unique_parents(ids).cloned().collect(),
+                distinct_parents(ids)
+                    .map(|(_, parent)| parent.clone())
+                    .collect(),
             )
         })
         .collect()
 }
+pub(super) struct SelectedParents<'a> {
+    id: &'a str,
+    parents: Vec<&'a str>,
+    conflicting_elisions: Vec<String>,
+}
+
+fn distinct_parents(parents: &[String]) -> impl Iterator<Item = (usize, &String)> {
+    let mut seen = BTreeSet::new();
+    parents
+        .iter()
+        .enumerate()
+        .filter(move |&(_, parent)| seen.insert(parent))
+}
+
 pub(super) type MemberOrigins<'a> = BTreeMap<&'a str, (&'a str, &'a Member)>;
-
-#[derive(Default)]
-pub(super) struct Expansion<'a> {
-    pub unavailable: BTreeSet<&'a str>,
-    pub failures: BTreeMap<String, BTreeSet<(String, FailureCause)>>,
-}
-
-#[derive(Eq, Ord, PartialEq, PartialOrd)]
-pub(super) enum FailureCause {
-    UnknownTarget(String),
-    NotAMixin,
-    MixinKind,
-    Member {
-        // The reported parent conflicts with either an earlier parent or a local member.
-        earlier_parent: Option<String>,
-        name: String,
-        first_target: String,
-        second_target: String,
-        is_elided: bool,
-    },
-}
-
-impl FailureCause {
-    fn member(
-        earlier_parent: Option<&str>,
-        first: &ResolvedMember,
-        second: &ResolvedMember,
-        shape: Option<&Shape>,
-    ) -> Self {
-        Self::Member {
-            earlier_parent: earlier_parent.map(str::to_owned),
-            name: first.name.clone(),
-            first_target: first.target.clone(),
-            second_target: second.target.clone(),
-            is_elided: shape.is_some_and(|shape| elision_span(shape, &first.name).is_some()),
-        }
-    }
-
-    pub(super) fn diagnostic_kind(&self, id: &str, parent: &str) -> Kind {
-        match self {
-            Self::UnknownTarget(target) => Kind::UnknownTarget(target.clone()),
-            Self::NotAMixin => Kind::NotAMixin(parent.into()),
-            Self::MixinKind => Kind::MixinKind(parent.into()),
-            Self::Member {
-                name,
-                first_target,
-                second_target,
-                is_elided,
-                ..
-            } => {
-                if *is_elided {
-                    Kind::ConflictingElision {
-                        member: name.clone(),
-                        first: first_target.clone(),
-                        second: second_target.clone(),
-                    }
-                } else {
-                    Kind::MixinConflict(format!("{id}${name}"))
-                }
-            }
-        }
-    }
-}
-
-pub(super) fn inherited_members<'a>(
-    parents: &[String],
-    declarations: &Declarations<'a>,
-) -> MemberOrigins<'a> {
-    let mut members = MemberOrigins::new();
-    for base in parents.iter().filter_map(|parent| declarations.get(parent)) {
-        members.extend(base.inherited.iter().map(|(&name, &origin)| (name, origin)));
-        members.extend(
-            base.shape
-                .kind
-                .members()
-                .iter()
-                .map(|member| (member.name.value.as_str(), (base.source, member))),
-        );
-    }
-    members
-}
 
 struct Cycle<'a> {
     from: &'a str,
@@ -220,19 +155,14 @@ pub(super) fn index<'a, E>(
     declarations: &mut Declarations<'_>,
     emit: &mut Emit<'_, E>,
 ) -> Result<Vec<&'a str>, E> {
-    let mut reported = false;
     let ordered = order(parents, |cycle| {
-        if !reported {
-            let declaration = &declarations[cycle.from];
-            emit(cycle_diagnostic(
-                declaration.source,
-                declaration.shape,
-                cycle.target,
-                cycle.position,
-            ))?;
-            reported = true;
-        }
-        Ok(())
+        let declaration = &declarations[cycle.from];
+        emit(cycle_diagnostic(
+            declaration.source,
+            declaration.shape,
+            cycle.target,
+            cycle.position,
+        ))
     })?;
     // `apply` and syntactic references can name an inherited member before
     // its traits and target have been resolved.
@@ -245,114 +175,284 @@ pub(super) fn index<'a, E>(
     Ok(ordered)
 }
 
-fn elision_span<'a>(shape: &'a Shape, name: &str) -> Option<&'a Range<usize>> {
-    shape.kind.members().iter().find_map(|member| {
-        if member.name.value == name
-            && let Target::Elided(span) = &member.target
-        {
-            Some(span)
-        } else {
-            None
-        }
-    })
+pub(super) fn inherited_members<'d>(
+    parents: &[String],
+    declarations: &Declarations<'d>,
+) -> MemberOrigins<'d> {
+    inherited_member_origins(
+        distinct_parents(parents).map(|(_, parent)| parent.as_str()),
+        declarations,
+        |_, _| true,
+    )
 }
 
-pub(super) fn failure_diagnostic(
-    source: &str,
-    shape: &Shape,
-    parent: &str,
-    position: usize,
-    kind: Kind,
-    declarations: &Declarations<'_>,
-) -> Diagnostic {
-    let mut span = &shape.mixins[position].span;
-    if let Kind::ConflictingElision { member, .. } = &kind
-        && let Some(elision) = elision_span(shape, member)
-    {
-        span = elision;
+fn inherited_member_origins<'d, 'p>(
+    parents: impl Iterator<Item = &'p str>,
+    declarations: &Declarations<'d>,
+    includes: impl Fn(&'p str, &str) -> bool,
+) -> MemberOrigins<'d> {
+    let mut names = BTreeMap::new();
+    for parent in parents {
+        if let Some(base) = declarations.get(parent) {
+            names.extend(
+                base.shape
+                    .kind
+                    .members()
+                    .iter()
+                    .map(|m| (m.name.value.as_str(), (base.source, m)))
+                    .chain(base.inherited.iter().map(|(&name, &origin)| (name, origin)))
+                    .filter(|&(name, _)| includes(parent, name)),
+            );
+        }
     }
-    Diagnostic {
-        kind,
-        primary: SourceRange::new(source, span),
-        related: declarations
-            .get(parent)
-            .map(|d| SourceRange::new(d.source, &d.shape.name.span)),
+    names
+}
+
+fn index_effective_members(
+    selection: &SelectedParents<'_>,
+    local: &[ResolvedMember],
+    suppliers: &HashMap<&str, &str>,
+    declarations: &mut Declarations<'_>,
+) {
+    let mut names = inherited_member_origins(
+        selection.parents.iter().copied(),
+        declarations,
+        |parent, name| {
+            suppliers
+                .get(name)
+                .is_none_or(|&supplier| supplier == parent)
+        },
+    );
+    let unresolved: BTreeSet<_> = local
+        .iter()
+        .filter(|field| field.target.is_empty())
+        .map(|field| field.name.as_str())
+        .collect();
+    let Some(declaration) = declarations.get_mut(selection.id) else {
+        return;
+    };
+    for member in declaration.shape.kind.members() {
+        let name = member.name.value.as_str();
+        // A local redeclaration is the origin for descendants unless its target failed.
+        if !unresolved.contains(name)
+            && !declaration.failed_member_targets.contains_key(name)
+            && let Some(origin) = names.get_mut(name)
+        {
+            *origin = (declaration.source, member);
+        }
+    }
+    declaration.inherited = names;
+}
+
+enum ParentError<'a> {
+    Target(Kind),
+    Member(&'a ResolvedMember, &'a ResolvedMember, Option<usize>),
+}
+
+impl ParentError<'_> {
+    fn kind(self, id: &str) -> Kind {
+        match self {
+            Self::Target(kind) => kind,
+            Self::Member(field, _, _) => Kind::MixinConflict(format!("{id}${}", field.name)),
+        }
     }
 }
 
-pub(super) fn expand<'a, 'd, E>(
-    model: &mut Model,
-    ordered: &[&'a str],
-    parents: &'a Parents,
-    declarations: &mut Declarations<'d>,
-    member_cases: &mut BTreeMap<String, reconcile::MemberCases<'d>>,
-    emit: &mut Emit<'_, E>,
-) -> Result<Expansion<'a>, E> {
-    let mut expansion = Expansion::default();
-    expansion
-        .unavailable
-        .extend(parents.keys().map(String::as_str));
-    for id in ordered {
-        let _ = expansion.unavailable.remove(id);
-    }
-    for &id in ordered {
-        let declaration = &declarations[id];
-        if parents[id]
-            .iter()
-            .any(|parent| expansion.unavailable.contains(parent.as_str()))
-        {
-            let _ = expansion.unavailable.insert(id);
-        }
-        let inherited = if let Err((position, cause)) =
-            model.inherit(id, &parents[id], Some(declaration.shape))
-        {
-            let parent = &parents[id][position];
-            let kind = cause.diagnostic_kind(id, parent);
-            emit(failure_diagnostic(
-                declaration.source,
-                declaration.shape,
-                parent,
+type Fields<'a> = (&'static str, &'a [ResolvedMember]);
+
+fn select_shape<'a, 'm, 'o, E>(
+    id: &'a str,
+    parents: &'a [String],
+    local: Fields<'m>,
+    is_unresolved: impl Fn(&str) -> bool,
+    shape: impl Fn(&str) -> Option<(Fields<'m>, Option<&'m Traits>)>,
+    origins: Option<&TraitOrigins<'o>>,
+    mut reject: impl FnMut(usize, ParentError<'m>) -> Result<Option<String>, E>,
+) -> Result<
+    (
+        SelectedParents<'a>,
+        Vec<ResolvedMember>,
+        InheritedTraits<'o>,
+    ),
+    E,
+> {
+    let conflicts = |a: &ResolvedMember, b: &ResolvedMember| {
+        a.target != b.target && !is_unresolved(&a.target) && !is_unresolved(&b.target)
+    };
+    let (local_kind, local) = local;
+    let targets: HashMap<_, _> = local
+        .iter()
+        .map(|field| (field.name.as_str(), field))
+        .collect();
+    let mut slots = HashMap::<&str, usize>::new();
+    let mut members = Vec::<&ResolvedMember>::new();
+    let mut suppliers = Vec::new();
+    let mut selection = SelectedParents {
+        id,
+        parents: Vec::new(),
+        conflicting_elisions: Vec::new(),
+    };
+    let mut inherited_traits = InheritedTraits::default();
+    for (position, parent) in distinct_parents(parents) {
+        let Some(((base_kind, fields), traits)) = shape(parent) else {
+            drop(reject(
                 position,
-                kind,
-                declarations,
-            ))?;
-            let _ = expansion.unavailable.insert(id);
-            let _ = expansion
-                .failures
-                .entry(id.into())
-                .or_default()
-                .insert((parent.clone(), cause));
-            MemberOrigins::new()
-        } else {
-            let inherited = inherited_members(&parents[id], declarations);
-            member_cases.entry(id.into()).or_default().check(
-                id,
-                declaration.source,
-                declaration.shape,
-                &model.shapes[id],
-                &inherited,
-                emit,
-            )?;
-            inherited
+                ParentError::Target(Kind::UnknownTarget(parent.clone())),
+            )?);
+            continue;
         };
-        // Downstream consumers can inherit only the members actually composed.
-        if let Some(declaration) = declarations.get_mut(id) {
-            declaration.inherited = inherited;
+        let values = match check_parent(id, local_kind, parent, base_kind, traits) {
+            Ok(values) => values,
+            Err(kind) => {
+                drop(reject(position, ParentError::Target(kind))?);
+                continue;
+            }
+        };
+        if let Some(error) = fields.iter().find_map(|field| {
+            let name = field.name.as_str();
+            if let Some(&slot) = slots.get(name)
+                && conflicts(members[slot], field)
+            {
+                return Some(ParentError::Member(
+                    members[slot],
+                    field,
+                    Some(suppliers[slot]),
+                ));
+            }
+            targets
+                .get(name)
+                .filter(|local| conflicts(field, local))
+                .map(|local| ParentError::Member(field, local, None))
+        }) {
+            selection
+                .conflicting_elisions
+                .extend(reject(position, error)?);
+            continue;
+        }
+        selection.parents.push(parent.as_str());
+        if let Some(origins) = origins {
+            inherited_traits.overlay(parent, inheritable(values), origins);
+        }
+        for field in fields {
+            if select_member(&mut slots, &mut members, field, &is_unresolved) {
+                let slot = slots[field.name.as_str()];
+                if slot == suppliers.len() {
+                    suppliers.push(position);
+                } else {
+                    suppliers[slot] = position;
+                }
+            }
         }
     }
-    model.infer_enum_values();
-    Ok(expansion)
+    for field in local {
+        let _ = select_member(&mut slots, &mut members, field, &is_unresolved);
+    }
+    let members = members
+        .into_iter()
+        .filter(|field| !selection.conflicting_elisions.contains(&field.name))
+        .cloned()
+        .collect();
+    Ok((selection, members, inherited_traits))
 }
 
-fn shared_traits(from: &Traits) -> impl Iterator<Item = (&String, &Value)> {
-    let local = match from.get(MIXIN) {
+fn select_member<'a>(
+    slots: &mut HashMap<&'a str, usize>,
+    members: &mut Vec<&'a ResolvedMember>,
+    field: &'a ResolvedMember,
+    is_unresolved: impl Fn(&str) -> bool,
+) -> bool {
+    let slot = *slots.entry(&field.name).or_insert(members.len());
+    if slot == members.len() {
+        members.push(field);
+    } else if is_unresolved(&members[slot].target) || members[slot].target == field.target {
+        // An agreeing declaration supplies the later origin without moving the slot.
+        members[slot] = field;
+    } else {
+        return false;
+    }
+    true
+}
+
+pub(super) struct TraitOrigins<'a> {
+    applied: &'a Origins,
+    inherited: BTreeMap<String, BTreeMap<String, &'a Origin>>,
+}
+
+impl<'a> TraitOrigins<'a> {
+    pub(super) fn new(applied: &'a Origins) -> Self {
+        Self {
+            applied,
+            inherited: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn get(&self, target: &str, id: &str) -> Option<&'a Origin> {
+        self.applied
+            .get(target)
+            .and_then(|traits| traits.get(id))
+            .or_else(|| self.inherited.get(target)?.get(id).copied())
+    }
+}
+
+#[derive(Default)]
+struct InheritedTraits<'a>(BTreeMap<String, (Value, Option<&'a Origin>)>);
+
+impl<'a> InheritedTraits<'a> {
+    fn overlay<'b>(
+        &mut self,
+        parent: &str,
+        values: impl IntoIterator<Item = (&'b String, &'b Value)>,
+        origins: &TraitOrigins<'a>,
+    ) {
+        self.0.extend(
+            values
+                .into_iter()
+                .map(|(id, value)| (id.clone(), (value.clone(), origins.get(parent, id)))),
+        );
+    }
+
+    fn apply(
+        self,
+        target: String,
+        traits: &mut BTreeMap<String, Traits>,
+        origins: &mut TraitOrigins<'a>,
+    ) {
+        if self.0.is_empty() {
+            return;
+        }
+        let values = traits.entry(target.clone()).or_default();
+        let mut locations = BTreeMap::new();
+        for (id, (value, origin)) in self.0 {
+            if let Entry::Vacant(entry) = values.entry(id) {
+                if let Some(origin) = origin {
+                    let _ = locations.insert(entry.key().clone(), origin);
+                }
+                let _ = entry.insert(value);
+            }
+        }
+        if !locations.is_empty() {
+            drop(origins.inherited.insert(target, locations));
+        }
+    }
+}
+
+fn inheritable(values: &Traits) -> impl Iterator<Item = (&String, &Value)> {
+    let local = match values.get(MIXIN) {
         Some(Value::Object(config)) => config.get("localTraits"),
         _ => None,
     };
-    from.iter().filter(move |&(id, _)| {
-        id != MIXIN
-            && !matches!(local, Some(Value::Array(ids)) if ids.iter().any(|v| matches!(v, Value::String(name) if name == id)))
+    values.iter().filter(move |(id, value)| {
+        // Keep a malformed annotation on its original application for validation.
+        id.as_str() != MIXIN
+            && (id.as_str() != INDEXED || is_valid_indexed_value(value))
+            && !matches!(local, Some(Value::Array(ids)) if ids.iter().any(|v| matches!(v, Value::String(name) if name == *id)))
     })
+}
+
+pub(super) fn is_private_from(traits: &Traits, target: &str, owner: &str) -> bool {
+    traits.contains_key("smithy.api#private")
+        && target.split_once('#').map(|(namespace, _)| namespace)
+            != owner.split_once('#').map(|(namespace, _)| namespace)
 }
 
 impl Model {
@@ -375,41 +475,14 @@ impl Model {
             .filter(move |(id, _)| !inherited.is_some_and(|names| names.contains(*id)))
     }
 
-    fn add_inherited(&mut self, target: String, inherited: Traits) {
-        let names = self.inherited.entry(target.clone()).or_default();
-        if !inherited.is_empty() {
-            let local = self.traits.entry(target).or_default();
-            for (name, value) in inherited {
-                if let std::collections::btree_map::Entry::Vacant(slot) = local.entry(name) {
-                    let _ = names.insert(slot.key().clone());
-                    let _ = slot.insert(value);
-                }
-            }
-        }
-    }
-
-    /// Whether the definition is restricted to use as a mixin.
-    #[must_use]
-    pub fn is_mixin(&self, id: &str) -> bool {
-        self.traits
-            .get(id)
-            .is_some_and(|values| values.contains_key(MIXIN))
-    }
-
-    // Operation and data targets depend on effective input, output and error traits.
-    pub(super) fn inherit_shape_traits(&mut self, ordered: &[&str], parents: &Parents) {
-        for &id in ordered {
-            let mut inherited = Traits::new();
-            for parent in reconcile::unique_parents(&parents[id]) {
-                if let Some(values) = self.traits.get(parent).filter(|t| t.contains_key(MIXIN)) {
-                    inherited.extend(
-                        shared_traits(values).map(|(id, value)| (id.clone(), value.clone())),
-                    );
-                }
-            }
-            if !inherited.is_empty() {
-                self.add_inherited(id.into(), inherited);
-            }
+    fn record_inherited<'a>(&mut self, id: &str, keys: impl Iterator<Item = &'a String>) {
+        let local = self.traits.get(id);
+        let names: BTreeSet<_> = keys
+            .filter(|name| !local.is_some_and(|map| map.contains_key(*name)))
+            .cloned()
+            .collect();
+        if !names.is_empty() || id.contains('$') {
+            drop(self.inherited.insert(id.into(), names));
         }
     }
 
@@ -428,13 +501,25 @@ impl Model {
         let mut inherited = BTreeMap::<String, BTreeMap<&String, &Value>>::new();
         for id in ordered {
             let targets = &parents[id];
-            if targets.is_empty() || reconcile::unique_parents(targets).count() != targets.len() {
-                return Err(Kind::MixinConflict(id.into()));
-            }
             let shape = self
                 .shapes
                 .get(id)
                 .ok_or_else(|| Kind::UnknownTarget(id.into()))?;
+            let (selection, fields, _) = select_shape(
+                id,
+                targets,
+                (shape.keyword(), shape.members()),
+                |_| false,
+                |parent| {
+                    let base = self.shapes.get(parent)?;
+                    Some(((base.keyword(), base.members()), self.traits.get(parent)))
+                },
+                None,
+                |_, error| Err(error.kind(id)),
+            )?;
+            if targets.is_empty() || selection.parents.len() != targets.len() {
+                return Err(Kind::MixinConflict(id.into()));
+            }
             let mut effective = match (shape, self.introduced_bindings.get(id)) {
                 (ResolvedShape::Service(_) | ResolvedShape::Operation(_), Some(local))
                     if shape.keyword() == local.keyword() =>
@@ -446,20 +531,20 @@ impl Model {
                 }
                 (_, None) => shape.clone(),
             };
-            self.compose(&mut effective, targets, None, |parent, _, member| {
-                let values = inherited
-                    .entry(format!("{id}${}", member.name))
-                    .or_default();
-                if let Some(traits) = self.traits.get(&format!("{parent}${}", member.name)) {
-                    values.extend(traits);
-                }
-            })
-            .map_err(|(index, cause)| cause.diagnostic_kind(id, &targets[index]))?;
+            self.compose(&mut effective, &selection, fields);
             if effective != *shape {
                 return Err(Kind::MixinConflict(id.into()));
             }
             for parent in targets {
-                for (key, value) in shared_traits(&self.traits[parent]) {
+                for member in self.shapes[parent].members() {
+                    let values = inherited
+                        .entry(format!("{id}${}", member.name))
+                        .or_default();
+                    if let Some(traits) = self.traits.get(&format!("{parent}${}", member.name)) {
+                        values.extend(traits.iter().filter(|(key, _)| key.as_str() != IDX));
+                    }
+                }
+                for (key, value) in inheritable(&self.traits[parent]) {
                     let _ = inherited.entry(id.into()).or_default().insert(key, value);
                 }
             }
@@ -477,7 +562,7 @@ impl Model {
             }
         }
         for (target, values) in inherited {
-            if !self.inherited.contains_key(&target)
+            if (target.contains('$') && !self.inherited.contains_key(&target))
                 || values.keys().any(|key| {
                     !self
                         .traits
@@ -491,37 +576,106 @@ impl Model {
         Ok(())
     }
 
+    pub(super) fn is_private_target(&self, target: &str, owner: &str) -> bool {
+        self.traits
+            .get(target)
+            .is_some_and(|traits| is_private_from(traits, target, owner))
+    }
+}
+
+fn check_parent<'a>(
+    id: &str,
+    keyword: &str,
+    parent: &str,
+    parent_keyword: &str,
+    traits: Option<&'a Traits>,
+) -> Result<&'a Traits, Kind> {
+    let Some(traits) = traits.filter(|values| values.contains_key(MIXIN)) else {
+        return Err(Kind::NotAMixin(parent.into()));
+    };
+    if parent_keyword != keyword {
+        return Err(Kind::MixinKind(parent.into()));
+    }
+    if is_private_from(traits, parent, id) {
+        return Err(Kind::PrivateMixin(parent.into()));
+    }
+    Ok(traits)
+}
+
+impl Model {
     /// Expand the ordered mixin relationships of a decoded JSON AST.
     ///
     /// # Errors
-    /// Returns the first cycle, missing definition or incompatible mixin.
+    /// Returns the first cycle, missing definition, private or incompatible mixin.
     pub fn expand_mixins(&mut self, parents: &BTreeMap<String, Vec<String>>) -> Result<(), Kind> {
         let ordered = order(parents, |cycle| Err(Kind::MixinCycle(cycle.target.into())))?;
-        self.inherit_shape_traits(&ordered, parents);
+        let applied = Origins::new();
+        let mut origins = TraitOrigins::new(&applied);
+        let mut selected = Vec::new();
+        let mut inherited = BTreeMap::new();
+        let mut effective = HashMap::<_, Vec<_>>::new();
         for id in ordered {
-            self.inherit(id, &parents[id], None)
-                .map_err(|(position, cause)| {
-                    let parent = parents[id].get(position).map_or(id, String::as_str);
-                    cause.diagnostic_kind(id, parent)
-                })?;
+            let local = self
+                .shapes
+                .get(id)
+                .ok_or_else(|| Kind::UnknownTarget(id.into()))?;
+            let (selection, fields, overlay) = select_shape(
+                id,
+                &parents[id],
+                (local.keyword(), local.members()),
+                |_| false,
+                |parent| {
+                    let shape = self.shapes.get(parent)?;
+                    let fields = effective
+                        .get(parent)
+                        .map_or_else(|| shape.members(), Vec::as_slice);
+                    Some((
+                        (shape.keyword(), fields),
+                        inherited.get(parent).or_else(|| self.traits.get(parent)),
+                    ))
+                },
+                Some(&origins),
+                |_, error| Err(error.kind(id)),
+            )?;
+            selected.push(selection);
+            drop(effective.insert(id, fields));
+            if !overlay.0.is_empty() {
+                if let Some(local) = self.traits.get(id) {
+                    drop(inherited.insert(id.into(), local.clone()));
+                }
+                overlay.apply(id.into(), &mut inherited, &mut origins);
+            }
         }
-        self.infer_enum_values();
+        for (id, values) in &inherited {
+            self.record_inherited(id, values.keys());
+        }
+        self.traits.extend(inherited);
+        self.inherit_members(&selected, &mut origins, None);
         self.mixins = direct_parents(parents);
         Ok(())
     }
 
+    pub(super) fn inherit_members(
+        &mut self,
+        selected: &[SelectedParents<'_>],
+        origins: &mut TraitOrigins<'_>,
+        mut declarations: Option<&mut Declarations<'_>>,
+    ) {
+        for selection in selected {
+            self.inherit(selection, origins, declarations.as_deref_mut());
+        }
+        self.infer_enum_values();
+    }
+
     fn inherit(
         &mut self,
-        id: &str,
-        parents: &[String],
-        shape: Option<&Shape>,
-    ) -> Result<(), (usize, FailureCause)> {
-        let (key, mut local) = self
-            .shapes
-            .remove_entry(id)
-            .ok_or_else(|| (0, FailureCause::UnknownTarget(id.into())))?;
-        let mut inherited = BTreeMap::<String, Traits>::new();
-        if !parents.is_empty()
+        selection: &SelectedParents<'_>,
+        origins: &mut TraitOrigins<'_>,
+        declarations: Option<&mut Declarations<'_>>,
+    ) {
+        let id = selection.id;
+        let local = &self.shapes[id];
+        if !selection.parents.is_empty()
             && matches!(
                 local,
                 ResolvedShape::Service(_) | ResolvedShape::Operation(_)
@@ -529,96 +683,83 @@ impl Model {
         {
             drop(self.introduced_bindings.insert(id.into(), local.clone()));
         }
-        let composed = self.compose(&mut local, parents, shape, |parent, base, field| {
-            let values = self.traits.get(&format!("{parent}${}", field.name));
-            let member = inherited.entry(format!("{id}${}", field.name)).or_default();
-            // A later implicit string value supersedes an earlier explicit value.
-            if matches!(
-                base,
-                ResolvedShape::Enum(rusty_smithy_ast::EnumKind::String, _)
-            ) && !values.is_some_and(|traits| traits.contains_key(crate::ENUM_VALUE))
-            {
-                drop(member.remove(crate::ENUM_VALUE));
-            }
-            if let Some(values) = values {
-                member.extend(values.clone());
-            }
-        });
-        drop(self.shapes.insert(key, local));
-        composed?;
-        for (target, inherited) in inherited {
-            self.add_inherited(target, inherited);
-        }
-        Ok(())
-    }
-
-    // Repeated declarations need the same expansion without reapplying traits.
-    pub(super) fn compose(
-        &self,
-        local: &mut ResolvedShape,
-        parents: &[String],
-        shape: Option<&Shape>,
-        mut visit_inherited: impl FnMut(&str, &ResolvedShape, &ResolvedMember),
-    ) -> Result<(), (usize, FailureCause)> {
-        let mut fields = Vec::<ResolvedMember>::new();
-        let mut errors = BTreeSet::new();
-        let mut service = ResolvedService::default();
-        let mut slots = HashMap::<&str, (usize, usize)>::new();
-        let mut seen = BTreeSet::new();
-        for (position, parent) in parents.iter().enumerate() {
-            if !seen.insert(parent) {
-                continue;
-            }
-            let Some(base) = self.shapes.get(parent) else {
-                return Err((position, FailureCause::UnknownTarget(parent.clone())));
-            };
-            if !self.is_mixin(parent) {
-                return Err((position, FailureCause::NotAMixin));
-            }
-            if base.keyword() != local.keyword() {
-                return Err((position, FailureCause::MixinKind));
-            }
-            if let ResolvedShape::Operation(operation) = base {
-                errors.extend(operation.errors.iter().cloned());
-            } else if let ResolvedShape::Service(base) = base {
-                service.overlay(base);
-            }
+        let mut member_traits = BTreeMap::<String, InheritedTraits<'_>>::new();
+        let mut fields = Vec::new();
+        let mut slots = HashMap::new();
+        let mut suppliers = HashMap::new();
+        for &parent in &selection.parents {
+            let base = &self.shapes[parent];
             for field in base.members() {
-                if let Some(&(slot, earlier)) = slots.get(field.name.as_str()) {
-                    if fields[slot].target != field.target {
-                        let cause = FailureCause::member(
-                            Some(&parents[earlier]),
-                            &fields[slot],
-                            field,
-                            shape,
-                        );
-                        return Err((position, cause));
-                    }
-                } else {
-                    let _ = slots.insert(&field.name, (fields.len(), position));
-                    fields.push(field.clone());
+                if select_member(&mut slots, &mut fields, field, str::is_empty)
+                    && declarations.is_some()
+                {
+                    let _ = suppliers.insert(field.name.as_str(), parent);
                 }
-                visit_inherited(parent, base, field);
+                let source = format!("{parent}${}", field.name);
+                let target = format!("{id}${}", field.name);
+                let member = member_traits.entry(target).or_default();
+                let values = self.traits.get(&source);
+                // A later implicit string value supersedes an earlier explicit value.
+                if matches!(
+                    base,
+                    ResolvedShape::Enum(rusty_smithy_ast::EnumKind::String, _)
+                ) && !values.is_some_and(|traits| traits.contains_key(crate::ENUM_VALUE))
+                {
+                    drop(member.0.remove(crate::ENUM_VALUE));
+                }
+                if let Some(values) = values {
+                    // A mixin member's index is invalid and stays on its declaration.
+                    let inherited = values.iter().filter(|(id, _)| id.as_str() != IDX);
+                    member.overlay(&source, inherited, origins);
+                }
             }
+        }
+        if let Some(declarations) = declarations {
+            index_effective_members(selection, local.members(), &suppliers, declarations);
         }
         for field in local.members() {
-            if let Some(&(slot, position)) = slots.get(field.name.as_str()) {
-                if fields[slot].target != field.target {
-                    return Err((
-                        position,
-                        FailureCause::member(None, &fields[slot], field, shape),
-                    ));
-                }
-            } else {
-                fields.push(field.clone());
+            let _ = select_member(&mut slots, &mut fields, field, str::is_empty);
+        }
+        let mut fields: Vec<_> = fields.into_iter().cloned().collect();
+        // Preserve the slot for diagnostics without treating a disputed target as resolved.
+        for name in &selection.conflicting_elisions {
+            if let Some(&slot) = slots.get(name.as_str()) {
+                fields[slot].target.clear();
             }
         }
+        let (key, mut local) = self.shapes.remove_entry(id).unwrap();
+        self.compose(&mut local, selection, fields);
+        drop(self.shapes.insert(key, local));
+        for (target, inherited) in member_traits {
+            self.record_inherited(&target, inherited.0.keys());
+            inherited.apply(target, &mut self.traits, origins);
+        }
+    }
+
+    fn compose(
+        &self,
+        local: &mut ResolvedShape,
+        selection: &SelectedParents<'_>,
+        fields: Vec<ResolvedMember>,
+    ) {
         match local {
             ResolvedShape::Service(local) => {
+                let mut service = ResolvedService::default();
+                for &parent in &selection.parents {
+                    if let ResolvedShape::Service(base) = &self.shapes[parent] {
+                        service.overlay(base);
+                    }
+                }
                 service.overlay(local);
                 *local = service;
             }
-            ResolvedShape::Operation(operation) => operation.errors.append(&mut errors),
+            ResolvedShape::Operation(operation) => {
+                for &parent in &selection.parents {
+                    if let ResolvedShape::Operation(base) = &self.shapes[parent] {
+                        operation.errors.extend(base.errors.iter().cloned());
+                    }
+                }
+            }
             ResolvedShape::Structure(members)
             | ResolvedShape::Enum(_, members)
             | ResolvedShape::List(members)
@@ -626,6 +767,5 @@ impl Model {
             | ResolvedShape::Union(members) => *members = fields,
             _ => {}
         }
-        Ok(())
     }
 }

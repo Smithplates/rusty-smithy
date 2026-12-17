@@ -6,11 +6,12 @@ use rusty_smithy_ast::{
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, Scope, ShapeId,
-    SourceRange, Traits, UNIT, prelude,
+    SourceRange, Traits, UNIT, mixins::TraitOrigins, prelude,
 };
 
 const INPUT: &str = "smithy.api#input";
 const OUTPUT: &str = "smithy.api#output";
+pub(super) const ERROR: &str = "smithy.api#error";
 
 /// Absolute operation relationships, independent of inline or named syntax.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,7 +78,7 @@ pub(super) fn validate_target(
         return Err(DiagnosticKind::UnknownTarget(target.into()));
     };
     let has = |id: &str| traits.is_some_and(|values| values.contains_key(id));
-    let error = has("smithy.api#error");
+    let error = has(ERROR);
     if is_structure
         && !has("smithy.api#trait")
         && !has("smithy.api#mixin")
@@ -160,15 +161,47 @@ impl ResolvedOperation {
     }
 }
 
-pub(super) type IoUses<'a> = BTreeMap<String, (SourceRange, BTreeSet<&'a str>)>;
+#[derive(Default)]
+pub(super) struct IoUses {
+    first: BTreeMap<String, (SourceRange, BTreeSet<String>)>,
+    rejected_inline: BTreeMap<String, &'static str>,
+    pub invalid_targets: BTreeSet<String>,
+}
 
-pub(super) fn resolve<'a, E>(
+impl IoUses {
+    pub(super) fn covers_conflict(
+        &self,
+        target: &str,
+        left: &str,
+        right: &str,
+        origins: &TraitOrigins<'_>,
+    ) -> bool {
+        let Some(&marker) = self.rejected_inline.get(target) else {
+            return false;
+        };
+        let other = if left == marker {
+            right
+        } else if right == marker {
+            left
+        } else {
+            return false;
+        };
+        matches!(
+            (marker, other),
+            (INPUT, OUTPUT | ERROR) | (OUTPUT, INPUT | ERROR)
+        ) && origins
+            .get(target, marker)
+            .is_some_and(|origin| origin.is_synthetic)
+    }
+}
+
+pub(super) fn resolve<E>(
     properties: &[OperationProperty],
     source: &str,
     scope: Scope<'_>,
     declarations: &Declarations<'_>,
     traits: &BTreeMap<String, Traits>,
-    (owner, used): (&'a str, &mut IoUses<'a>),
+    (owner, used): (&str, &mut IoUses),
     emit: &mut Emit<'_, E>,
 ) -> Result<ResolvedOperation, E> {
     let mut operation = ResolvedOperation::default();
@@ -184,6 +217,13 @@ pub(super) fn resolve<'a, E>(
         let values = traits.get(&id);
         let location = || SourceRange::new(source, &text.span);
         if let Err(kind) = validate_target(property, &id, structure, values) {
+            if matches!(kind, DiagnosticKind::InvalidOperationTarget { .. }) {
+                let _ = used.invalid_targets.insert(id.clone());
+            }
+            if inline {
+                let marker = if property == "input" { INPUT } else { OUTPUT };
+                let _ = used.rejected_inline.insert(id.clone(), marker);
+            }
             emit(Diagnostic {
                 kind,
                 primary: location(),
@@ -192,13 +232,13 @@ pub(super) fn resolve<'a, E>(
                     .or_else(|| definition.map(|d| SourceRange::new(d.source, &d.shape.name.span))),
             })?;
         } else if is_io(values) {
-            match used.entry(id.clone()) {
+            match used.first.entry(id.clone()) {
                 Entry::Vacant(entry) => {
-                    let _ = entry.insert((location(), BTreeSet::from([owner])));
+                    let _ = entry.insert((location(), BTreeSet::from([owner.to_owned()])));
                 }
                 Entry::Occupied(mut entry) => {
                     let (first, owners) = entry.get_mut();
-                    if owners.insert(owner) {
+                    if owners.insert(owner.to_owned()) {
                         emit(Diagnostic {
                             kind: DiagnosticKind::ReusedOperationIo(id.clone()),
                             primary: location(),

@@ -7,8 +7,8 @@ mod json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rusty_smithy_interpreter::{
-    ENUM_VALUE, EntityRef, EnumValues, MetadataValue, Model, ResolvedOperation, ResolvedShape,
-    UNIT, prelude,
+    DiagnosticKind, ENUM_VALUE, EntityRef, EnumValues, MetadataValue, Model, ResolvedOperation,
+    ResolvedShape, UNIT, prelude,
 };
 use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 
@@ -54,11 +54,7 @@ fn entity_fields(entity: EntityRef<'_>) -> Fields<'_> {
     let mut fields = Vec::new();
     match entity {
         EntityRef::Service(service) => {
-            if let Some(version) = service
-                .version
-                .as_deref()
-                .filter(|version| !version.is_empty())
-            {
+            if let Some(version) = &service.version {
                 fields.push(("version", Field::Version(version)));
             }
             add_targets(&mut fields, "operations", &service.operations);
@@ -122,7 +118,7 @@ fn validate_names(id: &str, shape: &ResolvedShape) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_model(model: &Model) -> Result<(), String> {
+fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String> {
     model
         .validate_shape_identities()
         .and_then(|()| model.validate_mixins())
@@ -193,24 +189,7 @@ fn validate_model(model: &Model) -> Result<(), String> {
     model
         .validate_aggregates()
         .map_err(|error| error.to_string())?;
-    for (target, traits) in &model.traits {
-        let exists = match target.split_once('$') {
-            Some(member) => member_ids.contains(&member),
-            None => model.shapes.contains_key(target),
-        };
-        if !exists {
-            return Err(format!("unknown trait target {target}"));
-        }
-        if traits.is_empty() {
-            return Err(format!("empty trait set for {target}"));
-        }
-        for (id, value) in traits {
-            if !model.is_trait(id) {
-                return Err(format!("invalid trait ID {id} on {target}"));
-            }
-            validate_value(value, 0)?;
-        }
-    }
+    validate_applications(model, &member_ids, empty_applies)?;
     model
         .validate_defaults()
         .and_then(|()| model.validate_indexes())
@@ -222,6 +201,43 @@ fn validate_model(model: &Model) -> Result<(), String> {
         .metadata
         .values()
         .try_for_each(|value| validate_value(value, 0))
+}
+
+fn validate_applications(
+    model: &Model,
+    member_ids: &HashSet<(&str, &str)>,
+    empty_applies: &[String],
+) -> Result<(), String> {
+    let applications = model
+        .traits
+        .iter()
+        .map(|(target, traits)| (target, Some(traits)))
+        .chain(empty_applies.iter().map(|target| (target, None)));
+    for (target, traits) in applications {
+        let exists = match target.split_once('$') {
+            Some(member) => member_ids.contains(&member),
+            None => model.shapes.contains_key(target),
+        };
+        if !exists {
+            return Err(format!("unknown trait target {target}"));
+        }
+        let Some(traits) = traits else {
+            continue;
+        };
+        if traits.is_empty() {
+            return Err(format!("empty trait set for {target}"));
+        }
+        for (id, value) in traits {
+            if !model.is_trait(id) {
+                return Err(format!("invalid trait ID {id} on {target}"));
+            }
+            if model.is_mixin(id) {
+                return Err(DiagnosticKind::MixinTrait(id.clone()).to_string());
+            }
+            validate_value(value, 0)?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_value(value: &MetadataValue, depth: usize) -> Result<(), String> {
