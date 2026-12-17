@@ -98,6 +98,34 @@ fn matches_java_errors(index: usize, token: &str) {
     }
 }
 
+#[test_case("value: N", "", "value"; "local member after inherited slot")]
+#[test_case("", "", "S"; "inherited member falls back to shape")]
+#[test_case("", "apply S$value @default(2)", "@default(2)"; "explicit application on inherited member")]
+fn locates_mixed_default_mismatch(local: &str, application: &str, primary: &str) {
+    let inherited = if local.is_empty() {
+        "value: N"
+    } else {
+        "base: String"
+    };
+    let source = format!(
+        "namespace example\n@default(1) integer N\n\
+         @mixin structure M {{ {inherited} }}\nstructure S with [M] {{ {local} }}\n{application}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("mixed-default", &doc)]);
+    let diagnostic = report
+        .diagnostics
+        .iter()
+        .find(|d| d.kind == Kind::DefaultMismatch("example#S$value".into()))
+        .unwrap();
+    assert!(report.model.is_none());
+    assert_eq!(&source[diagnostic.primary.span.clone()], primary);
+    assert_eq!(
+        &source[diagnostic.related.as_ref().unwrap().span.clone()],
+        "@default(1)"
+    );
+}
+
 #[test_case("String", "S"; "resolved reference")]
 #[test_case("Boolean", "false"; "boolean")]
 #[test_case("Long", "-9223372036854775808"; "signed boundary")]
@@ -154,6 +182,7 @@ fn rejects_invalid_defaults(body: &str) {
     let doc = parse_document(&format!("$version: \"2.0\"\nnamespace a\n{body}")).unwrap();
     let report = assemble_with_diagnostics(&[("invalid", &doc)]);
     assert!(report.model.is_none());
+    assert_eq!(report.diagnostics.len(), 1, "{:?}", report.diagnostics);
     assert!(matches!(
         report.diagnostics[0].kind,
         Kind::InvalidDefaultTarget(_) | Kind::InvalidDefaultValue(_) | Kind::DefaultMismatch(_)

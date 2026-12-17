@@ -42,8 +42,38 @@ impl Kind {
     }
 }
 
+pub(super) enum StringTag {
+    Regex,
+    Binary,
+    Hex,
+    Timestamp,
+}
+
+impl StringTag {
+    pub(super) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "re" => Some(Self::Regex),
+            "b" => Some(Self::Binary),
+            "hex" => Some(Self::Hex),
+            "timestamp" => Some(Self::Timestamp),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn has_tagged_literal_prefix(rest: &str) -> bool {
+    let Some(body) = rest.strip_prefix('#') else {
+        return false;
+    };
+    let Some(end) = body.find(|ch| !is_identifier_char(ch)) else {
+        return false;
+    };
+    StringTag::from_name(&body[..end]).is_some()
+        && body[end..].trim_start_matches([' ', '\t']).starts_with('"')
+}
+
 /// Reads one token at a UTF-8 character boundary, including the end of the source.
-pub(super) fn next_token(source: &str, offset: usize) -> Token {
+pub(super) fn next_token(source: &str, offset: usize, allow_tags: bool) -> Token {
     let rest = &source[offset..];
     let (kind, len) = match rest.chars().next() {
         Some(' ' | '\t') => (
@@ -61,7 +91,7 @@ pub(super) fn next_token(source: &str, offset: usize) -> Token {
             };
             (kind, rest.find(is_disallowed_control).unwrap_or(rest.len()))
         }
-        Some('-' | '0'..='9') => scan_number(rest),
+        Some('-' | '0'..='9') => scan_number(rest, allow_tags),
         Some(ch) if is_identifier_char(ch) => {
             let len = rest
                 .find(|ch| !is_identifier_char(ch))
@@ -105,7 +135,7 @@ fn is_disallowed_control(ch: char) -> bool {
     ch < ' ' && ch != '\t'
 }
 
-fn scan_number(rest: &str) -> (Kind, usize) {
+fn scan_number(rest: &str, allow_tags: bool) -> (Kind, usize) {
     let is_digit = |ch: char| ch.is_ascii_digit();
     let magnitude = rest.strip_prefix('-').unwrap_or(rest);
     let mut tail = magnitude.trim_start_matches(is_digit);
@@ -124,7 +154,7 @@ fn scan_number(rest: &str) -> (Kind, usize) {
         let digits = signed_digits.unwrap_or(exponent);
         let after = digits.trim_start_matches(is_digit);
         let has_digits = digits.len() != after.len();
-        if signed_digits.is_some() || !starts_adjacent_id(after, has_digits) {
+        if signed_digits.is_some() || !starts_adjacent_id(after, has_digits, allow_tags) {
             tail = after;
             valid &= has_digits;
         }
@@ -137,7 +167,10 @@ fn scan_number(rest: &str) -> (Kind, usize) {
 
 // Prefer an exponent unless it strands ID punctuation or an underscore-only
 // identifier. Without digits, keep e/E with an identifier but reject a lone e/E.
-fn starts_adjacent_id(after: &str, has_digits: bool) -> bool {
+fn starts_adjacent_id(after: &str, has_digits: bool, allow_tags: bool) -> bool {
+    if allow_tags && has_digits && has_tagged_literal_prefix(after) {
+        return false;
+    }
     if after.starts_with('_') {
         return !has_digits
             || !after
@@ -179,7 +212,7 @@ mod tests {
     fn assert_token_progress(source: &str) {
         let mut offset = 0;
         loop {
-            let Token { kind, span } = next_token(source, offset);
+            let Token { kind, span } = next_token(source, offset, false);
             assert_eq!(span.start, offset);
             if kind == Kind::Eof {
                 assert_eq!(span, source.len()..source.len());
@@ -229,7 +262,7 @@ mod tests {
         for &(suffix, kind, lexeme) in cases {
             let source = format!("é{suffix}");
             assert_eq!(
-                next_token(&source, offset),
+                next_token(&source, offset, false),
                 Token {
                     kind,
                     span: offset..offset + lexeme.len(),

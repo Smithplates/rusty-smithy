@@ -1,6 +1,6 @@
 //! Protocol indexes apply to effective members, after mixin expansion.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue, Model, ResolvedShape,
@@ -28,18 +28,14 @@ impl Model {
         &self,
         declarations: &Declarations<'_>,
         origins: &Origins,
+        indexed_locations: &BTreeMap<String, SourceRange>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         self.visit_index_errors(&mut |id, kind| {
             let location = match kind {
-                Kind::IndexedTarget(_) => {
-                    // Inherited applications already have a diagnostic on their mixin.
-                    let Some(location) = traits::location(origins, id, INDEXED) else {
-                        return Ok(());
-                    };
-                    Some(location)
+                Kind::IndexedTarget(_) | Kind::InvalidIndexedValue(_) => {
+                    indexed_locations.get(id).cloned()
                 }
-                Kind::InvalidIndexedValue(_) => traits::location(origins, id, INDEXED),
                 Kind::MissingIndex(_) => None,
                 _ => traits::location(origins, id, IDX),
             };
@@ -70,12 +66,13 @@ impl Model {
         emit: &mut impl FnMut(&str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let mut candidates = BTreeSet::new();
+        let mut indexed_services = Vec::new();
         for (id, traits) in &self.traits {
             if let Some(value) = traits.get(INDEXED) {
                 if !is_valid_indexed_value(value) {
                     emit(id, Kind::InvalidIndexedValue(id.clone()))?;
                 } else if matches!(self.shapes.get(id), Some(ResolvedShape::Service(_))) {
-                    candidates.extend(self.service_closure(id));
+                    indexed_services.push(id.as_str());
                 } else {
                     emit(id, Kind::IndexedTarget(id.clone()))?;
                 }
@@ -88,6 +85,7 @@ impl Model {
                 }
             }
         }
+        candidates.append(&mut self.service_closure(indexed_services));
         for id in candidates {
             let Some(shape) = self.shapes.get(id) else {
                 continue;

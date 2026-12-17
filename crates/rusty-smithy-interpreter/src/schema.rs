@@ -151,13 +151,17 @@ impl Model {
     pub(super) fn check_trait_values<E>(
         &self,
         origins: &Origins,
+        invalid_mixins: &BTreeSet<String>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let mut ordered = Vec::new();
         for (target, traits) in origins {
             for (id, origin) in traits {
-                // Invalid trait references already have a resolution diagnostic.
-                if self.is_trait(id) && !self.is_mixin(id) {
+                // Resolution and mixin expansion report their own findings.
+                if self.is_trait(id)
+                    && !self.is_mixin(id)
+                    && !(id == crate::mixins::MIXIN && invalid_mixins.contains(target))
+                {
                     ordered.push((target, id, origin));
                 }
             }
@@ -489,6 +493,13 @@ fn node_text(value: &Value) -> Option<&str> {
     }
 }
 
+fn numeric_bound<'a>(constraint: &str, value: &'a Value) -> Option<&'a str> {
+    if constraint == LENGTH && !defaults::is_scalar_value("long", value) {
+        return None;
+    }
+    node_text(value).filter(|s| is_valid_number(s))
+}
+
 fn bound_definition_error(
     constraint: &str,
     bounds: &BTreeMap<String, Value>,
@@ -501,9 +512,7 @@ fn bound_definition_error(
     let [min, max] = ["min", "max"].map(|name| {
         bounds
             .get(name)
-            .filter(|value| constraint != LENGTH || defaults::is_scalar_value("long", value))
-            .and_then(node_text)
-            .filter(|s| is_valid_number(s))
+            .and_then(|value| numeric_bound(constraint, value))
     });
     let kind = (constraint == RANGE).then(target_kind).flatten();
     for (name, limit) in [("min", min), ("max", max)] {
@@ -551,23 +560,23 @@ fn bound_error(constraint: &str, bounds: &Value, actual: &str) -> Option<String>
     let Value::Object(bounds) = bounds else {
         return None;
     };
-    if actual == "NaN" {
-        return Some(format!(
-            "{constraint} requires an ordered number, found NaN"
-        ));
-    }
     for (name, invalid) in [("min", Ordering::Less), ("max", Ordering::Greater)] {
-        if let Some(limit) = bounds
+        let Some(limit) = bounds
             .get(name)
-            .filter(|value| constraint != LENGTH || defaults::is_scalar_value("long", value))
-            .and_then(node_text)
-            .filter(|s| is_valid_number(s))
-            && match actual {
-                "Infinity" => invalid == Ordering::Greater,
-                "-Infinity" => invalid == Ordering::Less,
-                _ => metadata::compare_numbers(actual, limit) == invalid,
+            .and_then(|value| numeric_bound(constraint, value))
+        else {
+            continue;
+        };
+        if match actual {
+            "NaN" => {
+                return Some(format!(
+                    "{constraint} requires an ordered number, found NaN"
+                ));
             }
-        {
+            "Infinity" => invalid == Ordering::Greater,
+            "-Infinity" => invalid == Ordering::Less,
+            _ => metadata::compare_numbers(actual, limit) == invalid,
+        } {
             return Some(format!("{constraint} {name} {limit}, found {actual}"));
         }
     }

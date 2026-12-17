@@ -1,6 +1,8 @@
 //! Only `with` edges participate in the dependency order, never data targets.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use rusty_smithy_ast::is_valid_absolute_root_id;
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Model,
@@ -105,10 +107,11 @@ pub(super) fn expand<E>(
     ordered: &[&str],
     parents: &Parents,
     declarations: &Declarations<'_>,
+    indexed_locations: &mut BTreeMap<String, SourceRange>,
     emit: &mut Emit<'_, E>,
 ) -> Result<(), E> {
     for &id in ordered {
-        if let Err((position, kind)) = model.inherit(id, &parents[id]) {
+        if let Err((position, kind)) = model.inherit(id, &parents[id], indexed_locations) {
             let declaration = &declarations[id];
             let parent = &parents[id][position];
             emit(Diagnostic {
@@ -127,44 +130,82 @@ pub(super) fn expand<E>(
     Ok(())
 }
 
-// Keep a malformed annotation on its original application for validation.
-fn is_malformed_indexed(id: &str, value: &Value) -> bool {
-    id == INDEXED && !is_valid_indexed_value(value)
+#[derive(Default)]
+struct InheritedTraits {
+    values: Traits,
+    indexed_location: Option<SourceRange>,
 }
 
-fn inherit_traits(into: &mut Traits, from: &Traits) {
-    let local = match from.get(MIXIN) {
-        Some(Value::Object(config)) => config.get("localTraits"),
-        _ => None,
-    };
-    for (id, value) in from {
-        if id == MIXIN
-            || is_malformed_indexed(id, value)
-            || matches!(local, Some(Value::Array(ids)) if ids.iter().any(|v| matches!(v, Value::String(name) if name == id)))
-        {
-            continue;
+impl InheritedTraits {
+    fn insert(&mut self, id: &str, value: &Value, indexed_location: Option<&SourceRange>) {
+        if id == INDEXED {
+            // Keep malformed annotations on their original applications.
+            if !is_valid_indexed_value(value) {
+                return;
+            }
+            self.indexed_location = indexed_location.cloned();
         }
-        drop(into.insert(id.clone(), value.clone()));
+        drop(self.values.insert(id.into(), value.clone()));
     }
+
+    fn apply(
+        self,
+        traits: &mut BTreeMap<String, Traits>,
+        target: impl Into<String>,
+        indexed_locations: &mut BTreeMap<String, SourceRange>,
+    ) {
+        if self.values.is_empty() {
+            return;
+        }
+        let target = target.into();
+        if let Some(location) = self.indexed_location
+            && !traits
+                .get(&target)
+                .is_some_and(|local| local.contains_key(INDEXED))
+        {
+            drop(indexed_locations.insert(target.clone(), location));
+        }
+        let local = traits.entry(target).or_default();
+        for (id, value) in self.values {
+            let _ = local.entry(id).or_insert(value);
+        }
+    }
+}
+
+fn local_traits(config: &Value, applied: &Traits) -> Result<HashSet<String>, String> {
+    let Value::Object(config) = config else {
+        return Err("expected an object".into());
+    };
+    let Some(local) = config.get("localTraits") else {
+        return Ok(HashSet::new());
+    };
+    let Value::Array(ids) = local else {
+        return Err("expected localTraits to be an array".into());
+    };
+    ids.iter()
+        .map(|id| {
+            let Value::String(id) = id else {
+                return Err("localTraits entries must be strings".into());
+            };
+            if !is_valid_absolute_root_id(id) {
+                return Err(format!(
+                    "localTraits entry {id:?} must be an absolute trait ID"
+                ));
+            }
+            if !applied.contains_key(id) {
+                return Err(format!(
+                    "localTraits entry {id} must be applied directly to the mixin"
+                ));
+            }
+            Ok(id.clone())
+        })
+        .collect()
 }
 
 pub(super) fn is_private_from(traits: &Traits, target: &str, owner: &str) -> bool {
     traits.contains_key("smithy.api#private")
         && target.split_once('#').map(|(namespace, _)| namespace)
             != owner.split_once('#').map(|(namespace, _)| namespace)
-}
-
-fn add_inherited_traits(
-    traits: &mut BTreeMap<String, Traits>,
-    target: impl Into<String>,
-    inherited: Traits,
-) {
-    if !inherited.is_empty() {
-        let local = traits.entry(target.into()).or_default();
-        for (name, value) in inherited {
-            let _ = local.entry(name).or_insert(value);
-        }
-    }
 }
 
 fn check_parent<'a>(
@@ -187,54 +228,92 @@ fn check_parent<'a>(
 }
 
 // Operation and data targets depend on effective input, output and error traits.
-pub(super) fn inherit_shape_traits(
+pub(super) fn inherit_shape_traits<E>(
     traits: &mut BTreeMap<String, Traits>,
     ordered: &[&str],
     parents: &Parents,
+    indexed_locations: &mut BTreeMap<String, SourceRange>,
     keyword: impl Fn(&str) -> Option<&'static str>,
-) {
+    mut invalid: impl FnMut(&str, Kind) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut exclusions = HashMap::new();
+    for (id, applied) in traits.iter() {
+        if let Some(config) = applied.get(MIXIN) {
+            match local_traits(config, applied) {
+                Ok(local) => {
+                    drop(exclusions.insert(id.clone(), local));
+                }
+                Err(reason) => invalid(
+                    id,
+                    Kind::InvalidMixinTrait {
+                        target: id.clone(),
+                        reason,
+                    },
+                )?,
+            }
+        }
+    }
     for &id in ordered {
         let Some(local_kind) = keyword(id) else {
             continue;
         };
-        let mut inherited = Traits::new();
+        let mut inherited = InheritedTraits::default();
         for (_, parent) in distinct_parents(&parents[id]) {
-            if let Some(parent_kind) = keyword(parent)
+            if let Some(local) = exclusions.get(parent)
+                && let Some(parent_kind) = keyword(parent)
                 && let Ok(values) =
                     check_parent(id, local_kind, parent, parent_kind, traits.get(parent))
             {
-                inherit_traits(&mut inherited, values);
+                let location = indexed_locations.get(parent);
+                for (trait_id, value) in values {
+                    if trait_id != MIXIN && !local.contains(trait_id) {
+                        inherited.insert(trait_id, value, location);
+                    }
+                }
             }
         }
-        add_inherited_traits(traits, id, inherited);
+        inherited.apply(traits, id, indexed_locations);
     }
+    Ok(())
 }
 
 impl Model {
     /// Expand the ordered mixin relationships of a decoded JSON AST.
     ///
     /// # Errors
-    /// Returns the first cycle, missing definition, private or incompatible mixin.
+    /// Returns the first cycle, invalid mixin trait, missing definition, private or incompatible mixin.
     pub fn expand_mixins(&mut self, parents: &BTreeMap<String, Vec<String>>) -> Result<(), Kind> {
         let ordered = order(parents, |id, pos| {
             Err(Kind::MixinCycle(parents[id][pos].clone()))
         })?;
-        inherit_shape_traits(&mut self.traits, &ordered, parents, |id| {
-            self.shapes.get(id).map(ResolvedShape::keyword)
-        });
+        let mut indexed_locations = BTreeMap::new();
+        inherit_shape_traits(
+            &mut self.traits,
+            &ordered,
+            parents,
+            &mut indexed_locations,
+            |id| self.shapes.get(id).map(ResolvedShape::keyword),
+            |_, kind| Err(kind),
+        )?;
         for id in ordered {
-            self.inherit(id, &parents[id]).map_err(|(_, kind)| kind)?;
+            self.inherit(id, &parents[id], &mut indexed_locations)
+                .map_err(|(_, kind)| kind)?;
         }
         self.infer_enum_values();
         Ok(())
     }
 
-    fn inherit(&mut self, id: &str, parents: &[String]) -> Result<(), (usize, Kind)> {
+    fn inherit(
+        &mut self,
+        id: &str,
+        parents: &[String],
+        indexed_locations: &mut BTreeMap<String, SourceRange>,
+    ) -> Result<(), (usize, Kind)> {
         let local = self
             .shapes
             .get(id)
             .ok_or_else(|| (0, Kind::UnknownTarget(id.into())))?;
-        let mut member_traits = BTreeMap::<String, Traits>::new();
+        let mut member_traits = BTreeMap::<String, InheritedTraits>::new();
         let mut fields = Vec::<ResolvedMember>::new();
         let mut errors = BTreeSet::new();
         let mut service = ResolvedService::default();
@@ -268,7 +347,8 @@ impl Model {
                     let _ = slots.insert(&field.name, (fields.len(), position));
                     fields.push(field.clone());
                 }
-                let values = self.traits.get(&format!("{parent}${}", field.name));
+                let parent_member = format!("{parent}${}", field.name);
+                let values = self.traits.get(&parent_member);
                 // A later implicit string value supersedes an earlier explicit value.
                 if matches!(
                     base,
@@ -276,20 +356,19 @@ impl Model {
                 ) && !values.is_some_and(|traits| traits.contains_key(crate::ENUM_VALUE))
                     && let Some(previous) = member_traits.get_mut(&format!("{id}${}", field.name))
                 {
-                    drop(previous.remove(crate::ENUM_VALUE));
+                    drop(previous.values.remove(crate::ENUM_VALUE));
                 }
                 if let Some(values) = values {
                     // A mixin member's index is invalid and stays on its declaration.
-                    let inherited = values
-                        .iter()
-                        .filter(|(id, value)| {
-                            id.as_str() != IDX && !is_malformed_indexed(id, value)
-                        })
-                        .map(|(id, value)| (id.clone(), value.clone()));
-                    member_traits
+                    let inherited = member_traits
                         .entry(format!("{id}${}", field.name))
-                        .or_default()
-                        .extend(inherited);
+                        .or_default();
+                    let indexed_location = indexed_locations.get(&parent_member);
+                    for (id, value) in values {
+                        if id != IDX {
+                            inherited.insert(id, value, indexed_location);
+                        }
+                    }
                 }
             }
         }
@@ -321,7 +400,7 @@ impl Model {
             _ => {}
         }
         for (target, inherited) in member_traits {
-            add_inherited_traits(&mut self.traits, target, inherited);
+            inherited.apply(&mut self.traits, target, indexed_locations);
         }
         Ok(())
     }

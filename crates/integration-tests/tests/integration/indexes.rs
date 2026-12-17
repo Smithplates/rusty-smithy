@@ -15,12 +15,13 @@ const PROTOCOL: &str = include_str!("../../fixtures/protocol-index/indexed.smith
 const SHORT: &str = include_str!("../../fixtures/indexes/shorthand.smithy");
 const EXPLICIT: &str = include_str!("../../fixtures/indexes/explicit.smithy");
 
-#[test_case("2.0", "1"; "explicit 2.0")]
-#[test_case("2", "1"; "bare 2")]
-#[test_case("2.1", "\"2.1\""; "public 2.1 gate")]
-fn rejects_public_shorthand(version: &str, expected: &str) {
+#[test_case("2.0"; "explicit 2.0")]
+#[test_case("2"; "bare 2")]
+fn rejects_public_shorthand(version: &str) {
     let source = SHORT.replace("2.1", version);
-    assert_eq!(&source[parse_document(&source).unwrap_err().span], expected);
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, "member indexes require Smithy 2.1");
+    assert_eq!(&source[error.span], "1");
 }
 
 // Supply the preview parser's AST at the public interpreter boundary. Keep
@@ -106,12 +107,23 @@ fn coalesces_matching_indexes(annotation: &str) {
 
 #[test_case("2147483648"; "first out of range")]
 #[test_case("99999999999999999999999999999"; "unbounded digits")]
-fn overflow_is_located_before_protocol_validation(digits: &str) {
+#[test_case("+1"; "leading plus")]
+#[test_case("01"; "leading zero")]
+fn invalid_index_is_located_before_protocol_validation(digits: &str) {
     let source = SHORT.replace("1. name", &format!("{digits}. name"));
     let doc = indexed(&source, digits);
-    let report = assemble_with_diagnostics(&[("doc", &doc)]);
+    let files = [("doc", &doc)];
+    let fail_fast = assemble(&files).unwrap_err();
+    assert_eq!(
+        fail_fast.message,
+        DiagnosticKind::InvalidMemberIndex.to_string()
+    );
+    assert_eq!(&source[fail_fast.span], digits);
+
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
     let [error] = report.diagnostics.as_slice() else {
-        panic!("expected overflow")
+        panic!("expected invalid member index")
     };
     assert_eq!(error.kind, DiagnosticKind::InvalidMemberIndex);
     assert_eq!(&source[error.primary.span.clone()], digits);
@@ -280,6 +292,106 @@ fn shorthand_requires_external_protocol_definition() {
         && &SHORT[d.primary.span.clone()] == "1"));
 }
 
+#[test_case("", "", "first", "first"; "inherited apply across files")]
+#[test_case("apply Last$x @indexed", "", "last", "last"; "later parent wins through intermediate mixin")]
+#[test_case("apply Last$x @indexed", "apply Record$x @indexed", "last", "consumer"; "local apply wins")]
+fn inherited_indexed_selector_points_at_winning_apply(
+    last_apply: &str,
+    local_apply: &str,
+    inherited: &str,
+    winner: &str,
+) {
+    let definitions = "namespace example\n\
+        @mixin structure First { x: String }\n\
+        @mixin structure Last { x: String }\n\
+        @mixin structure Fields with [First, Last, First] {}";
+    let first = "namespace example\nuse smithy.protocols#indexed\napply First$x @indexed";
+    let last = format!("namespace example\nuse smithy.protocols#indexed\n{last_apply}");
+    let consumer = format!(
+        "namespace example\nuse smithy.protocols#indexed\n\
+         structure Record with [Fields] {{}}\n{local_apply}"
+    );
+    let sources = [
+        ("protocol", PROTOCOL),
+        ("definitions", definitions),
+        ("first", first),
+        ("last", last.as_str()),
+        ("consumer", consumer.as_str()),
+    ];
+    let documents = sources.map(|(_, source)| parse_document(source).unwrap());
+    let files: [_; 5] = std::array::from_fn(|i| (sources[i].0, &documents[i]));
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    for (target, origin) in [
+        ("example#First$x", "first"),
+        ("example#Fields$x", inherited),
+        ("example#Record$x", winner),
+    ] {
+        let error = report
+            .diagnostics
+            .iter()
+            .find(|d| d.kind == DiagnosticKind::IndexedTarget(target.into()))
+            .unwrap();
+        assert_eq!(error.primary.source, origin);
+        let (_, source) = sources.iter().find(|(name, _)| *name == origin).unwrap();
+        assert_eq!(&source[error.primary.span.clone()], "@indexed");
+    }
+}
+
+#[test_case("@mixin", &["example#Base", "example#Record"]; "inherited shape selector")]
+#[test_case("@mixin(localTraits: [indexed])", &["example#Base"]; "local shape trait stays on its application")]
+fn indexed_shape_selector_preserves_application_span(mixin: &str, targets: &[&str]) {
+    let source = format!(
+        "namespace example\nuse smithy.protocols#indexed\n\
+         {mixin} structure Base {{}}\nstructure Record with [Base] {{}}\napply Base @indexed"
+    );
+    let doc = parse_document(&source).unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let report = assemble_with_diagnostics(&[("protocol", &protocol), ("doc", &doc)]);
+    assert_eq!(report.diagnostics.len(), targets.len());
+    let start = source.find("@indexed").unwrap();
+    for (error, target) in report.diagnostics.iter().zip(targets) {
+        assert_eq!(error.kind, DiagnosticKind::IndexedTarget((*target).into()));
+        assert_eq!(error.primary.source, "doc");
+        assert_eq!(error.primary.span, start..start + "@indexed".len());
+    }
+}
+
+#[test_case("", &["example#Shared$name"]; "shared request reported once")]
+#[test_case("@indexed", &["example#SecondOnly$name", "example#Shared$name"]; "later root adds its unique request")]
+fn validates_union_of_indexed_service_closures(second_policy: &str, missing: &[&str]) {
+    let source = format!(
+        "namespace example\nuse smithy.protocols#indexed\nuse smithy.protocols#idx\n\
+         @indexed service First {{ operations: [Read] }}\n\
+         {second_policy} service Second {{ operations: [Read, Write] }}\n\
+         operation Read {{ input: Shared }}\n\
+         operation Write {{ input: SecondOnly }}\n\
+         structure Shared {{ name: String }}\n\
+         structure SecondOnly {{ name: String }}\n\
+         structure Standalone {{ @idx(2) child: Unreachable }}\n\
+         structure Unreachable {{ name: String }}"
+    );
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("protocol", &protocol), ("doc", &doc)]);
+    assert_eq!(
+        report
+            .diagnostics
+            .into_iter()
+            .map(|d| d.kind)
+            .collect::<Vec<_>>(),
+        missing
+            .iter()
+            .map(|id| DiagnosticKind::MissingIndex((*id).into()))
+            .chain([DiagnosticKind::IndexGap(
+                "example#Standalone$child".into(),
+                1,
+                1,
+            )])
+            .collect::<Vec<_>>()
+    );
+}
+
 #[test_case("@idx(1) string Name", "example#Name"; "root")]
 #[test_case("list Values { @idx(1) member: String }", "example#Values$member"; "collection")]
 #[test_case("enum Option { @idx(1) A }", "example#Option$A"; "enumeration")]
@@ -407,20 +519,17 @@ fn missing_inherited_index_points_at_defining_file(parents: &str, expected_sourc
     assert_eq!(error.primary.span, start..start + "name".len());
 }
 
-#[test_case(false, "@idx(1)", None; "consumer apply completes inherited service closure")]
-#[test_case(false, "@idx(2)", Some(("@idx(2)", DiagnosticKind::IndexGap("example#Request$name".into(), 1, 1))); "consumer apply locates inherited member gap")]
-#[test_case(false, "", Some(("name", DiagnosticKind::MissingIndex("example#Request$name".into()))); "indexed service checks inherited operation")]
-#[test_case(true, "", Some(("name", DiagnosticKind::MissingIndex("example#Request$name".into()))); "inherited indexed activates consumer closure")]
+#[test_case("@mixin", "@indexed", "@idx(1)", None; "consumer apply completes inherited service closure")]
+#[test_case("@mixin", "@indexed", "@idx(2)", Some(("@idx(2)", DiagnosticKind::IndexGap("example#Request$name".into(), 1, 1))); "consumer apply locates inherited member gap")]
+#[test_case("@mixin", "@indexed", "", Some(("name", DiagnosticKind::MissingIndex("example#Request$name".into()))); "indexed service checks inherited operation")]
+#[test_case("@mixin @indexed", "", "", Some(("name", DiagnosticKind::MissingIndex("example#Request$name".into()))); "inherited indexed activates consumer closure")]
+#[test_case("@mixin(localTraits: [indexed]) @indexed", "", "", None; "local indexed does not activate inherited operation")]
 fn checks_indexes_through_inherited_service_operation(
-    inherit_indexed: bool,
+    policy: &str,
+    consumer: &str,
     annotation: &str,
     expected: Option<(&str, DiagnosticKind)>,
 ) {
-    let (policy, consumer) = if inherit_indexed {
-        ("@indexed", "")
-    } else {
-        ("", "@indexed")
-    };
     let application = if annotation.is_empty() {
         String::new()
     } else {
@@ -434,7 +543,7 @@ use smithy.protocols#indexed
 @mixin structure Fields {{ name: String }}
 structure Request with [Fields] {{}}
 operation Read {{ input: Request }}
-@mixin {policy} service Policy {{}}
+{policy} service Policy {{}}
 @mixin service Routes {{ operations: [Read] }}
 {consumer} service Api with [Policy, Routes] {{}}
 {application}"#
@@ -460,9 +569,14 @@ operation Read {{ input: Request }}
     }
 }
 
-#[test_case(r#","example#Request$name":{"type":"apply","traits":{"smithy.protocols#idx":1}}"#, None; "apply completes inherited service closure")]
-#[test_case("", Some("missing idx on example#Request$name"); "inherited policy requires an index")]
-fn json_checks_indexes_after_mixin_and_apply_expansion(application: &str, expected: Option<&str>) {
+#[test_case("{}", r#","example#Request$name":{"type":"apply","traits":{"smithy.protocols#idx":1}}"#, None; "apply completes inherited service closure")]
+#[test_case("{}", "", Some("missing idx on example#Request$name"); "inherited policy requires an index")]
+#[test_case(r#"{"localTraits":["smithy.protocols#indexed"]}"#, "", None; "local policy does not require an index")]
+fn json_checks_indexes_after_mixin_and_apply_expansion(
+    mixin: &str,
+    application: &str,
+    expected: Option<&str>,
+) {
     let json = format!(
         r#"{{"smithy":"2.0","shapes":{{
             "smithy.protocols#idx":{{"type":"integer","traits":{{"smithy.api#trait":{{}}}}}},
@@ -472,7 +586,7 @@ fn json_checks_indexes_after_mixin_and_apply_expansion(application: &str, expect
             "example#Request":{{"type":"structure","mixins":[{{"target":"example#Fields"}}]}},
             "example#Read":{{"type":"operation","input":{{"target":"example#Request"}}}},
             "example#Policy":{{"type":"service",
-                "traits":{{"smithy.api#mixin":{{}},"smithy.protocols#indexed":{{}}}}}},
+                "traits":{{"smithy.api#mixin":{mixin},"smithy.protocols#indexed":{{}}}}}},
             "example#Api":{{"type":"service","mixins":[{{"target":"example#Policy"}}],
                 "operations":[{{"target":"example#Read"}}]}}{application}
         }}}}"#
@@ -482,11 +596,37 @@ fn json_checks_indexes_after_mixin_and_apply_expansion(application: &str, expect
         assert_eq!(result.unwrap_err(), expected);
     } else {
         let model = result.unwrap();
-        assert_eq!(
-            model.traits["example#Request$name"]["smithy.protocols#idx"],
-            MetadataValue::Number("1".into())
-        );
+        let index = model
+            .traits
+            .get("example#Request$name")
+            .and_then(|traits| traits.get("smithy.protocols#idx"));
+        let expected_index = (!application.is_empty()).then(|| MetadataValue::Number("1".into()));
+        assert_eq!(index, expected_index.as_ref());
     }
+}
+
+#[test]
+fn reports_unknown_trait_before_index_overflow() {
+    let digits = "2147483648";
+    let source = SHORT.replace("@required\n    1.", &format!("@missing {digits}."));
+    let doc = indexed(&source, digits);
+    let files = [("doc", &doc)];
+
+    let error = assemble(&files).unwrap_err();
+    assert_eq!(error.message, "unknown trait example#missing");
+    assert_eq!(&source[error.span], "missing");
+
+    let report = assemble_with_diagnostics(&files);
+    let [unknown, overflow] = report.diagnostics.as_slice() else {
+        panic!("expected unknown trait and overflow")
+    };
+    assert_eq!(
+        unknown.kind,
+        DiagnosticKind::UnknownTrait("example#missing".into())
+    );
+    assert_eq!(&source[unknown.primary.span.clone()], "missing");
+    assert_eq!(overflow.kind, DiagnosticKind::InvalidMemberIndex);
+    assert_eq!(&source[overflow.primary.span.clone()], digits);
 }
 
 #[test]

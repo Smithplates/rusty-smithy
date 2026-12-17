@@ -89,8 +89,8 @@ Both reject malformed absolute `idRef` values and missing shapes when
 root and member IDs, and existence; `idRef` selector evaluation is separate.
 Both accept `2016-12-31T23:59:60Z` and the following second as distinct list
 items. Both reject a leap second outside the final UTC minute. Java accepts
-`2020-01-01T23:59:60Z`; Rust uses the same end-of-June-or-December check as
-the tagged timestamp parser, without folding the leap second into `:59`.
+`2020-01-01T23:59:60Z`; Rust uses the tagged timestamp parser's recorded UTC
+insertion dates and preserves the leap second.
 
 Both reject negative lengths, reversed bounds, and fractional bounds on
 integer shapes. Rust also rejects bounds outside the numeric target's range,

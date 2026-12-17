@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use rusty_smithy_ast::SimpleType;
+
 use super::{Report, ResolvedService};
-use crate::{DiagnosticKind, Model, ResolvedShape, UNIT, prelude};
+use crate::{DiagnosticKind, Model, ResolvedShape, UNIT, defaults, metadata, prelude};
 
 impl Model {
     // Enter/leave frames keep deep containment independent of the call stack.
@@ -10,7 +12,7 @@ impl Model {
         let mut done = BTreeSet::new();
         let mut children = BTreeSet::new();
         let mut shared = false;
-        let mut branches = false;
+        let mut forks = Vec::new();
         for (root, shape) in &self.shapes {
             if !matches!(shape, ResolvedShape::Resource(_)) || done.contains(root) {
                 continue;
@@ -30,7 +32,9 @@ impl Model {
                 }
                 let _ = active.insert(id);
                 stack.push((id, true));
-                branches |= resource.resources.len() > 1;
+                if resource.resources.len() > 1 {
+                    forks.push(id);
+                }
                 for child in &resource.resources {
                     shared |= !children.insert(child);
                     if active.contains(child) {
@@ -46,11 +50,12 @@ impl Model {
                 }
             }
         }
-        // After checking cycles, two paths from one root require both a fork and a join.
-        if shared && branches {
-            for root in done.difference(&children) {
+        // Duplicate paths start at a fork. Linear ancestors and independent roots
+        // sharing a tail need no second walk.
+        if shared {
+            for fork in forks {
                 let mut seen = BTreeSet::new();
-                let mut pending = vec![*root];
+                let mut pending = vec![fork];
                 while let Some(id) = pending.pop() {
                     if let Some(ResolvedShape::Resource(resource)) = self.shapes.get(id) {
                         for child in &resource.resources {
@@ -73,9 +78,8 @@ impl Model {
     }
 
     // Follow effective shapes, not mixin declarations or implicit operation Unit.
-    pub(crate) fn service_closure<'a>(&'a self, root: &'a str) -> BTreeSet<&'a str> {
+    pub(crate) fn service_closure<'a>(&'a self, mut pending: Vec<&'a str>) -> BTreeSet<&'a str> {
         let mut seen = BTreeSet::new();
-        let mut pending = vec![root];
         while let Some(id) = pending.pop() {
             if id.is_empty() || !seen.insert(id) {
                 continue;
@@ -105,7 +109,7 @@ impl Model {
         service: &ResolvedService,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
-        let seen = self.service_closure(root);
+        let seen = self.service_closure(vec![root]);
         let mut bindings = BTreeMap::new();
         let mut names = BTreeMap::new();
         for &id in &seen {
@@ -173,22 +177,13 @@ impl Model {
 
     // Only simple shapes and lists of compatible shapes get the name exception.
     fn compatible<'a>(&'a self, mut left: &'a str, mut right: &'a str) -> bool {
-        let kind = |id: &str| match self.shapes.get(id) {
-            Some(ResolvedShape::Simple(ty)) => Some(ty.keyword()),
-            None => prelude::lookup(id)
-                .filter(|s| s.traits == "{}")
-                .map(|s| s.kind),
-            _ => None,
-        };
         let mut visited = BTreeSet::new();
         while visited.insert((left, right)) {
-            if self.traits.get(left) != self.traits.get(right) {
-                return false;
-            }
             match (self.shapes.get(left), self.shapes.get(right)) {
                 (Some(ResolvedShape::List(a)), Some(ResolvedShape::List(b))) => {
-                    if self.traits.get(&format!("{left}$member"))
-                        != self.traits.get(&format!("{right}$member"))
+                    if self.traits.get(left) != self.traits.get(right)
+                        || self.traits.get(&format!("{left}$member"))
+                            != self.traits.get(&format!("{right}$member"))
                     {
                         return false;
                     }
@@ -198,10 +193,45 @@ impl Model {
                     left = &a.target;
                     right = &b.target;
                 }
-                _ => return kind(left).is_some() && kind(left) == kind(right),
+                (Some(ResolvedShape::Simple(a)), Some(ResolvedShape::Simple(b))) => {
+                    return a == b && self.traits.get(left) == self.traits.get(right);
+                }
+                (Some(ResolvedShape::Simple(kind)), None) => {
+                    return self.matches_prelude_simple(left, right, kind.keyword());
+                }
+                (None, Some(ResolvedShape::Simple(kind))) => {
+                    return self.matches_prelude_simple(right, left, kind.keyword());
+                }
+                (None, None) => {
+                    return left == right
+                        && prelude::lookup(left).is_some_and(|shape| {
+                            !shape.is_trait && SimpleType::from_keyword(shape.kind).is_some()
+                        });
+                }
+                _ => return false,
             }
         }
         false
+    }
+
+    fn matches_prelude_simple(&self, local: &str, builtin: &str, kind: &str) -> bool {
+        let Some(shape) = prelude::lookup(builtin)
+            .filter(|shape| shape.is_public && !shape.is_trait && shape.kind == kind)
+        else {
+            return false;
+        };
+        let traits = self.traits.get(local);
+        if shape.traits == "{}" {
+            return traits.is_none_or(BTreeMap::is_empty);
+        }
+        traits.is_some_and(|traits| {
+            traits.len() == 1
+                && traits.get(defaults::ID).is_some_and(|actual| {
+                    shape
+                        .primitive_default()
+                        .is_some_and(|expected| metadata::are_equal(actual, &expected))
+                })
+        })
     }
 }
 

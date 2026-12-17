@@ -84,7 +84,7 @@ fn distinguishes_protocol_markers_on_one_target() {
 }
 
 #[test]
-fn reports_inherited_indexed_on_non_service_once_at_its_origin() {
+fn reports_inherited_indexed_on_non_service_at_its_origin() {
     let protocol =
         parse_document(include_str!("../fixtures/protocol-index/indexed.smithy")).unwrap();
     let source = format!("{HEADER}@smithy.protocols#indexed @mixin structure Base {{}}");
@@ -92,17 +92,47 @@ fn reports_inherited_indexed_on_non_service_once_at_its_origin() {
     let api = parse_document(&format!("{HEADER}structure Api with [Base] {{}}")).unwrap();
     let report =
         assemble_with_diagnostics(&[("protocol", &protocol), ("api", &api), ("base", &base)]);
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .map(|finding| (
+                finding.kind.clone(),
+                finding.primary.source.as_str(),
+                &source[finding.primary.span.clone()],
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (
+                DiagnosticKind::IndexedTarget("example.schema#Api".into()),
+                "base",
+                "@smithy.protocols#indexed"
+            ),
+            (
+                DiagnosticKind::IndexedTarget("example.schema#Base".into()),
+                "base",
+                "@smithy.protocols#indexed"
+            ),
+        ]
+    );
+}
+
+#[test_case("", "requires min or max"; "missing bounds")]
+#[test_case("(min: false)", "$.min: expected bigDecimal"; "malformed bound")]
+fn reports_invalid_range_without_rejecting_nan_again(annotation: &str, expected: &str) {
+    let source = format!("{HEADER}@trait @range{annotation} double t\n@t(\"NaN\") string S");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("range", &doc)]);
     let [finding] = report.diagnostics.as_slice() else {
         panic!("{:?}", report.diagnostics);
     };
-    assert_eq!(
-        finding.kind,
-        DiagnosticKind::IndexedTarget("example.schema#Base".into())
-    );
-    assert_eq!(finding.primary.source, "base");
-    assert_eq!(
-        &source[finding.primary.span.clone()],
-        "@smithy.protocols#indexed"
+    assert!(
+        matches!(
+            &finding.kind,
+            DiagnosticKind::InvalidTraitValue { trait_id, reason, .. }
+                if trait_id == "smithy.api#range" && reason.contains(expected)
+        ),
+        "{finding:?}"
     );
 }
 
@@ -335,6 +365,7 @@ fn validates_bound_definition(
 #[test_case("@range(min:2) intEnum E { ONE = 1\nTWO = 2\n}\n@trait structure t { v: E }", r#"{"v":2}"#, r#"{"v":1}"#, MetadataValue::Object(BTreeMap::from([("v".into(), MetadataValue::Number("1".into()))])), "$.v: smithy.api#range min 2"; "intEnum membership must also satisfy range")]
 #[test_case("@trait timestamp t", "\"2016-12-31T23:59:60Z\"", "\"2016-12-31T12:34:60Z\"", MetadataValue::String("2016-12-31T12:34:60Z".into()), "expected timestamp"; "leap second outside last UTC minute")]
 #[test_case("@trait timestamp t", "\"2016-12-31T23:59:60Z\"", "\"2020-01-01T23:59:60Z\"", MetadataValue::String("2020-01-01T23:59:60Z".into()), "expected timestamp"; "leap second on wrong UTC date")]
+#[test_case("@trait timestamp t", "\"2016-12-31T23:59:60Z\"", "\"2020-12-31T23:59:60Z\"", MetadataValue::String("2020-12-31T23:59:60Z".into()), "expected timestamp"; "leap second on unrecorded UTC date")]
 fn rejects_invalid_values_across_interchange(
     schema: &str,
     valid: &str,
