@@ -110,6 +110,59 @@ fn preserves_independent_selector_error(operations: &str, before: &str, after: &
     );
 }
 
+#[test_case(
+    "", "input: Text", "service -[operation]-> operation -[input]-> string",
+    [(Kind::InvalidOperationTarget { property: "input", target: "example#Text".into() }, "Text"), missing_operation()];
+    "invalid operation input"
+)]
+#[test_case(
+    "resources: [Text]", "", "service:test(-[operation]-> operation) -[resource]-> string",
+    [missing_operation(), (Kind::InvalidRelationship { property: "resources", target: "example#Text".into() }, "Text")];
+    "invalid service resource"
+)]
+fn selector_retry_requires_valid_relationships(
+    resources: &str,
+    input: &str,
+    selector: &str,
+    [first, second]: [(Kind, &str); 2],
+) {
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+
+@trait(selector: "{selector}")
+structure mark {{}}
+
+service Api {{
+    operations: [Missing]
+    {resources}
+}}
+operation Read {{ {input} }}
+@mark
+string Text
+"#
+    );
+    check_errors(
+        &source,
+        &[
+            first,
+            second,
+            (
+                Kind::InvalidTraitTarget {
+                    target: "example#Text".into(),
+                    trait_id: "example#mark".into(),
+                    selector: selector.into(),
+                },
+                "@mark",
+            ),
+        ],
+    );
+}
+
+fn missing_operation() -> (Kind, &'static str) {
+    (Kind::UnknownTarget("example#Missing".into()), "Missing")
+}
+
 #[test_case("resources: [R]", ""; "direct resource")]
 #[test_case("resources: [Parent]", "\nresource Parent { resources: [R] }"; "nested resource")]
 fn resource_binding_prevents_duplicate_operation_recovery(resources: &str, parent: &str) {

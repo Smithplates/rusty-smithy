@@ -70,12 +70,7 @@ impl Model {
     }
 
     // Follow effective shapes, not mixin declarations or implicit operation Unit.
-    pub(crate) fn service_closure<'a>(
-        &'a self,
-        root: &'a str,
-        omitted_root_operation: Option<&str>,
-    ) -> BTreeSet<&'a str> {
-        let omitted = omitted_root_operation.map(|target| ("operations", target));
+    pub(crate) fn service_closure<'a>(&'a self, root: &'a str) -> BTreeSet<&'a str> {
         let mut seen = BTreeSet::new();
         let mut pending = vec![root];
         while let Some(id) = pending.pop() {
@@ -86,13 +81,7 @@ impl Model {
                 continue;
             };
             if let Some(entity) = shape.entity() {
-                pending.extend(
-                    entity
-                        .relationships()
-                        .into_iter()
-                        .filter(|&edge| id != root || Some(edge) != omitted)
-                        .map(|(_, target)| target),
-                );
+                pending.extend(entity.relationships().into_iter().map(|(_, target)| target));
             } else if let ResolvedShape::Operation(op) = shape {
                 pending.extend(op.errors.iter().map(String::as_str));
                 pending.extend(
@@ -113,7 +102,7 @@ impl Model {
         service: &ResolvedService,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
-        let seen = self.service_closure(root, None);
+        let seen = self.service_closure(root);
         let mut bindings = BTreeMap::new();
         let mut names = BTreeMap::new();
         for &id in &seen {

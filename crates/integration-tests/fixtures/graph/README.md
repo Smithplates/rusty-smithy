@@ -48,13 +48,13 @@ events as `[Read, Missing]`, with the `DANGER` at 10:18. Rust reports only
 
 Assembly retries failed selector groups only if exactly one direct service
 operation reference is invalid across the model, that service has no other
-direct operation, and exactly one operation is an eligible target. The candidate
-must not already be bound to a resource in the service closure after removing
-the invalid edge. Assembly replaces the edge in a separate graph and reparses
-the selector to reset predicate and `:root` caches. Only applications selected
-there lose the secondary error. The relationship error still prevents
-publication. The model and public `validate_trait_selectors` use the original
-bindings.
+direct operation, and exactly one operation is an eligible target. Assembly
+copies the model, replaces the invalid edge and builds the retry graph only
+if the corrected model passes service, resource and operation relationship
+validation, including service closure checks. It reparses each retried selector
+to reset predicate and `:root` caches. Only applications selected on the retry
+lose the secondary error. The original relationship error still prevents
+publication. Public `validate_trait_selectors` uses the original bindings.
 
 [Java stops after correctness errors](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/ModelValidator.java#L294-L302).
 Rust continues. With `[Read, Missing]` **and** `label: Integer`, Java reports
@@ -63,6 +63,14 @@ error. With `[Missing]` and any one of `label: Integer`, `root: String` or
 an additional `operation Other {}`, Java still reports only the relationship
 events. Rust retains `InvalidTraitTarget`: the first two edits still fail
 after replacement and the third makes the replacement ambiguous.
+
+With `Api.operations: [Missing]` and `Read.input: Text`, where `Text` is a
+string, `service -[operation]-> operation -[input]-> string` cannot justify
+`@mark` on `Text`: replacing `Missing` with `Read` would still leave an invalid
+input. Likewise, a string in `Api.resources` cannot justify `@mark` through
+`service:test(-[operation]-> operation) -[resource]-> string`. Pinned Java
+reports `Target` for the wrong-kind edge along with the unresolved-operation
+events in both cases. Rust also reports `InvalidTraitTarget` on `@mark`.
 
 With `operations: [Missing]`, `resources: [R]`, and
 `resource R { operations: [Read] }`, the selector

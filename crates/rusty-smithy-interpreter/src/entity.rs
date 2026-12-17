@@ -250,8 +250,8 @@ impl Model {
         Ok(())
     }
 
-    /// A single counterfactual binding for selector diagnostics only.
-    pub(super) fn sole_operation_replacement(&self) -> Option<(&str, &str)> {
+    /// A model with one repaired service binding, for selector diagnostics only.
+    pub(super) fn repair_service_operation(&self) -> Option<Self> {
         let mut broken = None;
         let mut operation = None;
         for (id, shape) in &self.shapes {
@@ -262,7 +262,7 @@ impl Model {
                             if broken.is_some() || service.operations.len() != 1 {
                                 return None;
                             }
-                            broken = Some((id.as_str(), target.as_str()));
+                            broken = Some(id);
                         }
                     }
                 }
@@ -277,15 +277,15 @@ impl Model {
                 _ => {}
             }
         }
-        let ((service, invalid_target), operation) = broken.zip(operation)?;
-        let already_bound = self
-            .service_closure(service, Some(invalid_target))
-            .into_iter()
-            .any(|id| {
-                matches!(self.shapes.get(id), Some(ResolvedShape::Resource(resource))
-                    if resource.bindings().any(|(_, target)| target == operation))
-            });
-        (!already_bound).then_some((service, operation))
+        let (id, operation) = broken.zip(operation)?;
+        let mut corrected = self.clone();
+        let Some(ResolvedShape::Service(service)) = corrected.shapes.get_mut(id) else {
+            return None;
+        };
+        service.operations = [operation.to_owned()].into();
+        corrected.validate_operation_targets().ok()?;
+        corrected.validate_entities().ok()?;
+        Some(corrected)
     }
 
     fn check_relationship(

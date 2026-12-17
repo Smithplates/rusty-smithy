@@ -307,7 +307,8 @@ impl Model {
             }
         }
         let graph = OnceCell::new();
-        let alternate = OnceCell::new();
+        let corrected_model = OnceCell::new();
+        let corrected_graph = OnceCell::new();
         for (selector, group) in groups {
             let applications = group.applications;
             let steps = match parser::parse(selector) {
@@ -331,25 +332,27 @@ impl Model {
             if selector == "*" || applications.is_empty() {
                 continue;
             }
-            let graph = graph.get_or_init(|| Graph::new(self, None));
+            let graph = graph.get_or_init(|| Graph::new(self));
             let matches = graph.targets(&steps, &applications);
             let retry = if recover_service
-                && applications
-                    .iter()
-                    .any(|(target, _)| graph.ids.get(*target).is_some_and(|i| !matches.contains(i)))
-                && let Some(other) = alternate.get_or_init(|| {
-                    self.sole_operation_replacement()
-                        .map(|edge| Graph::new(self, Some(edge)))
-                }) {
+                && applications.iter().any(|(target, _)| {
+                    graph.ids.get(*target).is_some_and(|&index| {
+                        !graph.nodes[index].unresolved_member && !matches.contains(&index)
+                    })
+                })
+                && let Some(model) = corrected_model
+                    .get_or_init(|| self.repair_service_operation())
+                    .as_ref()
+                && let Ok(fresh) = parser::parse(selector)
+            {
                 // Predicates and :root cache results for one graph.
-                parser::parse(selector).ok().map(|fresh| (other, fresh))
+                Some((corrected_graph.get_or_init(|| Graph::new(model)), fresh))
             } else {
                 None
             };
-            // Only edges change, so both graphs have the same vertex indices.
-            let other_matches = retry
+            let corrected_matches = retry
                 .as_ref()
-                .map(|(other, fresh)| other.targets(fresh, &applications));
+                .map(|(other, fresh)| (other, other.targets(fresh, &applications)));
             for (target, id) in applications {
                 let Some(&index) = graph.ids.get(target) else {
                     continue;
@@ -358,9 +361,9 @@ impl Model {
                     continue; // Unresolved target already diagnosed.
                 }
                 if !matches.contains(&index)
-                    && !other_matches
-                        .as_ref()
-                        .is_some_and(|set| set.contains(&index))
+                    && !corrected_matches.as_ref().is_some_and(|(other, matches)| {
+                        other.ids.get(target).is_some_and(|id| matches.contains(id))
+                    })
                 {
                     report(
                         target,
@@ -390,7 +393,7 @@ mod tests {
             traits: BTreeMap::new(),
             metadata: BTreeMap::new(),
         };
-        let graph = Graph::new(&model, None);
+        let graph = Graph::new(&model);
         for node in &graph.nodes {
             if let Some(selector) = constraint(node.traits) {
                 let steps = parser::parse(selector)

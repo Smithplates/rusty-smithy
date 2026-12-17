@@ -43,7 +43,7 @@ pub(super) struct Graph<'a> {
 }
 
 impl<'a> Graph<'a> {
-    pub(super) fn new(model: &'a Model, replacement: Option<(&str, &str)>) -> Self {
+    pub(super) fn new(model: &'a Model) -> Self {
         let mut graph = Self::default();
         for shape in prelude::SHAPES {
             let id = format!("smithy.api#{}", shape.name);
@@ -66,7 +66,7 @@ impl<'a> Graph<'a> {
             }
         }
         for (id, shape) in &model.shapes {
-            graph.connect(id, shape, replacement);
+            graph.connect(id, shape);
         }
         for index in 0..graph.nodes.len() {
             let traits = graph.nodes[index].traits;
@@ -107,19 +107,13 @@ impl<'a> Graph<'a> {
         }
     }
 
-    fn connect(&mut self, id: &str, shape: &'a ResolvedShape, replacement: Option<(&str, &str)>) {
+    fn connect(&mut self, id: &str, shape: &'a ResolvedShape) {
         let source = self.ids[id];
         if let Some(entity) = shape.entity() {
             if let EntityRef::Service(service) = entity {
                 self.nodes[source].version = Some(service.version.as_deref().unwrap_or_default());
             }
             for (property, target) in entity.relationships() {
-                let target = match replacement {
-                    Some((owner, operation)) if owner == id && property == "operations" => {
-                        operation
-                    }
-                    _ => target,
-                };
                 let label = match property {
                     "errors" => "error",
                     "operations" => "operation",
