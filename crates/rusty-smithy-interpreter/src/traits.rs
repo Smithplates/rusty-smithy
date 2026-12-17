@@ -7,8 +7,8 @@ use rusty_smithy_ast::{
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
-    MetadataValue as Value, Scope, SourceRange, Traits, enums, metadata, namespace, prelude,
-    shape_id,
+    MetadataValue as Value, Scope, SourceRange, TRAIT_ID, Traits, enums, metadata, namespace,
+    prelude, shape_id,
 };
 
 #[derive(Default)]
@@ -378,6 +378,18 @@ impl File<'_> {
                 });
                 continue;
             };
+            if id == TRAIT_ID
+                && declarations
+                    .get(target)
+                    .is_some_and(|(_, shape)| matches!(shape.kind, ShapeKind::Operation { .. }))
+            {
+                diagnostics.push(Diagnostic {
+                    kind: Kind::InvalidOperationTraitDefinition(target.into()),
+                    primary: SourceRange::new(source, &annotation.span),
+                    related: None,
+                });
+                continue;
+            }
             let Some(value) = self.trait_value(annotation.value.as_ref(), kind, diagnostics) else {
                 if id == ENUM_VALUE {
                     let _ = self.failed_enum_values.insert(target.to_owned());
