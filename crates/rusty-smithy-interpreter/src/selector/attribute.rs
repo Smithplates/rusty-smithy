@@ -139,11 +139,11 @@ impl<'a> Part<'a> {
                 out.push(Self::UnknownLength(owner.encode_utf16().count() + 2));
             }
             (Self::PartialId(None), Segment::Length) => out.push(Self::UnknownLength(3)),
+            (Self::UnknownLength(minimum), Segment::Length) => {
+                out.push(Self::UnknownLength(minimum.to_string().len()));
+            }
             (
-                Self::RequiredTrait(..)
-                | Self::UnknownIdentifier
-                | Self::UnknownNamespace
-                | Self::UnknownLength(_),
+                Self::RequiredTrait(..) | Self::UnknownIdentifier | Self::UnknownNamespace,
                 Segment::Length,
             ) => out.push(Self::UnknownLength(1)),
             (Self::UnknownText | Self::UnknownTraits, Segment::Length) => {
