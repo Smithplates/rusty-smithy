@@ -1,23 +1,22 @@
 use rusty_smithy_ast::lexical::is_valid_number;
 
 use super::graph::Vertex;
-use crate::{MetadataValue as Value, Traits};
-use Segment::Key;
-
-#[derive(Clone, Copy)]
-pub(super) enum Segment<'a> {
-    Key(&'a str),
-    First,
-    Keys,
-    Values,
-    Length,
-}
+use crate::{MetadataValue as Value, Traits, metadata};
 
 pub(super) struct Attribute<'a> {
     pub path: Vec<Segment<'a>>,
     pub operator: &'static str,
     pub values: Vec<&'a str>,
     pub insensitive: bool,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum Segment<'a> {
+    Name(&'a str),
+    First,
+    Length,
+    Keys,
+    Values,
 }
 
 enum Part<'a> {
@@ -37,18 +36,20 @@ fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
 }
 
 impl Part<'_> {
-    fn descend(self, segment: Segment<'_>, out: &mut Vec<Self>) {
-        match (self, segment) {
-            (Self::Id(id) | Self::Text(id), Segment::Length) => {
+    fn descend(self, key: &Segment<'_>, out: &mut Vec<Self>) {
+        use Segment::{Keys, Length, Name, Values};
+
+        match (self, key) {
+            (Self::Id(id) | Self::Text(id), Length) => {
                 out.push(Self::Length(id.chars().count()));
             }
-            (Self::Node(Value::String(value)), Segment::Length) => {
+            (Self::Node(Value::String(value)), Length) => {
                 out.push(Self::Length(value.chars().count()));
             }
-            (Self::Id(id), Key(property)) => {
+            (Self::Id(id), Name(property)) => {
                 if let Some((namespace, name)) = id.split_once('#') {
                     let member = name.split_once('$');
-                    match property {
+                    match *property {
                         "namespace" => out.push(Self::Text(namespace)),
                         "name" => out.push(Self::Text(member.map_or(name, |(root, _)| root))),
                         "member" => out.extend(member.map(|(_, field)| Self::Text(field))),
@@ -56,26 +57,24 @@ impl Part<'_> {
                     }
                 }
             }
-            (Self::Traits(map), Segment::Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
-            (Self::Node(Value::Object(map)), Segment::Keys) => {
+            (Self::Traits(map), Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
+            (Self::Node(Value::Object(map)), Keys) => {
                 out.extend(map.keys().map(|key| Self::Text(key)));
             }
-            (Self::Traits(map) | Self::Node(Value::Object(map)), Segment::Values) => {
+            (Self::Traits(map) | Self::Node(Value::Object(map)), Values) => {
                 out.extend(map.values().map(Self::Node));
             }
-            (Self::Traits(map) | Self::Node(Value::Object(map)), Segment::Length) => {
+            (Self::Traits(map) | Self::Node(Value::Object(map)), Length) => {
                 out.push(Self::Length(map.len()));
             }
-            (Self::Node(Value::Array(items)), Segment::Values) => {
+            (Self::Node(Value::Array(items)), Values) => {
                 out.extend(items.iter().map(Self::Node));
             }
-            (Self::Node(Value::Array(items)), Segment::Length) => {
-                out.push(Self::Length(items.len()));
-            }
-            (ref part @ (Self::Traits(map) | Self::Node(Value::Object(map))), Key(name)) => {
+            (Self::Node(Value::Array(items)), Length) => out.push(Self::Length(items.len())),
+            (ref part @ (Self::Traits(map) | Self::Node(Value::Object(map))), Name(name)) => {
                 let node = match part {
                     Self::Traits(_) => trait_value(map, name),
-                    _ => map.get(name),
+                    _ => map.get(*name),
                 };
                 // A null field is absent; a projection can still contain null elements.
                 out.extend(
@@ -90,36 +89,41 @@ impl Part<'_> {
 
 impl Attribute<'_> {
     pub(super) fn matches(&self, vertex: &Vertex<'_>) -> bool {
-        if let [Key("trait"), Key(id)] = self.path.as_slice()
+        use Segment::Name;
+
+        // An unavailable mixin can contribute a member, but its attributes are unknown.
+        if vertex.id.is_empty() {
+            return false;
+        }
+        if let [Name("trait"), Name(id)] = self.path.as_slice()
             && self.operator.is_empty()
         {
             return trait_value(vertex.traits, id).is_some();
         }
         let (first, path) = match self.path.as_slice() {
-            [Key("id"), rest @ ..] => (Some(Part::Id(vertex.id.as_str())), rest),
-            [Key("trait"), rest @ ..] => (Some(Part::Traits(vertex.traits)), rest),
-            [Key("service"), Key("version"), rest @ ..] => (vertex.version.map(Part::Text), rest),
-            [Key("service"), Key("id"), rest @ ..] | [Key("service"), rest @ ..] => (
+            [Name("id"), rest @ ..] => (Some(Part::Id(vertex.id.as_str())), rest),
+            [Name("trait"), rest @ ..] => (Some(Part::Traits(vertex.traits)), rest),
+            [Name("service"), Name("version"), rest @ ..] => (vertex.version.map(Part::Text), rest),
+            [Name("service"), Name("id"), rest @ ..] | [Name("service"), rest @ ..] => (
                 (vertex.kind == "service").then_some(Part::Id(vertex.id.as_str())),
                 rest,
             ),
             _ => return false,
         };
         let mut parts: Vec<_> = first.into_iter().collect();
-        // A projection stays projected through property lookups, even when
-        // only one value survives. Selecting its first value consumes it.
+        // Property lookups preserve a projection until (first) consumes it.
         let mut projected = false;
-        for &segment in path {
-            if projected && matches!(segment, Segment::First) {
+        for key in path {
+            if projected && matches!(key, Segment::First) {
                 parts.truncate(1);
                 parts.retain(|part| !matches!(part, Part::Node(Value::Null)));
                 projected = false;
                 continue;
             }
-            projected |= matches!(segment, Segment::Keys | Segment::Values);
+            projected |= matches!(key, Segment::Keys | Segment::Values);
             let mut next = Vec::new();
             for value in parts {
-                value.descend(segment, &mut next);
+                value.descend(key, &mut next);
             }
             parts = next;
         }
@@ -129,6 +133,12 @@ impl Attribute<'_> {
                 .values
                 .contains(&if parts.is_empty() { "false" } else { "true" }),
             _ => parts.iter().any(|part| match part {
+                Part::Node(Value::Number(s))
+                    if matches!(self.operator, "=" | "!=" | "^=" | "$=" | "*=")
+                        && is_valid_number(s) =>
+                {
+                    self.compare(&metadata::number_text(s))
+                }
                 Part::Id(s) | Part::Text(s) => self.compare(s),
                 Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
                 Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
@@ -159,7 +169,7 @@ impl Attribute<'_> {
                     if ![left, right].into_iter().all(is_valid_number) {
                         return false;
                     }
-                    let order = crate::metadata::compare_numbers(left, right);
+                    let order = metadata::compare_numbers(left, right);
                     match op {
                         "<" => order.is_lt(),
                         "<=" => order.is_le(),

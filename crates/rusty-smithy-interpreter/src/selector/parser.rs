@@ -1,8 +1,10 @@
-use rusty_smithy_ast::lexical::{identifier_prefix, is_valid_identifier, is_valid_number};
+use rusty_smithy_ast::lexical::{identifier_prefix, is_valid_identifier, number_prefix};
 use rusty_smithy_ast::{Lifecycle, SimpleType};
 
-use super::attribute::{Attribute, Segment, Segment::Key};
-use super::{Predicate, Selector, Step};
+use super::{
+    Predicate, Selector, Step,
+    attribute::{Attribute, Segment},
+};
 
 pub(super) fn parse(text: &str) -> Result<Selector<'_>, usize> {
     let mut parser = Parser(text);
@@ -87,18 +89,10 @@ impl<'a> Parser<'a> {
                 }
                 Step::Type(name)
             };
-            // After a root, steps depend only on its result until another root
-            // is reached. Keep each suffix with the root that caches it.
-            if !matches!(step, Step::Root { .. })
-                && let Some(Step::Root { suffix, .. }) = steps.last_mut()
-            {
-                suffix.push(step);
-            } else {
-                steps.push(step);
-            }
+            steps.push(step);
             self.skip_space();
         }
-        (!steps.is_empty()).then_some(steps)
+        (!steps.is_empty()).then(|| Selector::new(steps))
     }
 
     fn function(&mut self, depth: usize) -> Option<Step<'a>> {
@@ -123,11 +117,7 @@ impl<'a> Parser<'a> {
             "not" => Some(Step::Not(Predicate::new(arguments.pop()?))),
             "in" => Some(Step::In(Predicate::new(arguments.pop()?))),
             "recursive" => Some(Step::Recursive(arguments.pop()?)),
-            "root" => Some(Step::Root {
-                argument: arguments.pop()?,
-                suffix: Vec::new(),
-                results: std::cell::OnceCell::new(),
-            }),
+            "root" => Some(Step::Root(arguments.pop()?)),
             // Smithy requires unknown functions to yield the empty set.
             _ => Some(Step::Union(Vec::new())),
         }
@@ -165,8 +155,10 @@ impl<'a> Parser<'a> {
     }
 
     fn attribute(&mut self) -> Option<Attribute<'a>> {
+        use Segment::{First, Keys, Length, Name, Values};
+
         self.skip_space();
-        let mut path = vec![Key(self.identifier()?)];
+        let mut path = vec![Name(self.identifier()?)];
         self.skip_space();
         while self.take("|") {
             self.skip_space();
@@ -176,48 +168,43 @@ impl<'a> Parser<'a> {
                 self.skip_space();
                 self.take(")").then_some(())?;
                 match property {
-                    "first" => Segment::First,
-                    "length" => Segment::Length,
-                    "values" => Segment::Values,
-                    "keys" => Segment::Keys,
+                    "first" => First,
+                    "length" => Length,
+                    "values" => Values,
+                    "keys" => Keys,
                     _ => return None,
                 }
             } else {
                 let start = self.0;
                 let segment = self.literal()?;
-                if matches!(path.as_slice(), [Key("trait")]) {
+                if path == [Name("trait")] {
                     let mut id = Self(segment);
                     if id.shape_id().is_none() || !id.0.is_empty() {
                         self.0 = start;
                         return None;
                     }
                 }
-                Key(segment)
+                Name(segment)
             };
             path.push(segment);
             self.skip_space();
         }
         // On a scalar, (first) and every subsequent lookup yield absence.
-        let is_scalar_path = |tail: &[Segment<'_>]| {
-            matches!(
-                tail,
-                [] | [Segment::Length]
-                    | [Segment::First, ..]
-                    | [Segment::Length, Segment::First, ..]
-            )
+        let scalar = |tail: &[Segment<'_>]| {
+            matches!(tail, [] | [Length] | [First, ..] | [Length, First, ..])
         };
-        let is_valid = match path.as_slice() {
-            [Key("service")] => true,
-            [Key("trait"), tail @ ..] => !matches!(tail, [Segment::First, ..]),
-            [Key("service"), Key("version"), tail @ ..] => is_scalar_path(tail),
-            [Key("id"), tail @ ..] | [Key("service"), Key("id"), tail @ ..] => match tail {
-                [Key("name" | "member" | "namespace"), rest @ ..] => is_scalar_path(rest),
-                [] | [Segment::Length, ..] => is_scalar_path(tail),
+        let valid = match path.as_slice() {
+            [Name("service")] => true,
+            [Name("trait"), tail @ ..] => !matches!(tail, [First, ..]),
+            [Name("service"), Name("version"), tail @ ..] => scalar(tail),
+            [Name("id"), tail @ ..] | [Name("service"), Name("id"), tail @ ..] => match tail {
+                [Name("name" | "member" | "namespace"), rest @ ..] => scalar(rest),
+                [] | [Length, ..] => scalar(tail),
                 _ => false,
             },
             _ => false,
         };
-        if !is_valid {
+        if !valid {
             return None;
         }
         let mut attr = Attribute {
@@ -254,11 +241,10 @@ impl<'a> Parser<'a> {
             return Some(value);
         }
         if first.is_ascii_digit() || first == '-' {
-            self.0 = text.trim_start_matches(|c: char| {
-                c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | 'e' | 'E')
-            });
-            let value = text.get(..text.len() - self.0.len())?;
-            return is_valid_number(value).then_some(value);
+            let (len, valid) = number_prefix(text);
+            let (value, rest) = text.split_at(len);
+            self.0 = rest;
+            return valid.then_some(value);
         }
         self.shape_id()
     }

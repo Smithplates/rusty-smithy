@@ -37,6 +37,18 @@ the outer expression (Java: 100). Traversal uses visited sets, not recursion
 over the model. The prelude catalog excludes documentation and synthetic
 traits, so they are unavailable on prelude shapes.
 
+String comparators render numeric nodes from their exact value. Rust
+normalizes signed zero and redundant decimal zeros, and uses scientific
+notation for nonzero decimals outside `0.001 <= abs(value) < 10000000`.
+Java's rendering follows the backing number type and can retain scale or
+spell the exponent differently. Numeric ordering is exact; interchange
+retains the original number lexeme.
+
+During error recovery, Rust defers a trait-target error if the selector
+matches after adding an unresolved entity or operation edge with its known
+role, or an anonymous member edge for a failed mixin expansion. Recovery
+does not supply missing attributes or start selectors at placeholder shapes.
+
 ## Function property syntax
 
 The [Smithy 2.0 grammar](https://smithy.io/2.0/spec/selectors.html#grammar)

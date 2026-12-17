@@ -1,7 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{EntityRef, Model, ResolvedShape, Traits, UNIT, prelude};
 
+#[derive(Clone)]
 pub(super) struct Vertex<'a> {
     pub id: String,
     pub kind: &'static str,
@@ -36,10 +37,12 @@ impl Vertex<'_> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Graph<'a> {
     pub nodes: Vec<Vertex<'a>>,
     pub ids: BTreeMap<String, usize>,
+    pub root_count: usize,
+    missing: Vec<(usize, &'static str, &'a str)>,
 }
 
 impl<'a> Graph<'a> {
@@ -58,6 +61,7 @@ impl<'a> Graph<'a> {
                 graph.add(&format!("{id}${}", member.name), "member", model);
             }
         }
+        graph.root_count = graph.nodes.len();
         for shape in prelude::SHAPES {
             let id = format!("smithy.api#{}", shape.name);
             for member in shape.members {
@@ -79,10 +83,14 @@ impl<'a> Graph<'a> {
 
     fn add(&mut self, id: &str, kind: &'static str, model: &'a Model) {
         let _ = self.ids.insert(id.to_owned(), self.nodes.len());
+        self.push(id.to_owned(), kind, model.schema_traits(id));
+    }
+
+    fn push(&mut self, id: String, kind: &'static str, traits: &'a Traits) {
         self.nodes.push(Vertex {
-            id: id.to_owned(),
+            id,
             kind,
-            traits: model.schema_traits(id),
+            traits,
             version: None,
             unresolved_member: false,
             forward: Vec::new(),
@@ -92,9 +100,61 @@ impl<'a> Graph<'a> {
 
     fn edge(&mut self, source: usize, label: &'static str, target: &str) {
         if let Some(&dest) = self.ids.get(target) {
-            self.nodes[source].forward.push((label, dest));
-            self.nodes[dest].reverse.push((label, source));
+            self.link(source, label, dest);
         }
+    }
+
+    fn link(&mut self, source: usize, label: &'static str, dest: usize) {
+        self.nodes[source].forward.push((label, dest));
+        self.nodes[dest].reverse.push((label, source));
+    }
+
+    fn relationship(&mut self, source: usize, label: &'static str, target: &'a str) {
+        if let Some(&dest) = self.ids.get(target) {
+            self.link(source, label, dest);
+        } else {
+            self.missing.push((source, label, target));
+        }
+    }
+
+    pub(super) fn with_missing_edges(&self, unavailable: &BTreeSet<&str>) -> Option<Self> {
+        static NO_TRAITS: Traits = Traits::new();
+        if self.missing.is_empty() && unavailable.is_empty() {
+            return None;
+        }
+        let mut graph = self.clone();
+        // Only a traversal of an incomplete relationship can reach a placeholder.
+        // Starting shapes, lookup by ID, and the resolved model stay unchanged.
+        let mut missing_targets = BTreeMap::new();
+        for &(owner, label, target) in &self.missing {
+            let kind = match label {
+                "input" | "output" | "error" => "structure",
+                "resource" => "resource",
+                "identifier" => "string",
+                "property" => "",
+                _ => "operation",
+            };
+            let dest = *missing_targets.entry((target, kind)).or_insert_with(|| {
+                let dest = graph.nodes.len();
+                graph.push(target.into(), kind, &NO_TRAITS);
+                dest
+            });
+            graph.link(owner, label, dest);
+        }
+        for id in unavailable {
+            let Some(&owner) = self.ids.get(*id) else {
+                continue;
+            };
+            if matches!(
+                self.nodes[owner].kind,
+                "structure" | "union" | "list" | "map" | "enum" | "intEnum"
+            ) {
+                let dest = graph.nodes.len();
+                graph.push(String::new(), "member", &NO_TRAITS);
+                graph.link(owner, "member", dest);
+            }
+        }
+        (graph.nodes.len() != self.nodes.len()).then_some(graph)
     }
 
     fn member(&mut self, root: &str, name: &str, target: Option<&str>) {
@@ -123,7 +183,7 @@ impl<'a> Graph<'a> {
                     "collectionOperations" => "collectionOperation",
                     lifecycle => lifecycle,
                 };
-                self.edge(source, label, target);
+                self.relationship(source, label, target);
             }
             return;
         }
@@ -131,11 +191,11 @@ impl<'a> Graph<'a> {
             ResolvedShape::Operation(op) => {
                 for (label, target) in [("input", &op.input), ("output", &op.output)] {
                     if target != UNIT {
-                        self.edge(source, label, target);
+                        self.relationship(source, label, target);
                     }
                 }
                 for error in &op.errors {
-                    self.edge(source, "error", error);
+                    self.relationship(source, "error", error);
                 }
             }
             _ => {
