@@ -130,6 +130,11 @@ Java `4a9450b` accepts `operation:test(:is(-[error]-> [trait|error=client],
 -[error]-> [trait|error=server]))` and rejects its `:not` counterpart
 for both resolved values. Rust also combines these traversals when they
 reach the same unresolved error.
+For both resolved values Java `4a9450b` also accepts the two traversals as
+separate `:test` arguments or separate `:root` arms, and rejects the
+negated variadic test. It accepts `operation:in(:is(:recursive(-[error]->
+[trait|error=client]) < operation, -[error]-> [trait|error=server] < operation))`.
+Rust retains conditional witnesses across recursive steps and cached roots.
 For `:is([trait|error=client], [trait|error=server] < operation)`, the
 suffix `:is(< operation, operation)` reaches the operation for either value.
 Java `4a9450b` accepts both resolved values with and without `:in`. Replacing
