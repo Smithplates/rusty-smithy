@@ -416,11 +416,29 @@ impl Attribute<'_> {
             }
             _ => return Some(false),
         };
-        // Follow possible additional traits through the same typed lookups.
-        // An empty optional path cannot supply a missing result.
-        let mut optional = matches!(first, Some(Part::PartialTraits(_)))
-            .then_some(Part::OptionalTraits)
-            .filter(|_| !(vertex.required_trait.is_some() && self.selects_error()));
+        let incomplete = matches!(first, Some(Part::PartialTraits(_)));
+        if incomplete && self.selects_error() {
+            if vertex.required_trait.is_some() {
+                return self.matches_path(first, path, None);
+            }
+            let absent = self.matches_parts(&[], None)?;
+            return crate::operation::ERROR_CLASSES
+                .into_iter()
+                .all(|value| {
+                    let traits = Part::PartialTraits(Some((crate::operation::ERROR, value)));
+                    self.matches_path(Some(traits), path, None) == Some(absent)
+                })
+                .then_some(absent);
+        }
+        self.matches_path(first, path, incomplete.then_some(Part::OptionalTraits))
+    }
+
+    fn matches_path<'a>(
+        &self,
+        first: Option<Part<'a>>,
+        path: &[Segment<'_>],
+        mut optional: Option<Part<'a>>,
+    ) -> Option<bool> {
         let mut parts: Vec<_> = first.into_iter().collect();
         // Property lookups preserve a projection until (first) consumes it.
         let mut projected = false;

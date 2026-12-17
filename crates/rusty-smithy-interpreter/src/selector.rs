@@ -1747,7 +1747,7 @@ impl Graph<'_> {
 
     fn matches_filter(&self, step: &Step<'_>, i: usize) -> bool {
         if self.nodes[i].required_trait.is_some() {
-            return ["client", "server"]
+            return crate::operation::ERROR_CLASSES
                 .into_iter()
                 .all(|value| self.error_filter((i, Some(value)), step) == Some(true));
         }
