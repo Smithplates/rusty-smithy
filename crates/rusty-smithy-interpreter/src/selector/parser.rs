@@ -30,10 +30,48 @@ fn dedup_substring_operands(values: &mut Vec<Operand<'_>>) {
     values.retain(|_| keep.next().unwrap_or_default());
 }
 
+#[derive(PartialEq, Eq)]
+enum Effect {
+    Filter,
+    Exclusion,
+    Boundary,
+}
+
+impl Effect {
+    // Both sequences and alternatives preserve the input only if every
+    // constituent does. A traversal anywhere prevents lifting exclusions.
+    fn of<'s, 'a: 's>(steps: impl IntoIterator<Item = &'s Step<'a>>) -> Self {
+        let mut effect = Self::Filter;
+        for step in steps {
+            match step.effect() {
+                Self::Boundary => return Self::Boundary,
+                Self::Exclusion => effect = Self::Exclusion,
+                Self::Filter => {}
+            }
+        }
+        effect
+    }
+}
+
+impl Step<'_> {
+    fn effect(&self) -> Effect {
+        match self {
+            _ if self.uses_variables() => Effect::Boundary,
+            Self::Not(arg) if arg.selector.needs_error_choices(false) => Effect::Exclusion,
+            Self::Union(arms) => Effect::of(arms.iter().flat_map(|arm| &arm.steps)),
+            _ if self.is_filter() => Effect::Filter,
+            _ => Effect::Boundary,
+        }
+    }
+}
+
 pub(super) fn parse(text: &str) -> Result<Selector<'_>, usize> {
     let mut parser = Parser(text);
     match parser.sequence(0) {
-        Some(steps) if parser.0.is_empty() => Ok(steps),
+        Some(mut selector) if parser.0.is_empty() => {
+            Parser::normalize(&mut selector, false);
+            Ok(selector)
+        }
         _ => Err(text.len() - parser.0.len()),
     }
 }
@@ -116,17 +154,7 @@ impl<'a> Parser<'a> {
                 }
                 Step::Type(name)
             };
-            match step {
-                // Restricting either endpoint of a transitive relation to a
-                // filter preserves transitivity. Keep the outer deduplication
-                // if repeated emissions could reach a downstream write.
-                Step::Recursive(arg, _)
-                    if arg.stream_len == 0 && is_filtered_closure(&arg.steps) =>
-                {
-                    steps.extend(arg.steps);
-                }
-                _ => steps.push(step),
-            }
+            steps.push(step);
             self.skip_space();
         }
         if steps.len() > 1 {
@@ -153,16 +181,64 @@ impl<'a> Parser<'a> {
                 position,
             ))]);
         }
-        (!steps.is_empty()).then(|| Self::selector(Self::combine_exclusions(steps), position))
+        (!steps.is_empty()).then(|| Self::selector(steps, position))
+    }
+
+    // Only the complete selector tells us whether a caller can observe
+    // duplicate emissions. Predicates, stores and roots consume their inputs
+    // internally; a union passes each emission to the calling sequence.
+    fn normalize(selector: &mut Selector<'a>, observed: bool) {
+        let last_access = selector.steps.iter().rposition(Step::uses_variables);
+        let mut result = Vec::with_capacity(selector.steps.len());
+        for (i, mut step) in selector.steps.drain(..).enumerate() {
+            let preserve = observed || last_access.is_some_and(|last| i < last);
+            match &mut step {
+                Step::Union(arms) => {
+                    for arm in arms {
+                        Self::normalize(arm, preserve);
+                    }
+                }
+                Step::Recursive(arg, _) => Self::normalize(arg, preserve),
+                Step::Store(_, arg) | Step::Root(_, arg, _) => Self::normalize(arg, false),
+                Step::Test(args) | Step::TopDown(args) => {
+                    for arg in args {
+                        Self::normalize(&mut arg.selector, false);
+                    }
+                }
+                Step::In(arg) | Step::Not(arg) => Self::normalize(&mut arg.selector, false),
+                _ => {}
+            }
+            let can_lift = |arg: &Selector<'_>| {
+                (!preserve || arg.steps.iter().all(Step::is_single_filter))
+                    && Effect::of(&arg.steps) == Effect::Exclusion
+            };
+            match step {
+                Step::Test(mut args) if args.len() == 1 && can_lift(&args[0].selector) => {
+                    result.extend(args.remove(0).selector.steps);
+                }
+                Step::In(arg) if can_lift(&arg.selector) => result.extend(arg.selector.steps),
+                Step::Recursive(arg, _)
+                    if arg.stream_len == 0
+                        && (is_filtered_closure(&arg.steps)
+                            || arg.steps.iter().all(Step::is_single_filter)
+                            || !preserve && Effect::of(&arg.steps) != Effect::Boundary) =>
+                {
+                    result.extend(arg.steps);
+                }
+                _ => result.push(step),
+            }
+        }
+        let position = selector.error_continuations.get_mut().position;
+        *selector = Self::selector(Self::combine_exclusions(result, observed), position);
     }
 
     // Filters keep the same input. Evaluate their exclusions as one negated
     // union so complementary witnesses meet before either becomes a bool.
     // Traversals and binding accesses end a group before the next step.
-    fn combine_exclusions(steps: Vec<Step<'a>>) -> Vec<Step<'a>> {
+    fn combine_exclusions(steps: Vec<Step<'a>>, observed: bool) -> Vec<Step<'a>> {
         if steps
             .iter()
-            .filter(|s| matches!(s, Step::Not(_)))
+            .filter(|s| s.effect() == Effect::Exclusion)
             .nth(1)
             .is_none()
         {
@@ -170,27 +246,72 @@ impl<'a> Parser<'a> {
         }
         let mut result = Vec::with_capacity(steps.len());
         let mut exclusions = Vec::new();
-        let mut steps = steps.into_iter().peekable();
-        while let Some(step) = steps.next() {
-            match step {
-                Step::Not(arg)
-                    if arg.selector.stream_len == 0 && arg.selector.needs_error_choices(false) =>
+        let last_access = steps.iter().rposition(Step::uses_variables);
+        let mut steps = steps
+            .into_iter()
+            .enumerate()
+            .map(|(i, step)| {
+                let effect = if matches!(step, Step::Union(_))
+                    && (observed || last_access.is_some_and(|last| i < last))
                 {
-                    exclusions.push(arg.selector);
-                }
-                _ => result.push(step),
+                    Effect::Boundary
+                } else {
+                    step.effect()
+                };
+                (step, effect)
+            })
+            .peekable();
+        while let Some((step, effect)) = steps.next() {
+            if effect == Effect::Exclusion {
+                exclusions.push(step);
+            } else {
+                result.push(step);
             }
             if !exclusions.is_empty()
-                && !steps
+                && steps
                     .peek()
-                    .is_some_and(|next| next.is_filter() && !next.uses_variables())
+                    .is_none_or(|(_, effect)| *effect == Effect::Boundary)
             {
-                let position = exclusions[0].error_continuations.borrow().position;
-                let predicate = Self::alternatives(position, std::mem::take(&mut exclusions));
-                result.push(Step::Not(predicate));
+                if exclusions.len() == 1 {
+                    result.append(&mut exclusions);
+                } else {
+                    Self::append_exclusions(&mut result, exclusions.drain(..));
+                }
             }
         }
         result
+    }
+
+    fn append_exclusions(result: &mut Vec<Step<'a>>, steps: impl Iterator<Item = Step<'a>>) {
+        let mut excluded = Vec::new();
+        for step in steps {
+            match step {
+                Step::Not(arg) => excluded.push(arg.selector),
+                // A local union fails only when every arm misses. Keep that
+                // conjunction intact rather than distributing paths.
+                Step::Union(arms) if !arms.is_empty() => {
+                    let position = arms[0].error_continuations.borrow().position;
+                    let misses = arms.into_iter().map(Self::miss).collect();
+                    excluded.push(Self::selector(misses, position));
+                }
+                other => result.push(other),
+            }
+        }
+        if let Some(first) = excluded.first() {
+            let position = first.error_continuations.borrow().position;
+            result.push(Step::Not(Self::alternatives(position, excluded)));
+        }
+    }
+
+    fn miss(mut arm: Selector<'a>) -> Step<'a> {
+        // Double negation is existence, not a reason to collapse several
+        // independent endpoint witnesses into a single possible match.
+        if matches!(arm.steps.as_slice(), [Step::Not(_)])
+            && let Some(Step::Not(arg)) = arm.steps.pop()
+        {
+            return Step::Test(vec![arg]);
+        }
+        Step::Not(Predicate::new(arm))
     }
 
     fn alternatives(position: usize, mut arms: Vec<Selector<'a>>) -> Predicate<'a> {
@@ -354,6 +475,13 @@ impl<'a> Parser<'a> {
             let Some(next) = kind.descend(segment, &mut projected) else {
                 self.0 = start;
                 return None;
+            };
+            // Validate the original key before canonicalizing trait aliases.
+            let segment = match (kind, segment) {
+                (PathKind::Traits, Key(name)) => {
+                    Key(name.strip_prefix("smithy.api#").unwrap_or(name))
+                }
+                _ => segment,
             };
             kind = next;
             path.push(segment);

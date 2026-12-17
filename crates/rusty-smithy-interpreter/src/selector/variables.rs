@@ -1300,10 +1300,7 @@ impl<'a> Context<'a> {
         match step {
             Step::Type(name) => is_kind(node.kind, name),
             Step::Attribute(attr) => attr.matches(node, Some(self)),
-            _ if self.probe.is_none()
-                && node.required_trait.is_some()
-                && !step.uses_variables() =>
-            {
+            _ if self.probe.is_none() && node.traits.is_none() && !step.uses_variables() => {
                 graph.matches_filter(step, i)
             }
             _ if self.probe == Some(Evidence::Possible)
@@ -1354,7 +1351,9 @@ impl<'a> Context<'a> {
                         .witnesses(i, args, Check::Exists)
                         .unconditional())
             }
-            Step::Not(arg) | Step::In(arg) if graph.has_missing_errors && arg.selector.is_local => {
+            Step::Not(arg) | Step::In(arg)
+                if arg.selector.is_local && (graph.has_missing_errors || step.uses_variables()) =>
+            {
                 alternatives(Some(self), |scope| step.local_match(node, scope)).unwrap_or_else(
                     || {
                         matches!(step, Step::Not(_))

@@ -105,9 +105,29 @@ Rust rejects `-[error]-> :not([trait|error])` and
 when the sole error is unresolved. Java `4a9450b` reports only the unresolved
 reference until the target is defined.
 
+For `[trait|(values)|(keys) ?= ...]`, Java `4a9450b` accepts `true, false`
+and rejects `bogus, other` on a client error both with and without an
+additional object trait. Only the object supplies a key, so `true, other`
+and `bogus, false` distinguish the two models. Rust leaves those two
+comparisons uncertain for a missing error. The required `@error` always
+supplies a trait key and value, and its scalar has no `foo` field.
+
 Inequality alternatives are disjunctive. `[trait|(length) != 1, 2]` holds
 for every count, while `!= 1, 1` can fail for an error with only `@error`.
 Java `4a9450b` agrees for resolved errors with one and two traits.
+
+On an unresolved data target, an optional `@error` lookup can be absent
+or have the value `client` or `server`. A comparison against an illegal
+class always misses, so its negation matches. A legal class can make the
+negation uncertain.
+Scoped comparisons use the same class for both spellings of the trait key.
+Java `4a9450b` agrees on resolved targets with absent, client, and server
+traits.
+With `d` capturing two data targets, Java accepts
+`:not([var|d|trait|error=other])` and
+`:not([var|d|trait|error|(length) != 6])` in all nine combinations.
+Rust retains both legal values for additional unresolved targets.
+
 `[trait|error != client, server]` likewise holds for any required error
 value. Rust checks the entire comparison against both legal values.
 An attribute can read the same unresolved error through multiple captures.
@@ -143,6 +163,19 @@ Repeating the client exclusion accepts server. Negating the two opposite
 exclusions accepts both. Java reports only `Target.UnresolvedShape` for a
 missing error; Rust also rejects exclusions that leave no legal value on
 the same endpoint.
+Wrapping the client exclusion in `:test` or `:in`, even nested across an
+`:is(operation, service)` filter, still rejects both values in Java `4a9450b`.
+An alternative `operation` arm admits client; `service` does not. Traversing
+to the error before the client exclusion admits client under `:test`, but
+`:in` rejects both because the traversal does not return the operation.
+Java rejects the complementary exclusions inside a pure `:is` arm too.
+Before `$x(:not([var|x])) [var|x]`, a wrapped alternative, membership
+test or filter closure emits the operation only once. Rust preserves that
+boundary when later captures can observe duplicates. A write between
+wrapped exclusions can still clear an existing binding on server only.
+A new server-only name inside negation stays private for a missing error,
+while Java rejects the absence check on a resolved server.
+
 For both resolved values Java `4a9450b` also accepts the two traversals as
 separate `:test` arguments or separate `:root` arms, and rejects the
 negated variadic test. It accepts `operation:in(:is(:recursive(-[error]->
@@ -416,6 +449,8 @@ Identical scoped paths refer to the same value. A required count equals
 itself even when unknown, and a present projection of trait IDs equals
 itself as a set. Nulls can prevent equality, but a projection can never
 be a proper subset of itself.
+Relative trait keys and their `smithy.api#` spellings refer to the same
+path, even if the trait is optional. Object field names stay literal.
 Java `4a9450b` confirms these cases in resolved models.
 
 An identical required numeric scalar matches `<=` and `>=` but cannot
@@ -451,7 +486,9 @@ Aho-Corasick automaton for the right alternatives and search each
 left value separately, including when the left side is a singleton.
 Repeated right operand paths are removed before expansion, and equal
 needles are coalesced after case folding. Empty needles still match
-present text, including empty text.
+present text, including empty text. The matcher only checks existence,
+so it uses leftmost matching to avoid copying suffix output lists into
+terminal states.
 Numeric ordering compares one left extreme against right values
 using exact number ordering.
 
@@ -492,6 +529,17 @@ Duplicate-heavy substring timings from the same test profile:
 | 512-element projection repeated 64 times | 0.49 s | 0.03 s |
 | 512-element projection repeated 128 times | 0.90 s | 0.02 s |
 | 512-element projection repeated 512 times | Not rerun | 0.01 s |
+
+Overlapping-suffix timings and peak RSS include assembly. Each case
+uses 256 short `a…` needles plus one long needle.
+
+| Long needle | Before | After | Peak RSS before → after |
+| --- | ---: | ---: | ---: |
+| 32 KiB of `b` | 0.053 s | 0.057 s | 16,316 → 16,268 KiB |
+| 8 KiB of `a` | 0.183 s | 0.093 s | 31,204 → 15,232 KiB |
+| 16 KiB of `a` | 0.301 s | 0.119 s | 47,736 → 15,116 KiB |
+| 32 KiB of `a` | 0.536 s | 0.181 s | 81,180 → 15,884 KiB |
+| `z` followed by 32 KiB of `a` | 9.759 s | 0.198 s | 81,656 → 15,756 KiB |
 
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}

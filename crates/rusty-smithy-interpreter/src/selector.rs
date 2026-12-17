@@ -1930,14 +1930,22 @@ impl Graph<'_> {
     }
 
     fn matches_filter(&self, step: &Step<'_>, i: usize) -> bool {
-        if self.nodes[i].required_trait.is_some() {
-            return ["client", "server"]
+        let node = &self.nodes[i];
+        if node.required_trait.is_some() {
+            return crate::operation::ERROR_CLASSES
                 .into_iter()
                 .all(|value| self.error_filter((i, Some(value)), step) == Some(true));
         }
+        if node.traits.is_none()
+            && (!matches!(node.id, graph::VertexId::InheritedMember(_)) || step.reads_error_value())
+        {
+            // On unresolved targets, negating an unknown trait does not prove a match.
+            // Inherited members retain ordinary matching for their unknown identity.
+            return self.error_filter((i, None), step) == Some(true);
+        }
         match step {
-            Step::Type(name) => is_kind(self.nodes[i].kind, name),
-            Step::Attribute(attr) => attr.matches(&self.nodes[i], None),
+            Step::Type(name) => is_kind(node.kind, name),
+            Step::Attribute(attr) => attr.matches(node, None),
             Step::Test(args) => args.iter().any(|arg| arg.test(self, i, false)),
             Step::Not(arg) => !arg.test(self, i, false),
             Step::In(arg) => arg.test(self, i, true),
