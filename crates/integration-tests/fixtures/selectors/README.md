@@ -58,16 +58,21 @@ For `X` and `LONG = "wire"`, Java `4a9450b` accepts `?= true` on
 positive length, and the entry has at least two keys. Neither entry has
 documentation. During recovery, documentation may be text, deprecation
 may be `true`, and tags may be a nonempty array. Other fields are absent.
-The key projection allows only those optional fields and the required `name`
+An entry contains exactly two to five fields. Its length has one digit.
+The key projection allows only the optional fields and the required `name`
 and `value` fields. Key lengths are 4, 5, 10, or 13; their digit counts are
-1 or 2. These limits survive `(first)`, and an equality list covering every
-possible key matches the first key.
+1 or 2. These limits survive `(first)`. A scalar comparison matches if
+required values on one side cover every possibility for a required value
+on the other.
 Java rejects an empty wire value with `EnumShape`, and matches both the
 synthetic list and its entry objects against `''` in plain and scoped
 comparisons. A projected name cannot be a subset of those empty texts.
 The resolved map key also matches `[trait|enum|(values)|value != '']` and
 `[trait|enum|(values)|name|x ?= false]`. Rust preserves both facts when
-recovering a missing key.
+recovering a missing key; optional `documentation`, `deprecated` and `tags`
+remain uncertain.
+An enum wire value also matches the empty prefix, suffix and substring in
+Java `4a9450b`. Rust preserves all three comparisons when the key is missing.
 
 Both implementations accept repeated `(length)`
 on ID components and service versions. `[service|version|missing ?= false]`
@@ -207,6 +212,22 @@ cannot match. Java rejects `operation:topdown(:not(-[error]-> [trait|error=clien
 Rust rejects it even for a missing error because neither value survives
 both the inclusion and exclusion. Java reports only the unresolved
 reference on that model.
+
+With two operations sharing an error, complementary `:topdown` predicates
+can select different operations and still reach the same shape through
+`:root`. Java `4a9450b` selects the shared root for either error value.
+Rust preserves this result when the error is missing. Without the shared
+suffix, neither individual operation is selected for both values.
+The same shared suffix works with `:test` and `:in`. A `:not` around the
+converged traversal fails because the root is reached for either value.
+
+For three errors, at least two must share the same value. The six
+pair-and-value arms match all eight resolved assignments in Java `4a9450b`
+and cover the missing errors in Rust. Dropping the arm for the second and
+third errors both being servers leaves one assignment uncovered.
+Adding narrower copies of those arms with a fourth error guard does not
+change the match. Rust removes subsumed conjunctions before applying the
+mixed-alternative limit.
 Wrapping the client exclusion in `:test` or `:in`, even nested across an
 `:is(operation, service)` filter, still rejects both values in Java `4a9450b`.
 An alternative `operation` arm admits client; `service` does not. Traversing

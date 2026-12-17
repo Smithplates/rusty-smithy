@@ -55,7 +55,7 @@ impl Effect {
 
 struct InputPrefix {
     reads: usize,
-    preserves_input: bool,
+    may_keep_input: bool,
 }
 
 impl InputPrefix {
@@ -64,28 +64,28 @@ impl InputPrefix {
         for step in steps {
             let prefix = step.input_prefix();
             reads += prefix.reads;
-            if !prefix.preserves_input {
+            if !prefix.may_keep_input {
                 return Self {
                     reads,
-                    preserves_input: false,
+                    may_keep_input: false,
                 };
             }
         }
         Self {
             reads,
-            preserves_input: true,
+            may_keep_input: true,
         }
     }
 }
 
 impl Step<'_> {
     fn input_prefix(&self) -> InputPrefix {
-        let mut preserves_input = true;
+        let mut may_keep_input = true;
         let reads = match self {
             _ if self.uses_variables() => {
                 return InputPrefix {
                     reads: 0,
-                    preserves_input: false,
+                    may_keep_input: false,
                 };
             }
             Self::Type(_) => 0,
@@ -96,24 +96,27 @@ impl Step<'_> {
                 .map(|arg| InputPrefix::sequence(&arg.selector.steps).reads)
                 .sum(),
             Self::Not(arg) | Self::In(arg) => InputPrefix::sequence(&arg.selector.steps).reads,
-            // A traversing arm can read the input before leaving it. The
-            // enclosing predicate keeps that choice even though the union moves.
-            Self::Union(arms) => arms
-                .iter()
-                .map(|arm| {
-                    let prefix = InputPrefix::sequence(&arm.steps);
-                    preserves_input &= prefix.preserves_input;
-                    prefix.reads
-                })
-                .sum(),
+            Self::Recursive(arg, _) => return InputPrefix::sequence(&arg.steps),
+            // Any identity arm can carry the input choice into the suffix.
+            // Traversing arms still contribute reads before their first hop.
+            Self::Union(arms) => {
+                may_keep_input = false;
+                arms.iter()
+                    .map(|arm| {
+                        let prefix = InputPrefix::sequence(&arm.steps);
+                        may_keep_input |= prefix.may_keep_input;
+                        prefix.reads
+                    })
+                    .sum()
+            }
             _ => {
-                preserves_input = false;
+                may_keep_input = false;
                 0
             }
         };
         InputPrefix {
             reads,
-            preserves_input,
+            may_keep_input,
         }
     }
 
@@ -413,11 +416,12 @@ impl<'a> Parser<'a> {
                 // A union can emit a vertex more than once. Keep those
                 // emissions when a later binding access can observe them.
                 let preserve = observed || last_access.is_some_and(|last| i < last);
-                let reads = if preserve && matches!(step, Step::Union(_)) {
+                let reads = if step.effect() == Effect::Boundary
+                    || preserve && matches!(step, Step::Union(_))
+                {
                     None
                 } else {
-                    let prefix = step.input_prefix();
-                    prefix.preserves_input.then_some(prefix.reads)
+                    Some(step.input_prefix().reads)
                 };
                 (step, reads)
             })
