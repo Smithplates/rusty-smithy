@@ -229,9 +229,12 @@ fn rejects_invalid_keys_at_the_key(prefix: &str, key: &str, suffix: &str) {
     assert_eq!(error.span, prefix.len()..prefix.len() + key.len());
 }
 
-#[test_case("names: [String]", "inline collections require Smithy 2.1"; "inline list")]
-#[test_case("names: {String: String}", "inline collections require Smithy 2.1"; "inline map")]
-fn gates_new_member_syntax(member: &str, message: &str) {
-    let source = format!("$version: \"2.0\"\nnamespace demo\nstructure S {{ {member} }}");
-    assert_eq!(parse_document(&source).unwrap_err().message, message);
+#[test_case("[String]"; "inline list")]
+#[test_case("{String: String}"; "inline map")]
+fn gates_new_member_syntax(target: &str) {
+    let prefix = "$version: \"2.0\"\nnamespace demo\nstructure S { names: ";
+    let source = format!("{prefix}{target} }}");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, "inline collections require Smithy 2.1");
+    assert_eq!(error.span, prefix.len()..prefix.len() + 1);
 }

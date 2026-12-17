@@ -18,8 +18,6 @@ const KEY: &str = include_str!("../../fixtures/inline/key.smithy");
 const DEPTH: &str = include_str!("../../fixtures/inline/depth.smithy");
 const OPERATION: &str = include_str!("../../fixtures/inline/operation.smithy");
 
-#[test_case(DATA, "2.0", "["; "explicit 2.0 list")]
-#[test_case(KEY, "2.0", "{"; "explicit 2.0 map")]
 #[test_case(DEPTH, "2", "["; "bare version")]
 #[test_case(DATA, "2.1", "\"2.1\""; "explicit preview gate")]
 fn public_gate(input: &str, version: &str, expected: &str) {
@@ -331,14 +329,16 @@ fn unresolved_map_leaves_keep_independent_locations() {
     assert_eq!(&input[value.primary.span.clone()], "Absent");
 }
 
-#[test_case("use api#T\n", "T$missing", "missing", Some("api#T"); "imported missing member")]
-#[test_case("", "api#T$missing", "missing", None; "absolute missing member")]
-#[test_case("use api#T\n", "T$member", "member", Some("api#T"); "imported existing member")]
-#[test_case("", "api#T$member", "member", None; "absolute existing member")]
+#[test_case("use api#T\n", "T$missing", "api#T$missing", Some("api#T"); "imported missing member")]
+#[test_case("", "api#T$missing", "api#T$missing", None; "absolute missing member")]
+#[test_case("use api#T\n", "T$member", "api#T$member", Some("api#T"); "imported existing member")]
+#[test_case("", "api#T$member", "api#T$member", None; "absolute existing member")]
+#[test_case("", "S$field", "example#S$field", None; "local existing member")]
+#[test_case("", "String$missing", "smithy.api#String$missing", None; "prelude root")]
 fn rejects_member_ids_as_inline_leaves(
     import: &str,
     leaf: &str,
-    member: &str,
+    expected: &str,
     related: Option<&str>,
 ) {
     let target = format!("[{leaf}]");
@@ -351,10 +351,7 @@ fn rejects_member_ids_as_inline_leaves(
     let [error] = report.diagnostics.as_slice() else {
         panic!("expected one diagnostic: {:?}", report.diagnostics);
     };
-    assert_eq!(
-        error.kind,
-        DiagnosticKind::UnknownTarget(format!("api#T${member}"))
-    );
+    assert_eq!(error.kind, DiagnosticKind::UnknownTarget(expected.into()));
     assert_eq!(error.primary.source, "input");
     assert_eq!(&input[error.primary.span.clone()], leaf);
     assert_eq!(
