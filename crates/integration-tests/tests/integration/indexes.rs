@@ -409,6 +409,85 @@ fn rejects_ineligible_index_targets(body: &str, id: &str) {
     assert_eq!(&source[error.primary.span.clone()], "@idx(1)");
 }
 
+#[test_case("@idx(65536) string Value", "example#Value", "@idx(65536)"; "root above maximum")]
+#[test_case("list Values { @idx(0) member: String }", "example#Values$member", "@idx(0)"; "list member below minimum")]
+#[test_case("@mixin structure Fields { @idx(0) x: String }\nstructure Record with [Fields] {}", "example#Fields$x", "@idx(0)"; "mixin member remains on declaration")]
+fn ineligible_index_reports_selector_and_range(body: &str, id: &str, application: &str) {
+    let source = format!("namespace example\nuse smithy.protocols#idx\n{body}");
+    let doc = parse_document(&source).unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let files = [("protocol", &protocol), ("doc", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [selector, range] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics)
+    };
+    assert_eq!(selector.kind, DiagnosticKind::IndexTarget(id.into()));
+    assert_eq!(range.kind, DiagnosticKind::IndexRange(id.into()));
+    assert_eq!(selector.primary, range.primary);
+    assert_eq!(selector.primary.source, "doc");
+    assert_eq!(&source[selector.primary.span.clone()], application);
+
+    let first = assemble(&files).unwrap_err();
+    assert_eq!(first.message, selector.kind.to_string());
+    assert_eq!(first.span, selector.primary.span);
+}
+
+#[test_case("", "@mixin", Some(("last", "@idx(65536)", true)); "later parent wins through intermediate mixin")]
+#[test_case("@idx(65535)", "@mixin", Some(("record", "@idx(65535)", false)); "local application wins at maximum")]
+#[test_case("", "@mixin(localTraits: [idx]) @idx(0)", None; "local trait is not inherited")]
+fn inherited_root_index_reports_winning_application(
+    local: &str,
+    middle: &str,
+    expected: Option<(&str, &str, bool)>,
+) {
+    let first = "namespace example\nuse smithy.protocols#idx\n@mixin @idx(0) structure First {}";
+    let last = "namespace example\nuse smithy.protocols#idx\n@mixin structure Last {}\n\
+                apply Last @idx(65536)";
+    let record = format!(
+        "namespace example\nuse smithy.protocols#idx\n\
+         {middle} structure Middle with [First, Last, First] {{}}\n\
+         {local} structure Record with [Middle] {{}}"
+    );
+    let sources = [
+        ("protocol", PROTOCOL),
+        ("first", first),
+        ("last", last),
+        ("record", &record),
+    ];
+    let docs = sources.map(|(_, source)| parse_document(source).unwrap());
+    let files: [_; 4] = std::array::from_fn(|i| (sources[i].0, &docs[i]));
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let mut expected_errors = vec![
+        ("example#First", "first", "@idx(0)", true),
+        ("example#Last", "last", "@idx(65536)", true),
+    ];
+    if middle == "@mixin" {
+        expected_errors.push(("example#Middle", "last", "@idx(65536)", true));
+    } else {
+        expected_errors.push(("example#Middle", "record", "@idx(0)", true));
+    }
+    if let Some((origin, annotation, range)) = expected {
+        expected_errors.push(("example#Record", origin, annotation, range));
+    }
+    let mut diagnostics = report.diagnostics.iter();
+    for (id, origin, annotation, range) in expected_errors {
+        let selector = diagnostics.next().unwrap();
+        assert_eq!(selector.kind, DiagnosticKind::IndexTarget(id.into()));
+        assert_eq!(selector.primary.source, origin);
+        let (_, source) = sources.iter().find(|(name, _)| *name == origin).unwrap();
+        let start = source.find(annotation).unwrap();
+        assert_eq!(selector.primary.span, start..start + annotation.len());
+        if range {
+            let range = diagnostics.next().unwrap();
+            assert_eq!(range.kind, DiagnosticKind::IndexRange(id.into()));
+            assert_eq!(range.primary, selector.primary);
+        }
+    }
+    assert!(diagnostics.next().is_none(), "{:?}", report.diagnostics);
+}
+
 #[test_case("", "@eventHeader header: String"; "header")]
 #[test_case("", "@eventPayload body: String"; "payload")]
 #[test_case("@eventHeader header: String", ""; "inherited header")]

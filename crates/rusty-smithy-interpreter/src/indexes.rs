@@ -1,6 +1,6 @@
 //! Protocol indexes apply to effective members, after mixin expansion.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue, Model, ResolvedShape,
@@ -9,9 +9,30 @@ use crate::{
 
 pub(super) const IDX: &str = "smithy.protocols#idx";
 pub(super) const INDEXED: &str = "smithy.protocols#indexed";
+// Trait ID, then target ID.
+pub(super) type IndexLocations = BTreeMap<String, BTreeMap<String, SourceRange>>;
 
 pub(super) fn is_valid_indexed_value(value: &MetadataValue) -> bool {
     matches!(value, MetadataValue::Object(_))
+}
+
+fn check_index<E>(
+    id: &str,
+    value: &MetadataValue,
+    eligible: bool,
+    emit: &mut impl FnMut(&str, Kind) -> Result<(), E>,
+) -> Result<Option<u16>, E> {
+    if !eligible {
+        emit(id, Kind::IndexTarget(id.into()))?;
+    }
+    let index = match value {
+        MetadataValue::Number(n) => n.parse::<u16>().ok().filter(|&n| n != 0),
+        _ => None,
+    };
+    if index.is_none() {
+        emit(id, Kind::IndexRange(id.into()))?;
+    }
+    Ok(index.filter(|_| eligible))
 }
 
 impl Model {
@@ -30,21 +51,26 @@ impl Model {
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         self.visit_index_errors(&mut |id, kind| {
-            let location = match kind {
-                Kind::IndexedTarget(_) | Kind::InvalidIndexedValue(_) => locations.indexed.get(id),
+            let locations = match kind {
+                Kind::IndexedTarget(_) | Kind::InvalidIndexedValue(_) => {
+                    locations.indexes.get(INDEXED)
+                }
                 Kind::MissingIndex(_) => None,
-                _ => locations.idx.get(id),
+                _ => locations.indexes.get(IDX),
             };
-            let primary = location.cloned().unwrap_or_else(|| {
-                let (root, name) = id.split_once('$').unwrap_or((id, ""));
-                let declaration = &declarations[root];
-                let (source, text) = declaration
-                    .member_locations
-                    .get(name)
-                    .copied()
-                    .unwrap_or((declaration.source, &declaration.shape.name));
-                SourceRange::new(source, &text.span)
-            });
+            let primary = locations
+                .and_then(|ranges| ranges.get(id))
+                .cloned()
+                .unwrap_or_else(|| {
+                    let (root, name) = id.split_once('$').unwrap_or((id, ""));
+                    let declaration = &declarations[root];
+                    let (source, text) = declaration
+                        .member_locations
+                        .get(name)
+                        .copied()
+                        .unwrap_or((declaration.source, &declaration.shape.name));
+                    SourceRange::new(source, &text.span)
+                });
             emit(Diagnostic {
                 kind,
                 primary,
@@ -69,11 +95,11 @@ impl Model {
                     emit(id, Kind::IndexedTarget(id.clone()))?;
                 }
             }
-            if traits.contains_key(IDX) {
+            if let Some(value) = traits.get(IDX) {
                 if let Some((root, _)) = id.split_once('$') {
                     let _ = candidates.insert(root);
                 } else {
-                    emit(id, Kind::IndexTarget(id.clone()))?;
+                    let _ = check_index(id, value, false, emit)?;
                 }
             }
         }
@@ -96,19 +122,10 @@ impl Model {
                     }
                     continue;
                 };
-                if !eligible {
-                    emit(&key, Kind::IndexTarget(key.clone()))?;
-                    continue;
-                }
-                let index = match value {
-                    MetadataValue::Number(n) => n.parse::<u16>().ok().filter(|&n| n != 0),
-                    _ => None,
-                };
-                if let Some(index) = index {
+                if let Some(index) = check_index(&key, value, eligible, emit)? {
                     indexes.push((index, key));
                 } else {
-                    invalid = true;
-                    emit(&key, Kind::IndexRange(key.clone()))?;
+                    invalid |= eligible;
                 }
             }
             if invalid {

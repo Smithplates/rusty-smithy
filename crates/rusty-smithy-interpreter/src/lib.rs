@@ -453,7 +453,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         &mut resolver.model.traits,
         &order,
         &mixins,
-        &mut locations.indexed,
+        &mut locations.indexes,
         |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
         |id, kind| {
             emit(Diagnostic {
@@ -472,7 +472,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         &order,
         &mixins,
         &declarations,
-        &mut locations.indexed,
+        &mut locations.indexes,
         emit,
     )?;
     for (_, aggregate) in &mut ordered {

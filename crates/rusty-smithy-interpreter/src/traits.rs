@@ -6,7 +6,8 @@ use rusty_smithy_ast::{
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value,
-    Model, Scope, ShapeId, SourceRange, Traits, metadata, namespace, prelude,
+    Model, Scope, ShapeId, SourceRange, Traits, indexes::IndexLocations, metadata, namespace,
+    prelude,
 };
 
 #[derive(Default)]
@@ -45,8 +46,7 @@ pub(super) struct Locations {
     pub(super) mixin: BTreeMap<String, SourceRange>,
     pub defaults: BTreeMap<String, SourceRange>,
     pub enum_values: BTreeMap<String, SourceRange>,
-    pub idx: BTreeMap<String, SourceRange>,
-    pub indexed: BTreeMap<String, SourceRange>,
+    pub indexes: IndexLocations,
 }
 
 impl Applications {
@@ -261,8 +261,9 @@ impl Applications {
                         crate::defaults::ID => &mut locations.defaults,
                         ENUM_VALUE => &mut locations.enum_values,
                         crate::mixins::MIXIN => &mut locations.mixin,
-                        crate::indexes::IDX => &mut locations.idx,
-                        crate::indexes::INDEXED => &mut locations.indexed,
+                        crate::indexes::IDX | crate::indexes::INDEXED => {
+                            locations.indexes.entry(id.clone()).or_default()
+                        }
                         _ => continue,
                     };
                     drop(table.insert(target.clone(), location.clone()));
