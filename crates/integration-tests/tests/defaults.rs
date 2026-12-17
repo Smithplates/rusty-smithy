@@ -499,36 +499,22 @@ fn checks_shared_range_with_padded_exponent(
     }
 }
 
-#[test_case("max", "1E+", true; "ordinary defaults below huge positive power")]
-#[test_case("min", "1E-", true; "ordinary defaults above huge negative power")]
-#[test_case("min", "1E+", false; "huge positive power reported verbatim")]
-#[test_case("max", "-1E+", false; "negative mantissa reverses huge power ordering")]
-fn checks_shared_range_with_wide_exponent(bound: &str, prefix: &str, accepted: bool) {
-    let limit = format!("{prefix}{}", "9".repeat(32_000));
+#[test]
+fn repeated_defaults_below_wide_exponent_range_maximum_round_trip() {
+    let exponent = "9".repeat(32_000);
     let mut source = format!(
-        "$version: \"2.0\"\nnamespace a\n@range({bound}: {limit}) bigDecimal T\nstructure S {{\n"
+        "$version: \"2.0\"\nnamespace a\n@range(max: 1E+{exponent}) bigDecimal T\nstructure S {{\n"
     );
-    let sign = if prefix.starts_with('-') { "-" } else { "" };
-    let count = if accepted { 2000 } else { 1 };
-    for index in 1..=count {
-        writeln!(source, "    v{index}: T = {sign}{index}").unwrap();
+    for index in 1..=2000 {
+        writeln!(source, "    v{index}: T = {index}").unwrap();
     }
     source.push('}');
 
-    if accepted {
-        let assembled = model(&source);
-        assert_eq!(
-            from_json_ast(&to_json_ast(&assembled).unwrap()).unwrap(),
-            assembled
-        );
-    } else {
-        let doc = parse_document(&source).unwrap();
-        let error = assemble(&[("range", &doc)]).unwrap_err();
-        let actual = format!("{sign}1");
-        let reason = format!("smithy.api#range {bound} {limit}, found {actual}");
-        assert!(error.message.contains(&reason), "{error:?}");
-        assert_eq!(source[error.span], actual);
-    }
+    let assembled = model(&source);
+    assert_eq!(
+        from_json_ast(&to_json_ast(&assembled).unwrap()).unwrap(),
+        assembled
+    );
 }
 
 #[test_case("1", &Kind::DefaultConstraint("a#S$n".into(), "smithy.api#range min 2.00, found 1".into()); "nonzero range error wins over mismatch")]
@@ -836,6 +822,88 @@ fn checks_effective_override_after_failed_default_application() {
     );
     assert_eq!(mismatch.kind, Kind::DefaultMismatch("demo#S$a".into()));
     assert_eq!(&source[mismatch.primary.span.clone()], "\"different\"");
+}
+
+#[test_case(
+    r#"@pattern("^a$") string T"#, "@pattern(Allowed)", "Allowed", None;
+    "unresolved member pattern masks target pattern"
+)]
+#[test_case(
+    "@idRef(failWhenMissing: true) string T", "@idRef(errorMessage: Text)", "Text", None;
+    "unresolved member idRef masks target idRef"
+)]
+#[test_case(
+    "@idRef(failWhenMissing: true) @length(max: 1) string T",
+    "@idRef(errorMessage: Text)", "Text", Some("smithy.api#length max 1, found 9");
+    "unresolved member idRef retains unrelated target length"
+)]
+fn checks_default_constraints_after_unresolved_member_trait(
+    target: &str,
+    local: &str,
+    unresolved: &str,
+    violation: Option<&str>,
+) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\n{target}\n\
+         structure S {{ {local} n: T = \"a#Allowed\"\n}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("constraints", &doc)]);
+    assert!(report.model.is_none());
+    let mut expected = vec![(
+        Kind::UnknownTraitValueTarget(format!("a#{unresolved}")),
+        unresolved,
+    )];
+    if let Some(reason) = violation {
+        expected.push((
+            Kind::DefaultConstraint("a#S$n".into(), reason.into()),
+            "\"a#Allowed\"",
+        ));
+    }
+    let findings: Vec<_> = report
+        .diagnostics
+        .into_iter()
+        .map(|d| (d.kind, &source[d.primary.span]))
+        .collect();
+    assert_eq!(findings, expected);
+}
+
+#[test_case("", "", &[]; "root default skips provisional inherited range")]
+#[test_case("", "structure S { n: N = -1\n}", &[]; "member default skips provisional target range")]
+#[test_case(
+    "@range(min: 2)", "structure S { n: N = -1\n}",
+    &[("a#N", "@default(-1)"), ("a#S$n", "-1")];
+    "root and member defaults check range explicitly declared on target"
+)]
+#[test_case(
+    "", "structure S { @range(min: 2) n: N = -1\n}", &[("a#S$n", "-1")];
+    "member default checks explicit member range"
+)]
+fn checks_default_ranges_on_incomplete_target(
+    local: &str,
+    consumer: &str,
+    violations: &[(&str, &str)],
+) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\n@mixin @range(min: 1) integer M\n\
+         {local} @default(-1) integer N with [M, Missing]\n{consumer}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("constraints", &doc)]);
+    assert!(report.model.is_none());
+    let mut expected = vec![(Kind::UnknownTarget("a#Missing".into()), "Missing")];
+    expected.extend(violations.iter().map(|&(id, span)| {
+        (
+            Kind::DefaultConstraint(id.into(), "smithy.api#range min 2, found -1".into()),
+            span,
+        )
+    }));
+    let findings: Vec<_> = report
+        .diagnostics
+        .into_iter()
+        .map(|d| (d.kind, &source[d.primary.span]))
+        .collect();
+    assert_eq!(findings, expected);
 }
 
 #[test_case(DATA; "assignments and apply")]

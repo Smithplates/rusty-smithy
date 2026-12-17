@@ -98,4 +98,11 @@ string enum defaults; the Java pin skips them, accepting declared enum wire
 values that name missing shapes even with `failWhenMissing: true`.
 Both check integer enum ranges.
 
+With an unresolved member `@pattern` or `@idRef` argument, the Java pin
+reports the unresolved ID and still checks the target's constraint. Rust
+defers that constraint and still checks unrelated constraints such as `@length`.
+For an integer default on a target with `[M, Missing]`, both defer the
+inherited range. Rust still checks explicit local ranges; Java reports only
+the missing mixin.
+
 [Timestamp range]: https://smithy.io/2.0/spec/simple-types.html#timestamp
