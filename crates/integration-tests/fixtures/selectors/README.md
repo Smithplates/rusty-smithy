@@ -516,6 +516,11 @@ for both resolutions. Each failed arm clears `x` before the final read
 in its own resolution. Removing either arm leaves a witness only for
 the omitted resolution.
 
+With `x` initially empty, capturing that same predicate body in `$y(...)`
+instead of negating it leaves both `x` and `y` empty. Java `4a9450b`
+rejects `[var|y]` for both client and server. Replacing the final
+`[var|x]` with `operation` populates `y` but still leaves `x` empty.
+
 `:in(:is([var|a|trait|error=client], $x(*)))` writes `x` only for
 server. A different output vertex cannot stop the membership check.
 
