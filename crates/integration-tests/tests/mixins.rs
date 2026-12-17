@@ -2199,6 +2199,37 @@ fn failed_public_expansion_can_be_retried() {
     }
 }
 
+#[test_case(true; "mutable expansion is atomic")]
+#[test_case(false; "consuming expansion rejects duplicates")]
+fn first_mixin_expansion_rejects_duplicate_operation_errors(mutable: bool) {
+    let doc = parse_document(&format!(
+        "{HEADER}@error(\"client\") structure E {{}}\n\
+         @mixin operation Base {{ errors: [E] }}\n\
+         operation A {{}}\noperation O {{ errors: [E] }}"
+    ))
+    .unwrap();
+    let mut model = assemble(&[("api", &doc)]).unwrap();
+    let ResolvedShape::Operation(operation) = model.shapes.get_mut("example#O").unwrap() else {
+        panic!("expected operation");
+    };
+    operation.errors.push("example#E".into());
+    let parents = BTreeMap::from([
+        ("example#A".into(), vec!["example#Base".into()]),
+        ("example#O".into(), vec!["example#Base".into()]),
+    ]);
+    let expected = Kind::DuplicateOperationError {
+        operation: "example#O".into(),
+        target: "example#E".into(),
+    };
+    if mutable {
+        let original = model.clone();
+        assert_eq!(model.expand_mixins(&parents), Err(expected));
+        assert_eq!(model, original);
+    } else {
+        assert_eq!(model.into_expanded_mixins(&parents).unwrap_err(), expected);
+    }
+}
+
 #[test_case(true, Some("Base"), "one"; "mutable same graph")]
 #[test_case(false, Some("Base"), "one"; "consuming same graph")]
 #[test_case(true, Some("Other"), "two"; "mutable replaced parent")]

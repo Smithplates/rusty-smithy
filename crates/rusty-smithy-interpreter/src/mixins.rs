@@ -885,9 +885,16 @@ impl Model {
             |_| true,
         );
         for id in ordered {
+            let edges = &parents[id];
+            // Composition deduplicates errors and would hide local duplicates.
+            if !edges.is_empty()
+                && let Some(ResolvedShape::Operation(operation)) = self.shapes.get(id)
+            {
+                operation.validate_unique_errors(id)?;
+            }
             let inheritance = self.inherit(
                 id,
-                &parents[id],
+                edges,
                 &exclusions,
                 |_, _| false,
                 |_| false,
@@ -914,10 +921,6 @@ impl Model {
             }) else {
                 return Err(Kind::MixinConflict(id));
             };
-            // Composition deduplicates across parents and would hide local duplicates.
-            if let ResolvedShape::Operation(operation) = &local {
-                operation.validate_unique_errors(&id)?;
-            }
             *shape = local;
         }
         Ok(())
