@@ -250,18 +250,41 @@ impl Parser<'_> {
         {
             return false;
         }
-        // A delimiter inside a trailing comment belongs to trivia, not
-        // to the alternate block. Keep successive complete blocks intact.
+        // Prefer the complete block when its continuation can consume
+        // the delimiter as trivia, another block, or an adjacent key.
         let closer = block.span.end - 3;
         let mut offset = self.current.span.end;
         while offset < closer {
             offset = self.source.len() - after_trivia(&self.source[offset..]).len();
+            if offset > closer {
+                return if context == NodeContext::TraitShorthand {
+                    !self.shorthand_boundary(offset)
+                } else {
+                    !matches!(
+                        token(offset).kind,
+                        Kind::RightBracket
+                            | Kind::LeftBracket
+                            | Kind::LeftBrace
+                            | Kind::Quoted
+                            | Kind::TextBlock
+                            | Kind::Identifier
+                            | Kind::Number
+                            | Kind::Hash
+                    )
+                };
+            }
             if offset >= closer {
                 break;
             }
             offset = token(offset).span.end;
         }
-        offset == closer && token(closer).kind != Kind::TextBlock
+        if offset != closer || token(closer).kind == Kind::TextBlock {
+            return false;
+        }
+        let key = token(closer + 2);
+        context != NodeContext::TraitShorthand
+            || key.kind != Kind::Quoted
+            || !self.is_followed_by_colon(key.span.end)
     }
 
     fn shorthand_boundary(&self, end: usize) -> bool {
