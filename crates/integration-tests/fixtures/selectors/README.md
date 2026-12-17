@@ -196,6 +196,9 @@ incompatible letters or an incorrect spelling of the known owner.
 Rust tracks a bounded set of case constraints for fragment placements
 and counts excluded complete spellings without enumerating case variants.
 For example, excluding both `X` and `x` rules out the folded name `X`.
+Rust lowercases insensitive operands before validating possible IDs,
+so `K` can match an ASCII `K` in either a member name or a full ID,
+just as it does on a resolved member in Java.
 
 Java rejects empty lists, maps, and unions, and accepts empty structures.
 Rust retains the named `member` slot on missing list mixins and `key`
@@ -213,6 +216,8 @@ In both implementations, `:in(> string <)` returns to the originating
 key for either target kind. Rust uses that guarantee to exclude optional
 traits whose selector negates the round trip. Preceding the target trip
 with `<-[member]- -[member]->` still includes that same key.
+Starting on the map, `-[member]-> > string < <-[member]-` likewise
+returns to that map through its key.
 
 Both implementations accept repeated `(length)`
 on ID components and service versions. `[service|version|missing ?= false]`
