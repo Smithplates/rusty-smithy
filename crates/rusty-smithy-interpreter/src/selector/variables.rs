@@ -1,12 +1,13 @@
 //! Captures belong to one starting shape. Finish each path before visiting
 //! its siblings: merging intermediate vertices would lose their bindings.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use super::{
     ErrorCache, Evidence, Goal, Graph, Matches, Predicate, Selector, Shapes, Step, Walk,
-    attribute::{Arm, Coverage, alternatives},
+    attribute::{Arm, Coverage, Scope, alternatives},
     graph::Vertex,
     is_kind,
 };
@@ -30,23 +31,6 @@ impl Step<'_> {
 
 type Bindings<'a> = BTreeMap<&'a str, Rc<Matches>>;
 
-// Bound remembered effects; an input can depend on many binding combinations.
-const MAX_EFFECTS: usize = 64;
-
-fn remember<T>(effects: &mut VecDeque<T>, effect: T) {
-    if effects.len() == MAX_EFFECTS {
-        drop(effects.pop_front());
-    }
-    effects.push_back(effect);
-}
-
-fn replay_recent<T>(effects: &mut VecDeque<T>, replay: impl FnMut(&T) -> bool) -> Option<&T> {
-    let index = effects.iter().rposition(replay)?;
-    let effect = effects.remove(index)?;
-    effects.push_back(effect);
-    effects.back()
-}
-
 #[derive(Clone, Copy)]
 enum Check {
     Exists,
@@ -54,36 +38,78 @@ enum Check {
     Negated,
 }
 
-struct BindingEffect<'a> {
-    before: Rc<Bindings<'a>>,
-    after: Rc<Bindings<'a>>,
-}
+#[derive(PartialEq, Eq)]
+struct Snapshot<'a>(Rc<Bindings<'a>>);
 
-impl<'a> BindingEffect<'a> {
-    fn replay(&self, bindings: &mut Rc<Bindings<'a>>, writes: &mut usize) -> bool {
-        if *bindings != self.before {
-            return false;
+impl Hash for Snapshot<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Avoid scanning the shared fanout on every lookup. Equality still
+        // checks all members when these summaries collide.
+        for (name, values) in self.0.iter() {
+            (name, values.len(), values.first(), values.last()).hash(state);
         }
-        if *bindings != self.after {
-            *bindings = Rc::clone(&self.after);
-            *writes += 1;
-        }
-        true
     }
 }
 
-struct PredicateEffect<'a> {
-    input: usize,
-    bindings: BindingEffect<'a>,
-    matched: bool,
+#[derive(Default)]
+struct Effects<'a> {
+    entries: HashMap<(usize, Snapshot<'a>), (Rc<Bindings<'a>>, bool)>,
+    sets: BTreeSet<*const Matches>,
+    size: usize,
+}
+
+impl<'a> Effects<'a> {
+    // Keep a full fanout of small changes. Charge shared captures once, but
+    // bound the total retained indices when every path captures a large set.
+    fn remember(
+        &mut self,
+        input: usize,
+        before: Rc<Bindings<'a>>,
+        after: &Rc<Bindings<'a>>,
+        matched: bool,
+        vertices: usize,
+    ) {
+        if self.size >= 8 * vertices {
+            self.entries.clear();
+            self.sets.clear();
+            self.size = 0;
+        }
+        self.size += 1;
+        for state in [&before, after] {
+            for set in state.values() {
+                if self.sets.insert(Rc::as_ptr(set)) {
+                    self.size += set.len();
+                }
+            }
+        }
+        drop(
+            self.entries
+                .insert((input, Snapshot(before)), (Rc::clone(after), matched)),
+        );
+    }
+
+    fn replay(
+        &self,
+        input: usize,
+        bindings: &mut Rc<Bindings<'a>>,
+        writes: &mut usize,
+    ) -> Option<bool> {
+        let (after, matched) = self.entries.get(&(input, Snapshot(Rc::clone(bindings))))?;
+        if bindings != after {
+            *bindings = Rc::clone(after);
+            *writes += 1;
+        }
+        Some(*matched)
+    }
 }
 
 pub(super) struct Context<'a> {
     graph: &'a Graph<'a>,
+    assumption: Option<&'static str>,
     bindings: Rc<Bindings<'a>>,
     writes: usize,
     // Predicate addresses are stable for the lifetime of the borrowed selector.
-    predicates: BTreeMap<*const Predicate<'a>, VecDeque<PredicateEffect<'a>>>,
+    predicates: BTreeMap<*const Predicate<'a>, Effects<'a>>,
 }
 
 // A union branch or recursive argument returns to its suspended producer.
@@ -98,7 +124,7 @@ struct Frame<'a> {
     source: Source<'a>,
     tail: Path<'a>,
     before_read: Option<(Rc<Bindings<'a>>, usize)>,
-    reads: BTreeMap<usize, VecDeque<BindingEffect<'a>>>,
+    reads: BTreeMap<usize, Effects<'a>>,
     received: usize,
     writes: usize,
     seen: BTreeSet<(usize, usize)>,
@@ -256,7 +282,10 @@ impl<'a> Frame<'a> {
                 let node = &context.graph.nodes[*i];
                 let arg = loop {
                     let arg = args.next()?;
-                    if !context.graph.has_missing_errors || !arg.is_local() {
+                    if context.assumption.is_some()
+                        || !context.graph.has_missing_errors
+                        || !arg.is_local()
+                    {
                         break arg;
                     }
                     match coverage.include(context, node, arg) {
@@ -307,19 +336,19 @@ impl<'a> Frame<'a> {
     // Within a run, final emissions were already collected or failed to stop
     // the predicate. A nested read can only be reused if it never reached its
     // receiver: even a duplicate discovery can depend on recursive walk state.
-    fn finish(self, pending: &mut [Self], bindings: &Rc<Bindings<'a>>) {
+    fn finish(self, pending: &mut [Self], context: &Context<'a>) {
         let Some((before, received)) = self.before_read else {
             return;
         };
         let owner = &mut pending[self.tail.receiver.unwrap_or(0)];
         if owner.received == received {
             let effects = owner.reads.entry(self.tail.steps.len()).or_default();
-            remember(
-                effects,
-                BindingEffect {
-                    before,
-                    after: Rc::clone(bindings),
-                },
+            effects.remember(
+                0,
+                before,
+                &context.bindings,
+                false,
+                context.graph.nodes.len(),
             );
         }
     }
@@ -328,6 +357,7 @@ impl<'a> Frame<'a> {
 pub(super) fn evaluate(graph: &Graph<'_>, steps: &[Step<'_>], starts: &Matches) -> Matches {
     let mut context = Context {
         graph,
+        assumption: None,
         bindings: Rc::default(),
         writes: 0,
         predicates: BTreeMap::new(),
@@ -354,6 +384,11 @@ impl<'a> Context<'a> {
     }
 
     fn capture(&mut self, i: usize, selector: &'a Selector<'a>) -> Rc<Matches> {
+        if self.assumption.is_some() {
+            let mut output = Matches::new();
+            self.collect(i, &selector.steps, &mut output);
+            return Rc::new(output);
+        }
         let starts = if selector.stream_len == 0 {
             Matches::from([i])
         } else {
@@ -375,7 +410,7 @@ impl<'a> Context<'a> {
 
     fn test(&mut self, i: usize, arg: &'a Predicate<'a>, check: Check) -> bool {
         let membership = matches!(check, Check::Membership);
-        if arg.selector.stream_len == 0 {
+        if self.assumption.is_none() && arg.selector.stream_len == 0 {
             return arg.test(self.graph, i, membership);
         }
         let goal = Goal::predicate(i, membership);
@@ -386,19 +421,28 @@ impl<'a> Context<'a> {
                 .is_some_and(|values| goal.accepts(values));
         }
         let generation = self.writes;
-        arg.cached_binding(i, generation, || {
+        let speculative = self.assumption.is_some();
+        let mut evaluate = || {
             let key = std::ptr::from_ref(arg);
-            if let Some(effects) = self.predicates.get_mut(&key)
-                && let Some(effect) = replay_recent(effects, |effect| {
-                    effect.input == i
-                        && effect.bindings.replay(&mut self.bindings, &mut self.writes)
-                })
+            if let Some(effects) = self.predicates.get(&key)
+                && let Some(matched) = effects.replay(i, &mut self.bindings, &mut self.writes)
             {
-                return (effect.matched, self.writes == generation);
+                return (matched, self.writes == generation);
             }
             let before = Rc::clone(&self.bindings);
             let graph = self.graph;
             let selector = &arg.selector;
+            if speculative {
+                let matched = self.run(i, &selector.steps, &mut |j| !membership || i == j);
+                self.predicates.entry(key).or_default().remember(
+                    i,
+                    before,
+                    &self.bindings,
+                    matched,
+                    graph.nodes.len(),
+                );
+                return (matched, false);
+            }
             // Keep the entire pure suffix together: a captured error must
             // satisfy every local filter under the same assumption.
             let negated = graph.has_missing_errors && matches!(check, Check::Negated);
@@ -431,23 +475,84 @@ impl<'a> Context<'a> {
                 }
                 false
             });
-            let matched = matched || possible;
+            // Only definite paths may change the caller's bindings. Replay
+            // from the original snapshot so speculative stores are visible
+            // to subsequent reads and nested predicates on that path alone.
+            let matched = matched
+                || possible
+                || (negated
+                    && ["client", "server"].into_iter().any(|error| {
+                        let mut probe = Self {
+                            graph,
+                            assumption: Some(error),
+                            bindings: Rc::clone(&before),
+                            writes: 0,
+                            predicates: BTreeMap::new(),
+                        };
+                        probe.run(i, &selector.steps, &mut |_| true)
+                    }));
             if self.writes != generation {
                 let effects = self.predicates.entry(key).or_default();
-                remember(
-                    effects,
-                    PredicateEffect {
-                        input: i,
-                        bindings: BindingEffect {
-                            before,
-                            after: Rc::clone(&self.bindings),
-                        },
-                        matched,
-                    },
-                );
+                effects.remember(i, before, &self.bindings, matched, graph.nodes.len());
             }
             (matched, self.writes == generation)
-        })
+        };
+        // Generation numbers are local to the ordinary evaluation.
+        if speculative {
+            evaluate().0
+        } else {
+            arg.cached_binding(i, generation, evaluate)
+        }
+    }
+
+    fn filter(&mut self, i: usize, step: &'a Step<'a>) -> bool {
+        let graph = self.graph;
+        let node = &graph.nodes[i];
+        if let Some(error) = self.assumption {
+            if step.is_local() {
+                let endpoint = std::cell::OnceCell::new();
+                return step.local_match(node, Scope::assumed(self, &endpoint, error))
+                    != Some(false);
+            }
+            if step.is_single_filter() {
+                let choice = node.required_trait.is_some().then_some(error);
+                return graph.error_filter((i, choice), step) != Some(false);
+            }
+        }
+        match step {
+            Step::Type(name) => is_kind(node.kind, name),
+            Step::Attribute(attr) => attr.matches(node, Some(self)),
+            _ if node.required_trait.is_some() && !step.uses_variables() => {
+                graph.matches_filter(step, i)
+            }
+            Step::Test(args) => {
+                let mut coverage = Coverage::default();
+                args.iter().any(|arg| {
+                    if self.assumption.is_none()
+                        && graph.has_missing_errors
+                        && arg.selector.is_local()
+                    {
+                        coverage.include(self, node, &arg.selector) != Arm::Miss
+                    } else {
+                        self.test(i, arg, Check::Exists)
+                    }
+                })
+            }
+            Step::Not(arg) | Step::In(arg)
+                if graph.has_missing_errors && arg.selector.is_local() =>
+            {
+                alternatives(Some(self), |scope| step.local_match(node, scope)) == Some(true)
+            }
+            Step::Not(arg) => {
+                let possible = self.assumption.is_none()
+                    && graph.has_missing_errors
+                    && alternatives(Some(self), |scope| arg.selector.local_match(node, scope))
+                        != Some(false);
+                !self.test(i, arg, Check::Negated) && !possible
+            }
+            Step::In(arg) => self.test(i, arg, Check::Membership),
+            _ => unreachable!("producer evaluated by the stream"),
+        }
     }
 
     // Only syntactically nested evaluations recurse. A long sequence or
@@ -469,7 +574,7 @@ impl<'a> Context<'a> {
             let index = pending.len() - 1;
             let Some((i, mut path)) = pending[index].resume(self, index) else {
                 if let Some(frame) = pending.pop() {
-                    frame.finish(&mut pending, &self.bindings);
+                    frame.finish(&mut pending, self);
                 }
                 continue;
             };
@@ -486,7 +591,6 @@ impl<'a> Context<'a> {
                     break;
                 };
                 path.steps = tail;
-                let graph = self.graph;
                 let keep = match step {
                     Step::Store(name, arg) => {
                         let values = self.capture(i, arg);
@@ -497,46 +601,19 @@ impl<'a> Context<'a> {
                         }
                         true
                     }
-                    Step::Type(name) => is_kind(graph.nodes[i].kind, name),
-                    Step::Attribute(attr) => attr.matches(&graph.nodes[i], Some(self)),
-                    Step::Test(_) | Step::Not(_) | Step::In(_)
-                        if graph.nodes[i].required_trait.is_some() && !step.uses_variables() =>
-                    {
-                        graph.matches_filter(step, i)
-                    }
-                    Step::Test(args) => {
-                        let mut coverage = Coverage::default();
-                        args.iter().any(|arg| {
-                            if graph.has_missing_errors && arg.selector.is_local() {
-                                coverage.include(self, &graph.nodes[i], &arg.selector) != Arm::Miss
-                            } else {
-                                self.test(i, arg, Check::Exists)
-                            }
-                        })
-                    }
-                    Step::Not(arg) | Step::In(arg)
-                        if graph.has_missing_errors && arg.selector.is_local() =>
-                    {
-                        alternatives(Some(self), |scope| step.local_match(&graph.nodes[i], scope))
-                            == Some(true)
-                    }
-                    Step::Not(arg) => {
-                        let possible = graph.has_missing_errors
-                            && alternatives(Some(self), |scope| {
-                                arg.selector.local_match(&graph.nodes[i], scope)
-                            }) != Some(false);
-                        !self.test(i, arg, Check::Negated) && !possible
-                    }
-                    Step::In(arg) => self.test(i, arg, Check::Membership),
+                    Step::Type(_)
+                    | Step::Attribute(_)
+                    | Step::Test(_)
+                    | Step::Not(_)
+                    | Step::In(_) => self.filter(i, step),
                     _ => {
                         let owner = &mut pending[path.receiver.unwrap_or(0)];
                         let read = matches!(step, Step::Get(_));
                         if read
-                            && owner.reads.get_mut(&tail.len()).is_some_and(|effects| {
-                                replay_recent(effects, |effect| {
-                                    effect.replay(&mut self.bindings, &mut self.writes)
-                                })
-                                .is_some()
+                            && owner.reads.get(&tail.len()).is_some_and(|effects| {
+                                effects
+                                    .replay(0, &mut self.bindings, &mut self.writes)
+                                    .is_some()
                             })
                         {
                             break;
@@ -575,7 +652,8 @@ impl<'a> Context<'a> {
                 Source::Shapes(Box::new(shared_shapes(values)))
             }
             Step::Union(args)
-                if graph.nodes[i].required_trait.is_some()
+                if self.assumption.is_none()
+                    && graph.nodes[i].required_trait.is_some()
                     && !step.uses_variables()
                     && !step.is_local() =>
             {
@@ -585,7 +663,8 @@ impl<'a> Context<'a> {
             // A receiver or a downstream write can observe discovery order.
             // Only split the seed from the frontier for a read-only tail.
             Step::Recursive(arg, cache)
-                if path.receiver.is_none()
+                if self.assumption.is_none()
+                    && path.receiver.is_none()
                     && arg.stream_len == 0
                     && path.steps.iter().all(Step::is_simple_filter) =>
             {
@@ -626,14 +705,18 @@ impl<'a> Context<'a> {
                 let count = path
                     .steps
                     .iter()
-                    .take_while(|step| step.is_single_filter())
+                    .take_while(|step| self.assumption.is_none() && step.is_single_filter())
                     .count();
                 let (filters, tail) = path.steps.split_at(count);
                 path.steps = tail;
-                let values = results.filtered.get_or_init(|| {
-                    let seeds = results.seeds.get_or_init(|| graph.all(arg));
-                    graph.apply_steps(filters, Rc::clone(seeds))
-                });
+                let seeds = results.seeds.get_or_init(|| graph.all(arg));
+                let values = if filters.is_empty() {
+                    seeds
+                } else {
+                    results
+                        .filtered
+                        .get_or_init(|| graph.apply_steps(filters, Rc::clone(seeds)))
+                };
                 Source::Shapes(Box::new(values.iter().copied()))
             }
             _ => unreachable!("filter evaluated inline"),

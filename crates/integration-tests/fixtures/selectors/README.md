@@ -269,6 +269,10 @@ After `operation $e(-[error]->)`, a missing error could be a client.
 Rust therefore rejects both `:not(${e} [trait|error=client])` and
 `:not([var|e|trait|error=client])`. Java `4a9450b` reports only the
 unresolved reference for both.
+Appending `$x(*)` or `${e}` inside the first negation, or wrapping its
+argument in `:test`, still rejects the target in Rust. Speculative writes
+are visible only within the probe. Java `4a9450b` reports only the
+unresolved reference for the `$x(*)` case.
 
 The [named probes](../../tests/integration/selectors.rs) use this body
 under `$version: "2.0"` and `namespace example`:
@@ -288,6 +292,9 @@ the first emission ends the test before the second branch can clear `s`.
 Both accept `structure :not(:is($s(*), $s(integer)) :root([id=example#Missing])) [var|s]`.
 The root needs only the first union emission, even when its result is empty.
 Replacing the root with `integer` resumes the second arm and clears `s`.
+Wrapping the union in `:recursive` still preserves the first write in
+both implementations. The same rule stops `:topdown(*, $s(*) integer)`
+at the service before an empty root, leaving `s` bound to the service.
 
 Pinned Java also accepts `structure :test(:recursive(:is($s(*), $s(integer)))) [var|s]`.
 Reversing the alternatives produces `TraitTarget` at 4:1. Each discovery

@@ -115,6 +115,18 @@ fn choices(
 }
 
 impl<'a> Scope<'a> {
+    pub(super) fn assumed(
+        context: &'a Context<'a>,
+        endpoint: &'a OnceCell<*const ()>,
+        error: &'static str,
+    ) -> Self {
+        Self {
+            context: Some(context),
+            endpoint,
+            error,
+        }
+    }
+
     fn error_value(self, vertex: &'a Vertex<'a>) -> Part<'a> {
         // Only aliases of the same endpoint share a choice. Retain
         // guaranteed lengths for other errors without branching again.

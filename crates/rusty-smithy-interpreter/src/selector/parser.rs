@@ -123,16 +123,22 @@ impl<'a> Parser<'a> {
                 .iter_mut()
                 .rfind(|step| !matches!(step, Step::Root(..)))
             && step.uses_variables()
-            && let Step::Union(arms) = step
+            && matches!(
+                step,
+                Step::Union(_) | Step::Recursive(..) | Step::TopDown(_)
+            )
         {
-            *step = Step::Test(
-                std::mem::take(arms)
-                    .into_iter()
-                    .map(Predicate::new)
-                    .collect(),
-            );
+            let producer = std::mem::replace(step, Step::Type("*"));
+            *step = Step::Test(vec![Predicate::new(Self::selector(
+                vec![producer],
+                position,
+            ))]);
         }
-        (!steps.is_empty()).then(|| Selector {
+        (!steps.is_empty()).then(|| Self::selector(steps, position))
+    }
+
+    fn selector(steps: Vec<Step<'a>>, position: usize) -> Selector<'a> {
+        Selector {
             stream_len: steps.iter().rposition(Step::uses_variables).map_or(0, |i| {
                 // Keep adjacent filters together so recursive seeds can be
                 // filtered once before binding-dependent checks.
@@ -150,7 +156,7 @@ impl<'a> Parser<'a> {
                 ..super::ErrorCache::default()
             }
             .into(),
-        })
+        }
     }
 
     fn variable(&mut self, depth: usize) -> Option<Step<'a>> {

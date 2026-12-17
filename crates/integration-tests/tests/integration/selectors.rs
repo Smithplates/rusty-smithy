@@ -409,6 +409,13 @@ fn mixed_target_projection(assertion: &str, rejected: bool) {
 }
 
 #[test_case(":not(${e} [trait|error=client])", true; "possible captured client defeats negation")]
+#[test_case(":not(${e} [trait|error=client] $x(*))", true; "possible witness survives a store")]
+#[test_case(":not(${e} [trait|error=client] ${e})", true; "possible witness survives a read")]
+#[test_case(":not(:test(${e} [trait|error=client]))", true; "possible witness survives a nested test")]
+#[test_case(":not(${e} [trait|error=client] $x(*) ${x})", true; "possible path can read its own write")]
+#[test_case(":not(${e} [trait|error=client] $x(*) integer) [var|x ?= false]", false; "speculative writes do not escape")]
+#[test_case(":not(${e} [trait|error=client] $x(*) [trait|error=server])", false; "store preserves the error choice")]
+#[test_case(":not(:test(${e} [trait|error=other]))", false; "nested impossible witness permits negation")]
 #[test_case(":not([var|e|trait|error=client])", true; "possible projected client defeats negation")]
 #[test_case(":not(${e} [trait|error=server] < operation)", true; "possible captured server reaches operation")]
 #[test_case(":not(${e} [trait|error=server] [trait|error=client])", false; "captured error cannot switch values")]
@@ -1201,6 +1208,7 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("structure ~> [id=example#A]", SELF_CYCLE, None; "closure includes a start reached from another start")]
 #[test_case("[id=example#S] ~> [id=example#mark]", MARKED_STRING, Some("example#S"); "closure skips trait edges")]
 #[test_case("service :test(:topdown(*, $s(*) integer)) [var|s|id|name=Api]", "@mark service Api { operations: [Get] }\noperation Get {}", None; "topdown stops before child writes")]
+#[test_case("service :not(:topdown(*, $s(*) integer) :root([id=example#Missing])) [var|s|id|name=Api]", "@mark service Api { operations: [Get] }\noperation Get {}", None; "empty root stops before topdown child writes")]
 #[test_case("structure :test(~> :is([id|member=b], string) $s(*)) [var|s|id|member=b]", "@mark structure A { a: String, b: String }", None; "closure visits siblings before descendants")]
 #[test_case("structure $x(> member) :test(${x} $s(*) ${x} [var|s|id|member=b])", "@mark structure A { a: String, b: String }", None; "write invalidates read continuation")]
 #[test_case("structure $x(> member) :test(${x} :test($s(*)) ${x} [var|s|id|member=b])", "@mark structure A { a: String, b: String }", None; "nested write invalidates read continuation")]
@@ -1292,6 +1300,8 @@ fn topdown_first_visit_fixes_qualification(qualifier: &str, other: &str) {
 #[test_case("structure $s(*) :test(:root([id=example#A]) [@: @{id} = @{var|s|id}])", true; "root predicate reads scoped right operand")]
 #[test_case("structure :test(:is($s(*), $s(integer)) :root(structure)) [var|s]", true; "fixed suffix stops before later writes")]
 #[test_case("structure :not(:is($s(*), $s(integer)) :root([id=example#Missing])) [var|s]", true; "empty root stops after first union emission")]
+#[test_case("structure :not(:recursive(:is($s(*), $s(integer))) :root([id=example#Missing])) [var|s]", true; "empty root stops after first recursive emission")]
+#[test_case("structure :not(:recursive(:is($s(integer), $s(*))) :root([id=example#Missing])) [var|s]", false; "empty root preserves first empty recursive capture")]
 #[test_case("structure :not(:is($s(*), $s(integer)) integer) [var|s]", false; "input dependent suffix resumes later writes")]
 #[test_case("structure $s(*) :in(:recursive(:is(:root(${s}), :root(integer))))", false; "fixed recursive union isolates root captures")]
 #[test_case("structure $s(*) :in(:recursive(:is(:root(integer), ${s})))", true; "recursive union reads outer capture")]
@@ -1696,6 +1706,26 @@ fn nested_failed_predicates_restore_last_member(depth: usize) {
     check_marked_selector(
         &format!("structure $x(> member) :not({nested}) [var|s|id|member=b]"),
         "@mark structure A { a: String, b: String }",
+        None,
+    );
+}
+
+#[test_case(64; "sixty four members")]
+#[test_case(65; "sixty five members")]
+#[test_case(128; "one hundred twenty eight members")]
+fn repeated_full_fanout_preserves_last_write(members: usize) {
+    let mut body = String::from("@mark structure A {\n");
+    for i in 0..members {
+        writeln!(body, "m{i:03}: String").unwrap();
+    }
+    body.push('}');
+    let reads = "${x} $s(*) ".repeat(7);
+    check_marked_selector(
+        &format!(
+            "structure $x(> member) :not({reads}integer) [var|s|id|member=m{:03}]",
+            members - 1
+        ),
+        &body,
         None,
     );
 }
