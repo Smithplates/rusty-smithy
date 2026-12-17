@@ -98,7 +98,7 @@ separately from the main ABNF.
 [parser]: ../../../rusty-smithy-parser/src/parser.rs
 [rust-block-errors]: ../../tests/integration/lexical.rs#L61-L63
 [rust-comment-boundary]: ../../../rusty-smithy-parser/src/lexer.rs#L325-L330
-[rust-raw-block-errors]: ../../../rusty-smithy-parser/src/parser/tagged.rs#L565-L602
+[rust-raw-block-errors]: ../../../rusty-smithy-parser/src/parser/tagged.rs#L565-L604
 [shapes]: ../../tests/integration/shapes.rs
 [tagged]: ../../../rusty-smithy-parser/src/parser/tagged.rs
 [hex-content]: ../../../rusty-smithy-parser/src/parser/tagged.rs#L534-L541

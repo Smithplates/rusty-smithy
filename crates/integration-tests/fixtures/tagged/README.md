@@ -53,6 +53,11 @@ Differences under the [2.1 grammar](https://smithy.io/2.0/spec/idl.html#tagged-s
   through the end of the literal.
 - Java removes a backslash followed by LF in `#b` and strips bare CR in `#re`.
   Rust rejects both: `RawQuotedChar` excludes escaped newlines and `NL` requires LF.
+- Java preserves a literal U+0001 between `a` and `b` in both quoted and
+  block `#re` metadata, emitting `"a\u0001b"` in JSON. Rust rejects both
+  because [`RawQuotedChar`](https://smithy.io/2.0/spec/idl.html#grammar-token-smithy-RawQuotedChar)
+  excludes U+0001. A closed block containing it still hides any `$version`
+  line inside the block.
 - Java rejects `#re """ \r\nfoo"""` with `Text block must start with a new line`.
   Rust accepts it because `RawTextBlock` allows optional `SP` before `NL`.
 - Java accepts `2024-01-01T24:00:00Z` and `1970-06-30T23:59:60Z`.

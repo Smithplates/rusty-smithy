@@ -592,6 +592,8 @@ mod tests {
     #[test_case(r#"[1e+#re"x"]"#, "1e+", "expected node value"; "incomplete positive exponent before tag")]
     #[test_case(r#"[1E-#re"x"]"#, "1E-", "expected node value"; "incomplete negative exponent before tag")]
     #[test_case("{#re \"key\":0}", "#", "expected identifier or quoted key"; "object key")]
+    #[test_case("#re\"a\x01b\"", "\"a\x01b\"", "expected string after tag"; "raw control in quoted regex")]
+    #[test_case("#re\"\"\"\na\x01b\n\"\"\"", "\"\"\"\na\x01b\n\"\"\"", "expected string after tag"; "raw control in regex block")]
     fn rejects_invalid_tagged_nodes(input: &str, token: &str, message: &str) {
         let prefix = "metadata x=";
         let source = format!("{prefix}{input}");
