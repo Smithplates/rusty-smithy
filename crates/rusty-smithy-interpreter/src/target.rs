@@ -226,6 +226,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
                         })
                     },
                 );
+            let mut rejected_fields = Vec::new();
             let (target, rejected, inline) = if let Target::Elided(span) = &member.target {
                 let result = file.elide(
                     &binding,
@@ -238,7 +239,10 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 let (target, rejected) = match result {
                     Elision::Resolved(id) => (id, false),
                     Elision::Inherited => (String::new(), false),
-                    Elision::Failed => (String::new(), true),
+                    Elision::Failed(fields) => {
+                        rejected_fields = fields;
+                        (String::new(), true)
+                    }
                 };
                 (target, rejected, Aggregate::default())
             } else if matches!(member.target, Target::EnumValue(_))
@@ -271,7 +275,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
                     .get(id)
                     .is_some_and(|d| !d.repeats.is_empty())
             {
-                rejections.record_member(name, &member.target, file);
+                rejections.record_member(name, &member.target, file, rejected_fields);
             }
             if rejected && inherited && parents.is_none() {
                 let _ = self

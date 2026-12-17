@@ -13,6 +13,29 @@ struct IdentifierBindings<'a> {
     invalid: bool,
 }
 
+impl IdentifierBindings<'_> {
+    fn violates_binding(
+        &self,
+        resource: &ResolvedResource,
+        inherited: Option<&BTreeSet<&str>>,
+        collection: bool,
+        partial: bool,
+    ) -> bool {
+        if self.invalid {
+            return false;
+        }
+        // Missing members may supply identifiers, but a collection operation
+        // that already binds every identifier is invalid even in a partial pass.
+        if self.members.len() == resource.identifiers.len() {
+            return collection;
+        }
+        !partial
+            && (!collection
+                || inherited
+                    .is_some_and(|names| names.iter().any(|name| !self.members.contains_key(name))))
+    }
+}
+
 struct PropertyChecks<'a, 'r> {
     unused: &'a mut BTreeSet<&'r str>,
     ambiguous: BTreeSet<&'r str>,
@@ -105,6 +128,7 @@ impl Model {
         id: &str,
         resource: &ResolvedResource,
         inherited: Option<&BTreeSet<&str>>,
+        incomplete: Option<&BTreeSet<String>>,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
         let identifiers: BTreeSet<_> = resource
@@ -138,7 +162,7 @@ impl Model {
                 }
             }
         }
-        self.check_operation_bindings(id, resource, inherited, report)
+        self.check_operation_bindings(id, resource, inherited, incomplete, report)
     }
 
     fn check_operation_bindings<E>(
@@ -146,17 +170,26 @@ impl Model {
         id: &str,
         resource: &ResolvedResource,
         inherited: Option<&BTreeSet<&str>>,
+        incomplete: Option<&BTreeSet<String>>,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
-        let mut unused = resource.properties.keys().map(String::as_str).collect();
+        let mut unused: BTreeSet<_> = resource.properties.keys().map(String::as_str).collect();
+        let is_partial = |id: &str| incomplete.is_some_and(|ids| ids.contains(id));
         let mut operations = BTreeMap::<_, Vec<_>>::new();
         for edge in resource.bindings() {
             operations.entry(edge.target).or_default().push(edge);
         }
         for (target, edges) in operations {
             let Some(ResolvedShape::Operation(op)) = self.shapes.get(target) else {
+                if is_partial(target) {
+                    unused.clear();
+                }
                 continue;
             };
+            let partial_input = is_partial(&op.input);
+            if partial_input || is_partial(&op.output) {
+                unused.clear();
+            }
             let mut checks = PropertyChecks {
                 unused: &mut unused,
                 ambiguous: BTreeSet::new(),
@@ -174,12 +207,7 @@ impl Model {
                 let role = edge.role;
                 let collection = matches!(role, "create" | "list" | "collectionOperations");
                 let invalid_binding = checked_bindings.insert(collection)
-                    && !input.invalid
-                    && ((input.members.len() == resource.identifiers.len()) == collection
-                        || (collection
-                            && inherited.is_some_and(|names| {
-                                names.iter().any(|name| !input.members.contains_key(name))
-                            })));
+                    && input.violates_binding(resource, inherited, collection, partial_input);
                 if invalid_binding || !self.has_lifecycle_traits(role, target) {
                     report(
                         id,
