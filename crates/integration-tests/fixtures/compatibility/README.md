@@ -4,7 +4,8 @@ Run `bash ../assembly/check.sh` here. [Pinned Java](https://github.com/smithy-la
 assembles `api.smithy`, `types.smithy` and `../protocol-index/indexed.smithy`
 in both orders. `model.json` is its unmodified JSON AST. The service uses
 tagged metadata, nonascending member indexes and an inline list shared
-between the request map and response.
+between the request map and response. `searchFilters` precedes `query`
+so sorting by either member name or index changes the expected order.
 
 Rust reads the JSON and emits JSON and explicit Smithy 2.0 declarations.
 Java reloads both and writes identical JSON and 2.1 IDL, then reloads its
