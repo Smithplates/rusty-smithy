@@ -170,6 +170,18 @@ tags in Java. Rust keeps those synthetic fields provisional until the
 effective member traits settle; `@deprecated` and the `internal` tag
 still project when their marker keys are known.
 
+Java `4a9450b` exposes `enumValue` and its trait edge on resolved string
+and integer enum members. Rust retains both for a missing mixin member;
+it does not assume the wire value. Java rejects negating documentation
+when the parent member supplies it. Rust also rejects that negation
+when the parent is missing because its member could supply documentation
+by name or through either direction of the trait edge.
+
+Java rejects empty lists, maps, and unions, and accepts empty structures.
+Rust retains a member on missing mixin parents of the first three kinds.
+Selectors requiring an empty list, map, or union cannot supply optional
+traits; selectors requiring an empty structure still can.
+
 Both implementations accept repeated `(length)`
 on ID components and service versions. `[service|version|missing ?= false]`
 matches a service: the scalar version has no `missing` property. ID

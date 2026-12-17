@@ -25,6 +25,7 @@ enum Part<'a> {
     PartialId(Option<&'a str>),
     Text(&'a str),
     UnknownText(usize),
+    UnknownInteger,
     UnknownLength(usize),
     Traits(&'a Graph<'a>, &'a Vertex<'a>, &'a Traits),
     // The key is present even if a later mixin replaces its value.
@@ -55,6 +56,8 @@ struct Projection<'a> {
 enum Required<'a> {
     Error(&'a str),
     Enum,
+    StringEnumValue,
+    IntegerEnumValue,
     Mixin,
 }
 
@@ -85,6 +88,8 @@ impl<'a> Required<'a> {
         Some(match self {
             Self::Error(value) => Part::Text(value),
             Self::Enum => Part::EnumList(None),
+            Self::StringEnumValue => Part::UnknownText(1),
+            Self::IntegerEnumValue => Part::UnknownInteger,
             // @mixin is present, but its localTraits field is optional.
             Self::Mixin => Part::PartialObject,
         })
@@ -94,6 +99,7 @@ impl<'a> Required<'a> {
         match self {
             Self::Error(_) => crate::operation::ERROR,
             Self::Enum => SYNTHETIC_ENUM,
+            Self::StringEnumValue | Self::IntegerEnumValue => crate::ENUM_VALUE,
             Self::Mixin => crate::mixins::MIXIN,
         }
     }
@@ -103,6 +109,7 @@ impl<'a> Required<'a> {
             || match self {
                 Self::Error(_) => name == "error",
                 Self::Enum => matches!(name, "enum" | "smithy.api#enum"),
+                Self::StringEnumValue | Self::IntegerEnumValue => name == "enumValue",
                 Self::Mixin => name == "mixin",
             }
     }
@@ -453,14 +460,6 @@ impl Attribute<'_> {
         }
     }
 
-    fn selects_error(&self) -> bool {
-        use Segment::Name;
-        matches!(
-            self.path.as_slice(),
-            [Name("trait"), Name("error" | crate::operation::ERROR), ..]
-        )
-    }
-
     pub(super) fn reads_error_value(&self) -> bool {
         use Segment::{Name, Values};
         // Both values are present and have the same length. Only a
@@ -483,9 +482,7 @@ impl Attribute<'_> {
         use Segment::{Keys, Length, Name};
 
         let vertex = &graph.nodes[index];
-        if !self.reads_traits()
-            || (vertex.requires_trait(crate::operation::ERROR) && self.selects_error())
-        {
+        if !self.reads_traits() {
             return false;
         }
         // Trait keys are root IDs. Only their name, namespace and scalar
@@ -502,27 +499,34 @@ impl Attribute<'_> {
             return false;
         }
         let map = vertex.traits.as_deref();
-        if let [Name(name), ..] = path
-            && Required::Enum.matches(name)
-            && (map.is_some_and(|map| map.contains_key(SYNTHETIC_ENUM))
-                || (map.is_none() && vertex.kind == "enum"))
-        {
-            // The synthetic entry shadows the ordinary alias. Its own
-            // projection tracks which member data may still be supplied.
-            return false;
+        if let [Name(name), ..] = path {
+            let id = trait_id(map, name);
+            let required_scalar =
+                matches!(id.as_ref(), crate::operation::ERROR | crate::ENUM_VALUE)
+                    && vertex.requires_trait(&id);
+            let synthetic_enum = Required::Enum.matches(name)
+                && (map.is_some_and(|map| map.contains_key(SYNTHETIC_ENUM))
+                    || (map.is_none() && vertex.kind == "enum"));
+            // A required scalar or synthetic entry already models its value.
+            // Optional applications cannot add another result to the same path.
+            return !required_scalar
+                && !synthetic_enum
+                && vertex
+                    .eligible_traits
+                    .as_ref()
+                    .map_or(map.is_none(), |_| vertex.may_inherit(&id));
         }
         if vertex.eligible_traits.is_none() {
             return map.is_none();
         }
         match path {
-            [Name(name), ..] => vertex.may_inherit(&trait_id(map, name)),
             // A projected key must be available through the same optional
             // trait edge. A provisional value cannot change an existing key.
             [Keys, rest @ ..] => graph.possible_traits(index, false).any(|i| {
                 let VertexId::Known(id) = &graph.nodes[i].id else {
                     return false;
                 };
-                if vertex.requires_trait(id) || map.is_some_and(|map| map.contains_key(id)) {
+                if map.is_some_and(|map| map.contains_key(id)) {
                     return false;
                 }
                 let parts = Part::Id(id).project(rest);
@@ -567,10 +571,15 @@ impl Attribute<'_> {
                 let traits = match vertex.traits.as_deref() {
                     Some(map) => Part::Traits(graph, vertex, map),
                     None => Part::PartialTraits {
-                        marker: if vertex.requires_trait(crate::mixins::MIXIN) {
-                            Some(Required::Mixin)
-                        } else {
-                            error.map(Required::Error)
+                        marker: match vertex.required_trait {
+                            Some(crate::mixins::MIXIN) => Some(Required::Mixin),
+                            Some(crate::ENUM_VALUE)
+                                if graph.member_owner_kind(vertex) == Some("intEnum") =>
+                            {
+                                Some(Required::IntegerEnumValue)
+                            }
+                            Some(crate::ENUM_VALUE) => Some(Required::StringEnumValue),
+                            _ => error.map(Required::Error),
                         },
                         synthetic_enum: vertex.kind == "enum",
                     },
@@ -630,7 +639,13 @@ impl Attribute<'_> {
         for part in parts {
             let matched = match part {
                 Part::UnknownLength(minimum) => self.length_bound_match(*minimum),
-                Part::UnknownText(minimum) => self.unknown_text_match(*minimum),
+                Part::UnknownText(minimum) => {
+                    self.unknown_scalar_match(|text| text.encode_utf16().count() >= *minimum)
+                }
+                Part::UnknownInteger => self.unknown_scalar_match(|text| {
+                    text.parse::<i32>()
+                        .is_ok_and(|value| value.to_string() == text)
+                }),
                 _ => Some(self.matches_value(part)),
             };
             match matched {
@@ -642,8 +657,7 @@ impl Attribute<'_> {
         result
     }
 
-    fn unknown_text_match(&self, minimum: usize) -> Option<bool> {
-        let can_equal = |text: &str| text.encode_utf16().count() >= minimum;
+    fn unknown_scalar_match(&self, can_equal: impl Fn(&str) -> bool) -> Option<bool> {
         match self.operator {
             "=" => (!self.values.iter().any(|value| can_equal(value))).then_some(false),
             "!=" => (self.values.iter().any(|text| !can_equal(text))
