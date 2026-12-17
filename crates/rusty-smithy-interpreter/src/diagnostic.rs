@@ -68,7 +68,7 @@ pub struct Diagnostic {
 pub enum DiagnosticKind {
     /// Standalone documentation without an eligible declaration.
     DanglingDocumentation,
-    /// Repeated absolute declaration or collision with a built-in shape.
+    /// Repeated declaration or collision involving a built-in or generated shape.
     DuplicateShape(String),
     /// Later import and earlier import with the same local name.
     ConflictingImports(String, String),
