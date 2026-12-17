@@ -348,7 +348,12 @@ fn check_marked_selector(selector: &str, body: &str, accepted: bool) {
 #[test_case(r#"["z"]"#, "(values)|(first)|(first) ?= false", true; "selection consumes projection")]
 #[test_case(r#"["z"]"#, "(first) ?= false", true; "array is not a projection")]
 #[test_case("{k: 1}", "(keys)|(first) = k", true; "object keys")]
-fn selects_first_projected_value(value: &str, path: &str, accepted: bool) {
+#[test_case(r#"[{"(first)":"z"}]"#, "(values)|'(first)' = z", true; "quoted first on projection")]
+#[test_case(r#"{"(first)":"z"}"#, "(first) = z", false; "first cannot fall back to a field")]
+#[test_case(r#"{"(keys)":"z"}"#, "'(keys)' = z", true; "quoted keys")]
+#[test_case(r#"{"(values)":"z",other:"a"}"#, "'(values)' = a", false; "quoted values excludes other fields")]
+#[test_case(r#"{"(length)":"z"}"#, r#"\"(length)\" = z"#, true; "double quoted length")]
+fn selects_document_path(value: &str, path: &str, accepted: bool) {
     check_marked_selector(
         &format!("[trait|example#info|x|{path}]"),
         &format!("@trait structure info {{ x: Document }}\n@info(x: {value}) @mark string S"),

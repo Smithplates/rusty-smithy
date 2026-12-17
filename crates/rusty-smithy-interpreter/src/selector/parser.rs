@@ -1,7 +1,8 @@
 use rusty_smithy_ast::lexical::{identifier_prefix, is_valid_identifier, is_valid_number};
 use rusty_smithy_ast::{Lifecycle, SimpleType};
 
-use super::{Predicate, Selector, Step, attribute::Attribute};
+use super::attribute::{Attribute, Segment, Segment::Key};
+use super::{Predicate, Selector, Step};
 
 pub(super) fn parse(text: &str) -> Result<Selector<'_>, usize> {
     let mut parser = Parser(text);
@@ -152,7 +153,7 @@ impl<'a> Parser<'a> {
 
     fn attribute(&mut self) -> Option<Attribute<'a>> {
         self.skip_space();
-        let mut path = vec![self.identifier()?];
+        let mut path = vec![Key(self.identifier()?)];
         self.skip_space();
         while self.take("|") {
             self.skip_space();
@@ -160,28 +161,28 @@ impl<'a> Parser<'a> {
                 let property = self.identifier()?;
                 self.take(")").then_some(())?;
                 match property {
-                    "first" => "(first)",
-                    "length" => "(length)",
-                    "values" => "(values)",
-                    "keys" => "(keys)",
+                    "first" => Segment::First,
+                    "length" => Segment::Length,
+                    "values" => Segment::Values,
+                    "keys" => Segment::Keys,
                     _ => return None,
                 }
             } else {
-                self.literal()?
+                Key(self.literal()?)
             };
             path.push(segment);
             self.skip_space();
         }
         match path.as_slice() {
-            ["service"]
-            | ["service", "version"]
-            | ["service", "version", "(length)"]
-            | ["trait", ..] => {}
-            ["id", tail @ ..] | ["service", "id", tail @ ..]
+            [Key("service")]
+            | [Key("service"), Key("version")]
+            | [Key("service"), Key("version"), Segment::Length]
+            | [Key("trait"), ..] => {}
+            [Key("id"), tail @ ..] | [Key("service"), Key("id"), tail @ ..]
                 if matches!(
                     tail,
-                    [] | ["(length)" | "name" | "member" | "namespace"]
-                        | ["name" | "member" | "namespace", "(length)"]
+                    [] | [Segment::Length | Key("name" | "member" | "namespace")]
+                        | [Key("name" | "member" | "namespace"), Segment::Length]
                 ) => {}
             _ => return None,
         }

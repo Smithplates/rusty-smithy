@@ -37,6 +37,15 @@ the outer expression (Java: 100). Traversal uses visited sets, not recursion
 over the model. The prelude catalog excludes documentation and synthetic
 traits, so they are unavailable on prelude shapes.
 
+## Quoted property names
+
+The [selector grammar](https://smithy.io/2.0/spec/selectors.html#grammar)
+distinguishes `SelectorValue` from `SelectorFunctionProperty`. Rust looks up
+`'(first)'`, `'(keys)'`, `'(values)'` and `'(length)'` as literal object keys.
+For `x: [{"(first)":"z"}]`, `x|(values)|'(first)' = z` matches in Rust.
+Pinned Java's [parser](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/selector/SelectorParser.java#L615-L633)
+stores both forms as the same string, so Java selects the object instead.
+
 ## First projected value
 
 [Smithy projections](https://smithy.io/2.0/spec/selectors.html#projection-attribute)
