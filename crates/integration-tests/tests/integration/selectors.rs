@@ -570,6 +570,8 @@ fn incomplete_relationship_preserves_independent_errors(
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(length)} != @{trait|(length)}])", false; "same unknown scalar cannot differ from itself")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} {!=} @{trait|(keys)}])", false; "same nonnull key projection equals itself")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} {<<} @{trait|(keys)}])", false; "same key projection cannot be a proper subset")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(values)} {<<} @{trait|(values)}])", false; "same nullable projection cannot be a proper subset")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(values)} {<<} @{trait|(values)} i])", false; "same folded nullable projection cannot be a proper subset")]
 #[test_case("error", MISSING_ERROR, "[@: @{trait|documentation|(length)} = @{trait|documentation|(length)}]", true; "same optional scalar may be absent")]
 #[test_case("error", MISSING_ERROR, "[@: @{trait|(values)} {=} @{trait|(values)}]", true; "same potentially nullable projection is not guaranteed equal")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)|name} *= '.'])", false; "projected identifiers cannot contain dots")]

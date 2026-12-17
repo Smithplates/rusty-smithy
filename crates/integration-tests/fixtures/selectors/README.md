@@ -358,7 +358,8 @@ valid identifiers. Rust applies these bounds to unresolved selectors.
 
 Identical scoped paths refer to the same value. A required count equals
 itself even when unknown, and a present projection of trait IDs equals
-itself as a set. This does not make projections containing null reflexive.
+itself as a set. Nulls can prevent equality, but a projection can never
+be a proper subset of itself.
 Java `4a9450b` confirms these cases in resolved models.
 
 An identical required numeric scalar matches `<=` and `>=` but cannot

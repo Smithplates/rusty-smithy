@@ -554,6 +554,10 @@ impl Comparison<'_> {
         let a = lhs.index(self.insensitive);
         super::local_result(
             self.values.iter().map(|value| {
+                // Nulls can break subset matching, but both directions still agree.
+                if self.operator == "{<<}" && source == Some(value) {
+                    return Some(false);
+                }
                 if source == Some(value)
                     && lhs.projection == Projection::Present
                     && lhs
