@@ -1,5 +1,7 @@
 //! Effective inheritance through the public model API.
 
+use std::collections::BTreeMap;
+
 use rusty_smithy_ast::StatementKind;
 use rusty_smithy_interpreter::{
     DiagnosticKind as Kind, MetadataValue as Value, assemble, assemble_with_diagnostics,
@@ -482,6 +484,169 @@ fn json_validates_empty_applications_after_expansion(traits: &str, member: &str,
         assert_eq!(
             result.unwrap_err(),
             "unknown trait target example#S$missing"
+        );
+    }
+}
+
+#[test_case("smithy.api", "smithy.api", "LocalMixinTrait"; "same namespace prelude private target")]
+#[test_case("smithy.api", "example", "LocalMixinTrait"; "cross namespace prelude private target")]
+#[test_case("other", "other", "Hidden"; "same namespace effective private target")]
+#[test_case("other", "example", "Hidden"; "cross namespace effective private target")]
+fn checks_inherited_member_visibility(namespace: &str, consumer: &str, target: &str) {
+    let target_id = format!("{namespace}#{target}");
+    let parent_id = format!("{namespace}#M");
+    let consumer_id = format!("{consumer}#S");
+    let base = format!("namespace {namespace}\n@mixin structure M {{ x: {target_id} }}");
+    let private_target =
+        "namespace other\n@mixin @private string Private\nstring Hidden with [Private]";
+    let source = format!("namespace {consumer}\nstructure S with [{parent_id}] {{}}");
+    let parent = parse_document(&base).unwrap();
+    let child = parse_document(&source).unwrap();
+    let hidden = parse_document(private_target).unwrap();
+    let files = [("child", &child), ("parent", &parent), ("private", &hidden)];
+    let json = format!(
+        r#"{{"smithy":"2","shapes":{{
+            "other#Private":{{"type":"string","traits":{{"smithy.api#mixin":{{}},"smithy.api#private":{{}}}}}},
+            "other#Hidden":{{"type":"string","mixins":[{{"target":"other#Private"}}]}},
+            "{parent_id}":{{"type":"structure","traits":{{"smithy.api#mixin":{{}}}},
+                          "members":{{"x":{{"target":"{target_id}"}}}}}},
+            "{consumer_id}":{{"type":"structure","mixins":[{{"target":"{parent_id}"}}]}}
+        }}}}"#
+    );
+    let decoded = from_json_ast(&json);
+    let report = assemble_with_diagnostics(&files);
+    if namespace == consumer {
+        let model = assemble(&files).unwrap();
+        assert_eq!(report.model.unwrap(), model);
+        assert_eq!(decoded.unwrap(), model);
+        assert_eq!(model.shapes[&consumer_id].members()[0].target, target_id);
+        assert!(to_idl(&model).is_ok());
+        assert!(to_json_ast(&model).is_ok());
+    } else {
+        assert!(report.model.is_none());
+        let [diagnostic] = report.diagnostics.as_slice() else {
+            panic!("expected one finding: {:?}", report.diagnostics);
+        };
+        assert_eq!(
+            diagnostic.kind,
+            Kind::PrivateInheritedTarget {
+                member: format!("{consumer_id}$x"),
+                target: target_id,
+            }
+        );
+        assert_eq!(diagnostic.primary.source, "child");
+        assert_eq!(&source[diagnostic.primary.span.clone()], parent_id);
+        assert_eq!(assemble(&files).unwrap_err().span, diagnostic.primary.span);
+        assert_eq!(decoded.unwrap_err(), diagnostic.kind.to_string());
+    }
+}
+
+#[test_case("@mixin ", "", r#","traits":{"smithy.api#mixin":{}}"#, ""; "annotation on mixin member")]
+#[test_case("", "\napply M$x @mixin", "", r#","example#M$x":{"type":"apply","traits":{"smithy.api#mixin":{}}}"#; "apply on mixin member")]
+fn rejects_mixin_marker_on_members(annotation: &str, apply: &str, traits: &str, entry: &str) {
+    let source = format!(
+        "{HEADER}@mixin structure M {{ {annotation}x: String }}\nstructure S with [M] {{}}{apply}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let files = [("member-marker", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [diagnostic] = report.diagnostics.as_slice() else {
+        panic!("expected one finding: {:?}", report.diagnostics);
+    };
+    assert!(matches!(
+        &diagnostic.kind,
+        Kind::InvalidMixinTrait { target, .. } if target == "example#M$x"
+    ));
+    assert_eq!(
+        diagnostic.primary.span.start,
+        source.rfind("@mixin").unwrap()
+    );
+    assert_eq!(assemble(&files).unwrap_err().span, diagnostic.primary.span);
+    let json = format!(
+        r#"{{"smithy":"2","shapes":{{
+            "example#M":{{"type":"structure","traits":{{"smithy.api#mixin":{{}}}},
+                         "members":{{"x":{{"target":"smithy.api#String"{traits}}}}}}},
+            "example#S":{{"type":"structure","mixins":[{{"target":"example#M"}}]}}{entry}
+        }}}}"#
+    );
+    assert_eq!(
+        from_json_ast(&json).unwrap_err(),
+        diagnostic.kind.to_string()
+    );
+}
+
+#[test_case("Missing", &Kind::UnknownTarget("example#Missing".into()); "missing edge after repeats")]
+#[test_case("example#S", &Kind::MixinCycle("example#S".into()); "cycle edge after repeats")]
+fn locates_mixin_edges_after_repeats(edge: &str, expected: &Kind) {
+    let source = format!(
+        "{HEADER}@mixin structure M {{ x: String }}\n@mixin structure S with [M example#M {edge}] {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("repeated", &doc)]);
+    let [diagnostic] = report.diagnostics.as_slice() else {
+        panic!("expected one finding: {:?}", report.diagnostics);
+    };
+    assert_eq!(&diagnostic.kind, expected);
+    assert_eq!(&source[diagnostic.primary.span.clone()], edge);
+}
+
+#[test]
+fn indexes_members_of_repeated_parent() {
+    use std::fmt::Write as _;
+
+    let mut source = format!("{HEADER}@mixin structure M {{\n");
+    for index in 0..4000 {
+        writeln!(source, "x{index}: String").unwrap();
+    }
+    write!(
+        source,
+        "}}\nstructure S with [{}] {{}}\napply S$x3999 @required",
+        "M example#M ".repeat(2000)
+    )
+    .unwrap();
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("repeated", &doc)]).unwrap();
+    assert_eq!(
+        model.shapes["example#S"].members(),
+        model.shapes["example#M"].members()
+    );
+    assert!(model.traits["example#S$x3999"].contains_key("smithy.api#required"));
+}
+
+#[test]
+fn failed_public_expansion_can_be_retried() {
+    let source = format!(
+        "{HEADER}@mixin @documentation(\"a\") structure A {{ @documentation(\"a\") x: String }}\n\
+         @mixin @documentation(\"b\") structure B {{ @documentation(\"b\") x: String }}\n\
+         structure S {{}}\n@documentation(\"local\") structure T {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let mut fresh = assemble(&[("retry", &doc)]).unwrap();
+    let mut retry = fresh.clone();
+    let invalid = BTreeMap::from([
+        ("example#S".into(), vec!["example#A".into()]),
+        (
+            "example#T".into(),
+            vec!["example#A".into(), "example#Missing".into()],
+        ),
+    ]);
+    assert_eq!(
+        retry.expand_mixins(&invalid),
+        Err(Kind::UnknownTarget("example#Missing".into()))
+    );
+    assert_eq!(retry, fresh);
+    let valid = BTreeMap::from([
+        ("example#S".into(), vec!["example#B".into()]),
+        ("example#T".into(), vec!["example#B".into()]),
+    ]);
+    retry.expand_mixins(&valid).unwrap();
+    fresh.expand_mixins(&valid).unwrap();
+    assert_eq!(retry, fresh);
+    for (target, expected) in [("S", "b"), ("S$x", "b"), ("T", "local")] {
+        assert_eq!(
+            retry.traits[&format!("example#{target}")]["smithy.api#documentation"],
+            Value::String(expected.into())
         );
     }
 }

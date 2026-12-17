@@ -398,6 +398,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         }
         bindings.push(imports);
     }
+    let mixins = mixins::unique_parents(&mixins);
     let order = mixins::index(&mixins, &mut declarations, emit)?;
     for (&(source, document), imports) in files.iter().zip(&bindings) {
         applications.collect(
@@ -426,19 +427,20 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             ]),
         },
     };
+    let exclusions = mixins::mixin_exclusions(&resolver.model.traits, |id, kind| {
+        emit(Diagnostic {
+            kind,
+            primary: mixin_locations[id].clone(),
+            related: None,
+        })
+    })?;
     mixins::inherit_shape_traits(
         &mut resolver.model.traits,
         &order,
         &mixins,
+        &exclusions,
         |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
-        |id, kind| {
-            emit(Diagnostic {
-                kind,
-                primary: mixin_locations[id].clone(),
-                related: None,
-            })
-        },
-    )?;
+    );
     applications.check_definitions(&resolver.model, emit)?;
     let mut ordered = resolve_shapes(files, bindings, &mut resolver, emit)?;
     let mut model = resolver.model;

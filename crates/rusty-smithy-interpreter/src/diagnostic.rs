@@ -111,11 +111,11 @@ pub enum DiagnosticKind {
     MixinCycle(String),
     /// The referenced shape is not marked with `@mixin`.
     NotAMixin(String),
-    /// Invalid configuration of the `@mixin` trait.
+    /// Invalid configuration or target of the `@mixin` trait.
     InvalidMixinTrait {
         /// Shape marked with the trait.
         target: String,
-        /// Invalid configuration detail.
+        /// Reason the application is invalid.
         reason: String,
     },
     /// Mixin and consuming shape have different types.
@@ -126,6 +126,13 @@ pub enum DiagnosticKind {
     MemberCaseConflict(String, String),
     /// A `with` clause references a private mixin in a different namespace.
     PrivateMixin(String),
+    /// An inherited member references a private shape in a different namespace.
+    PrivateInheritedTarget {
+        /// Effective member ID.
+        member: String,
+        /// Inaccessible shape ID.
+        target: String,
+    },
     /// A mixin cannot be an ordinary member target.
     MixinTarget(String),
     /// Operation mixins can contribute errors, but not input or output.
@@ -228,6 +235,9 @@ impl fmt::Display for DiagnosticKind {
             }
             Self::PrivateMixin(id) => {
                 write!(f, "private mixin {id} cannot be used outside its namespace")
+            }
+            Self::PrivateInheritedTarget { member, target } => {
+                write!(f, "{member} cannot target private shape {target} outside its namespace")
             }
             Self::MixinTarget(id) => write!(f, "mixin {id} cannot be a member target"),
             Self::MixinIo(id) => write!(f, "operation mixin {id} cannot define input or output"),
