@@ -145,8 +145,13 @@ impl<'a, 'd> TargetKinds<'a, 'd> {
         Some((file, declarations.get(target)?))
     }
 
-    pub(super) fn has_local_member_target(self, id: &str, syntax: Option<&Target>) -> bool {
-        let Self::Local(_, _, rejected) = self else {
+    pub(super) fn has_local_member_target(
+        self,
+        id: &str,
+        syntax: Option<&Target>,
+        occurrences: &crate::mixins::Occurrences,
+    ) -> bool {
+        let Self::Local(_, file, rejected) = self else {
             return false;
         };
         match syntax {
@@ -154,7 +159,9 @@ impl<'a, 'd> TargetKinds<'a, 'd> {
             // Inherited members, elisions and inline collections can have a
             // resolved target. A rejected override cannot borrow a fallback.
             None | Some(Target::Elided(_) | Target::List { .. } | Target::Map { .. }) => {
-                !rejected.contains(id)
+                !occurrences
+                    .is_rejected(id, file)
+                    .unwrap_or_else(|| rejected.contains(id))
             }
             _ => false,
         }
@@ -173,7 +180,7 @@ impl<'a, 'd> TargetKinds<'a, 'd> {
         [root, target]
             .iter()
             .any(|id| declarations.get(*id).is_some_and(|d| d.has_kind_conflict))
-            || defaults.contested_members.contains(id)
+            || defaults.occurrences.affects_default(id, target)
             || defaults.enum_wires.checked.contains_key(target)
     }
 
