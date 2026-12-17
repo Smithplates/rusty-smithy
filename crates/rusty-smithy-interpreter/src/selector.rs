@@ -28,96 +28,56 @@ fn union_outputs(outputs: impl Iterator<Item = Rc<Matches>>) -> Rc<Matches> {
     combined
 }
 
+// Each :root has a unique source position and a single continuation in
+// each enclosing selector. Caches belong to one parse on one graph.
+type Fixed = BTreeMap<usize, Rc<Matches>>;
+type Cache = RefCell<Fixed>;
+
 struct Selector<'a> {
     steps: Vec<Step<'a>>,
-    uses_variables: bool,
-    cached_suffix: Option<(usize, OnceCell<Rc<Matches>>)>,
-    mixed_step: Option<(usize, OnceCell<Rc<Matches>>)>,
-    predicate_step: Option<(usize, OnceCell<Rc<Matches>>)>,
-    predicate_output: OnceCell<Rc<Matches>>,
+    // Stream through the last binding access. Only the remaining steps
+    // distribute over sets and can share rooted continuations.
+    stream_len: usize,
+    continuations: Cache,
 }
 
-struct Suffix<'a, 's> {
-    steps: &'s [Step<'a>],
-    next: Option<&'s Self>,
+struct Output {
+    local: Rc<Matches>,
+    fixed: Fixed,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OutputDependence {
-    Fixed,
-    Mixed,
-    Varying,
+impl Output {
+    fn collect(self) -> Rc<Matches> {
+        union_outputs(std::iter::once(self.local).chain(self.fixed.into_values()))
+    }
 }
 
-impl<'a> Selector<'a> {
-    fn new(steps: Vec<Step<'a>>) -> Self {
-        // No binding read or write may be hidden inside the cached suffix.
-        let last_variable = steps.iter().rposition(Step::uses_variables);
-        let cached_suffix = steps
-            .iter()
-            .enumerate()
-            .skip(last_variable.map_or(0, |i| i + 1))
-            .find(|(_, step)| step.output_dependence() == OutputDependence::Fixed)
-            .map(|(start, _)| (start, OnceCell::new()));
-        let prefix = if last_variable.is_some() {
-            &steps[..0]
+#[derive(Clone, Copy)]
+enum Goal {
+    Set,
+    Exists,
+    Contains(usize),
+}
+
+impl Goal {
+    fn predicate(i: usize, membership: bool) -> Self {
+        if membership {
+            Self::Contains(i)
         } else {
-            &steps[..cached_suffix
-                .as_ref()
-                .map_or(steps.len(), |(start, _)| *start)]
-        };
-        let mixed_step = prefix
-            .iter()
-            .position(|step| step.output_dependence() == OutputDependence::Mixed)
-            .map(|start| (start, OnceCell::new()));
-        let predicate_step = prefix
-            .iter()
-            .position(Step::has_cached_predicate_output)
-            .map(|start| (start, OnceCell::new()));
-        Self {
-            uses_variables: last_variable.is_some(),
-            steps,
-            cached_suffix,
-            mixed_step,
-            predicate_step,
-            predicate_output: OnceCell::new(),
+            Self::Exists
         }
     }
 
-    fn is_input_independent(&self) -> bool {
-        matches!(self.cached_suffix, Some((0, _)))
-    }
-
-    fn prefix(&self) -> &[Step<'a>] {
-        self.cached_suffix
-            .as_ref()
-            .map_or(&self.steps, |(start, _)| &self.steps[..*start])
-    }
-
-    // Called only after a nonempty prefix result. One input is sufficient
-    // because the first suffix step is independent of the starting shape.
-    fn fixed_output(&self, graph: &Graph<'_>, input: usize) -> Option<&Rc<Matches>> {
-        let (start, results) = self.cached_suffix.as_ref()?;
-        Some(results.get_or_init(|| {
-            graph.apply_steps(&self.steps[*start..], Rc::new(Matches::from([input])))
-        }))
-    }
-
-    fn leading_mixed_output(&self) -> Option<&OnceCell<Rc<Matches>>> {
-        match (&self.cached_suffix, &self.mixed_step) {
-            (None, Some((0, cache))) => Some(cache),
-            _ => None,
+    fn accepts(self, set: &Matches) -> bool {
+        match self {
+            Self::Set => false,
+            Self::Exists => !set.is_empty(),
+            Self::Contains(i) => set.contains(&i),
         }
     }
 
-    fn output_dependence(&self) -> OutputDependence {
-        if self.is_input_independent() {
-            OutputDependence::Fixed
-        } else if self.leading_mixed_output().is_some() {
-            OutputDependence::Mixed
-        } else {
-            OutputDependence::Varying
-        }
+    fn satisfied(self, output: &Output) -> bool {
+        self.accepts(&output.local) || output.fixed.values().any(|set| self.accepts(set))
     }
 }
 
@@ -129,8 +89,8 @@ struct Group<'a> {
 
 #[derive(Default)]
 struct RecursiveCache {
-    baseline: OnceCell<Rc<Matches>>,
-    filtered: OnceCell<Rc<Matches>>,
+    closures: Cache,
+    filtered: Cache,
 }
 
 enum Step<'a> {
@@ -144,12 +104,16 @@ enum Step<'a> {
     Test(Vec<Predicate<'a>>),
     Not(Predicate<'a>),
     In(Predicate<'a>),
-    Root(Selector<'a>, OnceCell<Rc<Matches>>),
+    Root(usize, Selector<'a>, OnceCell<Rc<Matches>>),
     Recursive(Selector<'a>, RecursiveCache),
     TopDown(Vec<Predicate<'a>>),
 }
 
 impl Step<'_> {
+    fn is_simple_filter(&self) -> bool {
+        matches!(self, Self::Type(_) | Self::Attribute(_))
+    }
+
     fn is_filter(&self) -> bool {
         match self {
             Self::Union(args) => args.iter().all(|arg| arg.steps.iter().all(Self::is_filter)),
@@ -161,33 +125,6 @@ impl Step<'_> {
             | Self::Not(_)
             | Self::In(_) => true,
             _ => false,
-        }
-    }
-
-    fn has_cached_predicate_output(&self) -> bool {
-        match self {
-            Self::Union(args) => args
-                .iter()
-                .any(|arg| arg.cached_suffix.is_some() || arg.predicate_step.is_some()),
-            Self::Recursive(arg, _) => {
-                arg.cached_suffix.is_some() || arg.leading_mixed_output().is_some()
-            }
-            _ => false,
-        }
-    }
-
-    // Fixed output is guaranteed only when reached with nonempty input.
-    fn output_dependence(&self) -> OutputDependence {
-        use OutputDependence::{Fixed, Mixed, Varying};
-        match self {
-            Self::Root(..) => Fixed,
-            Self::Union(args) => args
-                .iter()
-                .map(Selector::output_dependence)
-                .reduce(|first, next| if first == next { first } else { Mixed })
-                .unwrap_or(Fixed),
-            Self::Recursive(arg, _) => arg.output_dependence(),
-            _ => Varying,
         }
     }
 }
@@ -209,13 +146,9 @@ impl<'a> Predicate<'a> {
 
     fn test(&self, graph: &Graph<'_>, i: usize, membership: bool) -> bool {
         self.cached(i, 0, || {
-            let matched = graph.test(
-                &self.selector,
-                Rc::new(Matches::from([i])),
-                None,
-                &|output| Self::accepts(output, i, membership),
-            );
-            (matched, true)
+            let goal = Goal::predicate(i, membership);
+            let output = graph.evaluate(&self.selector, Rc::new(Matches::from([i])), goal);
+            (goal.satisfied(&output), true)
         })
     }
 
@@ -230,14 +163,6 @@ impl<'a> Predicate<'a> {
             let _ = self.results.borrow_mut().insert(i, (generation, result));
         }
         result
-    }
-
-    fn accepts(output: &Matches, i: usize, membership: bool) -> bool {
-        if membership {
-            output.contains(&i)
-        } else {
-            !output.is_empty()
-        }
     }
 }
 
@@ -270,99 +195,51 @@ fn is_kind(kind: &str, selector: &str) -> bool {
 }
 
 impl Graph<'_> {
-    fn test(
-        &self,
-        selector: &Selector<'_>,
-        current: Rc<Matches>,
-        suffix: Option<&Suffix<'_, '_>>,
-        accepts: &dyn Fn(&Matches) -> bool,
-    ) -> bool {
-        if let Some((start, cache)) = &selector.cached_suffix {
-            let (prefix, fixed) = selector.steps.split_at(*start);
-            // A fixed suffix needs only a nonempty prefix. Membership still
-            // refers to the original predicate input, captured by `accepts`.
-            return self.test_steps(
-                prefix,
-                selector.predicate_step.as_ref(),
-                Rc::clone(&current),
-                None,
-                &|set| !set.is_empty(),
-            ) && accepts(selector.predicate_output.get_or_init(|| {
-                let output = cache.get_or_init(|| self.apply_steps(fixed, current));
-                self.apply_suffix(suffix, Rc::clone(output))
-            }));
+    fn select(&self, selector: &Selector<'_>, mut current: Rc<Matches>) -> Rc<Matches> {
+        let (stream, tail) = selector.steps.split_at(selector.stream_len);
+        if !stream.is_empty() {
+            current = Rc::new(variables::evaluate(self, stream, &current));
         }
-        self.test_steps(
-            &selector.steps,
-            selector.predicate_step.as_ref(),
-            current,
-            suffix,
-            accepts,
-        )
+        self.apply_steps(tail, current)
     }
 
-    fn test_steps(
-        &self,
-        steps: &[Step<'_>],
-        cached_step: Option<&(usize, OnceCell<Rc<Matches>>)>,
-        current: Rc<Matches>,
-        suffix: Option<&Suffix<'_, '_>>,
-        accepts: &dyn Fn(&Matches) -> bool,
-    ) -> bool {
-        if current.is_empty() {
-            return false;
-        }
-        let index = cached_step.map_or(steps.len().saturating_sub(1), |(index, _)| *index);
-        let Some(step) = steps.get(index) else {
-            return accepts(&self.apply_suffix(suffix, current));
-        };
-        // Every predicate continuation is fixed by the arm's position in the
-        // selector. Share its suffix and cache its effect on fixed outputs.
-        let tail = Suffix {
-            steps: &steps[index + 1..],
-            next: suffix,
-        };
-        let rest = if tail.steps.is_empty() {
-            suffix
-        } else {
-            Some(&tail)
-        };
-        match step {
-            Step::Union(args) => {
-                let current = self.apply_steps(&steps[..index], current);
-                args.iter()
-                    .any(|arg| self.test(arg, Rc::clone(&current), rest, accepts))
+    // Steps distribute over unions. Run the local part through every stage,
+    // and finish each reached root's continuation once, even across arms.
+    fn evaluate(&self, selector: &Selector<'_>, mut current: Rc<Matches>, goal: Goal) -> Output {
+        let mut fixed = Fixed::new();
+        let steps = &selector.steps[selector.stream_len..];
+        for (index, step) in steps.iter().enumerate() {
+            if current.is_empty() {
+                break;
             }
-            Step::Recursive(arg, cache) => {
-                let current = self.apply_steps(&steps[..index], current);
-                if current.is_empty() || arg.cached_suffix.is_some() {
-                    return self.test(arg, current, rest, accepts);
-                }
-                let baseline = self.recursive_baseline(arg, cache, &current);
-                if let Some((_, output)) = cached_step
-                    && accepts(output.get_or_init(|| self.apply_suffix(rest, Rc::clone(&baseline))))
-                {
-                    return true;
-                }
-                let reached = self.recursive_frontier(arg, current, &baseline, |output| {
-                    rest.is_none() && accepts(output)
-                });
-                accepts(&self.apply_suffix(rest, Rc::new(reached)))
+            let tail = &steps[index + 1..];
+            if tail.is_empty() {
+                let mut output = self.advance(step, current, goal);
+                output.fixed.extend(fixed);
+                return output;
             }
-            _ => accepts(&self.apply_suffix(suffix, self.apply_steps(steps, current))),
+            let output = self.advance(step, current, Goal::Set);
+            current = output.local;
+            for (root, seed) in output.fixed {
+                let mut cache = selector.continuations.borrow_mut();
+                let result = cache
+                    .entry(root)
+                    .or_insert_with(|| self.apply_steps(tail, seed));
+                if !result.is_empty() {
+                    drop(fixed.insert(root, Rc::clone(result)));
+                    if goal.accepts(result) {
+                        return Output {
+                            local: Rc::default(),
+                            fixed,
+                        };
+                    }
+                }
+            }
         }
-    }
-
-    fn apply_suffix(
-        &self,
-        mut suffix: Option<&Suffix<'_, '_>>,
-        mut current: Rc<Matches>,
-    ) -> Rc<Matches> {
-        while let Some(tail) = suffix {
-            current = self.apply_steps(tail.steps, current);
-            suffix = tail.next;
+        Output {
+            local: current,
+            fixed,
         }
-        current
     }
 
     fn targets(&self, selector: &Selector<'_>, applications: &[(&str, &str)]) -> Rc<Matches> {
@@ -451,121 +328,54 @@ impl Graph<'_> {
         rescued
     }
 
-    fn select(&self, selector: &Selector<'_>, current: Rc<Matches>) -> Rc<Matches> {
-        let prefix = selector.prefix();
-        let current = if selector.uses_variables {
-            Rc::new(variables::evaluate(self, prefix, &current))
-        } else {
-            self.apply_steps(prefix, current)
-        };
-        current
-            .first()
-            .and_then(|&i| selector.fixed_output(self, i))
-            .cloned()
-            .unwrap_or(current)
-    }
-
-    fn fixed(&self, selector: &Selector<'_>, current: &Rc<Matches>) -> Rc<Matches> {
-        if selector.is_input_independent() {
-            return self.select(selector, Rc::clone(current));
-        }
-        selector
-            .leading_mixed_output()
-            .map_or_else(Rc::default, |cache| {
-                self.fixed_tail(&selector.steps, cache, current)
-            })
-    }
-
-    // Once reached, a mixed step yields a fixed part and a varying part.
-    // Later steps distribute over these parts.
-    fn fixed_tail(
-        &self,
-        tail: &[Step<'_>],
-        cache: &OnceCell<Rc<Matches>>,
-        current: &Rc<Matches>,
-    ) -> Rc<Matches> {
-        Rc::clone(cache.get_or_init(|| {
-            let fixed = match &tail[0] {
-                Step::Union(args) => union_outputs(args.iter().map(|arg| self.fixed(arg, current))),
-                Step::Recursive(arg, baseline) => self.recursive_baseline(arg, baseline, current),
-                _ => unreachable!("only a union or recursion has mixed output"),
-            };
-            self.apply_steps(&tail[1..], fixed)
-        }))
-    }
-
-    fn varying(&self, selector: &Selector<'_>, current: Rc<Matches>) -> Rc<Matches> {
-        if selector.is_input_independent() {
-            return Rc::default();
-        }
-        if selector.leading_mixed_output().is_some() {
-            return self.varying_tail(&selector.steps, current);
-        }
-        self.select(selector, current)
-    }
-
-    fn varying_tail(&self, tail: &[Step<'_>], current: Rc<Matches>) -> Rc<Matches> {
-        let varying = match &tail[0] {
-            Step::Union(args) => union_outputs(
-                args.iter()
-                    .map(|arg| self.varying(arg, Rc::clone(&current))),
-            ),
-            Step::Recursive(arg, baseline) => {
-                let baseline = self.recursive_baseline(arg, baseline, &current);
-                Rc::new(self.recursive_frontier(arg, current, &baseline, |_| false))
-            }
-            _ => unreachable!("only a union or recursion has mixed output"),
-        };
-        self.apply_steps(&tail[1..], varying)
-    }
-
-    fn recursive_baseline(
-        &self,
-        arg: &Selector<'_>,
-        cache: &RecursiveCache,
-        current: &Rc<Matches>,
-    ) -> Rc<Matches> {
-        if arg.output_dependence() == OutputDependence::Varying {
-            return Rc::default();
-        }
-        Rc::clone(cache.baseline.get_or_init(|| {
-            let fixed = self.fixed(arg, current);
-            let reached = self.recursive_frontier(arg, Rc::clone(&fixed), &fixed, |_| false);
-            union_outputs([fixed, Rc::new(reached)].into_iter())
-        }))
-    }
-
-    fn recursive(
-        &self,
-        arg: &Selector<'_>,
-        cache: &RecursiveCache,
-        current: Rc<Matches>,
-    ) -> Rc<Matches> {
-        if current.is_empty() || arg.cached_suffix.is_some() {
-            // Further iterations could only yield the same set or nothing.
-            return self.select(arg, current);
-        }
-        let baseline = self.recursive_baseline(arg, cache, &current);
-        let reached = self.recursive_frontier(arg, current, &baseline, |_| false);
-        union_outputs([baseline, Rc::new(reached)].into_iter())
-    }
-
-    fn recursive_frontier(
+    // Advance only the local frontier. Each reached fixed seed contributes
+    // its whole closure, including any other seeds reached through gates.
+    fn frontier(
         &self,
         arg: &Selector<'_>,
         mut current: Rc<Matches>,
-        baseline: &Matches,
-        stop: impl Fn(&Matches) -> bool,
-    ) -> Matches {
+        cache: Option<&Cache>,
+        goal: Goal,
+    ) -> Output {
+        let mut fixed = Fixed::new();
         let mut visited = Matches::new();
         while !current.is_empty() {
-            current = self.varying(arg, current);
-            Rc::make_mut(&mut current).retain(|&i| !baseline.contains(&i) && visited.insert(i));
-            if stop(&current) {
-                break;
+            let output = self.evaluate(arg, current, goal);
+            if goal.satisfied(&output) {
+                return output;
             }
+            current = output.local;
+            for (root, seed) in output.fixed {
+                if let Entry::Vacant(entry) = fixed.entry(root) {
+                    if let Some(cache) = cache {
+                        let mut closures = cache.borrow_mut();
+                        let closure = closures.entry(root).or_insert_with(|| {
+                            let reached = self.frontier(arg, Rc::clone(&seed), None, Goal::Set);
+                            union_outputs([seed, reached.local].into_iter())
+                        });
+                        let _ = entry.insert(Rc::clone(closure));
+                        if goal.accepts(closure) {
+                            return Output {
+                                local: current,
+                                fixed,
+                            };
+                        }
+                    } else {
+                        // Computing a closure: enqueue each seed only once.
+                        Rc::make_mut(&mut current).extend(seed.iter().copied());
+                        let _ = entry.insert(seed);
+                    }
+                }
+            }
+            Rc::make_mut(&mut current).retain(|&i| {
+                (cache.is_none() || !fixed.values().any(|set| set.contains(&i)))
+                    && visited.insert(i)
+            });
         }
-        visited
+        Output {
+            local: Rc::new(visited),
+            fixed,
+        }
     }
 
     fn apply_steps(&self, steps: &[Step<'_>], mut current: Rc<Matches>) -> Rc<Matches> {
@@ -573,63 +383,86 @@ impl Graph<'_> {
             if current.is_empty() {
                 break;
             }
-            match step {
-                Step::Type(name) => {
-                    Rc::make_mut(&mut current).retain(|&i| is_kind(self.nodes[i].kind, name));
-                }
-                Step::Attribute(attr) => {
-                    Rc::make_mut(&mut current).retain(|&i| attr.matches(&self.nodes[i], None));
-                }
-                Step::Store(..) | Step::Get(_) => unreachable!("evaluated per path"),
-                Step::Neighbor(reverse, labels) => {
-                    current = Rc::new(
-                        current
-                            .iter()
-                            .flat_map(|&i| self.nodes[i].neighbors(*reverse, labels))
-                            .collect(),
-                    );
-                }
-                Step::Closure => {
-                    current = Rc::new(self.closure(&current));
-                }
-                Step::Union(args) => {
-                    current =
-                        union_outputs(args.iter().map(|arg| self.select(arg, Rc::clone(&current))));
-                }
-                Step::Test(args) => {
-                    Rc::make_mut(&mut current)
-                        .retain(|&i| args.iter().any(|arg| arg.test(self, i, false)));
-                }
-                Step::Not(arg) => Rc::make_mut(&mut current).retain(|&i| !arg.test(self, i, false)),
-                Step::In(arg) => Rc::make_mut(&mut current).retain(|&i| arg.test(self, i, true)),
-                Step::Root(arg, _) => current = self.all(arg),
-                Step::Recursive(arg, cache) => {
-                    current = self.recursive(arg, cache, current);
-                }
-                Step::TopDown(args) => {
-                    let mut output = Matches::new();
-                    let mut expanded = BTreeSet::new();
-                    let share = current.len() > 1;
-                    for &start in current.iter() {
-                        let mut walk = Walk::new(start);
-                        while let Some(i) = walk.top_down(
-                            self,
-                            args,
-                            |arg, i| arg.test(self, i, false),
-                            |i, matched| {
-                                !share
-                                    || !self.independent_subtrees()[i]
-                                    || expanded.insert((i, matched))
-                            },
-                        ) {
-                            let _ = output.insert(i);
-                        }
-                    }
-                    current = Rc::new(output);
-                }
-            }
+            current = self.advance(step, current, Goal::Set).collect();
         }
         current
+    }
+
+    fn advance(&self, step: &Step<'_>, mut current: Rc<Matches>, goal: Goal) -> Output {
+        let mut fixed = Fixed::new();
+        match step {
+            Step::Type(name) => {
+                Rc::make_mut(&mut current).retain(|&i| is_kind(self.nodes[i].kind, name));
+            }
+            Step::Attribute(attr) => {
+                Rc::make_mut(&mut current).retain(|&i| attr.matches(&self.nodes[i], None));
+            }
+            Step::Store(..) | Step::Get(_) => unreachable!("evaluated per path"),
+            Step::Neighbor(reverse, labels) => {
+                current = Rc::new(
+                    current
+                        .iter()
+                        .flat_map(|&i| self.nodes[i].neighbors(*reverse, labels))
+                        .collect(),
+                );
+            }
+            Step::Closure => {
+                current = Rc::new(self.closure(&current));
+            }
+            Step::Union(args) => {
+                let mut local = Vec::new();
+                for arg in args {
+                    let output = self.evaluate(arg, Rc::clone(&current), goal);
+                    if goal.satisfied(&output) {
+                        return output;
+                    }
+                    fixed.extend(output.fixed);
+                    local.push(output.local);
+                }
+                current = union_outputs(local.into_iter());
+            }
+            Step::Test(args) => {
+                Rc::make_mut(&mut current)
+                    .retain(|&i| args.iter().any(|arg| arg.test(self, i, false)));
+            }
+            Step::Not(arg) => Rc::make_mut(&mut current).retain(|&i| !arg.test(self, i, false)),
+            Step::In(arg) => Rc::make_mut(&mut current).retain(|&i| arg.test(self, i, true)),
+            Step::Root(root, arg, cache) => {
+                let seed = cache.get_or_init(|| self.all(arg));
+                if !seed.is_empty() {
+                    drop(fixed.insert(*root, Rc::clone(seed)));
+                }
+                current = Rc::default();
+            }
+            Step::Recursive(arg, cache) => {
+                return self.frontier(arg, current, Some(&cache.closures), goal);
+            }
+            Step::TopDown(args) => {
+                let mut output = Matches::new();
+                let mut expanded = BTreeSet::new();
+                let share = current.len() > 1;
+                for &start in current.iter() {
+                    let mut walk = Walk::new(start);
+                    while let Some(i) = walk.top_down(
+                        self,
+                        args,
+                        |arg, i| arg.test(self, i, false),
+                        |i, matched| {
+                            !share
+                                || !self.independent_subtrees()[i]
+                                || expanded.insert((i, matched))
+                        },
+                    ) {
+                        let _ = output.insert(i);
+                    }
+                }
+                current = Rc::new(output);
+            }
+        }
+        Output {
+            local: current,
+            fixed,
+        }
     }
 
     fn all(&self, selector: &Selector<'_>) -> Rc<Matches> {

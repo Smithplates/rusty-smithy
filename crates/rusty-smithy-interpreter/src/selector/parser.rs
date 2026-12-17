@@ -96,7 +96,20 @@ impl<'a> Parser<'a> {
             steps.push(step);
             self.skip_space();
         }
-        (!steps.is_empty()).then(|| Selector::new(steps))
+        (!steps.is_empty()).then(|| Selector {
+            stream_len: steps.iter().rposition(Step::uses_variables).map_or(0, |i| {
+                // Keep adjacent filters together so recursive seeds can be
+                // filtered once before binding-dependent checks.
+                let start = i + 1;
+                start
+                    + steps[start..]
+                        .iter()
+                        .take_while(|step| step.is_simple_filter())
+                        .count()
+            }),
+            steps,
+            continuations: super::Cache::default(),
+        })
     }
 
     fn variable(&mut self, depth: usize) -> Option<Step<'a>> {
@@ -137,7 +150,7 @@ impl<'a> Parser<'a> {
             "not" => Some(Step::Not(Predicate::new(arguments.pop()?))),
             "in" => Some(Step::In(Predicate::new(arguments.pop()?))),
             "recursive" => Some(Step::Recursive(arguments.pop()?, RecursiveCache::default())),
-            "root" => Some(Step::Root(arguments.pop()?, OnceCell::new())),
+            "root" => Some(Step::Root(self.0.len(), arguments.pop()?, OnceCell::new())),
             // Smithy requires unknown functions to yield the empty set.
             _ => Some(Step::Union(Vec::new())),
         }

@@ -5,8 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use super::{
-    Graph, Matches, OutputDependence, Predicate, Selector, Shapes, Step, Walk, graph::Vertex,
-    is_kind,
+    Goal, Graph, Matches, Predicate, Selector, Shapes, Step, Walk, graph::Vertex, is_kind,
 };
 
 impl Step<'_> {
@@ -14,12 +13,12 @@ impl Step<'_> {
         match self {
             Self::Store(..) | Self::Get(_) => true,
             Self::Attribute(attr) => attr.uses_variables(),
-            Self::Union(args) => args.iter().any(|arg| arg.uses_variables),
-            Self::Not(arg) | Self::In(arg) => arg.selector.uses_variables,
+            Self::Union(args) => args.iter().any(|arg| arg.stream_len != 0),
+            Self::Not(arg) | Self::In(arg) => arg.selector.stream_len != 0,
             Self::Test(args) | Self::TopDown(args) => {
-                args.iter().any(|arg| arg.selector.uses_variables)
+                args.iter().any(|arg| arg.selector.stream_len != 0)
             }
-            Self::Recursive(arg, _) => arg.uses_variables,
+            Self::Recursive(arg, _) => arg.stream_len != 0,
             // Root arguments run in isolation.
             _ => false,
         }
@@ -190,16 +189,16 @@ impl<'a> Context<'a> {
     }
 
     fn capture(&mut self, i: usize, selector: &'a Selector<'a>) -> Rc<Matches> {
-        if !selector.uses_variables {
-            return self.graph.select(selector, Rc::new(Matches::from([i])));
-        }
-        let mut output = Matches::new();
-        self.collect(i, selector.prefix(), &mut output);
-        output
-            .first()
-            .and_then(|&j| selector.fixed_output(self.graph, j))
-            .cloned()
-            .unwrap_or_else(|| Rc::new(output))
+        let starts = if selector.stream_len == 0 {
+            Matches::from([i])
+        } else {
+            let mut output = Matches::new();
+            self.collect(i, &selector.steps[..selector.stream_len], &mut output);
+            output
+        };
+        self.graph
+            .evaluate(selector, Rc::new(starts), Goal::Set)
+            .collect()
     }
 
     fn collect(&mut self, i: usize, steps: &'a [Step<'a>], output: &mut Matches) {
@@ -221,24 +220,26 @@ impl<'a> Context<'a> {
     }
 
     fn test(&mut self, i: usize, arg: &'a Predicate<'a>, membership: bool) -> bool {
-        if !arg.selector.uses_variables {
+        if arg.selector.stream_len == 0 {
             return arg.test(self.graph, i, membership);
         }
+        let goal = Goal::predicate(i, membership);
         if let [Step::Get(name)] = arg.selector.steps.as_slice() {
             return self
                 .bindings
                 .get(name)
-                .is_some_and(|values| Predicate::accepts(values, i, membership));
+                .is_some_and(|values| goal.accepts(values));
         }
         let generation = self.writes;
         arg.cached(i, generation, || {
             let graph = self.graph;
-            let matched = self.run(i, arg.selector.prefix(), &mut |j| {
-                if let Some(output) = arg.selector.fixed_output(graph, j) {
-                    Predicate::accepts(output, i, membership)
-                } else {
-                    !membership || i == j
+            let selector = &arg.selector;
+            let (stream, tail) = selector.steps.split_at(selector.stream_len);
+            let matched = self.run(i, stream, &mut |j| {
+                if tail.is_empty() {
+                    return !membership || i == j;
                 }
+                goal.satisfied(&graph.evaluate(selector, Rc::new(Matches::from([j])), goal))
             });
             (matched, self.writes == generation)
         })
@@ -331,40 +332,34 @@ impl<'a> Context<'a> {
             Step::Get(name) => {
                 // A later store may replace this binding during iteration.
                 let values = Rc::clone(self.bindings.get(name)?);
-                let mut start = 0;
-                Source::Shapes(Box::new(std::iter::from_fn(move || {
-                    let &next = values.range(start..).next()?;
-                    start = next + 1;
-                    Some(next)
-                })))
+                Source::Shapes(Box::new(shared_shapes(values)))
             }
             Step::Union(args) => Source::Union(i, args.iter()),
             // A receiver or a downstream write can observe discovery order.
             // Only split the seed from the frontier for a read-only tail.
             Step::Recursive(arg, cache)
                 if path.receiver.is_none()
-                    && arg.output_dependence() != OutputDependence::Varying
-                    && path
-                        .steps
-                        .iter()
-                        .all(|step| matches!(step, Step::Type(_) | Step::Attribute(_))) =>
+                    && arg.stream_len == 0
+                    && path.steps.iter().all(Step::is_simple_filter) =>
             {
                 let start = Rc::new(Matches::from([i]));
-                let baseline = graph.recursive_baseline(arg, cache, &start);
-                // Independent filters commute with binding reads. Keep the full
-                // baseline for cycle detection and recheck bindings on emission.
-                let filtered = cache.filtered.get_or_init(|| {
-                    path.steps
-                        .iter()
-                        .filter(|step| !step.uses_variables())
-                        .fold(Rc::clone(&baseline), |current, step| {
-                            graph.apply_steps(std::slice::from_ref(step), current)
-                        })
-                });
-                let frontier = std::iter::once_with(move || {
-                    graph.recursive_frontier(arg, start, &baseline, |_| false)
-                });
-                Source::Shapes(Box::new(filtered.iter().copied().chain(frontier.flatten())))
+                let output = graph.frontier(arg, start, Some(&cache.closures), Goal::Set);
+                // Independent filters commute with binding reads. Keep full
+                // closures for cycle detection and recheck bindings on emission.
+                let mut filtered = cache.filtered.borrow_mut();
+                let mut sets = vec![output.local];
+                for (root, closure) in output.fixed {
+                    let values = filtered.entry(root).or_insert_with(|| {
+                        path.steps
+                            .iter()
+                            .filter(|step| !step.uses_variables())
+                            .fold(closure, |current, step| {
+                                graph.apply_steps(std::slice::from_ref(step), current)
+                            })
+                    });
+                    sets.push(Rc::clone(values));
+                }
+                Source::Shapes(Box::new(sets.into_iter().flat_map(shared_shapes)))
             }
             Step::Recursive(arg, _) => {
                 Source::Recursive(&arg.steps, VecDeque::from([i]), Matches::new())
@@ -374,7 +369,7 @@ impl<'a> Context<'a> {
                 Source::Shapes(Box::new(graph.nodes[i].neighbors(*reverse, labels)))
             }
             Step::Closure => Source::Shapes(Box::new(graph.walk_closure(i))),
-            Step::Root(arg, results) => {
+            Step::Root(_, arg, results) => {
                 // Preserve order and repeated emissions before a write.
                 let count = path
                     .steps
@@ -398,4 +393,13 @@ impl<'a> Context<'a> {
             _ => unreachable!("filter evaluated inline"),
         })
     }
+}
+
+fn shared_shapes(values: Rc<Matches>) -> impl Iterator<Item = usize> {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        let &next = values.range(start..).next()?;
+        start = next + 1;
+        Some(next)
+    })
 }

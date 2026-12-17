@@ -45,6 +45,7 @@ enum Part<'a> {
     UnknownLength,
     Unavailable,
     Traits(&'a Traits),
+    RequiredTrait(&'a str),
     Node(&'a Value),
     Length(usize),
 }
@@ -78,9 +79,10 @@ impl Part<'_> {
                     VertexId::Anonymous => Self::PartialId(None),
                 });
             }
-            (Self::Shape(vertex, _), Key("trait")) => {
-                out.push(vertex.traits.map_or(Self::Unavailable, Self::Traits));
-            }
+            (Self::Shape(vertex, _), Key("trait")) => out.push(match vertex.required_trait {
+                Some(id) => Self::RequiredTrait(id),
+                None => vertex.traits.map_or(Self::Unavailable, Self::Traits),
+            }),
             (Self::Unavailable, _) => out.push(Self::Unavailable),
             (Self::Shape(vertex, _), Key("service")) if vertex.kind == "service" => {
                 out.push(Self::Service(vertex));
@@ -89,10 +91,19 @@ impl Part<'_> {
             (Self::Id(id) | Self::Text(id), Segment::Length) => {
                 out.push(Self::Length(id.chars().count()));
             }
-            (Self::PartialId(_) | Self::UnknownText, Segment::Length) => {
+            (Self::PartialId(_) | Self::UnknownText | Self::RequiredTrait(_), Segment::Length) => {
                 out.push(Self::UnknownLength);
             }
-            (Self::PartialId(Some(_)), Key("member"))
+            (Self::RequiredTrait(id), Segment::Keys) => out.push(Self::Id(id)),
+            (Self::RequiredTrait(id), Key(name)) => {
+                if id != name && id.strip_prefix("smithy.api#") != Some(name) {
+                    out.push(Self::Unavailable);
+                } else {
+                    out.push(Self::UnknownText);
+                }
+            }
+            (Self::RequiredTrait(_), Segment::Values)
+            | (Self::PartialId(Some(_)), Key("member"))
             | (Self::PartialId(None), Key("namespace" | "name")) => out.push(Self::UnknownText),
             (Self::PartialId(Some(owner)), Key("namespace" | "name")) => {
                 Self::Id(owner).descend(segment, out);
@@ -147,7 +158,10 @@ impl Part<'_> {
             Self::Shape(vertex, _) | Self::Service(vertex) => {
                 !matches!(vertex.id, VertexId::Known(_))
             }
-            Self::PartialId(_) | Self::UnknownText | Self::UnknownLength => true,
+            Self::PartialId(_)
+            | Self::UnknownText
+            | Self::UnknownLength
+            | Self::RequiredTrait(_) => true,
             _ => false,
         }
     }
@@ -229,7 +243,7 @@ impl<'a> Resolved<'a> {
             projected |= matches!(
                 (parts.first(), segment),
                 (
-                    Some(Part::Traits(_) | Part::Node(Value::Object(_))),
+                    Some(Part::Traits(_) | Part::RequiredTrait(_) | Part::Node(Value::Object(_))),
                     Segment::Keys | Segment::Values
                 ) | (Some(Part::Node(Value::Array(_))), Segment::Values)
                     | (Some(Part::Variables(_)), Key(_))
@@ -300,6 +314,7 @@ impl Attribute<'_> {
         match self {
             Self::Plain(path, comparison) => {
                 if let [Key("trait"), Key(id)] = path.as_slice()
+                    && vertex.required_trait.is_none()
                     && comparison.is_none()
                 {
                     return vertex
