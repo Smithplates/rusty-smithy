@@ -26,7 +26,8 @@ enum Part<'a> {
     UnknownLength,
     PositiveLength,
     Traits(&'a Traits),
-    PartialTraits(Option<(&'a str, &'a str)>),
+    PartialTraits(Option<&'a str>, Option<&'a str>),
+    PartialObject,
     Node(&'a Value),
     Length(usize),
 }
@@ -53,10 +54,19 @@ impl Part<'_> {
                 out.push(Self::Length(id.encode_utf16().count()));
             }
             (Self::Length(n), Length) => out.push(Self::Length(n.to_string().len())),
-            (Self::PartialTraits(Some(_)) | Self::UnknownLength | Self::PositiveLength, Length) => {
+            (
+                Self::PartialTraits(Some(_), _) | Self::UnknownLength | Self::PositiveLength,
+                Length,
+            ) => {
                 out.push(Self::PositiveLength);
             }
-            (Self::PartialTraits(None) | Self::PartialId(_) | Self::UnknownText, Length) => {
+            (
+                Self::PartialTraits(None, _)
+                | Self::PartialObject
+                | Self::PartialId(_)
+                | Self::UnknownText,
+                Length,
+            ) => {
                 out.push(Self::UnknownLength);
             }
             (Self::PartialId(Some(_)), Name("member"))
@@ -81,12 +91,13 @@ impl Part<'_> {
                 }
             }
             (Self::Traits(map), Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
-            (Self::PartialTraits(Some((id, _))), Keys) => out.push(Self::Id(id)),
-            (Self::PartialTraits(Some((id, value))), key)
+            (Self::PartialTraits(Some(id), _), Keys) => out.push(Self::Id(id)),
+            (Self::PartialTraits(Some(id), value), key)
                 if matches!(key, Values)
                     || matches!(key, Name(name) if id == *name || id.strip_prefix("smithy.api#") == Some(*name)) =>
             {
-                out.push(Self::Text(value));
+                // @mixin is present, but its localTraits field is optional.
+                out.push(value.map_or(Self::PartialObject, Self::Text));
             }
             (Self::Node(Value::Object(map)), Keys) => {
                 out.extend(map.keys().map(|key| Self::Text(key)));
@@ -161,7 +172,7 @@ impl Attribute<'_> {
             [Name("id"), rest @ ..] => (Some(id), rest),
             [Name("trait"), rest @ ..] => {
                 let traits = vertex.traits.as_deref().map_or(
-                    Part::PartialTraits(vertex.required_trait.zip(error)),
+                    Part::PartialTraits(vertex.required_trait, error),
                     Part::Traits,
                 );
                 (Some(traits), rest)
@@ -183,7 +194,7 @@ impl Attribute<'_> {
         // Incomplete trait maps cannot establish absence of an optional trait.
         if vertex.traits.is_none()
             && matches!(self.path.as_slice(), [Name("trait"), ..])
-            && !(vertex.required_trait.is_some() && self.selects_error())
+            && !(vertex.requires_error() && self.selects_error())
             && parts.is_empty()
             && self.operator == "?="
         {
