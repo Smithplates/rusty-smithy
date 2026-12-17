@@ -23,6 +23,15 @@ apply M @enum([{value:"y",documentation:Missing}])
 @mixin string Middle with [M]
 @trait string t with [Middle]
 @t("y") string S"#; "transitive partial enum")]
+#[test_case(r#"@mixin @enum([{value:"x"}]) string A
+@mixin @enum([{value:"y",documentation:Missing}]) string B
+@mixin string Middle with [A, B]
+@trait string t with [Middle]
+@t("y") string S"#; "failed enum masks earlier parent transitively")]
+#[test_case(r#"@mixin @enum([{value:"x"}]) string A
+@mixin @enum([{value:"y",documentation:Missing}]) string B
+@trait string t with [A, B]
+@t("y") string S"#; "failed enum masks earlier root parent")]
 #[test_case(r#"@trait @enum([{value:"x"}]) string t
 apply t @enum([{value:"y",documentation:Missing}])
 @t("y") string S"#; "enum missing last")]
@@ -51,11 +60,32 @@ fn incomplete_array_reports_only_resolution(body: &str) {
     drop(assemble(&[("schema", &fixed)]).unwrap());
 }
 
-#[test_case("@enum([{value:\"x\"}]) string t with [M]"; "local override")]
-#[test_case("string t with [M, Other]"; "later parent override")]
-fn complete_enum_overrides_partial_parent(consumer: &str) {
+#[test_case("@mixin structure M { @enum([{value:\"y\",documentation:Missing}]) v: Target }\n@trait structure t with [M] {}\n@t(v:\"y\") string S"; "inherited failed member enum")]
+#[test_case("@mixin structure M { @enum([{value:\"x\"}]) v: Target }\n@trait structure t with [M] { @enum([{value:\"y\",documentation:Missing}]) v: Target }\n@t(v:\"y\") string S"; "local failed member enum")]
+fn failed_member_enum_masks_target(body: &str) {
     let doc = parse_document(&format!(
-        r#"{HEADER}@mixin @enum([{{value:"x"}}]) string M
+        "{HEADER}@enum([{{value:\"x\"}}]) string Target\n{body}"
+    ))
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("schema", &doc)]);
+    assert!(matches!(
+        report.diagnostics[0].kind,
+        DiagnosticKind::UnknownTraitValueTarget(_)
+    ));
+    assert!(
+        report.diagnostics[1..].iter().all(|d| matches!(&d.kind,
+            DiagnosticKind::InvalidTraitTarget { trait_id, .. } if trait_id == "smithy.api#enum"
+        )),
+        "{report:?}"
+    );
+}
+
+#[test_case("@enum([{value:\"x\"}])", "@enum([{value:\"x\"}]) string t with [M]"; "local override")]
+#[test_case("@enum([{value:\"x\"}])", "string t with [M, Other]"; "later parent override")]
+#[test_case("", "string t with [M, Other]"; "later parent overrides failed-only parent")]
+fn complete_enum_overrides_partial_parent(retained: &str, consumer: &str) {
+    let doc = parse_document(&format!(
+        r#"{HEADER}@mixin {retained} string M
 apply M @enum([{{value:"y",documentation:Missing}}])
 @mixin @enum([{{value:"x"}}]) string Other
 @trait {consumer}
@@ -140,6 +170,39 @@ fn merged_length_blames_first_excess(max: usize, source: &str) {
             .contains(&format!("length max {max}, found 3"))
     );
     assert_eq!(finding.primary.source, source);
+}
+
+#[test_case("[Missing]", r#"apply S @t(["a"])"#, r#"apply S @t(["b"])"#, 3, "second"; "failed contribution first")]
+#[test_case(r#"["a"]"#, r#"apply S @t(["b"])"#, "apply S @t([Missing])", 3, "second"; "failed contribution last")]
+#[test_case(r#"["a"]"#, "apply S @t([Missing])", r#"apply S @t(["b"])"#, 3, "second"; "failed contribution first excess")]
+#[test_case("[Missing, String]", "", "", 2, "first"; "failed contribution only")]
+fn failed_array_counts_toward_merged_max(
+    first: &str,
+    second: &str,
+    third: &str,
+    count: usize,
+    excess: &str,
+) {
+    let first = parse_document(&format!(
+        "{HEADER}@trait @length(max:1) list t {{ member: String }}\n@t({first}) string S"
+    ))
+    .unwrap();
+    let second = parse_document(&format!("{HEADER}{second}")).unwrap();
+    let third = parse_document(&format!("{HEADER}{third}")).unwrap();
+    let report =
+        assemble_with_diagnostics(&[("first", &first), ("second", &second), ("third", &third)]);
+    let [resolution, length] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert!(matches!(
+        resolution.kind,
+        DiagnosticKind::UnknownTraitValueTarget(_)
+    ));
+    assert!(
+        matches!(&length.kind, DiagnosticKind::InvalidTraitValue { reason, .. } if reason.contains(&format!("length max 1, found {count}"))),
+        "{report:?}"
+    );
+    assert_eq!(length.primary.source, excess);
 }
 
 #[test_case("[Missing]", r#"["x",1]"#; "missing first")]

@@ -219,25 +219,19 @@ impl<'a> Parser<'a> {
             path.push(segment);
             self.skip_space();
         }
-        // On a scalar, (first) and every subsequent lookup yield absence.
-        let scalar = |tail: &[Segment<'_>]| {
-            tail.iter()
-                .find(|s| **s != Length)
-                .is_none_or(|s| *s == First)
-        };
-        let valid = match path.as_slice() {
-            [Name("service")] => true,
-            [Name("trait"), tail @ ..] => !matches!(tail, [First, ..]),
-            [Name("service"), Name("version"), tail @ ..] => scalar(tail),
-            [Name("id"), tail @ ..] | [Name("service"), Name("id"), tail @ ..] => match tail {
-                [Name("name" | "member" | "namespace"), rest @ ..] => scalar(rest),
-                [] | [Length, ..] => scalar(tail),
-                _ => false,
-            },
-            _ => false,
-        };
-        if !valid {
-            return None;
+        match path.as_slice() {
+            [Name("trait"), First, ..] => return None,
+            [Name("service")] | [Name("trait"), ..] | [Name("service"), Name("version"), ..] => {}
+            [Name("id"), tail @ ..] | [Name("service"), Name("id"), tail @ ..] => {
+                // ID properties are checked; subsequent scalar lookups can be absent.
+                if !matches!(
+                    tail,
+                    [] | [Name("name" | "member" | "namespace") | Length, ..]
+                ) {
+                    return None;
+                }
+            }
+            _ => return None,
         }
         let mut attr = Attribute {
             path,
