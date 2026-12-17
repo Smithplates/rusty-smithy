@@ -241,6 +241,9 @@ can yield zero; on a bare input the first projected length is absent.
 Java accepts `>= '0.0'` as a numeric comparison but rejects `= '0.0'`
 as a text comparison on a length. A second `(length)` before `(first)`
 counts digits and raises the lower bound to one.
+Java accepts `^= ''` on the first trait name's length and `*= ''` or
+`$= 'x', '' i` on the first projected value length of a client error.
+Even zero renders as nonempty text. An absent length matches none of these.
 
 Java `4a9450b` accepts `!= ''` on `trait|(keys)|(first)`, its `name` and
 its `namespace` on a client error. It also accepts `:not([trait|(keys)|(first)|name = ''])`.
@@ -328,6 +331,14 @@ Java `4a9450b` also confirms that an error's trait key cannot equal `6`
 or take part in numeric ordering, and that its first key differs from
 `6`. Rust keeps those results for unresolved errors. An optional key can
 still match valid absolute ID text, including after case folding.
+
+An inherited member's ID keeps its known owner and requires a member
+name, so `id != ''` holds during mixin recovery. An unresolved error's
+trait count cannot equal a trait ID, even when both values are unknown.
+Trait key names and namespaces also retain their grammar through projection
+and case folding. Unknown counts still render decimal text, so `^= ''`,
+`$= ''`, and `*= ''` match when the count exists. Java `4a9450b` confirms
+these comparisons on resolved inherited members and errors.
 
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
