@@ -21,7 +21,7 @@ mod traits;
 use shape_id::{Scope, resolve_relative_root, root_case_collision};
 
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
-pub use enums::{ENUM_VALUE, EnumValues, UNIT};
+pub use enums::{CheckedEnums, ENUM_VALUE, EnumValues, UNIT};
 pub use metadata::MetadataValue;
 pub use operation::ResolvedOperation;
 
@@ -568,15 +568,15 @@ fn assemble_model<'d, E>(
         }
         emit_file_diagnostics(source, document, syntax, emit)?;
     }
-    let incomplete_enums = effective.resolve_enums(&ordered, &resolved, emit)?;
-    let (traits, defaults) = effective.into_traits(incomplete_enums);
+    let enum_values = effective.resolve_enums(&ordered, &resolved, emit)?;
+    let (traits, defaults) = effective.into_traits();
     let mut model = Model {
         shapes: resolved,
         metadata: BTreeMap::new(),
         traits,
     };
     model.check_aggregates(&ordered, emit)?;
-    model.check_defaults(&ordered, &defaults, emit)?;
+    model.check_defaults(&ordered, &defaults, &enum_values, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)
 }
@@ -643,7 +643,10 @@ impl FileResolver<'_, '_> {
         let mut fields = Vec::with_capacity(members.len());
         let mut rejected = Vec::new();
         let is_enum = matches!(shape.kind, ShapeKind::Enum { .. });
+        let is_structure = matches!(shape.kind, ShapeKind::Structure { .. });
+        let mut names = HashSet::new();
         for (index, member) in members.iter().enumerate() {
+            let duplicate = is_structure && !names.insert(member.name.value.as_str());
             let (text, target, root, import) = match &member.target {
                 Target::Absolute(text) => (
                     text,
@@ -686,8 +689,10 @@ impl FileResolver<'_, '_> {
                 Some(_) => None,
                 None => Some(DiagnosticKind::UnknownTarget(target.clone())),
             };
-            if let Some(kind) = diagnostic {
+            if duplicate || diagnostic.is_some() {
                 rejected.push(index);
+            }
+            if let Some(kind) = diagnostic {
                 diagnostics.push(Diagnostic {
                     kind,
                     primary: SourceRange::new(self.source, &text.span),

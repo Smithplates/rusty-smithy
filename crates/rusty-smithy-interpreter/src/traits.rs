@@ -206,15 +206,15 @@ impl Applications {
         }
     }
 
-    pub(super) fn resolve_enums<E>(
+    pub(super) fn resolve_enums<'a, E>(
         &mut self,
-        ordered: &[IndexedShape<'_>],
+        ordered: &[IndexedShape<'a>],
         resolved: &BTreeMap<String, ResolvedShape>,
         emit: &mut Emit<'_, E>,
-    ) -> Result<HashSet<String>, E> {
+    ) -> Result<BTreeMap<&'a str, EnumValues<SourceRange>>, E> {
         // Infer only after collecting `apply` statements from every file.
         let failed = self.failed_values.get(ENUM_VALUE);
-        let mut incomplete = HashSet::new();
+        let mut enum_values = BTreeMap::new();
         for &IndexedShape {
             id: root,
             source,
@@ -226,7 +226,6 @@ impl Applications {
                 continue;
             };
             let mut values = EnumValues::new(*kind);
-            let mut has_unusable_value = false;
             let mut names = HashSet::new();
             for (member, resolved) in members.iter().zip(resolved[root].members()) {
                 let name = &member.name;
@@ -234,7 +233,7 @@ impl Applications {
                     continue;
                 }
                 if resolved.target != UNIT {
-                    has_unusable_value = true;
+                    values.incomplete = true;
                     continue;
                 }
                 let id = format!("{root}${}", name.value);
@@ -242,7 +241,7 @@ impl Applications {
                 let name_location = || SourceRange::new(source, &name.span);
                 if let Entry::Vacant(entry) = traits.entry(ENUM_VALUE.into()) {
                     if failed.is_some_and(|targets| targets.contains(&id)) {
-                        has_unusable_value = true;
+                        values.incomplete = true;
                         continue;
                     }
                     if *kind == EnumKind::String {
@@ -254,29 +253,24 @@ impl Applications {
                 if let Err((kind, related)) =
                     values.check(&id, application.map(|(value, _)| value), location())
                 {
-                    has_unusable_value |= matches!(kind, Kind::InvalidEnumValue(..));
+                    let related = related.cloned();
+                    values.incomplete |= matches!(kind, Kind::InvalidEnumValue(..));
                     emit(Diagnostic {
                         kind,
                         primary: location(),
-                        related: related.cloned(),
+                        related,
                     })?;
                 }
             }
-            if has_unusable_value {
-                let _ = incomplete.insert(root.to_owned());
-            }
+            drop(enum_values.insert(root, values));
         }
-        Ok(incomplete)
+        Ok(enum_values)
     }
 
-    pub(super) fn into_traits(
-        mut self,
-        incomplete_enums: HashSet<String>,
-    ) -> (BTreeMap<String, Traits>, defaults::Sources) {
+    pub(super) fn into_traits(mut self) -> (BTreeMap<String, Traits>, defaults::Sources) {
         let mut defaults = defaults::Sources {
             locations: BTreeMap::new(),
             unresolved: self.failed_values.remove(defaults::ID).unwrap_or_default(),
-            incomplete_enums,
         };
         let traits = self
             .values
@@ -308,7 +302,8 @@ impl File<'_> {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         let is_enum = matches!(shape.kind, ShapeKind::Enum { .. });
-        let mut enum_names = HashSet::new();
+        let unique_members = is_enum || matches!(shape.kind, ShapeKind::Structure { .. });
+        let mut names = HashSet::new();
         for member in shape.kind.members() {
             let mut index = member.index.as_ref();
             let member_id = || format!("{id}${}", member.name.value);
@@ -320,8 +315,12 @@ impl File<'_> {
                         related: None,
                     });
                 }
-                if !enum_names.insert(member.name.value.as_str()) {
-                    continue;
+                if let Some(default) = &member.default {
+                    diagnostics.push(Diagnostic {
+                        kind: Kind::InvalidDefaultTarget(member_id()),
+                        primary: SourceRange::new(self.source, &default.span),
+                        related: None,
+                    });
                 }
             } else if let Target::EnumValue(value) = &member.target {
                 let span = value.as_ref().map_or(&member.name.span, |node| &node.span);
@@ -330,6 +329,9 @@ impl File<'_> {
                     primary: SourceRange::new(self.source, span),
                     related: None,
                 });
+            }
+            if unique_members && !names.insert(member.name.value.as_str()) {
+                continue;
             }
             if member.annotations.first_span().is_some() || index.is_some() {
                 self.attach(
@@ -344,7 +346,8 @@ impl File<'_> {
             let assignment = match &member.target {
                 Target::EnumValue(Some(node)) if is_enum => Some((ENUM_VALUE, node)),
                 Target::EnumValue(_) => None,
-                _ => member.default.as_ref().map(|node| (defaults::ID, node)),
+                _ if !is_enum => member.default.as_ref().map(|node| (defaults::ID, node)),
+                _ => None,
             };
             if let Some((id, node)) = assignment {
                 self.attach_assignment(&member_id(), id, node, applications, diagnostics);

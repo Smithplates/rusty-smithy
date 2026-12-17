@@ -1,6 +1,8 @@
 //! Smithy 2.0 defaults through the public parser, assembler and interchange APIs.
 
-use rusty_smithy_ast::{NodeKind, ShapeKind, StatementKind};
+use std::fmt::Write as _;
+
+use rusty_smithy_ast::{Node, NodeKind, ShapeKind, StatementKind};
 use rusty_smithy_interpreter::{
     DiagnosticKind as Kind, MetadataValue, Model, Severity, assemble, assemble_with_diagnostics,
 };
@@ -619,6 +621,69 @@ fn inline_default_uses_only_first_enum_member(
     assert_eq!(actual, expected);
 }
 
+#[test_case("1", "b: Boolean = false\n", false; "duplicate assignment does not conflict or change target")]
+#[test_case("false", "b: Integer", true; "duplicate does not repeat first members invalid default")]
+#[test_case("1", "@default(false) b: Boolean", false; "duplicate annotation does not conflict")]
+fn structure_default_uses_only_first_member(first: &str, second: &str, invalid: bool) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\nstructure S {{ a: Integer = {first}\n{second}\n}}"
+    );
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements[2].kind else {
+        panic!("expected structure");
+    };
+    let ShapeKind::Structure { members, .. } = &mut shape.kind else {
+        panic!("expected structure members");
+    };
+    members[1].name.value = "a".into();
+
+    let report = assemble_with_diagnostics(&[("edited", &doc)]);
+    assert!(report.model.is_none());
+    let actual: Vec<_> = report
+        .diagnostics
+        .into_iter()
+        .map(|error| (error.kind, &source[error.primary.span]))
+        .collect();
+    let mut expected = vec![(Kind::MemberCaseCollision("a#S$a".into()), "b")];
+    if invalid {
+        expected.push((Kind::InvalidDefaultValue("a#S$a".into()), first));
+    }
+    assert_eq!(actual, expected);
+}
+
+#[test_case("enum E { A }", None; "inferred enum value")]
+#[test_case("intEnum E { A = false\n}", Some("false"); "invalid explicit intEnum value")]
+fn rejects_public_ast_default_on_enum_member(body: &str, invalid_value: Option<&str>) {
+    let header = "$version: \"2.0\"\nmetadata token = \"A\"";
+    let source = format!("{header}\nnamespace a\n{body}");
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements[3].kind else {
+        panic!("expected enum");
+    };
+    let ShapeKind::Enum { members, .. } = &mut shape.kind else {
+        panic!("expected enum members");
+    };
+    members[0].default = Some(Node {
+        kind: NodeKind::String("A".into()),
+        span: header.len() - 3..header.len(),
+    });
+    let report = assemble_with_diagnostics(&[("edited", &doc)]);
+    assert!(report.model.is_none());
+    let actual: Vec<_> = report
+        .diagnostics
+        .into_iter()
+        .map(|error| (error.kind, &source[error.primary.span]))
+        .collect();
+    let mut expected = vec![(Kind::InvalidDefaultTarget("a#E$A".into()), "\"A\"")];
+    if let Some(span) = invalid_value {
+        expected.push((
+            Kind::InvalidEnumValue("a#E$A".into(), "signed 32-bit integer"),
+            span,
+        ));
+    }
+    assert_eq!(actual, expected);
+}
+
 #[test_case("structure S { field: Byte = 128\n}"; "byte overflow")]
 #[test_case("structure S { field: Short = -32769\n}"; "short underflow")]
 #[test_case("structure S { field: Integer = 1.0\n}"; "decimal integer")]
@@ -678,6 +743,56 @@ fn checks_effective_enum_values_after_apply(role: &str, suffix: &str) {
         MetadataValue::String("ready".into())
     );
     assert_eq!(model(&to_idl(&assembled).unwrap()["a.smithy"]), assembled);
+}
+
+#[test_case("-0", true; "signed zero matches the first wire value")]
+#[test_case("1023", true; "last wire value matches across many members")]
+#[test_case("1024", false; "absent wire value is rejected at every boundary")]
+fn checks_large_enum_defaults_across_interchange(default: &str, valid: bool) {
+    let mut source = String::from("$version: \"2.0\"\nnamespace a\nintEnum Code {\n");
+    for value in 0..1024 {
+        writeln!(source, "    CODE_{value} = {value}").unwrap();
+    }
+    source.push_str("}\nstructure S {\n");
+    for member in 0..1024 {
+        writeln!(source, "    v{member}: Code = 1023").unwrap();
+    }
+    source.push('}');
+    let mut assembled = model(&source);
+    let json = to_json_ast(&assembled).unwrap().replacen(
+        "\"smithy.api#default\":1023",
+        &format!("\"smithy.api#default\":{default}"),
+        1,
+    );
+    let changed = source.replacen("v0: Code = 1023", &format!("v0: Code = {default}"), 1);
+    let doc = parse_document(&changed).unwrap();
+    let report = assemble_with_diagnostics(&[("generated", &doc)]);
+    let id = "a#S$v0";
+    *assembled
+        .traits
+        .get_mut(id)
+        .unwrap()
+        .get_mut("smithy.api#default")
+        .unwrap() = MetadataValue::Number(default.into());
+
+    if valid {
+        assert_eq!(report.model.unwrap(), assembled);
+        assert_eq!(from_json_ast(&json).unwrap(), assembled);
+        assert_eq!(model(&to_idl(&assembled).unwrap()["a.smithy"]), assembled);
+        assert_eq!(assembled.validate_defaults(), Ok(()));
+    } else {
+        let error = Kind::InvalidDefaultValue(id.into());
+        let [diagnostic] = report.diagnostics.as_slice() else {
+            panic!("expected one default diagnostic: {:?}", report.diagnostics);
+        };
+        assert_eq!(diagnostic.kind, error);
+        assert_eq!(&changed[diagnostic.primary.span.clone()], default);
+        assert_eq!(assembled.validate_defaults(), Err(error.clone()));
+        let message = error.to_string();
+        assert!(from_json_ast(&json).unwrap_err().contains(&message));
+        assert!(to_json_ast(&assembled).unwrap_err().contains(&message));
+        assert!(to_idl(&assembled).unwrap_err().contains(&message));
+    }
 }
 
 #[test_case("list L { member: String = null\n}", "="; "list assignment")]
