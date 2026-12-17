@@ -656,17 +656,15 @@ fn rejects_invalid_applications(body: &str, expected: &str, kind: DiagnosticKind
     assert_eq!(&source[assemble(&files).unwrap_err().span], expected);
 }
 
-#[test_case("tags", "[]"; "list")]
-#[test_case("externalDocumentation", "{}"; "map")]
-#[test_case("notes", "[]"; "custom list")]
-#[test_case("attrs", "{}"; "custom map")]
-#[test_case("note", "{}"; "structure")]
-#[test_case("marker", "null"; "document")]
-fn omitted_trait_matches_explicit_value(id: &str, value: &str) {
+#[test_case("tags", "[]", ""; "list")]
+#[test_case("externalDocumentation", "{}", ""; "map")]
+#[test_case("notes", "[]", "@trait list notes { member: String }"; "custom list")]
+#[test_case("attrs", "{}", "@trait map attrs { key: String value: String }"; "custom map")]
+#[test_case("note", "{}", "structure note {}\napply note @trait"; "structure")]
+#[test_case("marker", "null", "@trait document marker"; "document")]
+fn omitted_trait_matches_explicit_value(id: &str, value: &str, declaration: &str) {
     let source = format!(
-        "{HEADER}@{id}\nstring A\n@{id}()\nstring B\n@{id}({value})\nstring C\n\
-         structure note {{}}\napply note @trait\n@trait document marker\n\
-         @trait list notes {{ member: String }}\n@trait map attrs {{ key: String value: String }}"
+        "{HEADER}@{id}\nstring A\n@{id}()\nstring B\n@{id}({value})\nstring C\n{declaration}"
     );
     let doc = parse_document(&source).unwrap();
     let model = assemble(&[("input", &doc)]).unwrap();
