@@ -1,13 +1,13 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rusty_smithy_ast::timestamp;
 use rusty_smithy_parser::is_valid_number;
 
 use crate::{
     CheckedEnums, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
-    MetadataValue as Value, Model, ResolvedShape, SourceRange,
+    MetadataValue as Value, Model, ResolvedShape, SourceRange, ValidationSources,
     aggregate::{Aggregate, Origin},
-    metadata, prelude,
+    metadata, mixins, prelude,
 };
 
 pub(super) const ID: &str = "smithy.api#default";
@@ -48,14 +48,62 @@ impl Model {
     pub(super) fn check_defaults<E>(
         &self,
         ordered: &[(&str, Aggregate<'_>)],
-        defaults: &Sources,
+        sources: &ValidationSources,
         enum_values: &BTreeMap<&str, EnumValues<usize>>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
+        let defaults = &sources.defaults;
+        let mut discarded = HashMap::new();
+        for (id, key, evidence) in &sources.evidence {
+            if key == ID {
+                let root = id.split_once('$').map_or(id.as_str(), |(root, _)| root);
+                discarded
+                    .entry(root)
+                    .or_insert_with(Vec::new)
+                    .push((id, evidence));
+            }
+        }
         for (source, aggregate) in ordered {
             let Some((root, Origin::Named(origin))) = &aggregate.definition else {
                 continue;
             };
+            if let Some(mut values) = discarded.remove(root.as_str()) {
+                let shape = &self.shapes[root];
+                let members: HashMap<_, _> = shape
+                    .members()
+                    .iter()
+                    .map(|member| (member.name.as_str(), member.target.as_str()))
+                    .collect();
+                values.sort_unstable_by_key(|(_, evidence)| evidence.origin.order);
+                for (id, evidence) in values {
+                    let member = if let Some((_, name)) = id.split_once('$') {
+                        let Some(&target) = members.get(name) else {
+                            continue;
+                        };
+                        Some(target)
+                    } else {
+                        None
+                    };
+                    if let Some(kind) = self
+                        .forbids_aggregate_default(shape, mixins::namespace(root), member)
+                        .then(|| Kind::InvalidDefaultTarget(id.clone()))
+                        .or_else(|| {
+                            self.default_finding(
+                                id,
+                                member.unwrap_or(root),
+                                evidence.node.known_root(),
+                                enum_values,
+                            )
+                        })
+                    {
+                        emit(Diagnostic {
+                            kind,
+                            primary: evidence.origin.first.clone(),
+                            related: None,
+                        })?;
+                    }
+                }
+            }
             self.visit_defaults(root, defaults, enum_values, |index, id, kind| {
                 let primary = defaults.locations.get(id).cloned().unwrap_or_else(|| {
                     let span = origin.member_name_span(&self.shapes[root], index);
@@ -90,17 +138,17 @@ impl Model {
     ) -> Result<(), E> {
         let shape = &self.shapes[root];
         // Aggregate validation owns forbidden aggregate and member locations.
-        if !matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
+        let namespace = mixins::namespace(root);
+        if !self.forbids_aggregate_default(shape, namespace, None)
             && let Some(value) = self.default_value(root)
             && sources.is_default_known(root, root)
-            && let Some(kind) = self.default_finding(root, root, value, enum_values)
+            && let Some(kind) = self.default_finding(root, root, Some(value), enum_values)
         {
             report(None, root, kind)?;
         }
         let ResolvedShape::Structure(members) = shape else {
             return Ok(());
         };
-        let namespace = root.split_once('#').map_or("", |(namespace, _)| namespace);
         let mut names = HashSet::new();
         for (i, member) in members.iter().enumerate() {
             if !names.insert(member.name.to_ascii_lowercase())
@@ -114,8 +162,8 @@ impl Model {
                 continue;
             }
             let value = self.default_value(&id);
-            if let Some(kind) = value
-                .and_then(|value| self.default_finding(&id, &member.target, value, enum_values))
+            if value.is_some()
+                && let Some(kind) = self.default_finding(&id, &member.target, value, enum_values)
             {
                 let is_warning = matches!(kind, Kind::InvalidBlobEncoding(_));
                 report(Some(i), &id, kind)?;
@@ -157,7 +205,7 @@ impl Model {
         &self,
         id: &str,
         target: &str,
-        value: &Value,
+        value: Option<&Value>,
         enum_values: &BTreeMap<&str, EnumValues<T>>,
     ) -> Option<Kind> {
         let shape = self.shapes.get(target);
@@ -168,6 +216,7 @@ impl Model {
         if matches!(keyword, "operation" | "service" | "resource") {
             return Some(Kind::InvalidDefaultTarget(id.to_owned()));
         }
+        let value = value?;
         if let Some(kind) = check_number(id, value) {
             return Some(kind);
         }

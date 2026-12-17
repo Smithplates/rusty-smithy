@@ -522,7 +522,7 @@ pub(super) fn expand<'a>(
     }
 }
 
-pub(super) fn local_traits(
+fn local_traits(
     config: &Value,
     gaps: &GapNodes,
     is_applied: impl Fn(&str) -> bool,
@@ -603,6 +603,32 @@ fn check_parent<'a>(
     Ok(traits)
 }
 
+pub(super) fn member_marker_error(target: &str) -> Kind {
+    Kind::InvalidMixinTrait {
+        target: target.into(),
+        reason: "@mixin can only be applied to root shapes".into(),
+    }
+}
+
+pub(super) fn configuration(
+    id: &str,
+    config: &Value,
+    gaps: &GapNodes,
+    is_applied: impl Fn(&str) -> bool,
+    is_operation: impl Fn(&str) -> bool,
+) -> Result<HashSet<String>, Kind> {
+    if !matches!(config, Value::Object(_)) && is_operation(id) {
+        return Err(Kind::InvalidOperationMixin(id.into()));
+    }
+    if id.contains('$') {
+        return Err(member_marker_error(id));
+    }
+    local_traits(config, gaps, is_applied).map_err(|reason| Kind::InvalidMixinTrait {
+        target: id.into(),
+        reason,
+    })
+}
+
 fn mixin_configurations(
     traits: &BTreeMap<String, Traits>,
     is_incomplete: impl Fn(&str, &str) -> bool,
@@ -610,20 +636,13 @@ fn mixin_configurations(
 ) -> impl Iterator<Item = (&str, Result<HashSet<String>, Kind>)> {
     traits.iter().filter_map(move |(id, applied)| {
         let config = applied.get(MIXIN)?;
-        if !matches!(config, Value::Object(_)) && is_operation(id) {
-            return Some((id.as_str(), Err(Kind::InvalidOperationMixin(id.clone()))));
-        }
-        let local = if id.contains('$') {
-            Err("@mixin can only be applied to root shapes".into())
-        } else {
-            local_traits(config, &GapNodes::default(), |key| {
-                applied.contains_key(key) || is_incomplete(id, key)
-            })
-        };
-        let result = local.map_err(|reason| Kind::InvalidMixinTrait {
-            target: id.clone(),
-            reason,
-        });
+        let result = configuration(
+            id,
+            config,
+            &GapNodes::default(),
+            |key| applied.contains_key(key) || is_incomplete(id, key),
+            &is_operation,
+        );
         Some((id.as_str(), result))
     })
 }
