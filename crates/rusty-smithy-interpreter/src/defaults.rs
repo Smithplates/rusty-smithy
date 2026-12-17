@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 
 use crate::{
     Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value, Model,
-    ResolvedShape, SourceRange, aggregate::Origin, metadata, prelude,
+    ResolvedShape, SourceRange,
+    aggregate::{Aggregate, Origin},
+    metadata, prelude,
 };
 
 pub(super) const ID: &str = "smithy.api#default";
@@ -24,12 +26,12 @@ impl Model {
 
     pub(super) fn check_defaults<E>(
         &self,
-        ordered: &[(String, &str, Origin<'_>)],
+        ordered: &[(&str, Aggregate<'_>)],
         locations: &BTreeMap<String, SourceRange>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        for (root, source, origin) in ordered {
-            let Origin::Named(shape) = origin else {
+        for (source, aggregate) in ordered {
+            let Some((root, Origin::Named(shape))) = &aggregate.definition else {
                 continue;
             };
             self.visit_defaults(root, |index, id, kind| {

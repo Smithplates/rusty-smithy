@@ -377,8 +377,8 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             metadata: BTreeMap::new(),
             traits: applications.finish(&mut defaults, emit)?,
         },
-        ordered: Vec::new(),
     };
+    let mut ordered = Vec::new();
     let mut io_uses = operation::IoUses::default();
     for (&(source, document), imports) in files.iter().zip(bindings) {
         let namespace = namespace(document);
@@ -397,9 +397,11 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             }
             let members = shape.kind.members();
             let mut fields = Vec::with_capacity(members.len());
-            for member in members {
-                let target =
+            let mut aggregate = aggregate::Aggregate::default();
+            for (index, member) in members.iter().enumerate() {
+                let (target, inline) =
                     resolver.resolve(source, namespace, &imports, &member.target, 0, emit)?;
+                aggregate.add_inline(index, inline);
                 fields.push(ResolvedMember {
                     name: member.name.value.clone(),
                     // Keep positions for later diagnostics when resolution failed.
@@ -424,22 +426,18 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                 ShapeKind::Union { .. } => ResolvedShape::Union(fields),
             };
             // Rejected prelude collisions have no declaration to validate.
-            if !declarations.contains_key(&id) {
-                continue;
-            }
-            if let Entry::Vacant(entry) = resolver.model.shapes.entry(id) {
-                resolver.ordered.push((
-                    entry.key().clone(),
-                    source,
-                    aggregate::Origin::Named(shape),
-                ));
+            if declarations.contains_key(&id)
+                && let Entry::Vacant(entry) = resolver.model.shapes.entry(id)
+            {
+                aggregate.definition = Some((entry.key().clone(), aggregate::Origin::Named(shape)));
                 let _ = entry.insert(definition);
             }
+            ordered.push((source, aggregate));
         }
     }
     let mut model = resolver.model;
-    model.check_aggregates(&resolver.ordered, emit)?;
-    model.check_defaults(&resolver.ordered, &defaults, emit)?;
+    model.check_aggregates(&ordered, emit)?;
+    model.check_defaults(&ordered, &defaults, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)
 }

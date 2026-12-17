@@ -4,14 +4,14 @@ use rusty_smithy_ast::{MAX_INLINE_DEPTH, ShapeKind, SpannedText, Target};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, ImportBinding, MetadataValue, Model,
-    ResolvedMember, ResolvedShape, RootKind, Scope, ShapeId, SourceRange, UNIT, aggregate::Origin,
+    ResolvedMember, ResolvedShape, RootKind, Scope, ShapeId, SourceRange, UNIT,
+    aggregate::{Aggregate, Origin},
     lookup_root, operation,
 };
 
 pub(super) struct Resolver<'a, 'd> {
     pub declarations: &'d Declarations<'a>,
     pub model: Model,
-    pub ordered: Vec<(String, &'a str, Origin<'a>)>,
 }
 
 impl<'a> Resolver<'a, '_> {
@@ -64,11 +64,13 @@ impl<'a> Resolver<'a, '_> {
         target: &'a Target,
         depth: usize,
         emit: &mut Emit<'_, E>,
-    ) -> Result<Option<String>, E> {
-        let (shape, span) = match target {
-            Target::EnumValue(_) => return Ok(Some(UNIT.into())),
+    ) -> Result<(Option<String>, Aggregate<'a>), E> {
+        let mut aggregate = Aggregate::default();
+        let (first, second, span) = match target {
+            Target::EnumValue(_) => return Ok((Some(UNIT.into()), aggregate)),
             Target::Absolute(text) | Target::Relative(text) => {
-                return self.resolve_leaf(source, namespace, imports, text, depth > 0, emit);
+                let id = self.resolve_leaf(source, namespace, imports, text, depth > 0, emit)?;
+                return Ok((id, aggregate));
             }
             Target::List { span, .. } | Target::Map { span, .. } if depth >= MAX_INLINE_DEPTH => {
                 emit(Diagnostic {
@@ -76,62 +78,64 @@ impl<'a> Resolver<'a, '_> {
                     primary: SourceRange::new(source, span),
                     related: None,
                 })?;
-                return Ok(None);
+                return Ok((None, aggregate));
             }
-            Target::List { member, span } => {
-                let Some(target) =
-                    self.resolve(source, namespace, imports, member, depth + 1, emit)?
-                else {
-                    return Ok(None);
-                };
-                (
-                    ResolvedShape::List(vec![ResolvedMember {
-                        name: "member".into(),
-                        target,
-                    }]),
-                    span,
-                )
-            }
-            Target::Map { key, value, span } => {
-                let key = self.resolve(source, namespace, imports, key, depth + 1, emit)?;
-                let value = self.resolve(source, namespace, imports, value, depth + 1, emit)?;
-                let (Some(key), Some(value)) = (key, value) else {
-                    return Ok(None);
-                };
-                (
-                    ResolvedShape::Map(vec![
-                        ResolvedMember {
-                            name: "key".into(),
-                            target: key,
-                        },
-                        ResolvedMember {
-                            name: "value".into(),
-                            target: value,
-                        },
-                    ]),
-                    span,
-                )
-            }
+            Target::List { member, span } => (("member", member), None, span),
+            Target::Map { key, value, span } => (("key", key), Some(("value", value)), span),
+        };
+        let mut complete = true;
+        let mut members = Vec::with_capacity(1 + usize::from(second.is_some()));
+        for (index, (name, child)) in std::iter::once(first).chain(second).enumerate() {
+            let (id, inline) = self.resolve(source, namespace, imports, child, depth + 1, emit)?;
+            aggregate.add_inline(index, inline);
+            complete &= id.is_some();
+            members.push(ResolvedMember {
+                name: name.into(),
+                target: id.unwrap_or_default(),
+            });
+        }
+        let shape = if second.is_some() {
+            ResolvedShape::Map(members)
+        } else {
+            ResolvedShape::List(members)
         };
         let id = synthetic_id(namespace, &shape);
+        if !complete {
+            // Validate resolved siblings without letting an incomplete shape into the graph.
+            aggregate.definition = Some((
+                id,
+                Origin::Inline {
+                    target,
+                    span,
+                    incomplete: Some(shape),
+                },
+            ));
+            return Ok((None, aggregate));
+        }
         if let Some((file, declaration)) = self.declarations.get(&id) {
             emit(Diagnostic {
                 kind: DiagnosticKind::DuplicateShape(id),
                 primary: SourceRange::new(source, span),
                 related: Some(SourceRange::new(file, &declaration.name.span)),
             })?;
-            return Ok(None);
+            return Ok((None, aggregate));
         }
         if let Entry::Vacant(entry) = self.model.shapes.entry(id.clone()) {
             let _ = entry.insert(shape);
-            self.ordered
-                .push((id.clone(), source, Origin::Inline(target, span)));
+            aggregate.definition = Some((
+                id.clone(),
+                Origin::Inline {
+                    target,
+                    span,
+                    incomplete: None,
+                },
+            ));
             let _previous = self.model.traits.entry(id.clone()).or_default().insert(
                 "smithy.api#synthetic".into(),
                 MetadataValue::Object(BTreeMap::new()),
             );
         }
-        Ok(Some(id))
+        Ok((Some(id), aggregate))
     }
 }
 

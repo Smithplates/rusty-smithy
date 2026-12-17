@@ -8,11 +8,40 @@ use crate::defaults::ID as DEFAULT;
 
 pub(super) enum Origin<'a> {
     Named(&'a Shape),
-    Inline(&'a Target, &'a std::ops::Range<usize>),
+    Inline {
+        target: &'a Target,
+        span: &'a std::ops::Range<usize>,
+        incomplete: Option<ResolvedShape>,
+    },
+}
+
+#[derive(Default)]
+pub(super) struct Aggregate<'a> {
+    pub definition: Option<(String, Origin<'a>)>,
+    pub inline: Vec<(usize, Aggregate<'a>)>,
+}
+
+impl Aggregate<'_> {
+    pub(super) fn add_inline(&mut self, member: usize, aggregate: Self) {
+        if aggregate.definition.is_some() || !aggregate.inline.is_empty() {
+            self.inline.push((member, aggregate));
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Position {
+    Start,
+    Member(usize),
+    End,
 }
 
 impl Origin<'_> {
-    fn span(&self, index: Option<usize>, kind: &DiagnosticKind) -> &std::ops::Range<usize> {
+    fn span(&self, position: Position, kind: &DiagnosticKind) -> &std::ops::Range<usize> {
+        let index = match position {
+            Position::Member(index) => Some(index),
+            Position::Start | Position::End => None,
+        };
         match self {
             Self::Named(shape) => {
                 index
@@ -30,7 +59,7 @@ impl Origin<'_> {
                         }
                     })
             }
-            Self::Inline(target, span) => match (target, index) {
+            Self::Inline { target, span, .. } => match (target, index) {
                 (Target::List { member, .. }, Some(0)) => member.span(),
                 (Target::Map { key, .. }, Some(0)) => key.span(),
                 (Target::Map { value, .. }, Some(1)) => value.span(),
@@ -48,7 +77,11 @@ impl Model {
     /// Returns the first invalid member set, target type, default target or recursive definition.
     pub fn validate_aggregates(&self) -> Result<(), DiagnosticKind> {
         for id in self.shapes.keys() {
-            if let Some((_, kind)) = self.aggregate_errors(id).into_iter().next() {
+            if let Some((_, kind)) = self
+                .aggregate_errors(id, &self.shapes[id])
+                .into_iter()
+                .next()
+            {
                 return Err(kind);
             }
         }
@@ -60,32 +93,55 @@ impl Model {
 
     pub(super) fn check_aggregates<E>(
         &self,
-        aggregates: &[(String, &str, Origin<'_>)],
+        aggregates: &[(&str, Aggregate<'_>)],
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let recursive = self.invalid_recursions();
-        for (id, source, origin) in aggregates {
-            for (index, kind) in self.aggregate_errors(id) {
-                emit(Diagnostic {
-                    primary: SourceRange::new(source, origin.span(index, &kind)),
-                    kind,
-                    related: None,
-                })?;
+        for (source, aggregate) in aggregates {
+            self.check_aggregate(source, aggregate, &recursive, emit)?;
+        }
+        Ok(())
+    }
+
+    fn check_aggregate<E>(
+        &self,
+        source: &str,
+        aggregate: &Aggregate<'_>,
+        recursive: &BTreeSet<&str>,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<(), E> {
+        let mut inline = aggregate.inline.iter().peekable();
+        if let Some((id, origin)) = &aggregate.definition {
+            let incomplete = match origin {
+                Origin::Inline { incomplete, .. } => incomplete.as_ref(),
+                Origin::Named(_) => None,
+            };
+            let shape = incomplete.unwrap_or_else(|| &self.shapes[id]);
+            let mut errors = self.aggregate_errors(id, shape);
+            if incomplete.is_none() && recursive.contains(id.as_str()) {
+                errors.push((Position::End, DiagnosticKind::InvalidRecursion(id.clone())));
             }
-            if recursive.contains(id.as_str()) {
-                let kind = DiagnosticKind::InvalidRecursion(id.clone());
+            for (position, kind) in errors {
+                // Positions also disambiguate overlapping or identical source spans.
+                while let Some((_, child)) =
+                    inline.next_if(|(member, _)| Position::Member(*member) < position)
+                {
+                    self.check_aggregate(source, child, recursive, emit)?;
+                }
                 emit(Diagnostic {
-                    primary: SourceRange::new(source, origin.span(None, &kind)),
+                    primary: SourceRange::new(source, origin.span(position, &kind)),
                     kind,
                     related: None,
                 })?;
             }
         }
+        for (_, child) in inline {
+            self.check_aggregate(source, child, recursive, emit)?;
+        }
         Ok(())
     }
 
-    fn aggregate_errors(&self, id: &str) -> Vec<(Option<usize>, DiagnosticKind)> {
-        let shape = &self.shapes[id];
+    fn aggregate_errors(&self, id: &str, shape: &ResolvedShape) -> Vec<(Position, DiagnosticKind)> {
         let mut errors = Vec::new();
         if matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
             && self
@@ -93,13 +149,16 @@ impl Model {
                 .get(id)
                 .is_some_and(|traits| traits.contains_key(DEFAULT))
         {
-            errors.push((None, DiagnosticKind::InvalidDefaultTarget(id.to_owned())));
+            errors.push((
+                Position::Start,
+                DiagnosticKind::InvalidDefaultTarget(id.to_owned()),
+            ));
         }
         let required: &[&str] = match shape {
             ResolvedShape::List(_) => &["member"],
             ResolvedShape::Map(_) => &["key", "value"],
             ResolvedShape::Union(members) if members.is_empty() => {
-                errors.push((None, DiagnosticKind::EmptyUnion(id.to_owned())));
+                errors.push((Position::Start, DiagnosticKind::EmptyUnion(id.to_owned())));
                 return errors;
             }
             _ => &[],
@@ -131,11 +190,14 @@ impl Model {
             } else {
                 continue;
             };
-            errors.push((Some(i), kind));
+            errors.push((Position::Member(i), kind));
         }
         for name in required {
             if !shape.members().iter().any(|member| member.name == *name) {
-                errors.push((None, DiagnosticKind::MissingMember(format!("{id}${name}"))));
+                errors.push((
+                    Position::End,
+                    DiagnosticKind::MissingMember(format!("{id}${name}")),
+                ));
             }
         }
         errors
