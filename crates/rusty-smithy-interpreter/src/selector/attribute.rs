@@ -138,7 +138,6 @@ impl Attribute<'_> {
                 .first()
                 .and_then(|first| (!possible(first) || self.compare(first)).then_some(true)),
             "" => Some(true),
-            "?=" => Some(self.values.contains(&"true")),
             _ => None,
         }
     }
@@ -216,23 +215,22 @@ impl Attribute<'_> {
             && !path
                 .windows(2)
                 .any(|pair| pair[0] == Segment::Length && pair[1] != Segment::Length);
-        // Incomplete trait maps cannot establish absence of an optional trait.
-        if incomplete
-            && !(vertex.required_trait.is_some() && self.selects_error())
-            && parts.is_empty()
-            && self.operator == "?="
-        {
-            return (self.values.contains(&"true") && self.values.contains(&"false"))
-                .then_some(true);
+        if self.operator == "?=" {
+            let present = self.values.contains(&"true");
+            if !parts.is_empty() {
+                return Some(present);
+            }
+            // An optional projection is uncertain only if the alternatives
+            // give different answers for presence and absence.
+            let absent = self.values.contains(&"false");
+            let optional = incomplete && !(vertex.required_trait.is_some() && self.selects_error());
+            return (!optional || present == absent).then_some(absent);
         }
         if let [Part::UnknownLength(minimum)] = parts.as_slice() {
             return self.length_bound_match(*minimum);
         }
         let matched = match self.operator {
             "" => !parts.is_empty(),
-            "?=" => self
-                .values
-                .contains(&if parts.is_empty() { "false" } else { "true" }),
             _ => parts.iter().any(|part| match part {
                 Part::Node(Value::Number(s))
                     if matches!(self.operator, "=" | "!=" | "^=" | "$=" | "*=")

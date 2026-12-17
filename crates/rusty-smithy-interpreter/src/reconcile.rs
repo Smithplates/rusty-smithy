@@ -119,7 +119,7 @@ fn targets(target: &Target) -> impl Iterator<Item = &Target> {
 // identities before mixin recovery or empty targets erase the difference.
 type RejectedTargets = BTreeSet<Vec<String>>;
 type RejectedMembers = BTreeMap<String, RejectedTargets>;
-type ComparisonTarget<'a> = (&'a str, Option<&'a RejectedTargets>);
+pub(super) type ComparisonTarget<'a> = (&'a str, Option<&'a RejectedTargets>);
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Rejections {
@@ -740,7 +740,7 @@ impl ResolvedShape {
     }
 }
 
-fn sorted_targets<'a>(
+pub(super) fn sorted_targets<'a>(
     shape: &'a ResolvedShape,
     rejections: &'a Rejections,
 ) -> Vec<(&'a str, ComparisonTarget<'a>)> {
