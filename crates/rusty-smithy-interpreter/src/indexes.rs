@@ -1,10 +1,10 @@
 //! Protocol indexes apply to effective members, after mixin expansion.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue, Model, ResolvedShape,
-    SimpleType, SourceRange, Traits, traits::Locations,
+    Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MemberIter, MetadataValue, Model,
+    ResolvedShape, SimpleType, SourceRange, Traits, traits::Locations,
 };
 
 pub(super) const IDX: &str = "smithy.protocols#idx";
@@ -83,7 +83,7 @@ impl Model {
         &self,
         emit: &mut impl FnMut(&str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
-        let mut candidates = BTreeSet::new();
+        let mut candidates = BTreeMap::<_, BTreeMap<_, _>>::new();
         let mut indexed_services = Vec::new();
         for (id, traits) in &self.traits {
             if let Some(value) = traits.get(INDEXED) {
@@ -97,36 +97,48 @@ impl Model {
             }
             if let Some(value) = traits.get(IDX) {
                 if let Some((root, _)) = id.split_once('$') {
-                    let _ = candidates.insert(root);
+                    let _ = candidates
+                        .entry(root)
+                        .or_default()
+                        .insert(id.as_str(), value);
                 } else {
                     let _ = check_index(id, value, false, emit)?;
                 }
             }
         }
-        candidates.append(&mut self.service_closure(indexed_services));
-        for id in candidates {
-            let Some(shape) = self.shapes.get(id) else {
-                continue;
-            };
-            let eligible = matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
-                && !self.is_mixin(id);
+        for id in self.service_closure(indexed_services) {
+            let _ = candidates.entry(id).or_default();
+        }
+        for (id, mut applications) in candidates {
+            let shape = self.shapes.get(id);
+            let eligible = matches!(
+                shape,
+                Some(ResolvedShape::Structure(_) | ResolvedShape::Union(_))
+            ) && !self.is_mixin(id);
             let mut indexes = Vec::new();
             let mut missing = Vec::new();
             let mut invalid = false;
-            for member in shape.members() {
-                let key = format!("{id}${}", member.name);
-                let traits = self.traits.get(&key);
+            let mut members = shape.map(|shape| self.members_with_traits(id, shape));
+            while let Some((key, member, traits)) =
+                members.as_mut().and_then(MemberIter::next_keyed)
+            {
                 let Some(value) = traits.and_then(|values| values.get(IDX)) else {
                     if eligible && !self.index_exempt(traits, &member.target) {
                         missing.push(key);
                     }
                     continue;
                 };
+                let _ = applications.remove(key.as_str());
                 if let Some(index) = check_index(&key, value, eligible, emit)? {
                     indexes.push((index, key));
                 } else {
                     invalid |= eligible;
                 }
+            }
+            // Only applications matched to effective members can require continuity.
+            invalid |= !applications.is_empty();
+            for (key, value) in applications {
+                let _ = check_index(key, value, false, emit)?;
             }
             if invalid {
                 continue;

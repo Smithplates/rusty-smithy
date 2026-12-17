@@ -409,6 +409,29 @@ fn rejects_ineligible_index_targets(body: &str, id: &str) {
     assert_eq!(&source[error.primary.span.clone()], "@idx(1)");
 }
 
+#[test_case("example#Absent$x", "0"; "missing container")]
+#[test_case("example#Record$typo", "1"; "missing member of existing container")]
+fn constructed_model_rejects_orphaned_indexes(target: &str, index: &str) {
+    let doc = parse_document("namespace example\nstructure Record { x: String }").unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let mut model = assemble(&[("protocol", &protocol), ("doc", &doc)]).unwrap();
+    assert_eq!(model.validate_indexes(), Ok(()));
+    let previous = model.traits.entry(target.into()).or_default().insert(
+        "smithy.protocols#idx".into(),
+        MetadataValue::Number(index.into()),
+    );
+    assert!(previous.is_none());
+
+    assert_eq!(
+        to_json_ast(&model).unwrap_err(),
+        format!("unknown trait target {target}")
+    );
+    assert_eq!(
+        model.validate_indexes(),
+        Err(DiagnosticKind::IndexTarget(target.into()))
+    );
+}
+
 #[test_case("@idx(65536) string Value", "example#Value", "@idx(65536)"; "root above maximum")]
 #[test_case("list Values { @idx(0) member: String }", "example#Values$member", "@idx(0)"; "list member below minimum")]
 #[test_case("@mixin structure Fields { @idx(0) x: String }\nstructure Record with [Fields] {}", "example#Fields$x", "@idx(0)"; "mixin member remains on declaration")]

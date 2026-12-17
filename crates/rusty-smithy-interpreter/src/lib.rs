@@ -125,13 +125,21 @@ pub struct MemberIter<'model> {
     traits: &'model BTreeMap<String, Traits>,
 }
 
+impl<'model> MemberIter<'model> {
+    fn next_keyed(&mut self) -> Option<(String, &'model ResolvedMember, Option<&'model Traits>)> {
+        let member = self.members.next()?;
+        let id = format!("{}${}", self.id, member.name);
+        let traits = self.traits.get(&id);
+        Some((id, member, traits))
+    }
+}
+
 impl<'model> Iterator for MemberIter<'model> {
     type Item = (&'model ResolvedMember, Option<&'model Traits>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let member = self.members.next()?;
-        let traits = self.traits.get(&format!("{}${}", self.id, member.name));
-        Some((member, traits))
+        self.next_keyed()
+            .map(|(_, member, traits)| (member, traits))
     }
 }
 
