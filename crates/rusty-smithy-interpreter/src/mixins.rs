@@ -177,7 +177,7 @@ fn index_members(
                 has_unknown_ancestor |= base.has_unknown_ancestor;
                 names.extend(base.inherited.iter().copied());
                 names.extend(base.members.keys().copied());
-            } else {
+            } else if !crate::is_prelude_id(parent.id) {
                 has_unknown_ancestor = true;
             }
         }
@@ -895,7 +895,9 @@ impl Model {
         inheritance: &mut Inheritance<'_>,
     ) -> Result<Option<&ResolvedShape>, Kind> {
         let Some(base) = self.shapes.get(parent) else {
-            inheritance.last_missing_parent = Some(inheritance.parents.len());
+            if !crate::is_prelude_id(parent) {
+                inheritance.last_missing_parent = Some(inheritance.parents.len());
+            }
             return Err(Kind::UnknownTarget(parent.into()));
         };
         // Marker errors have already been reported at their applications.
