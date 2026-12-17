@@ -24,8 +24,10 @@ The [IDL grammar](https://smithy.io/2.0/spec/idl.html) and
    after selection, without falling back from a missing import. Keep the
    resolved model separate. Check metadata member suffixes on all aggregates.
 
-Both parser and interpreter depend on the AST. `integration-tests` exercises
-the pipeline through public APIs.
+Both parser and interpreter depend on the AST. The interpreter uses the
+parser's number grammar to validate numeric defaults and enum values
+supplied through the public AST. `integration-tests` exercises the
+pipeline through public APIs.
 
 `rusty-smithy-serialization` transforms an assembled model into Smithy JSON
 AST or IDL with `Model::visit`. The visitor dispatches metadata, simple shapes
@@ -66,15 +68,16 @@ Java retains the relationships in serialized models. Compare after expansion.
 
 Both entry points run the same passes. `assemble` stops at the first
 finding, including warnings, and preserves `AssemblyError` formatting.
-`assemble_with_diagnostics` visits declarations globally, then imports,
-mixin dependencies, traits, member targets, mixin expansion, enum values,
-aggregate constraints, defaults, the entity graph, protocol indexes, trait
-values, resource bindings and metadata. Mixin expansion follows dependency
-order. Merged trait values are checked in first-application order. Array
-element findings point to the contributing application. First declarations
-and imports remain bound on collisions.
-Invalid metadata values do not participate in merges. Related ranges identify
-the original binding or value.
+`assemble_with_diagnostics` reports declarations and mixin dependency cycles
+globally, then each file's imports and source-ordered syntax findings.
+Expand mixins in dependency order before checking enum values, aggregate
+constraints and defaults. Check the entity graph, protocol indexes, trait
+values, resource bindings and declared trait conflicts before metadata.
+Check directed conflicts on effective traits. A rejected member override
+does not discard independent shape or sibling traits. Validate merged trait values
+in first-application order. First declarations and
+imports remain bound on collisions. Invalid metadata values do not
+participate in merges. Related ranges identify the original binding or value.
 
 As in pinned Java, missing imports warn even when used. An unresolved
 member target also produces an error. Java locates the member name; Rust
@@ -135,18 +138,30 @@ Keep `apply` in statement order, including its unresolved member suffix
 and block form. `@t` and `@t()` both omit the value; their spans preserve
 the spelling. `@t(null)` supplies a null node. Shorthand uses the object
 parser and counts as one container. Shorthand pairs may touch; a colon
-after an adjacent `e`, `E`, or unsigned exponent suffix makes that
-suffix a key (`@t(x:1E2:true)`), which pinned Java rejects.
+after a valid key suffix separates it from a keyword or number
+(`@t(x:truey:false)`, `@t(x:1E2:true)`). Pinned Java rejects both.
+An unterminated text block in a shorthand value can split into `""` and a
+multiline quoted key followed by a colon. A closed text block takes precedence.
+Pinned Java rejects the adjacent form and accepts it with a space before the key.
 
-Assembly resolves arguments in the applying
-file. Omission gives `{}` for structure/map traits, `[]` for list traits and
-`null` otherwise. Merge arrays in input order like Java, coalesce equal values,
-and link conflicts to the first application. Check user trait definitions
-after all applications, since `apply` can supply `@trait`. Assembly and
-interchange share validation of merged values against effective trait schemas,
-including constraints and private prelude dependencies. Assembly locates
-findings at contributing applications. Trait selectors and conflicts between
-different traits are separate work. Both serializers emit effective traits.
+Assembly resolves arguments using the applying file's imports and namespace.
+Omission gives `{}` for structure/map traits, `[]` for list traits and
+`null` otherwise. [Trait conflict resolution](https://smithy.io/2.0/spec/model.html#trait-conflict-resolution)
+concatenates list/set values in input order, coalesces equal values for other
+trait kinds, and links conflicts to the first application. Pinned Java
+concatenates arrays regardless of trait kind, including `document` arrays.
+Check user trait definitions after all applications, since `apply` can supply
+`@trait`. Rejected declarations do not contribute inline traits. Java can
+reconcile compatible duplicate declarations, which this subset rejects.
+Rust reports non-trait uses at each application without merging their values;
+Java can also report a value conflict for such uses.
+Assembly and interchange validate merged trait values against effective schemas.
+Assembly points to the contributing application. Trait selectors are deferred.
+
+[JSON AST `apply`](https://smithy.io/2.0/spec/json-ast.html#ast-apply-type)
+entries use the same conflict rules. Rust and pinned Java merge inline and
+external applications in JSON entry order; the specification
+leaves concatenation order unspecified. Both serializers emit effective traits.
 
 - [IdlModelLoader](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlModelLoader.java#L121-L140)
   parses a file into deferred operations. An owned AST gives Rust callers

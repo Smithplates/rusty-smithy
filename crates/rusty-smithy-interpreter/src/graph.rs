@@ -6,6 +6,7 @@ pub(super) fn add_cyclic_nodes<'a>(
     reverse: &HashMap<&'a str, Vec<&'a str>>,
     mut unvisited: HashSet<&'a str>,
     cyclic: &mut impl Extend<&'a str>,
+    should_report: impl Fn(&str) -> bool,
 ) {
     let mut component = Vec::new();
     let mut pending = Vec::new();
@@ -24,7 +25,7 @@ pub(super) fn add_cyclic_nodes<'a>(
             }
         }
         if component.len() > 1 || reverse.get(root).is_some_and(|next| next.contains(&root)) {
-            cyclic.extend(component.iter().copied());
+            cyclic.extend(component.iter().copied().filter(|id| should_report(id)));
         }
     }
 }
