@@ -27,6 +27,7 @@ impl Model {
                 for other in conflicts {
                     if let Value::String(name) = other
                         && traits.contains_key(name)
+                        && self.is_trait(name)
                     {
                         pairs.push((id.clone(), name.clone()));
                     }

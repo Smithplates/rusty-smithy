@@ -451,6 +451,65 @@ fn cyclic_mixin_parents_preserve_valid_siblings(loop_parent: &str, other: &str) 
     );
 }
 
+#[test_case("Loop", ""; "self cycle")]
+#[test_case("Other", "@mixin structure Other with [Loop] {}"; "multi-node cycle")]
+fn cyclic_mixin_owners_keep_valid_parents_and_diagnostics(loop_parent: &str, other: &str) {
+    let source = format!(
+        "{HEADER}@mixin structure Good {{ @required x: String }}\n\
+         @mixin structure Loop with [{loop_parent} Good Missing] {{}}\n\
+         {other}\n\
+         apply Loop$x @recommended"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("mixed", &doc)]);
+    let [cycle, missing, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        cycle.kind,
+        DiagnosticKind::MixinCycle("example.traits#Loop".into())
+    );
+    assert_eq!(
+        missing.kind,
+        DiagnosticKind::UnknownTarget("example.traits#Missing".into())
+    );
+    assert_eq!(&source[missing.primary.span.clone()], "Missing");
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::ConflictingTraits {
+            target: "example.traits#Loop$x".into(),
+            pairs: vec![(
+                "smithy.api#recommended".into(),
+                "smithy.api#required".into()
+            )],
+        }
+    );
+    assert_eq!(&source[conflict.primary.span.clone()], "@recommended");
+    assert_eq!(
+        &source[conflict.related.as_ref().unwrap().span.clone()],
+        "@required"
+    );
+}
+
+#[test_case("", &DiagnosticKind::NotATrait("example.traits#b".into()); "rejected application")]
+#[test_case("@trait", &DiagnosticKind::ConflictingTraits {
+    target: "example.traits#Item".into(),
+    pairs: vec![("example.traits#a".into(), "example.traits#b".into())],
+}; "valid conflicting application")]
+fn conflicts_require_trait_definitions(definition: &str, expected: &DiagnosticKind) {
+    let source = format!(
+        "{HEADER}@trait(conflicts: [b]) structure a {{}}\n\
+         {definition} structure b {{}}\n\
+         @a @b string Item"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("mixed", &doc)]);
+    let [diagnostic] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(&diagnostic.kind, expected);
+}
+
 #[test_case(r#""b""#, true; "quoted relative ID")]
 #[test_case(r#""example.traits#bad-name""#, true; "malformed absolute ID")]
 #[test_case(r#""example.traits#absent""#, false; "unknown absolute ID")]

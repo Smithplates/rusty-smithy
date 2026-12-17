@@ -77,8 +77,9 @@ fn order<E>(
             ordered.iter().copied().collect(),
             &mut cyclic,
         );
-        ordered.retain(|id| !cyclic.contains(id));
     }
+    // Every back edge targets a cyclic parent. Skipping those parents keeps
+    // the order valid while letting cyclic owners use their other parents.
     Ok(DependencyOrder { ordered, cyclic })
 }
 
