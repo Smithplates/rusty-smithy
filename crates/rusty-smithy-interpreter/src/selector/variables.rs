@@ -31,6 +31,7 @@ impl Step<'_> {
         match self {
             Self::Store(..) | Self::Get(_) => true,
             Self::Attribute(attr) => attr.uses_variables(),
+            Self::Local(steps) => steps.iter().any(Self::uses_variables),
             Self::Union(args) => args.iter().any(|arg| arg.stream_len != 0),
             Self::Not(arg) | Self::In(arg) => arg.selector.stream_len != 0,
             Self::Test(args) | Self::TopDown(args) => {
@@ -53,6 +54,7 @@ impl<'a> Selector<'a> {
                 true
             }
             Step::Attribute(attr) => !attr.uses_variables(),
+            Step::Local(_) => !step.uses_variables(),
             Step::Store(_, arg) | Step::Recursive(arg, _) => arg.collect_reads(names),
             Step::Union(args) => args.iter().all(|arg| arg.collect_reads(names)),
             Step::In(arg) | Step::Not(arg) => arg.selector.collect_reads(names),
@@ -1371,6 +1373,9 @@ impl<'a> Context<'a> {
         match step {
             Step::Type(name) => is_kind(node.kind, name),
             Step::Attribute(attr) => attr.matches(node, Some(self)),
+            Step::Local(_) => {
+                alternatives(Some(self), |scope| step.local_match(node, scope)) == Some(true)
+            }
             _ if self.probe.is_none() && node.traits.is_none() && !step.uses_variables() => {
                 graph.matches_filter(step, i, Evidence::ORDINARY)
             }
@@ -1557,6 +1562,7 @@ impl<'a> Context<'a> {
                     }
                     Step::Type(_)
                     | Step::Attribute(_)
+                    | Step::Local(_)
                     | Step::Test(_)
                     | Step::Not(_)
                     | Step::In(_) => self.filter(i, step),

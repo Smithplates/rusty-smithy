@@ -444,6 +444,7 @@ enum Step<'a> {
     Attribute(attribute::Attribute<'a>),
     Store(&'a str, Selector<'a>),
     Get(&'a str),
+    Local(Vec<Step<'a>>),
     Neighbor(bool, Vec<&'a str>),
     Closure,
     Union(Vec<Selector<'a>>),
@@ -483,13 +484,9 @@ impl Step<'_> {
     }
 
     fn reads_error_value(&self) -> bool {
-        use attribute::Attribute;
-
         match self {
-            Self::Attribute(Attribute::Plain(path, _) | Attribute::Scoped(path, _)) => {
-                // An empty scope can read traits through relative operands.
-                matches!(path.first(), None | Some(attribute::Segment::Key("trait")))
-            }
+            Self::Attribute(attr) => attr.reads_traits(),
+            Self::Local(steps) => steps.iter().any(Self::reads_error_value),
             Self::Test(args) | Self::TopDown(args) => {
                 args.iter().any(|arg| arg.selector.reads_error_value())
             }
@@ -501,7 +498,7 @@ impl Step<'_> {
     }
 
     fn is_simple_filter(&self) -> bool {
-        matches!(self, Self::Type(_) | Self::Attribute(_))
+        matches!(self, Self::Type(_) | Self::Attribute(_) | Self::Local(_))
     }
 
     // Capture-free variadic tests are parsed as one union predicate.
@@ -523,7 +520,7 @@ impl Step<'_> {
     // value through the entire expression, never across a traversal.
     fn is_local(&self) -> bool {
         match self {
-            Self::Type(_) | Self::Attribute(_) => true,
+            Self::Type(_) | Self::Attribute(_) | Self::Local(_) => true,
             Self::Union(args) => args.iter().all(|arg| arg.is_local),
             Self::Test(args) => args.iter().all(|arg| arg.selector.is_local),
             Self::Not(arg) | Self::In(arg) => arg.selector.is_local,
@@ -535,6 +532,19 @@ impl Step<'_> {
         match self {
             Self::Type(name) => Some(is_kind(node.kind, name)),
             Self::Attribute(attr) => attr.matches_shape(node, error),
+            Self::Local(steps) => {
+                let check = |scope: attribute::Scope<'_>| {
+                    local_result(
+                        steps.iter().map(|step| step.local_match(node, scope)),
+                        false,
+                    )
+                };
+                if node.traits.is_none() || self.uses_variables() {
+                    error.optional_error_result(check)
+                } else {
+                    check(error)
+                }
+            }
             Self::Union(args) => {
                 local_result(args.iter().map(|arg| arg.local_match(node, error)), true)
             }
@@ -559,6 +569,7 @@ impl Step<'_> {
             Self::Recursive(arg, _) => arg.steps.iter().all(Self::is_filter),
             Self::Type(_)
             | Self::Attribute(_)
+            | Self::Local(_)
             | Self::Store(..)
             | Self::Test(_)
             | Self::Not(_)
@@ -574,6 +585,7 @@ impl Selector<'_> {
             test(step)
                 || match step {
                     Step::Union(args) => args.iter().any(|arg| arg.any_step(test)),
+                    Step::Local(steps) => steps.iter().any(test),
                     Step::Test(args) | Step::TopDown(args) => {
                         args.iter().any(|arg| arg.selector.any_step(test))
                     }
@@ -589,7 +601,7 @@ impl Selector<'_> {
     fn reads_traits(&self) -> bool {
         self.any_step(|step| match step {
             Step::Neighbor(_, labels) => labels.contains(&"trait"),
-            Step::Attribute(_) => step.reads_error_value(),
+            Step::Attribute(_) | Step::Local(_) => step.reads_error_value(),
             _ => false,
         })
     }
@@ -640,7 +652,7 @@ impl Selector<'_> {
         for (index, step) in self.steps.iter().enumerate() {
             match step {
                 Step::Root(..) => return !preserve_input,
-                Step::Type(_) | Step::Attribute(_) => {
+                Step::Type(_) | Step::Attribute(_) | Step::Local(_) => {
                     let Some(passed) = graph.error_filter((i, None), step, evidence) else {
                         return false;
                     };
@@ -2228,9 +2240,9 @@ impl Graph<'_> {
         let node = self.vertex(state.0);
         match step {
             Step::Type(name) => Some(is_kind(node.kind, name)),
-            Step::Attribute(attr) => match state.1 {
-                Some(value) => attr.matches_error(node, value),
-                None => attribute::alternatives(None, |scope| attr.matches_shape(node, scope)),
+            Step::Attribute(_) | Step::Local(_) => match state.1 {
+                Some(value) => attribute::with_error(value, |scope| step.local_match(node, scope)),
+                None => attribute::alternatives(None, |scope| step.local_match(node, scope)),
             },
             Step::Test(args) => local_result(
                 args.iter()
@@ -2262,18 +2274,23 @@ impl Graph<'_> {
                 choices.all(|choice| choice == Some(true))
             };
         }
-        if node.traits.is_none() && matches!(step, Step::Not(arg) if arg.selector.reads_traits()) {
-            // Negating a trait test on a placeholder needs definite evidence.
+        if node.traits.is_none()
+            && matches!(step, Step::Not(arg) if arg.selector.is_local || arg.selector.reads_traits())
+        {
+            // Negation needs definite evidence about the placeholder.
             return self
                 .error_filter((i, None), step, evidence)
                 .unwrap_or(evidence.allows_unknown_errors());
         }
         match step {
             Step::Type(name) => is_kind(node.kind, name),
-            Step::Attribute(_) if node.eligible_traits.is_some() => self
+            Step::Attribute(_) | Step::Local(_) if node.eligible_traits.is_some() => self
                 .error_filter((i, None), step, evidence)
                 .unwrap_or(evidence.allows_inherited_traits()),
             Step::Attribute(attr) => attr.matches(node, None),
+            Step::Local(_) => self
+                .error_filter((i, None), step, evidence)
+                .unwrap_or(evidence.allows_unknown_errors()),
             Step::Test(args) => args.iter().any(|arg| arg.test(self, i, false, evidence)),
             Step::Not(arg) => arg.excludes(self, i, evidence),
             Step::In(arg) => arg.test(self, i, true, evidence),
@@ -2346,7 +2363,7 @@ impl Graph<'_> {
             Step::Type(name) => {
                 Rc::make_mut(&mut current).retain(|&i| is_kind(self.vertex(i).kind, name));
             }
-            Step::Attribute(_) | Step::Test(_) | Step::Not(_) | Step::In(_) => {
+            Step::Attribute(_) | Step::Local(_) | Step::Test(_) | Step::Not(_) | Step::In(_) => {
                 Rc::make_mut(&mut current).retain(|&i| self.matches_filter(step, i, evidence));
             }
             Step::Store(..) | Step::Get(_) => unreachable!("evaluated per path"),

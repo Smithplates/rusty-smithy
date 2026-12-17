@@ -52,6 +52,29 @@ impl Effect {
 }
 
 impl Step<'_> {
+    // A traversal, even inside a predicate, can observe a different endpoint.
+    fn local_error_reads(&self) -> Option<usize> {
+        match self {
+            Self::Type(_) => Some(0),
+            Self::Attribute(attr) => Some(usize::from(attr.observes_error())),
+            Self::Local(_) => Some(1),
+            Self::Test(args) => args
+                .iter()
+                .flat_map(|arg| &arg.selector.steps)
+                .map(Self::local_error_reads)
+                .sum(),
+            Self::Not(arg) | Self::In(arg) => {
+                arg.selector.steps.iter().map(Self::local_error_reads).sum()
+            }
+            Self::Union(arms) => arms
+                .iter()
+                .flat_map(|arm| &arm.steps)
+                .map(Self::local_error_reads)
+                .sum(),
+            _ => None,
+        }
+    }
+
     fn effect(&self) -> Effect {
         match self {
             _ if self.uses_variables() => Effect::Boundary,
@@ -231,7 +254,8 @@ impl<'a> Parser<'a> {
             }
         }
         let position = selector.error_continuations[0].get_mut().position;
-        *selector = Self::selector(Self::combine_exclusions(result, observed), position);
+        let steps = Self::combine_exclusions(result, observed);
+        *selector = Self::selector(Self::group_local_errors(steps, observed), position);
     }
 
     // Filters keep the same input. Evaluate their exclusions as one negated
@@ -330,6 +354,35 @@ impl<'a> Parser<'a> {
             Self::selector(vec![Step::Union(arms)], position)
         };
         Predicate::new(selector)
+    }
+
+    fn group_local_errors(steps: Vec<Step<'a>>, observed: bool) -> Vec<Step<'a>> {
+        if matches!(steps.as_slice(), [step] if !matches!(step, Step::Union(_))) {
+            return steps;
+        }
+        let last_access = steps.iter().rposition(Step::uses_variables);
+        let mut result = Vec::with_capacity(steps.len());
+        let mut steps = steps.into_iter().enumerate().peekable();
+        while steps.peek().is_some() {
+            let start = result.len();
+            let mut reads = 0;
+            while let Some(count) = steps.peek().and_then(|(index, step)| {
+                let preserve = observed || last_access.is_some_and(|last| *index < last);
+                if step.uses_variables() || preserve && matches!(step, Step::Union(_)) {
+                    return None;
+                }
+                step.local_error_reads()
+            }) {
+                reads += count;
+                result.extend(steps.next().map(|(_, step)| step));
+            }
+            if reads > 1 {
+                let group = result.split_off(start);
+                result.push(Step::Local(group));
+            }
+            result.extend(steps.next().map(|(_, step)| step));
+        }
+        result
     }
 
     fn selector(steps: Vec<Step<'a>>, position: usize) -> Selector<'a> {

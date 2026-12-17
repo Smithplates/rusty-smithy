@@ -180,10 +180,14 @@ pub(super) fn outputs(rule: &Selector<'_>) -> BTreeSet<Kind> {
 }
 
 fn paths(rule: &Selector<'_>) -> Vec<Row> {
+    paths_steps(&rule.steps)
+}
+
+fn paths_steps(steps: &[Step<'_>]) -> Vec<Row> {
     let mut rows: Vec<_> = (0..KINDS.len())
         .map(|i| Row::filter(i, Some(true)))
         .collect();
-    for step in &rule.steps {
+    for step in steps {
         let next = transitions(step);
         for (i, row) in rows.iter_mut().enumerate() {
             *row = row.then(i, &next);
@@ -200,6 +204,7 @@ fn transitions(step: &Step<'_>) -> Vec<Row> {
             .map(|(i, kind)| Row::filter(i, Some(is_kind(kind.name, name))))
             .collect(),
         Step::Attribute(_) => (0..KINDS.len()).map(|i| Row::filter(i, None)).collect(),
+        Step::Local(steps) => paths_steps(steps),
         Step::Store(..) => (0..KINDS.len())
             .map(|i| Row::filter(i, Some(true)))
             .collect(),

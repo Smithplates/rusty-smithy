@@ -67,6 +67,18 @@ pub(super) fn alternatives(
     client.filter(|result| Some(*result) == server)
 }
 
+pub(super) fn with_error(
+    error: &'static str,
+    check: impl Fn(Scope<'_>) -> Option<bool>,
+) -> Option<bool> {
+    check(Scope {
+        context: None,
+        endpoint: &OnceCell::new(),
+        error,
+        optional_error: None,
+    })
+}
+
 pub(super) fn choices(
     context: Option<&Context<'_>>,
     endpoint: &OnceCell<*const ()>,
@@ -91,6 +103,28 @@ pub(super) fn choices(
 }
 
 impl<'a> Scope<'a> {
+    pub(super) fn optional_error_result(
+        self,
+        check: impl Fn(Scope<'_>) -> Option<bool>,
+    ) -> Option<bool> {
+        if self.optional_error.is_some() {
+            return check(self);
+        }
+        let endpoint = OnceCell::new();
+        let check = |value| {
+            check(Scope {
+                optional_error: Some((&endpoint, value)),
+                ..self
+            })
+        };
+        let absent = check(None)?;
+        (endpoint.get().is_none()
+            || ERROR_CLASSES
+                .into_iter()
+                .all(|value| check(Some(value)) == Some(absent)))
+        .then_some(absent)
+    }
+
     pub(super) fn choice(self, identity: *const ()) -> Option<&'static str> {
         self.context
             .and_then(|ctx| ctx.choice(identity))
@@ -226,6 +260,10 @@ impl<'a> Part<'a> {
 
     fn is_nullable(&self) -> bool {
         matches!(self, Self::Node(Value::Null) | Self::UnknownNode)
+    }
+
+    fn may_lack_text(&self) -> bool {
+        self.is_nullable() || matches!(self, Self::EnumList | Self::EnumEntry)
     }
 
     fn projection(self, segment: Segment<'_>) -> Projection {
@@ -907,70 +945,54 @@ impl Attribute<'_> {
         alternatives(context, |scope| self.matches_shape(vertex, scope)) == Some(true)
     }
 
-    pub(super) fn matches_error(&self, vertex: &Vertex<'_>, error: &'static str) -> Option<bool> {
-        self.matches_shape(
-            vertex,
-            Scope {
-                context: None,
-                endpoint: &OnceCell::new(),
-                error,
-                optional_error: None,
-            },
-        )
-    }
-
     pub(super) fn matches_shape<'a>(
         &'a self,
         vertex: &'a Vertex<'a>,
         scope: Scope<'a>,
     ) -> Option<bool> {
-        if !(self.uses_variables() || vertex.traits.is_none() && vertex.required_trait.is_none())
-            || !self.reads_optional_error()
+        if (self.uses_variables() || vertex.traits.is_none() && vertex.required_trait.is_none())
+            && self.reads_trait_path(|path| matches!(path, [Key("error" | ERROR), ..]))
         {
-            return self.matches_root(vertex, scope);
+            scope.optional_error_result(|scope| self.matches_root(vertex, scope))
+        } else {
+            self.matches_root(vertex, scope)
         }
-        // Keep absence and both legal classes distinct from the required
-        // endpoint already pinned by the surrounding selector.
-        let endpoint = OnceCell::new();
-        let check = |value| {
-            self.matches_root(
-                vertex,
-                Scope {
-                    optional_error: Some((&endpoint, value)),
-                    ..scope
-                },
-            )
-        };
-        let result = check(None)?;
-        (endpoint.get().is_none()
-            || ERROR_CLASSES
-                .into_iter()
-                .all(|value| check(Some(value)) == Some(result)))
-        .then_some(result)
     }
 
-    fn reads_optional_error(&self) -> bool {
+    pub(super) fn reads_traits(&self) -> bool {
+        self.reads_trait_path(|_| true)
+    }
+
+    pub(super) fn observes_error(&self) -> bool {
+        self.reads_trait_path(|path| match path.first() {
+            Some(Key(name)) => matches!(*name, "error" | ERROR),
+            _ => true,
+        })
+    }
+
+    fn reads_trait_path(&self, reads_path: impl Fn(&[Segment<'_>]) -> bool) -> bool {
         let (path, assertions) = match self {
             Self::Plain(path, _) => (path, &[][..]),
             Self::Scoped(path, assertions) => (path, assertions.as_slice()),
         };
+        let reads_root_path = |path: &[Segment<'_>]| matches!(path, [Key("trait"), rest @ ..] | [Key("var"), Key(_), Key("trait"), rest @ ..] if reads_path(rest));
+        if reads_root_path(path) {
+            return true;
+        }
         match path.as_slice() {
-            [Key("trait"), Key("error"), ..] | [Key("var"), ..] => true,
-            [] | [Key("trait")] => {
-                let reads_error = |operand: &Operand<'_>| {
+            [] | [Key("trait")] | [Key("var"), Key(_)] | [Key("var"), Key(_), Key("trait")] => {
+                let reads_operand = |operand: &Operand<'_>| {
                     let Operand::Path(segments) = operand else {
                         return false;
                     };
-                    match path.as_slice() {
-                        [] => matches!(
-                            segments.as_slice(),
-                            [Key("trait"), Key("error"), ..] | [Key("var"), ..]
-                        ),
-                        _ => matches!(segments.as_slice(), [Key("error"), ..]),
+                    if matches!(path.last(), Some(Key("trait"))) {
+                        reads_path(segments)
+                    } else {
+                        reads_root_path(segments)
                     }
                 };
                 assertions.iter().any(|(lhs, comparison)| {
-                    reads_error(lhs) || comparison.values.iter().any(reads_error)
+                    reads_operand(lhs) || comparison.values.iter().any(reads_operand)
                 })
             }
             _ => false,
@@ -1051,7 +1073,7 @@ impl Comparison<'_> {
                         .parts
                         .iter()
                         .chain(&lhs.optional)
-                        .all(|part| !part.is_nullable())
+                        .all(|part| !part.may_lack_text())
                 {
                     return Some(matches!(self.operator, "{=}" | "{<}"));
                 }
@@ -1135,12 +1157,12 @@ impl Comparison<'_> {
 
     fn matches_self(&self, lhs: &Resolved<'_>) -> bool {
         if self.operator == "=" {
-            return lhs.parts.iter().any(|part| !part.is_nullable());
+            return lhs.parts.iter().any(|part| !part.may_lack_text());
         }
         let [part] = lhs.parts.as_slice() else {
             return false;
         };
-        if lhs.projection != Projection::Absent || part.is_nullable() {
+        if lhs.projection != Projection::Absent || part.may_lack_text() {
             return false;
         }
         match self.operator {

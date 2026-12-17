@@ -140,6 +140,10 @@ enums do not receive it. For a map key `enum Key { X }`, Java accepts
 `[trait|(length) >= 1]`. A plain `string Key` fails all three. Rust
 preserves these guarantees when probing a missing key as an enum, without
 assuming a member name or wire value.
+Scoped lookups through `enum`, `smithy.api#enum`, and `smithy.synthetic#enum`
+share that single entry. An optional `@error` adds its own key, value, and
+count only in the client and server cases. Nested local predicates and
+scoped right operands see the same choice until a traversal or `:root`.
 For `X` and `LONG = "wire"`, Java `4a9450b` accepts `?= true` on
 `trait|enum|(values)` and its `name` and `value` fields. Both fields have
 positive length, and the entry has at least two keys. Neither entry has
@@ -266,6 +270,12 @@ therefore covers both values. Neither scalar has a `foo` field, so
 `[trait|error|foo ?= false]` also holds. Java `4a9450b` accepts both selectors
 on resolved client and server errors. Other traits may contribute fields
 to `(values)`. Recovery does not carry a value assumption across an edge.
+
+For unresolved member targets, Rust also considers absence of `@error`.
+Java `4a9450b` accepts `:not([trait|error=client][trait|error=server])`
+and `:is([trait|error ?= false], [trait|error=client, server])` on a plain
+structure and on client and server errors. Rust checks the whole local
+sequence or union under each of those three choices before combining results.
 
 Java `4a9450b` also accepts the error union with a third `>` arm on both
 resolved values. Rust evaluates local prefixes with the same choice until
@@ -573,6 +583,11 @@ An inherited member ID also has the owner and `$` as a guaranteed prefix.
 Its length is at least the owner's length plus two. A trait key name
 cannot contain a dot or start with a digit; namespaces allow dots between
 valid identifiers. Rust applies these bounds to unresolved selectors.
+
+A possible match on an inherited member's unknown name cannot prove its
+negation, whether the comparison is plain or scoped. Java `4a9450b` agrees
+across those forms for resolved mixins and reports only the missing mixin
+when it cannot resolve one.
 
 Identical scoped paths refer to the same value. A required count equals
 itself even when unknown, and a present projection of trait IDs equals
