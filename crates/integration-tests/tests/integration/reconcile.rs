@@ -2106,6 +2106,35 @@ fn diagnoses_conflicting_resource_elision_in_repeats(reverse: bool) {
     assert_eq!(error.related.as_ref().unwrap().source, "base");
 }
 
+#[test_case(false; "accepted ancestry first")]
+#[test_case(true; "rejected ancestry first")]
+fn unknown_ancestry_is_local_to_each_declarations_accepted_parents(reverse: bool) {
+    let base = parse_document(&format!(
+        "{HEADER}@mixin structure A with [Unknown] {{}}\nstructure B with [A] {{}}"
+    ))
+    .unwrap();
+    let accepted = parse_document(&format!("{HEADER}structure S with [A] {{$x}}")).unwrap();
+    let source = format!("{HEADER}structure S with [B] {{$x}}");
+    let rejected = parse_document(&source).unwrap();
+    let mut files = [
+        ("base", &base),
+        ("accepted", &accepted),
+        ("rejected", &rejected),
+    ];
+    if reverse {
+        files.swap(1, 2);
+    }
+    let report = assemble_with_diagnostics(&files);
+    let mut missing = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.kind == Kind::MissingElision("x".into()));
+    let error = missing.next().unwrap_or_else(|| panic!("{report:?}"));
+    assert_eq!(error.primary.source, "rejected");
+    assert_eq!(&source[error.primary.span.clone()], "$x");
+    assert!(missing.next().is_none(), "{report:?}");
+}
+
 #[test]
 fn rejects_elision_without_the_repeats_own_parent() {
     let first = parse_document(&format!(

@@ -359,6 +359,7 @@ struct Declaration<'a> {
     source: &'a str,
     shape: &'a Shape,
     inherited: HashSet<&'a str>,
+    has_unknown_ancestor: bool,
     members: HashMap<&'a str, &'a Range<usize>>,
     io_marker: Option<&'static str>,
     io_owner: Option<&'a str>,
@@ -493,6 +494,7 @@ fn index_declarations<'a, E>(
                                 io_owner,
                                 repeats: BTreeMap::new(),
                                 inherited: HashSet::new(),
+                                has_unknown_ancestor: false,
                             });
                             let Some(previous) = root_case_collision(entry.key(), folded_ids)
                             else {
@@ -959,8 +961,13 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 self.order,
                 parents,
             );
-            let mut resolver =
-                target::Resolver::new(declarations, folded_ids, self.states, self.order, parents);
+            let mut resolver = target::Resolver::new(
+                declarations,
+                folded_ids,
+                self.states,
+                parents,
+                &roots.exclusions,
+            );
             for (file_index, ((&(source, document), state), findings)) in self
                 .files
                 .iter()
@@ -984,6 +991,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             }
             // Settle targets before merging local annotations and independent applies.
             let mut rejected = std::mem::take(&mut resolver.rejected_overrides);
+            let participating = std::mem::take(&mut resolver.candidates);
             let mut resolution = resolver.finish();
             let (model, _, _, candidates, rejections) = &mut resolution;
             model.traits.append(&mut roots.traits);
@@ -999,10 +1007,10 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             if let Some(diagnostic) = unstable {
                 expansion.diagnostics.insert(0, diagnostic);
             } else if let step @ (binding::MarkerStep::Retry | binding::MarkerStep::Unstable) =
-                markers.advance(parents, &expansion, model)
+                markers.advance(parents, &expansion, model, participating)
             {
                 if matches!(step, binding::MarkerStep::Unstable) {
-                    let id = markers.unstable_root(&expansion, declarations, self.states, model);
+                    let id = markers.unstable_root(&expansion);
                     unstable = Some(Diagnostic {
                         kind: DiagnosticKind::UnstableMixinTargets(id.into()),
                         primary: declarations[id].name_range(),
@@ -1162,7 +1170,7 @@ impl<'d> FileResolver<'_, 'd> {
     fn resolve_shapes(
         &self,
         document: &'d Document,
-        resolver: &mut target::Resolver<'d, '_>,
+        resolver: &mut target::Resolver<'d, '_, '_>,
         io_uses: &mut operation::IoUses,
         diagnostics: &mut Vec<Diagnostic>,
     ) {

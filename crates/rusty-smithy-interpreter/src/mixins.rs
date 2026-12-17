@@ -152,7 +152,7 @@ pub(super) fn index<'a, E>(
     })?;
     // `apply` and syntactic references can name an inherited member before
     // its traits and target have been resolved.
-    let _ = index_members(&ordered, parents, declarations, false, |_, _| true);
+    let _ = index_members(&ordered, parents, declarations, false, |_, _, _| true);
     Ok(ordered)
 }
 
@@ -160,18 +160,24 @@ pub(super) fn inherited_names<'a>(
     parents: &[Parent<'_>],
     declarations: &Declarations<'a>,
     accepted: impl Fn(&str, &str) -> bool,
-) -> HashSet<&'a str> {
+) -> (HashSet<&'a str>, bool) {
     let mut names = HashSet::new();
+    let mut unknown = false;
     for parent in parents {
-        if !parent.cyclic
-            && let Some(base) = declarations.get(parent.id)
-            && accepted(parent.id, base.shape.kind.keyword())
-        {
+        if parent.cyclic {
+            continue;
+        }
+        let Some(base) = declarations.get(parent.id) else {
+            unknown = true;
+            continue;
+        };
+        if accepted(parent.id, base.shape.kind.keyword()) {
+            unknown |= base.has_unknown_ancestor;
             names.extend(base.inherited.iter().copied());
             names.extend(base.members.keys().copied());
         }
     }
-    names
+    (names, unknown)
 }
 
 fn index_members(
@@ -179,17 +185,21 @@ fn index_members(
     parents: &Parents<'_>,
     declarations: &mut Declarations<'_>,
     only_remove: bool,
-    accepted: impl Fn(&str, &str) -> bool,
+    accepted: impl Fn(&str, &str, &Declarations<'_>) -> bool,
 ) -> bool {
     let mut changed = false;
     for &id in ordered {
-        let mut names = inherited_names(&parents[id], declarations, |p, _| accepted(id, p));
+        let (mut names, has_unknown_ancestor) =
+            inherited_names(&parents[id], declarations, |p, _| {
+                accepted(id, p, declarations)
+            });
         if let Some(declaration) = declarations.get_mut(id) {
             if only_remove {
                 names.retain(|name| declaration.inherited.contains(name));
             }
             changed |= declaration.inherited != names;
             declaration.inherited = names;
+            declaration.has_unknown_ancestor = has_unknown_ancestor;
         }
     }
     changed
@@ -252,34 +262,24 @@ pub(super) fn reconcile_members(
     exclusions: &Exclusions,
     state: &Reconciliation<'_, '_>,
 ) -> bool {
-    let mut rejected = HashSet::new();
-    for &id in ordered {
-        for parent in &parents[id] {
-            if let Some(base) = declarations.get(parent.id)
-                && (!matches!(exclusions.get(parent.id), Some(MixinMarker::Valid(_)))
-                    || check_parent(
-                        id,
-                        declarations[id].shape.kind.keyword(),
-                        parent.id,
-                        base.shape.kind.keyword(),
-                        traits.get(parent.id),
-                    )
-                    .is_err())
-            {
-                let _ = rejected.insert((id, parent.id));
-            }
-        }
-    }
-    // Losing inherited privacy can restore an edge. For circular marker
-    // dependencies eventually allow removals only, bounding recovery by slots.
-    (state.rounds != 0 || !rejected.is_empty())
-        && index_members(
-            ordered,
-            parents,
-            declarations,
-            state.only_remove,
-            |id, parent| !rejected.contains(&(id, parent)),
-        )
+    // Losing inherited privacy can restore the last rejected edge on a retry.
+    // Refresh both names and unknown ancestry even when all parents qualify.
+    index_members(
+        ordered,
+        parents,
+        declarations,
+        state.only_remove,
+        |id, parent, declarations| {
+            accepts_parent(
+                id,
+                declarations[id].shape.kind.keyword(),
+                parent,
+                declarations[parent].shape.kind.keyword(),
+                traits.get(parent),
+                exclusions,
+            )
+        },
+    )
 }
 
 #[derive(Default)]
@@ -690,7 +690,19 @@ pub(super) fn is_private_from(traits: Option<&Traits>, target: &str, namespace: 
         && target.split_once('#').map(|(ns, _)| ns) != Some(namespace)
 }
 
-pub(super) fn check_parent<'a>(
+pub(super) fn accepts_parent(
+    id: &str,
+    keyword: &str,
+    parent: &str,
+    parent_keyword: &str,
+    traits: Option<&Traits>,
+    exclusions: &Exclusions,
+) -> bool {
+    matches!(exclusions.get(parent), Some(MixinMarker::Valid(_)))
+        && check_parent(id, keyword, parent, parent_keyword, traits).is_ok()
+}
+
+fn check_parent<'a>(
     id: &str,
     keyword: &str,
     parent: &str,
