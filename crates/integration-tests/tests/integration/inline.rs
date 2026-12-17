@@ -283,6 +283,39 @@ fn unresolved_value_keeps_map_key_validation(text: &str, key: &str) {
     assert_eq!(&input[invalid.primary.span.clone()], key);
 }
 
+#[test_case("structure S { field: {[Missing]: String} }", "{[Missing]: String}", "Missing", &DiagnosticKind::UnknownTarget("example#Missing".into()), "[Missing]", "list"; "inline map with failed list key")]
+#[test_case("map M { key: [Missing], value: String }", "[Missing]", "Missing", &DiagnosticKind::UnknownTarget("example#Missing".into()), "[Missing]", "list"; "named map with failed list key")]
+#[test_case("map M { key: {String: [Missing]}, value: String }", "{String: [Missing]}", "Missing", &DiagnosticKind::UnknownTarget("example#Missing".into()), "{String: [Missing]}", "map"; "named map with nested failed map key")]
+#[test_case("structure S { field: [{[required]: String}] }", "[{[required]: String}]", "required", &DiagnosticKind::TraitTarget("smithy.api#required".into()), "[required]", "list"; "nested map with forbidden leaf in key")]
+#[test_case("structure S { field: [[{[String]: String}]] }", "[[{[String]: String}]]", "[String]", &DiagnosticKind::InlineDepthExceeded, "[String]", "list"; "nested map with depth-limited key")]
+fn failed_inline_keys_keep_their_collection_kind(
+    body: &str,
+    target: &str,
+    failed: &str,
+    failure: &DiagnosticKind,
+    key: &str,
+    kind: &str,
+) {
+    let input = format!("// café\n$version: \"2.1\"\nnamespace example\n{body}");
+    let doc = fixture(&input, &[target]);
+    let files = [("input", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [resolution, invalid] = report.diagnostics.as_slice() else {
+        panic!(
+            "expected resolution and map key errors: {:?}",
+            report.diagnostics
+        );
+    };
+    assert_eq!(&resolution.kind, failure);
+    assert_eq!(&input[resolution.primary.span.clone()], failed);
+    assert_eq!(invalid.kind, DiagnosticKind::InvalidMapKey(kind.into()));
+    assert_eq!(&input[invalid.primary.span.clone()], key);
+    let strict = assemble(&files).unwrap_err();
+    assert_eq!(strict.message, failure.to_string());
+    assert_eq!(strict.span, resolution.primary.span);
+}
+
 #[test_case("map M { key: Integer, value: [Unit] }", "Integer", false; "named map key before nested value")]
 #[test_case("structure S { field: {Integer: [Unit]} }", "Integer", false; "inline map key before nested value")]
 #[test_case("map M { key: Integer, value: [Unit] }", "Integer", true; "member order with equal spans")]
@@ -400,21 +433,108 @@ fn synthetic_targets_are_outside_apply_scope(suffix: &str) {
     );
 }
 
-#[test]
-fn collision_reports_both_origins_but_prefix_is_legal() {
+#[test_case("example.types", "_Syntheticlist_texample_dtypes_hName", false; "exact collision")]
+#[test_case("example.types", "_syntheticlist_texample_dtypes_hname", false; "case-only shape name")]
+#[test_case("Example.Types", "_Syntheticlist_texample_dtypes_hName", true; "case-only namespace with reversed files")]
+fn declaration_collision_reports_both_origins(namespace: &str, name: &str, reverse: bool) {
     let doc = fixture(TYPES, &["[Name]"]);
-    let prefix = parse_document("namespace example.types\nstring _SyntheticUser").unwrap();
-    let model = assemble(&[("types", &doc), ("prefix", &prefix)]).unwrap();
-    let id = &model.shapes["example.types#Directory"].members()[0].target;
-    let name = id.split_once('#').unwrap().1;
-    let input = format!("namespace example.types\nstring {name}");
+    let input = format!("namespace {namespace}\nstring {name}");
     let collision = parse_document(&input).unwrap();
-    let report = assemble_with_diagnostics(&[("types", &doc), ("collision", &collision)]);
+    let mut files = [("types", &doc), ("collision", &collision)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
     assert!(report.model.is_none());
-    let error = &report.diagnostics[0];
-    assert_eq!(error.kind, DiagnosticKind::DuplicateShape(id.clone()));
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one collision: {:?}", report.diagnostics);
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::DuplicateShape("example.types#_Syntheticlist_texample_dtypes_hName".into())
+    );
+    assert_eq!(error.primary.source, "types");
     assert_eq!(&TYPES[error.primary.span.clone()], "[Name]");
     let related = error.related.as_ref().unwrap();
     assert_eq!(related.source, "collision");
     assert_eq!(&input[related.span.clone()], name);
+}
+
+#[test_case("example.types", "_SyntheticUser"; "prefix alone is legal")]
+#[test_case("example.other", "_Syntheticlist_texample_dtypes_hName"; "distinct namespace")]
+fn unrelated_declarations_do_not_block_synthetic_ids(namespace: &str, name: &str) {
+    let doc = fixture(TYPES, &["[Name]"]);
+    let other = parse_document(&format!("namespace {namespace}\nstring {name}")).unwrap();
+    let model = assemble(&[("types", &doc), ("other", &other)]).unwrap();
+    let target = &model.shapes["example.types#Directory"].members()[0].target;
+    assert_eq!(
+        model.shapes[target].members()[0].target,
+        "example.types#Name"
+    );
+    assert!(model.shapes.contains_key(&format!("{namespace}#{name}")));
+}
+
+#[test]
+fn generated_case_collision_reports_both_inline_origins() {
+    let first = "namespace example\nstructure A { field: [String] }";
+    let second = "namespace Example\nstructure B { field: [smithy.api#String] }";
+    let a = fixture(first, &["[String]"]);
+    let b = fixture(second, &["[smithy.api#String]"]);
+    let report = assemble_with_diagnostics(&[("first", &a), ("second", &b)]);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one collision: {:?}", report.diagnostics);
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::DuplicateShape("Example#_Syntheticlist_tsmithy_dapi_hString".into())
+    );
+    assert_eq!(error.primary.source, "second");
+    assert_eq!(&second[error.primary.span.clone()], "[smithy.api#String]");
+    let related = error.related.as_ref().unwrap();
+    assert_eq!(related.source, "first");
+    assert_eq!(&first[related.span.clone()], "[String]");
+}
+
+#[test]
+fn rejected_inline_map_keeps_parent_and_own_key_diagnostics() {
+    let text = "{Integer: String}";
+    let input = format!("namespace example\nmap M {{ key: {text}, value: String }}");
+    let doc = fixture(&input, &[text]);
+    let collision = parse_document(
+        "namespace example\nstring _syntheticmap_tsmithy_dapi_hinteger_tsmithy_dapi_hstring",
+    )
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("input", &doc), ("collision", &collision)]);
+    assert!(report.model.is_none());
+    let [duplicate, outer, inner] = report.diagnostics.as_slice() else {
+        panic!(
+            "expected collision and both map key errors: {:?}",
+            report.diagnostics
+        );
+    };
+    assert!(matches!(duplicate.kind, DiagnosticKind::DuplicateShape(_)));
+    assert_eq!(outer.kind, DiagnosticKind::InvalidMapKey("map".into()));
+    assert_eq!(&input[outer.primary.span.clone()], text);
+    assert_eq!(
+        inner.kind,
+        DiagnosticKind::InvalidMapKey("smithy.api#Integer".into())
+    );
+    assert_eq!(&input[inner.primary.span.clone()], "Integer");
+}
+
+#[test]
+fn inline_leaf_references_remain_case_sensitive() {
+    let input = "namespace example\nstring Name\nstructure S { field: [name] }";
+    let doc = fixture(input, &["[name]"]);
+    let report = assemble_with_diagnostics(&[("input", &doc)]);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one resolution error: {:?}", report.diagnostics);
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::UnknownTarget("example#name".into())
+    );
+    assert_eq!(&input[error.primary.span.clone()], "name");
 }

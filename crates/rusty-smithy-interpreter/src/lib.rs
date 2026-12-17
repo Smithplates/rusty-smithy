@@ -370,14 +370,14 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     }
     applications.resolve_enums(files, emit)?;
     let mut defaults = BTreeMap::new();
-    let mut resolver = target::Resolver {
-        declarations: &declarations,
-        model: Model {
+    let mut resolver = target::Resolver::new(
+        &declarations,
+        Model {
             shapes: BTreeMap::new(),
             metadata: BTreeMap::new(),
             traits: applications.finish(&mut defaults, emit)?,
         },
-    };
+    );
     let mut ordered = Vec::new();
     let mut io_uses = operation::IoUses::default();
     for (&(source, document), imports) in files.iter().zip(bindings) {

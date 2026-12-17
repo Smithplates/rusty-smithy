@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, btree_map::Entry};
+use std::ops::Range;
 
 use rusty_smithy_ast::{MAX_INLINE_DEPTH, ShapeKind, SpannedText, Target};
 
@@ -9,12 +10,49 @@ use crate::{
     lookup_root, operation,
 };
 
+type ShapeOrigin<'a> = (&'a str, &'a Range<usize>);
+
 pub(super) struct Resolver<'a, 'd> {
-    pub declarations: &'d Declarations<'a>,
+    declarations: &'d Declarations<'a>,
+    // Full folded IDs are for collision checking only; resolution stays case-sensitive.
+    origins: Option<BTreeMap<String, ShapeOrigin<'a>>>,
     pub model: Model,
 }
 
-impl<'a> Resolver<'a, '_> {
+impl<'a, 'd> Resolver<'a, 'd> {
+    pub(super) fn new(declarations: &'d Declarations<'a>, model: Model) -> Self {
+        Self {
+            declarations,
+            origins: None,
+            model,
+        }
+    }
+
+    fn reserve(
+        &mut self,
+        id: &str,
+        source: &'a str,
+        span: &'a Range<usize>,
+    ) -> Option<ShapeOrigin<'a>> {
+        if let Some(&(source, shape)) = self.declarations.get(id) {
+            return Some((source, &shape.name.span));
+        }
+        let origins = self.origins.get_or_insert_with(|| {
+            self.declarations
+                .iter()
+                .map(|(id, &(file, shape))| (id.to_ascii_lowercase(), (file, &shape.name.span)))
+                .collect()
+        });
+        match origins.entry(id.to_ascii_lowercase()) {
+            Entry::Occupied(entry) if !self.model.shapes.contains_key(id) => Some(*entry.get()),
+            Entry::Occupied(_) => None,
+            Entry::Vacant(entry) => {
+                let _ = entry.insert((source, span));
+                None
+            }
+        }
+    }
+
     fn resolve_leaf<E>(
         &self,
         source: &str,
@@ -100,42 +138,38 @@ impl<'a> Resolver<'a, '_> {
             ResolvedShape::List(members)
         };
         let id = synthetic_id(namespace, &shape);
-        if !complete {
-            // Validate resolved siblings without letting an incomplete shape into the graph.
-            aggregate.definition = Some((
-                id,
-                Origin::Inline {
-                    target,
-                    span,
-                    incomplete: Some(shape),
-                },
-            ));
-            return Ok((None, aggregate));
-        }
-        if let Some((file, declaration)) = self.declarations.get(&id) {
+        if complete && let Some((file, original)) = self.reserve(&id, source, span) {
             emit(Diagnostic {
-                kind: DiagnosticKind::DuplicateShape(id),
+                kind: DiagnosticKind::DuplicateShape(id.clone()),
                 primary: SourceRange::new(source, span),
-                related: Some(SourceRange::new(file, &declaration.name.span)),
+                related: Some(SourceRange::new(file, original)),
             })?;
-            return Ok((None, aggregate));
+            complete = false;
         }
-        if let Entry::Vacant(entry) = self.model.shapes.entry(id.clone()) {
+        let rejected = if complete {
+            let Entry::Vacant(entry) = self.model.shapes.entry(id.clone()) else {
+                return Ok((Some(id), aggregate));
+            };
             let _ = entry.insert(shape);
-            aggregate.definition = Some((
-                id.clone(),
-                Origin::Inline {
-                    target,
-                    span,
-                    incomplete: None,
-                },
-            ));
             let _previous = self.model.traits.entry(id.clone()).or_default().insert(
                 "smithy.api#synthetic".into(),
                 MetadataValue::Object(BTreeMap::new()),
             );
-        }
-        Ok((Some(id), aggregate))
+            None
+        } else {
+            // Validate rejected collections without adding their edges to the graph.
+            Some(shape)
+        };
+        let resolved = complete.then(|| id.clone());
+        aggregate.definition = Some((
+            id,
+            Origin::Inline {
+                target,
+                span,
+                rejected,
+            },
+        ));
+        Ok((resolved, aggregate))
     }
 }
 
