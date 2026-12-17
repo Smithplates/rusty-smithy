@@ -7,9 +7,10 @@ use rusty_smithy_ast::{
 };
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues, IndexedShape,
-    MetadataValue as Value, ResolvedShape, Scope, SourceRange, TRAIT_ID, Traits, UNIT, defaults,
-    enums, metadata, operation, prelude, shape_id,
+    Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
+    MetadataValue as Value, ResolvedShape, Scope, SourceRange, TRAIT_ID, Traits, UNIT,
+    aggregate::{Aggregate, Origin},
+    defaults, enums, metadata, operation, prelude, shape_id,
 };
 
 type LocatedTraits = BTreeMap<String, BTreeMap<String, (Value, SourceRange)>>;
@@ -273,20 +274,17 @@ impl Applications {
 
     pub(super) fn resolve_enums<'a, E>(
         &mut self,
-        ordered: &[IndexedShape<'a>],
+        ordered: &'a [(&str, Aggregate<'_>)],
         resolved: &BTreeMap<String, ResolvedShape>,
         emit: &mut Emit<'_, E>,
     ) -> Result<BTreeMap<&'a str, EnumValues<SourceRange>>, E> {
         // Infer only after collecting `apply` statements from every file.
         let failed = self.failed_values.get(ENUM_VALUE);
         let mut enum_values = BTreeMap::new();
-        for &IndexedShape {
-            id: root,
-            source,
-            shape,
-            ..
-        } in ordered
-        {
+        for (source, aggregate) in ordered {
+            let Some((root, Origin::Named(shape, _))) = &aggregate.definition else {
+                continue;
+            };
             let ShapeKind::Enum { kind, members, .. } = &shape.kind else {
                 continue;
             };
@@ -327,7 +325,7 @@ impl Applications {
                     })?;
                 }
             }
-            drop(enum_values.insert(root, values));
+            drop(enum_values.insert(root.as_str(), values));
         }
         Ok(enum_values)
     }

@@ -4,8 +4,10 @@ use rusty_smithy_ast::timestamp;
 use rusty_smithy_parser::is_valid_number;
 
 use crate::{
-    CheckedEnums, Diagnostic, DiagnosticKind as Kind, Emit, EnumValues, IndexedShape,
-    MetadataValue as Value, Model, ResolvedShape, SourceRange, metadata, prelude,
+    CheckedEnums, Diagnostic, DiagnosticKind as Kind, Emit, EnumValues, MetadataValue as Value,
+    Model, ResolvedShape, SourceRange,
+    aggregate::{Aggregate, Origin},
+    metadata, prelude,
 };
 
 pub(super) const ID: &str = "smithy.api#default";
@@ -36,18 +38,15 @@ impl Model {
 
     pub(super) fn check_defaults<E>(
         &self,
-        ordered: &[IndexedShape<'_>],
+        ordered: &[(&str, Aggregate<'_>)],
         defaults: &Sources,
         enum_values: &BTreeMap<&str, EnumValues<SourceRange>>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        for &IndexedShape {
-            id: root,
-            source,
-            shape,
-            ref rejected_members,
-        } in ordered
-        {
+        for (source, aggregate) in ordered {
+            let Some((root, Origin::Named(shape, rejected_members))) = &aggregate.definition else {
+                continue;
+            };
             self.visit_defaults(
                 root,
                 defaults,

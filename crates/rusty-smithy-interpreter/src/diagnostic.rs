@@ -68,7 +68,7 @@ pub struct Diagnostic {
 pub enum DiagnosticKind {
     /// Standalone documentation without an eligible declaration.
     DanglingDocumentation,
-    /// Repeated absolute declaration or collision with a built-in shape.
+    /// Repeated declaration or collision involving a built-in or generated shape.
     DuplicateShape(String),
     /// Two absolute root IDs differing only in ASCII case.
     ShapeCaseCollision(String, String),
@@ -97,6 +97,8 @@ pub enum DiagnosticKind {
     ReusedOperationIo(String),
     /// Member targeting a trait definition rather than a data shape.
     TraitTarget(String),
+    /// More than three nested inline lists or maps.
+    InlineDepthExceeded,
     /// A list or map lacks a required member.
     MissingMember(String),
     /// A list or map declares an unsupported member.
@@ -208,6 +210,7 @@ impl fmt::Display for DiagnosticKind {
                 write!(f, "dedicated operation input/output {id} cannot be shared")
             }
             Self::TraitTarget(id) => write!(f, "trait definition {id} cannot be a member target"),
+            Self::InlineDepthExceeded => write!(f, "inline collection nesting exceeds 3 levels"),
             Self::MissingMember(id) => write!(f, "missing member {id}"),
             Self::UnexpectedMember(id) => write!(f, "unexpected member {id}"),
             Self::EmptyUnion(id) => write!(f, "union {id} requires at least one member"),

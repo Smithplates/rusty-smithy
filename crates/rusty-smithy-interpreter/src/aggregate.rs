@@ -1,15 +1,89 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use rusty_smithy_ast::{SimpleType, Target};
+use rusty_smithy_ast::{Shape, SimpleType, Target};
 
 use crate::shape_id::root_case_collision;
 use crate::{
-    Diagnostic, DiagnosticKind, Emit, IndexedShape, Model, ResolvedShape, SourceRange, UNIT,
-    member_traits, prelude,
+    Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, UNIT, member_traits,
+    prelude,
 };
 
 use crate::defaults::ID as DEFAULT;
 const REQUIRED: &str = "smithy.api#required";
+
+pub(super) enum Origin<'a> {
+    // Rejected member indices in syntax order, including inline operation I/O.
+    Named(&'a Shape, Vec<usize>),
+    Inline {
+        target: &'a Target,
+        span: &'a std::ops::Range<usize>,
+        rejected: Option<ResolvedShape>,
+    },
+}
+
+#[derive(Default)]
+pub(super) struct Aggregate<'a> {
+    pub definition: Option<(String, Origin<'a>)>,
+    pub inline: Vec<(usize, Aggregate<'a>)>,
+}
+
+impl Aggregate<'_> {
+    pub(super) fn add_inline(&mut self, member: usize, aggregate: Self) {
+        if aggregate.definition.is_some() || !aggregate.inline.is_empty() {
+            self.inline.push((member, aggregate));
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Position {
+    Start,
+    Member(usize),
+    End,
+}
+
+impl Origin<'_> {
+    fn member_target(&self, index: usize) -> Option<&Target> {
+        match self {
+            Self::Named(shape, _) => shape.kind.members().get(index).map(|member| &member.target),
+            Self::Inline { target, .. } => match (target, index) {
+                (Target::List { member, .. }, 0) => Some(member),
+                (Target::Map { key, .. }, 0) => Some(key),
+                (Target::Map { value, .. }, 1) => Some(value),
+                _ => None,
+            },
+        }
+    }
+
+    fn span(&self, position: Position, kind: &DiagnosticKind) -> &std::ops::Range<usize> {
+        let index = match position {
+            Position::Member(index) => Some(index),
+            Position::Start | Position::End => None,
+        };
+        match self {
+            Self::Named(shape, _) => {
+                index
+                    .and_then(|i| shape.kind.members().get(i))
+                    .map_or(&shape.name.span, |member| {
+                        if matches!(
+                            kind,
+                            DiagnosticKind::UnexpectedMember(_)
+                                | DiagnosticKind::MemberCaseCollision(_)
+                                | DiagnosticKind::InvalidDefaultTarget(_)
+                        ) {
+                            &member.name.span
+                        } else {
+                            member.target.span().unwrap_or(&member.name.span)
+                        }
+                    })
+            }
+            Self::Inline { span, .. } => index
+                .and_then(|i| self.member_target(i))
+                .and_then(Target::span)
+                .unwrap_or(span),
+        }
+    }
+}
 
 impl Model {
     /// Check aggregate constraints after checking exact name uniqueness, resolving
@@ -24,7 +98,11 @@ impl Model {
             if let Some(previous) = root_case_collision(id, &mut folded_ids) {
                 return Err(DiagnosticKind::ShapeCaseCollision(id.clone(), previous));
             }
-            if let Some((_, kind)) = self.aggregate_errors(id, &[]).into_iter().next() {
+            if let Some((_, kind)) = self
+                .aggregate_errors(id, &self.shapes[id], None)
+                .into_iter()
+                .next()
+            {
                 return Err(kind);
             }
         }
@@ -36,58 +114,57 @@ impl Model {
 
     pub(super) fn check_aggregates<E>(
         &self,
-        ordered: &[IndexedShape<'_>],
+        aggregates: &[(&str, Aggregate<'_>)],
         default_locations: &BTreeMap<String, SourceRange>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let recursive = self.invalid_recursions();
-        for &IndexedShape {
-            id,
-            source,
-            shape,
-            ref rejected_members,
-        } in ordered
-        {
-            if matches!(
-                shape.kind,
-                rusty_smithy_ast::ShapeKind::Simple(_)
-                    | rusty_smithy_ast::ShapeKind::Operation { .. }
-            ) {
-                continue;
+        for (source, aggregate) in aggregates {
+            self.check_aggregate(source, aggregate, &recursive, default_locations, emit)?;
+        }
+        Ok(())
+    }
+
+    fn check_aggregate<E>(
+        &self,
+        source: &str,
+        aggregate: &Aggregate<'_>,
+        recursive: &BTreeSet<&str>,
+        default_locations: &BTreeMap<String, SourceRange>,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<(), E> {
+        let mut inline = aggregate.inline.iter().peekable();
+        if let Some((id, origin)) = &aggregate.definition {
+            let rejected = match origin {
+                Origin::Inline { rejected, .. } => rejected.as_ref(),
+                Origin::Named(..) => None,
+            };
+            let shape = rejected.unwrap_or_else(|| &self.shapes[id]);
+            let mut errors = self.aggregate_errors(id, shape, Some(origin));
+            if rejected.is_none() && recursive.contains(id.as_str()) {
+                errors.push((Position::End, DiagnosticKind::InvalidRecursion(id.clone())));
             }
-            let name = &shape.name.span;
-            for (index, kind) in self.aggregate_errors(id, rejected_members) {
-                let related = match &kind {
-                    DiagnosticKind::InvalidDefaultTarget(target) => {
-                        default_locations.get(target).cloned()
-                    }
-                    _ => None,
-                };
-                let span = index
-                    .and_then(|i| shape.kind.members().get(i))
-                    .map_or(name, |member| match (&kind, &member.target) {
-                        (
-                            DiagnosticKind::UnexpectedMember(_)
-                            | DiagnosticKind::MemberCaseCollision(_)
-                            | DiagnosticKind::InvalidDefaultTarget(_),
-                            _,
-                        )
-                        | (_, Target::EnumValue(_)) => &member.name.span,
-                        (_, Target::Absolute(text) | Target::Relative(text)) => &text.span,
-                    });
+            for (position, kind) in errors {
+                // Positions also disambiguate overlapping or identical source spans.
+                while let Some((_, child)) =
+                    inline.next_if(|(member, _)| Position::Member(*member) < position)
+                {
+                    self.check_aggregate(source, child, recursive, default_locations, emit)?;
+                }
                 emit(Diagnostic {
+                    primary: SourceRange::new(source, origin.span(position, &kind)),
+                    related: match &kind {
+                        DiagnosticKind::InvalidDefaultTarget(target) => {
+                            default_locations.get(target).cloned()
+                        }
+                        _ => None,
+                    },
                     kind,
-                    primary: SourceRange::new(source, span),
-                    related,
                 })?;
             }
-            if recursive.contains(id) {
-                emit(Diagnostic {
-                    kind: DiagnosticKind::InvalidRecursion(id.to_owned()),
-                    primary: SourceRange::new(source, name),
-                    related: None,
-                })?;
-            }
+        }
+        for (_, child) in inline {
+            self.check_aggregate(source, child, recursive, default_locations, emit)?;
         }
         Ok(())
     }
@@ -95,10 +172,14 @@ impl Model {
     fn aggregate_errors(
         &self,
         id: &str,
-        rejected_members: &[usize],
-    ) -> Vec<(Option<usize>, DiagnosticKind)> {
-        let shape = &self.shapes[id];
+        shape: &ResolvedShape,
+        origin: Option<&Origin<'_>>,
+    ) -> Vec<(Position, DiagnosticKind)> {
         let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
+        let rejected_members = match origin {
+            Some(Origin::Named(_, rejected)) => rejected.as_slice(),
+            _ => &[],
+        };
         let mut errors = Vec::new();
         if matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
             && self
@@ -106,17 +187,20 @@ impl Model {
                 .get(id)
                 .is_some_and(|traits| traits.contains_key(DEFAULT))
         {
-            errors.push((None, DiagnosticKind::InvalidDefaultTarget(id.to_owned())));
+            errors.push((
+                Position::Start,
+                DiagnosticKind::InvalidDefaultTarget(id.to_owned()),
+            ));
         }
         let required: &[&str] = match shape {
             ResolvedShape::List(_) => &["member"],
             ResolvedShape::Map(_) => &["key", "value"],
             ResolvedShape::Union(members) if members.is_empty() => {
-                errors.push((None, DiagnosticKind::EmptyUnion(id.to_owned())));
+                errors.push((Position::Start, DiagnosticKind::EmptyUnion(id.to_owned())));
                 return errors;
             }
             ResolvedShape::Enum(_, members) if members.is_empty() => {
-                errors.push((None, DiagnosticKind::EmptyEnum(id.to_owned())));
+                errors.push((Position::Start, DiagnosticKind::EmptyEnum(id.to_owned())));
                 return errors;
             }
             _ => &[],
@@ -129,13 +213,13 @@ impl Model {
             let name = member.name.as_str();
             if is_enum && target != UNIT {
                 errors.push((
-                    Some(i),
+                    Position::Member(i),
                     DiagnosticKind::InvalidEnumTarget(format!("{id}${name}")),
                 ));
             }
             if !names.insert(name.to_ascii_lowercase()) {
                 errors.push((
-                    Some(i),
+                    Position::Member(i),
                     DiagnosticKind::MemberCaseCollision(format!("{id}${name}")),
                 ));
                 if !is_enum {
@@ -148,10 +232,15 @@ impl Model {
                 DiagnosticKind::UnitTarget(format!("{id}${name}"))
             } else if matches!(shape, ResolvedShape::Map(_))
                 && name == "key"
-                && self.is_non_string_target(namespace, target)
+                && let Some(non_string) = self.non_string_target(
+                    namespace,
+                    target,
+                    origin.and_then(|o| o.member_target(i)),
+                )
             {
-                DiagnosticKind::InvalidMapKey(target.clone())
-            } else if traits.is_some_and(|traits| traits.contains_key(DEFAULT))
+                DiagnosticKind::InvalidMapKey(non_string.to_owned())
+            } else if !matches!(origin, Some(Origin::Inline { .. }))
+                && traits.is_some_and(|traits| traits.contains_key(DEFAULT))
                 && (!matches!(shape, ResolvedShape::Structure(_))
                     || rejected_members.binary_search(&i).is_err()
                         && self.is_invalid_structure_default_target(namespace, target))
@@ -161,11 +250,14 @@ impl Model {
             } else {
                 continue;
             };
-            errors.push((Some(i), kind));
+            errors.push((Position::Member(i), kind));
         }
         for name in required {
             if !shape.members().iter().any(|member| member.name == *name) {
-                errors.push((None, DiagnosticKind::MissingMember(format!("{id}${name}"))));
+                errors.push((
+                    Position::End,
+                    DiagnosticKind::MissingMember(format!("{id}${name}")),
+                ));
             }
         }
         errors
@@ -196,9 +288,23 @@ impl Model {
             })
     }
 
-    fn is_non_string_target(&self, namespace: &str, target: &str) -> bool {
+    fn non_string_target<'target>(
+        &self,
+        namespace: &str,
+        target: &'target str,
+        syntax: Option<&Target>,
+    ) -> Option<&'target str> {
+        if target.is_empty() {
+            // A failed collection still has a known type even without a graph edge.
+            return match syntax {
+                Some(Target::List { .. }) => Some("list"),
+                Some(Target::Map { .. }) => Some("map"),
+                _ => None,
+            };
+        }
         self.member_target_kind(namespace, target)
-            .is_some_and(|kind| !matches!(kind, "string" | "enum"))
+            .filter(|kind| !matches!(*kind, "string" | "enum"))
+            .map(|_| target)
     }
 
     fn invalid_recursions(&self) -> BTreeSet<&str> {

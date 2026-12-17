@@ -521,20 +521,55 @@ impl<'a> Parser<'a> {
     fn parse_member_target(&mut self) -> Result<(Target, usize), ParseError> {
         let _ = self.expect(Kind::Colon, "expected colon after member name")?;
         self.skip_space();
-        if matches!(self.current.kind, Kind::LeftBracket | Kind::LeftBrace)
-            && !self.supports_2_1_syntax()
-        {
+        let target = self.parse_target(0)?;
+        let end = target
+            .span()
+            .map_or(self.current.span.start, |span| span.end);
+        Ok((target, end))
+    }
+
+    fn parse_target(&mut self, depth: usize) -> Result<Target, ParseError> {
+        let opening = self.current.kind;
+        if !matches!(opening, Kind::LeftBracket | Kind::LeftBrace) {
+            let id = self.parse_root_id("expected member target", "expected target shape name")?;
+            let text = self.name(id);
+            return Ok(if text.value.contains('#') {
+                Target::Absolute(text)
+            } else {
+                Target::Relative(text)
+            });
+        }
+        if !self.supports_2_1_syntax() {
             return Err(self.error("inline collections require Smithy 2.1"));
         }
-        let id = self.parse_root_id("expected member target", "expected target shape name")?;
-        let end = id.end;
-        let text = self.name(id);
-        let target = if text.value.contains('#') {
-            Target::Absolute(text)
-        } else {
-            Target::Relative(text)
-        };
-        Ok((target, end))
+        if depth >= rusty_smithy_ast::MAX_INLINE_DEPTH {
+            return Err(self.error("inline collection nesting exceeds 3 levels"));
+        }
+        let start = self.advance().start;
+        self.skip_whitespace();
+        let first = Box::new(self.parse_target(depth + 1)?);
+        self.skip_whitespace();
+        if opening == Kind::LeftBracket {
+            let end = self
+                .expect(Kind::RightBracket, "expected ] after list member")?
+                .end;
+            return Ok(Target::List {
+                span: start..end,
+                member: first,
+            });
+        }
+        let _ = self.expect(Kind::Colon, "expected colon after map key")?;
+        self.skip_whitespace();
+        let value = Box::new(self.parse_target(depth + 1)?);
+        self.skip_whitespace();
+        let end = self
+            .expect(Kind::RightBrace, "expected } after map value")?
+            .end;
+        Ok(Target::Map {
+            span: start..end,
+            key: first,
+            value,
+        })
     }
 
     fn parse_controls(&mut self, statements: &mut Vec<Statement>) -> Result<(), ParseError> {
@@ -605,7 +640,49 @@ fn preview(source: &str) -> Parser<'_> {
 mod tests {
     use test_case::test_case;
 
-    use super::{Parser, ShapeKind, StatementKind, Version, parse_document, preview};
+    use super::{Parser, ShapeKind, StatementKind, Target, Version, parse_document, preview};
+
+    #[test_case("structure"; "structure")]
+    #[test_case("union"; "union")]
+    #[test_case("list"; "list")]
+    #[test_case("map"; "map")]
+    fn inline_target_spans(keyword: &str) {
+        let input = "{ 1. names: [{ // café\r\n String : [ other.ns#Name ] }] }";
+        let (shape, end) = preview(input)
+            .with_block_choices(|parser, choices| parser.parse_member_shape(keyword, 0, choices))
+            .unwrap();
+        assert_eq!(end, input.len());
+        let field = &shape.members()[0];
+        assert_eq!(&input[field.span.clone()], &input[2..end - 2]);
+        let Target::List { member, span } = &field.target else {
+            panic!()
+        };
+        assert_eq!(&input[span.clone()], &input[12..end - 2]);
+        let Target::Map { key, value, .. } = member.as_ref() else {
+            panic!()
+        };
+        assert!(matches!(key.as_ref(), Target::Relative(_)));
+        assert_eq!(&input[key.span().unwrap().clone()], "String");
+        let Target::List { member, .. } = value.as_ref() else {
+            panic!()
+        };
+        assert!(matches!(member.as_ref(), Target::Absolute(_)));
+        assert_eq!(&input[member.span().unwrap().clone()], "other.ns#Name");
+    }
+
+    #[test_case("[[[[T]]]]", 3; "four lists")]
+    #[test_case("[{String: [[String]]}]", 11; "four mixed levels")]
+    #[test_case("{{{[T]: T}: T}: T}", 3; "depth counts keys")]
+    #[test_case("[]", 1; "missing element")]
+    #[test_case("[T}", 2; "wrong closer")]
+    #[test_case("{K V}", 3; "missing colon")]
+    #[test_case("{K: }", 4; "missing value")]
+    #[test_case("[T$m]", 2; "member leaf")]
+    #[test_case("[@required T]", 1; "annotation on element")]
+    fn rejects_inline_target(input: &str, offset: usize) {
+        let error = preview(input).parse_target(0).unwrap_err();
+        assert_eq!(error.span, offset..offset + 1);
+    }
 
     fn preview_members(input: &str, keyword: &str) -> Result<ShapeKind, super::ParseError> {
         preview(input)

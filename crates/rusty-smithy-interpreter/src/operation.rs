@@ -6,9 +6,9 @@ use rusty_smithy_ast::{
 };
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind, FileResolver, ImportBinding, MemberResolution,
-    MetadataValue, Model, ResolvedShape, RootKind, Scope, SourceRange, TRAIT_ID, UNIT,
-    has_trait_definition, is_indexed_declaration, prelude, shape_id,
+    Declarations, Diagnostic, DiagnosticKind, FileResolver, ImportBinding, MetadataValue, Model,
+    ResolvedShape, RootKind, Scope, SourceRange, TRAIT_ID, UNIT, has_trait_definition,
+    is_indexed_declaration, prelude, shape_id,
 };
 
 const INPUT: &str = "smithy.api#input";
@@ -274,7 +274,7 @@ pub(super) fn resolve<'d>(
     properties: &'d [OperationProperty],
     file: &FileResolver<'_, '_>,
     used: &mut IoUses,
-    inline_shape: &mut impl FnMut(String, &'d Shape, MemberResolution),
+    inline_shape: &mut impl FnMut(String, &'d Shape, &mut Vec<Diagnostic>),
     diagnostics: &mut Vec<Diagnostic>,
 ) -> ResolvedOperation {
     let mut operation = ResolvedOperation::default();
@@ -326,7 +326,7 @@ pub(super) fn resolve<'d>(
             }
             if let Some(shape) = inline {
                 file.check_import_collision(shape, &id, diagnostics);
-                inline_shape(id.clone(), shape, file.resolve_members(shape, diagnostics));
+                inline_shape(id.clone(), shape, diagnostics);
             }
             Some(id)
         };
