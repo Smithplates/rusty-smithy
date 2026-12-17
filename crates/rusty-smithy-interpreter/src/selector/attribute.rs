@@ -1010,7 +1010,18 @@ impl Operand<'_> {
         let (Self::Path(first), Self::Path(projection)) = (self, other) else {
             return false;
         };
-        matches!(first.as_slice(), [path @ .., Segment::First] if Self::same_path(path, projection, scope))
+        // Identical property lookups map the first element and the projection
+        // alike. A subsequent function can change what is being compared.
+        let Some(index) = first.iter().rposition(|segment| !matches!(segment, Key(_))) else {
+            return false;
+        };
+        let (prefix, tail) = first.split_at(index);
+        let [Segment::First, properties @ ..] = tail else {
+            return false;
+        };
+        projection
+            .strip_suffix(properties)
+            .is_some_and(|path| Self::same_path(prefix, path, scope))
     }
 
     fn same_path(left: &[Segment<'_>], right: &[Segment<'_>], scope: Part<'_>) -> bool {
@@ -1125,7 +1136,7 @@ impl Comparison<'_> {
         }
         let refers_to_source = |value| source.is_some_and(|source| source.refers_to(value, scope));
         if self.values.iter().any(refers_to_source) && self.matches_self(lhs)
-            || self.operator == "="
+            || matches!(self.operator, "=" | "^=" | "$=" | "*=" | "<=" | ">=")
                 && source.is_some_and(|source| self.first_matches_projection(lhs, scope, source))
         {
             return Some(true);
@@ -1160,11 +1171,18 @@ impl Comparison<'_> {
         scope: Part<'_>,
         source: &Operand<'_>,
     ) -> bool {
+        let first_can_match = |first: &Resolved<'_>| {
+            first.projection == Projection::Absent && self.matches_self(first)
+        };
         self.values.iter().any(|value| {
             if value.is_first_of(source, scope) {
-                return lhs.has_guaranteed_first_text();
+                return lhs.has_guaranteed_first_text()
+                    && value
+                        .resolve(scope)
+                        .is_some_and(|first| first_can_match(&first));
             }
             source.is_first_of(value, scope)
+                && first_can_match(lhs)
                 && value
                     .resolve(scope)
                     .is_some_and(|projection| projection.has_guaranteed_first_text())

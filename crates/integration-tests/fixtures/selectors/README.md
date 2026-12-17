@@ -524,8 +524,12 @@ path, even if the trait is optional. Object field names stay literal.
 Java `4a9450b` confirms these cases in resolved models.
 
 The `(first)` element of a guaranteed nonempty, nonnullable projection
-matches that projection with `=` in either direction. This also applies
-to unresolved error trait keys and to aliased paths.
+provides a reflexive comparison witness in either direction. This covers
+`=`, prefix, suffix, and substring matching, plus `<=` and `>=` for
+required numeric values. Identical property lookups preserve the witness
+when the selected value remains present, as with an unresolved error key's
+`name`. Functions after `(first)` and mismatched paths use ordinary
+comparison.
 
 An identical required numeric scalar matches `<=` and `>=` but cannot
 match `<` or `>`. An identical projection also matches `<=` and `>=`
