@@ -903,6 +903,38 @@ fn checks_default_ranges_on_incomplete_target(
     assert_eq!(findings, expected);
 }
 
+const ROOT_DEFAULT: &str = "@mixin @default(1) integer M\n\
+    @range(min: 2) integer N with [PARENTS]\nstructure S { n: N }";
+const MEMBER_DEFAULT: &str = "@mixin structure M { n: Integer = 1\n}\n\
+    structure S with [PARENTS] { @range(min: 2) n: Integer }";
+
+#[test_case(ROOT_DEFAULT, "Missing, M", &[
+    Kind::DefaultConstraint("a#N".into(), "smithy.api#range min 2, found 1".into()),
+    Kind::DefaultMismatch("a#S$n".into())
+]; "later root default settles range and mismatch")]
+#[test_case(ROOT_DEFAULT, "M, Missing", &[]; "earlier root default remains provisional")]
+#[test_case(MEMBER_DEFAULT, "Missing, M", &[
+    Kind::DefaultConstraint("a#S$n".into(), "smithy.api#range min 2, found 1".into())
+]; "later member default checked against explicit range")]
+#[test_case(MEMBER_DEFAULT, "M, Missing", &[]; "earlier member default remains provisional")]
+fn inherited_default_precedence(template: &str, parents: &str, independent: &[Kind]) {
+    let body = template.replace("PARENTS", parents);
+    let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("defaults", &doc)]);
+    assert!(report.model.is_none());
+    let mut expected = vec![Kind::UnknownTarget("a#Missing".into())];
+    expected.extend_from_slice(independent);
+    assert_eq!(
+        report
+            .diagnostics
+            .into_iter()
+            .map(|d| d.kind)
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
 #[test_case(DATA; "assignments and apply")]
 #[test_case(&JAVA_IDL.replacen("\"2.1\"", "\"2.0\"", 1); "java idl with fixture header adaptation")]
 fn matches_java(source: &str) {
@@ -1044,6 +1076,11 @@ fn locates_mixed_default_mismatch(local: &str, application: &str, primary: &str)
     "@default(1) integer N\nstructure S with [Missing] { y: N }",
     &Kind::UnknownTarget("example#Missing".into()), "Missing", None;
     "omission on incomplete consumer is provisional"
+)]
+#[test_case(
+    "@default(1) integer N\nstructure M { y: N = 1\n}\nstructure S with [M] { y: N }",
+    &Kind::NotAMixin("example#M".into()), "M", None;
+    "invalid parent does not make omission definitive"
 )]
 #[test_case(
     "@mixin @default(1) integer M\ninteger N with [M, Missing]\nstructure S { y: N = 2\n}",

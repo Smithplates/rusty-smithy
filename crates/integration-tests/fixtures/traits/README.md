@@ -209,6 +209,14 @@ Both skip the target's length check when a member has `@length(max:Missing)`.
 Java also reports an error constructing the member constraint from a string;
 Rust reports the unresolved ID without treating it as a string.
 
+With `@trait structure t { a: String b: Integer }`, both report a conflict
+between `@t(a:Missing,b:false)` and `apply S @t(a:"ok",b:1)` on `S`.
+Rust also checks the type of `b` in either order. Both report conflicting
+maxima for `@range(min:Missing,max:5)` and `@range(min:Missing,max:1)`;
+Java also tries to construct a numeric minimum from a string. Both reject
+the number in `@trait(conflicts:[Missing,42])` alongside the unresolved ID.
+Rust checks settled paths without making the failed marker effective.
+
 With `@mixin @range(min:1) integer M`, `@trait integer t with [M, Missing]`,
 and `@t(-1) string S`, both report the missing mixin and skip the range
 check. Java still reports only the missing mixin if `M` follows `Missing`

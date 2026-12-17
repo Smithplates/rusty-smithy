@@ -565,14 +565,14 @@ impl Model {
 }
 
 #[derive(Default)]
-struct GapNodes {
+pub(super) struct GapNodes {
     // Look up placeholders by identity while visiting the assembled evidence tree.
     missing: HashSet<*const Value>,
     parents: HashSet<*const Value>,
 }
 
 impl GapNodes {
-    fn new(root: &Value, paths: &[Vec<GapStep>]) -> Self {
+    pub(super) fn new(root: &Value, paths: &[Vec<GapStep>]) -> Self {
         let mut nodes = Self::default();
         for path in paths {
             let mut value = root;
@@ -589,7 +589,7 @@ impl GapNodes {
         nodes
     }
 
-    fn is_missing(&self, value: &Value) -> bool {
+    pub(super) fn is_missing(&self, value: &Value) -> bool {
         self.missing.contains(&std::ptr::from_ref(value))
     }
 }
