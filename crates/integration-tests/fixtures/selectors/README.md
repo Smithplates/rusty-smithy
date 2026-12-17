@@ -127,6 +127,18 @@ Java's rendering follows the backing number type and can retain scale or
 spell the exponent differently. Numeric ordering is exact; interchange
 retains the original number lexeme.
 
+The [selector grammar](https://smithy.io/2.0/spec/selectors.html#grammar)
+distinguishes quoted path values from function properties. Rust looks up
+`'(length)'`, `'(keys)'`, and `'(values)'` as literal object keys. Pinned
+Java dispatches them as functions even when quoted and rejects whitespace
+inside attribute-function parentheses or after `:` before a selector-function
+name. The grammar permits whitespace between those tokens.
+
+For quoted selector literals, Rust follows Java `4a9450b` rather than the
+grammar's nonempty character range. Both accept empty text, backslashes
+and control characters. The IDL reader decodes escapes once. The selector
+then compares the text up to the matching quote without decoding it again.
+
 Declared edges participate in traversal before negation. Rust rejects
 `member:not(>)` on a structure member and `resource:not(-[put]-> operation)`
 on a resource declaring `put`, even if their targets are missing. Java

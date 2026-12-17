@@ -176,7 +176,7 @@ impl<'d> LocalMixins<'d> {
             .expect("indexed mixin");
         let mut rejected_targets = MixinRejections::new(model.shapes[id].members());
         let Ok(inheritance) = model.inherit(
-            id,
+            (id, false),
             edges,
             exclusions,
             (private, |parent| {
