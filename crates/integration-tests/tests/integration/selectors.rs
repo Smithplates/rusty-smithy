@@ -989,6 +989,16 @@ fn scoped_incomplete_traits(edge: &str, body: &str, filter: &str, rejected: bool
 #[test_case("enum :not([@trait: @{enum|(values)|(length)} {<} @{enum|(values)|(length)|(length)}])", false; "entry lengths cannot be a subset of their digit counts")]
 #[test_case("enum :not([@trait: @{enum|(values)|(length)|(length)} {<} @{enum|(values)|(length)}])", false; "digit counts cannot be a subset of entry lengths")]
 #[test_case("enum [@trait: @{enum|(values)|(length)|(length)} {=} @{enum|(values)|(keys)|(length)|(length)|(length)}]", false; "entry length digits and repeated key lengths are the same set")]
+#[test_case("enum [@trait: @{enum|(values)|(length)} >= @{enum|(values)|(length)}]", false; "projected entry length is greater than or equal to itself")]
+#[test_case("enum [@trait: @{enum|(values)|(length)} <= @{smithy.synthetic#enum|(values)|(length)}]", false; "aliased projected entry length is less than or equal to itself")]
+#[test_case("enum [@trait: @{enum|(values)|value} ^= @{enum|(values)|value}]", false; "projected enum wire is its own prefix")]
+#[test_case("enum [@trait: @{enum|(values)|value} $= @{enum|(values)|value} i]", false; "folded projected enum wire is its own suffix")]
+#[test_case("enum [@trait: @{enum|(values)|value} *= @{enum|(values)|value}]", false; "projected enum wire contains itself")]
+#[test_case("enum :not([@trait: @{enum|(values)|name} >= @{enum|(values)|name}])", false; "projected enum name cannot prove numeric reflexivity")]
+#[test_case("enum [@trait: @{enum|(values)|tags|(values)} *= @{enum|(values)|tags|(values)}]", true; "optional enum tags cannot prove substring reflexivity")]
+#[test_case("enum :not([@trait: '' ^= @{enum|(values)|value}])", false; "empty text has no nonempty wire prefix")]
+#[test_case("enum :not([@trait: '' $= @{enum|(values)|value}])", false; "empty text has no nonempty wire suffix")]
+#[test_case("enum :not([@trait: '' *= @{enum|(values)|value}])", false; "empty text has no nonempty wire substring")]
 #[test_case("enum [trait|enum != '']", true; "enum list is not unequal to empty text")]
 #[test_case("enum [trait|enum|(values) != '']", true; "enum entry is not unequal to empty text")]
 #[test_case("enum [trait|error]", true; "enum probe supplies no error marker")]
@@ -2179,6 +2189,41 @@ fn indexed_projection_comparison(operator: &str, left: &str, right: &str, accept
     check_document_selector(
         &format!("{{a:{left},b:{right}}}"),
         &format!("[@trait|example#info|x: @{{a|(values)}} {operator} @{{b|(values)}} i]"),
+        accepted,
+    );
+}
+
+#[test_case(">=", "[null,2]", true; "a numeric element witnesses projected reflexivity")]
+#[test_case(">=", "[null,true]", false; "a boolean cannot witness numeric reflexivity")]
+#[test_case("^=", "[null]", false; "null cannot witness projected prefix reflexivity")]
+#[test_case("$=", "[null]", false; "null cannot witness projected suffix reflexivity")]
+#[test_case("*=", "[null]", false; "null cannot witness projected substring reflexivity")]
+#[test_case("*=", r#"[null,""]"#, true; "an empty string can witness projected substring reflexivity")]
+fn comparable_projection_reflexivity(operator: &str, values: &str, accepted: bool) {
+    check_document_selector(
+        &format!("{{a:{values}}}"),
+        &format!("[@trait|example#info|x: @{{a|(values)}} {operator} @{{a|(values)}}]"),
+        accepted,
+    );
+}
+
+#[test_case(512, false; "singleton folded equality with 512 distinct alternatives")]
+#[test_case(2_048, false; "singleton folded equality with 2048 distinct alternatives")]
+#[test_case(512, true; "singleton folded equality finds the final alternative")]
+fn folded_scalar_equality_with_many_alternatives(count: usize, accepted: bool) {
+    let left = "Ä".repeat(count * 16);
+    let mut alternatives = String::new();
+    for index in 0..count {
+        write!(alternatives, "'other{index}', ").unwrap();
+    }
+    if accepted {
+        write!(alternatives, "'{}'", "ä".repeat(count * 16)).unwrap();
+    } else {
+        alternatives.push_str("'no match'");
+    }
+    check_document_selector(
+        &format!(r#"{{a:"{left}"}}"#),
+        &format!("[@trait|example#info|x: @{{a}} = {alternatives} i]"),
         accepted,
     );
 }

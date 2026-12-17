@@ -560,9 +560,12 @@ impl<'a> Part<'a> {
         if let Some(text) = self.text(insensitive) {
             return Some(text == expected);
         }
-        if let Some(mut values) = self.finite_values() {
-            return (!values.any(|value| value.text_equals(expected, insensitive) != Some(false)))
-                .then_some(false);
+        if let Some(values) = self.finite_values() {
+            let mut comparisons = values.map(|value| value.text_equals(expected, insensitive));
+            let first = comparisons.next()??;
+            return comparisons
+                .all(|result| result == Some(first))
+                .then_some(first);
         }
         let possible = match self {
             // The comparison has already folded the expected text if needed.
@@ -1015,6 +1018,13 @@ impl Comparison<'_> {
         if lhs.has_parts() == Some(false) {
             return Some(false);
         }
+        if matches!(self.operator, "=" | "!=")
+            && lhs.optional.is_none()
+            && let [part] = lhs.parts.as_slice()
+            && let Some(text) = part.text(self.insensitive)
+        {
+            return self.compare_single_text(&text, scope);
+        }
         let refers_to_source = |value| source.is_some_and(|source| source.refers_to(value, scope));
         if self.values.iter().any(refers_to_source) && self.matches_self(lhs) {
             return Some(true);
@@ -1044,20 +1054,29 @@ impl Comparison<'_> {
     }
 
     fn matches_self(&self, lhs: &Resolved<'_>) -> bool {
-        if self.operator == "=" {
-            return lhs.parts.iter().any(|part| !part.may_lack_text());
-        }
-        let [part] = lhs.parts.as_slice() else {
-            return false;
-        };
-        if lhs.projection != Projection::Absent || part.may_lack_text() {
-            return false;
-        }
         match self.operator {
-            "<=" | ">=" => part.number_or_bound(true).is_some(),
-            "^=" | "$=" | "*=" => true,
+            "=" | "^=" | "$=" | "*=" => lhs.parts.iter().any(|part| !part.may_lack_text()),
+            "<=" | ">=" => lhs
+                .parts
+                .iter()
+                .any(|part| part.number_or_bound(true).is_some()),
             _ => false,
         }
+    }
+
+    fn compare_single_text(&self, text: &str, scope: Part<'_>) -> Option<bool> {
+        super::local_result(
+            self.values.iter().map(|value| {
+                value.resolve(scope)?.any_part(|part| {
+                    if matches!(part, Part::Node(Value::Null)) {
+                        return Some(false);
+                    }
+                    part.text_equals(text, self.insensitive)
+                        .map(|equal| equal == (self.operator == "="))
+                })
+            }),
+            true,
+        )
     }
 
     fn covers_finite_domains(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> bool {
@@ -1499,6 +1518,9 @@ fn may_match_unknown_fragment(
         return false;
     }
     if let Some(text) = a.text(insensitive) {
+        if text.is_empty() && b.has_nonempty_unknown_text() {
+            return false;
+        }
         return match b {
             Part::UnknownLength(minimum) => has_length_fragment(&text, operator, *minimum),
             // A one-component namespace is also an identifier.
