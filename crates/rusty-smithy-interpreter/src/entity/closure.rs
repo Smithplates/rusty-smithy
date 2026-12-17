@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Report, ResolvedService};
-use crate::{DiagnosticKind, Model, ResolvedShape, UNIT, prelude};
+use crate::{DiagnosticKind, Model, ResolvedShape, prelude};
 
 impl Model {
     // Enter/leave frames keep deep containment independent of the call stack.
@@ -83,12 +83,7 @@ impl Model {
             if let Some(entity) = shape.entity() {
                 pending.extend(entity.relationships().into_iter().map(|(_, target)| target));
             } else if let ResolvedShape::Operation(op) = shape {
-                pending.extend(op.errors.iter().map(String::as_str));
-                pending.extend(
-                    [op.input.as_str(), op.output.as_str()]
-                        .into_iter()
-                        .filter(|id| *id != UNIT),
-                );
+                pending.extend(op.effective_relationships().map(|(_, target)| target));
             } else if !matches!(shape, ResolvedShape::Enum(..)) {
                 pending.extend(shape.members().iter().map(|member| member.target.as_str()));
             }
