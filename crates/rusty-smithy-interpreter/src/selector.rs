@@ -1895,9 +1895,7 @@ impl Graph<'_> {
         state: ErrorState,
         evidence: Evidence,
     ) -> Vec<(ErrorState, Witness)> {
-        let mode = if evidence == Evidence::Ordinary
-            && (state.1 != ErrorValue::Unassigned || matches!(step, Step::Local(_)))
-        {
+        let mode = if evidence == Evidence::Ordinary && state.1 != ErrorValue::Unassigned {
             Evidence::Definite
         } else {
             evidence
@@ -2047,9 +2045,10 @@ impl Graph<'_> {
             return self.error_filter(state, step) == Some(true);
         }
         match step {
-            Step::Local(steps) if !step.has_guarded_filter() => {
-                steps.iter().all(|step| self.matches_filter(step, i))
+            Step::Local(steps) if step.has_guarded_filter() => {
+                self.local_witness(steps, state, Evidence::Ordinary) == Witness::Pass
             }
+            Step::Local(steps) => steps.iter().all(|step| self.matches_filter(step, i)),
             Step::Union(arms) => arms
                 .iter()
                 .any(|arm| arm.steps.iter().all(|step| self.matches_filter(step, i))),

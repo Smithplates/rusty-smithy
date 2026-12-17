@@ -236,6 +236,7 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("resource:not(:is(-[read]->, -[put]-> *))", "@mark resource S { put: Missing }", true; "declared missing put supplies an existence alternative")]
 #[test_case("resource:not(-[put]-> [trait|documentation])", "@mark resource S { put: Missing }", false; "missing put does not guarantee a destination trait")]
 #[test_case("resource[trait|error ?= false][trait|error ?= false]:not(-[put]-> [trait|documentation])", "@mark resource S { put: Missing }", false; "grouped filters retain ordinary negation on resolved resources")]
+#[test_case("resource[trait|error ?= false][trait|error ?= false]:not(-[put]-> [trait|error=client])", MISSING_PUT, false; "grouped ordinary negation works without a required error target")]
 #[test_case("structure:test(> member > :not(< member > [trait|error=client] [trait|error=server]))", MISSING_DATA, false; "direct traversal shares its destination error choice")]
 #[test_case("structure:test(> member > :not(:is(< member > [trait|error=client]) [trait|error=server]))", MISSING_DATA, false; "union arm shares its destination choice with the suffix")]
 #[test_case("structure:test(> member > :not(:is(< member > [trait|error=client]) [trait|error=client]))", MISSING_DATA, true; "union arm can share a compatible destination choice")]
@@ -563,6 +564,8 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> [trait|(values)=client])", "@mark operation S { errors: [Missing] }", true; "projected error value remains uncertain")]
 #[test_case("operation:not(-[error]-> [trait|error!=other])", "@mark operation S { errors: [Missing] }", true; "both legal values differ from other")]
 #[test_case("operation:not(-[error]-> [trait|error=client])", "@mark operation S { errors: [Missing] }", false; "client is not guaranteed under negation")]
+#[test_case("operation[trait|error ?= false][trait|error ?= false]:not(-[error]-> [trait|error=client])", MISSING_ERROR, false; "grouped ordinary negation still accepts an unproven client")]
+#[test_case("operation:test(-[error]-> [trait|error ?= true][trait|error ?= true]:not(< operation -[error]-> [trait|error=client]))", MISSING_ERROR, true; "grouped negation still checks a pinned error choice")]
 #[test_case("operation:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=server])", MISSING_ERROR, true; "sequential negations cannot exclude both values")]
 #[test_case("operation:test(:not(-[error]-> [trait|error=client])) :not(-[error]-> [trait|error=server])", MISSING_ERROR, true; "test wrapper keeps client exclusion")]
 #[test_case("operation:in(:not(-[error]-> [trait|error=client])) :not(-[error]-> [trait|error=server])", MISSING_ERROR, true; "membership wrapper keeps client exclusion")]
@@ -848,7 +851,8 @@ fn split_topdown_outputs(suffix: &str, body: &str, rejected: Option<&str>) {
 
 #[test_case(&format!("{SPLIT_TEST}{SPLIT_ROOT}"), SHARED_ERROR, None; "test guards converge at a shared root")]
 #[test_case(&format!("[trait|error ?= false]{SPLIT_TEST}[trait|error ?= false]{SPLIT_ROOT}"), SHARED_ERROR, None; "grouped test guards converge at a shared root")]
-#[test_case(&format!("[trait|error ?= false]operation:not(-[error]-> [trait|error=client])[trait|error ?= false]{SPLIT_ROOT}"), SHARED_ERROR, Some("example#Z"); "grouped exclusion still needs a definite miss")]
+#[test_case(&format!("operation:not(-[error]-> [trait|error=client]){SPLIT_ROOT}"), SHARED_ERROR, None; "ordinary negation can reach a shared root")]
+#[test_case(&format!("[trait|error ?= false]operation:not(-[error]-> [trait|error=client])[trait|error ?= false]{SPLIT_ROOT}"), SHARED_ERROR, None; "grouped ordinary negation can reach a shared root")]
 #[test_case(&format!("{SPLIT_IN}{SPLIT_ROOT}"), SHARED_ERROR, None; "membership guards converge at a shared root")]
 #[test_case(&format!(":is({SPLIT_TEST}, blob){SPLIT_ROOT}"), SHARED_ERROR, None; "union arm retains test guards through its suffix")]
 #[test_case(&format!("string:not(:root({SPLIT_TEST}{SPLIT_ROOT}))"), SHARED_ERROR, Some("example#Z"); "negation sees the guaranteed shared root")]
@@ -1888,24 +1892,17 @@ fn check_distinct_errors(count: usize, selector: &str) {
     check_unknown_targets(selector, &body, count);
 }
 
-#[test]
-fn nested_traversal_can_reach_an_independent_error_choice() {
-    let text = marked_selector_source(
-        "structure:test(> member > [id|name=Missing] :not([trait|error=client] :test(< member < structure > member > [trait|error=server])))",
+#[test_case("Other", Some("example#S"); "independent target can be server")]
+#[test_case("Unreachable", None; "unreachable target cannot supply server")]
+fn nested_traversal_can_reach_an_independent_error_choice(name: &str, rejected: Option<&str>) {
+    check_guarded_selection(
+        &format!(
+            "structure:test(> member > [id|name=Missing] :not([trait|error=client] :test(< member < structure > member > [id|name={name}] [trait|error=server])))"
+        ),
         "@mark structure S { x: Missing, y: Other }",
+        2,
+        rejected,
     );
-    let document = parse_document(&text).unwrap();
-    let report = assemble_with_diagnostics(&[("test", &document)]);
-    let [first, second, error] = report.diagnostics.as_slice() else {
-        panic!("{report:?}");
-    };
-    assert!(matches!(&first.kind, DiagnosticKind::UnknownTarget(id) if id == "example#Missing"));
-    assert!(matches!(&second.kind, DiagnosticKind::UnknownTarget(id) if id == "example#Other"));
-    assert!(
-        matches!(&error.kind, DiagnosticKind::InvalidTraitTarget { target, trait_id, .. }
-        if target == "example#S" && trait_id == "example#mark")
-    );
-    assert_eq!(&text[error.primary.span.clone()], "@mark");
 }
 
 fn check_unknown_targets(selector: &str, body: &str, count: usize) {
