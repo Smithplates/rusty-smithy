@@ -25,6 +25,13 @@ but writes `$x` overrides as member applications. Pinned Java accepts both
 forms and omits the repeated declaration in JSON and IDL. This preserves
 the effective model but loses the declaration for later parent replacement.
 
+When a resource and a mixin both supply `$id`, Rust keeps the resource
+target and local position for in-memory parent replacement. Like pinned
+Java, both writers omit the inherited `$id` declaration and emit only its
+local trait applications. Reloading this sparse output loses the resource
+binding. Replacing the parent after reload drops `id` or rejects an
+orphaned application if no new parent supplies it.
+
 Both implementations accept JSON list and map consumers with inherited members
 only and reject inherited operation errors that are private to another namespace.
 Pinned Java `4a9450b` concatenates repeated array-valued `document` traits.

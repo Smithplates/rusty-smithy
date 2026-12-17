@@ -148,6 +148,7 @@ pub(super) struct Graph<'a> {
     pub ids: BTreeMap<String, usize>,
     pub root_count: usize,
     pub has_missing_errors: bool,
+    unavailable_mixins: Option<&'a BTreeSet<&'a str>>,
     trait_definitions: OnceCell<Vec<usize>>,
     pub string_targets: Vec<usize>,
     missing: Vec<MissingEdge<'a>>,
@@ -211,6 +212,7 @@ impl<'a> Graph<'a> {
             }
         }
         if let Some(recovery) = recovery {
+            graph.unavailable_mixins = Some(recovery.unavailable_mixins);
             for (owner, errors) in recovery.missing_errors {
                 if let Some(&source) = graph.ids.get(owner) {
                     for target in errors {
@@ -226,6 +228,11 @@ impl<'a> Graph<'a> {
         }
         graph.link_declared(recovery.map(|r| r.missing_members));
         graph
+    }
+
+    pub(super) fn has_incomplete_mixins(&self, index: usize) -> bool {
+        matches!((&self.nodes[index].id, self.unavailable_mixins),
+            (VertexId::Known(id), Some(ids)) if ids.contains(id.as_str()))
     }
 
     pub(super) fn trait_definitions(&self) -> &[usize] {
