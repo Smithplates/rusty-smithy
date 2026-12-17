@@ -40,6 +40,10 @@ Differences observed with `$version: "2.0"`:
 - Java accepts year `0000` and epochs outside the [Timestamp range],
   including `253402300800`. Rust checks both spellings from
   `0001-01-01T00:00:00Z` through `9999-12-31T23:59:59.999Z`.
+- Rust accepts `1e-999999999999999999999999999999999999999` as a numeric
+  `Timestamp` default and preserves the literal through IDL and JSON round
+  trips. Pinned Java rejects the original IDL and both Rust outputs during
+  number parsing: the exponent exceeds Java's `BigDecimal` limits.
 - Java accepts numeric `1e40` for `Float` and `1e400` for `Double`.
   Rust rejects numeric overflow and permits the explicit strings
   `"Infinity"`, `"-Infinity"`, and `"NaN"`.
