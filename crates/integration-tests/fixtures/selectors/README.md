@@ -320,6 +320,17 @@ selectors on the same operation:
   Rust also reports `InvalidTraitTarget` because a client could disqualify
   the operation. Both reject a resolved client and accept a resolved server.
 
+For `@mark operation S { errors: [Missing] }`, pinned Java `4a9450b` and
+Rust report only the unresolved reference for these selectors. Both accept
+all three with `Missing` resolved as either client or server:
+
+- `operation $e(-[error]-> [trait|error=client]) :topdown(*, [var|e] :not(${e}))`
+- `operation $e(-[error]-> [trait|error=client]) :not([var|e] :not(${e}))`
+- `operation $e(-[error]-> [trait|error=client] < operation) :not(${e} -[error]-> [trait|error=server])`
+
+The projection and read agree on membership. Returning to the operation
+preserves the choice for `Missing`; a different error could still be server.
+
 The [named probes](../../tests/integration/selectors.rs) use this body
 under `$version: "2.0"` and `namespace example`:
 
