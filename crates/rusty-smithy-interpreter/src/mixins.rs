@@ -133,8 +133,54 @@ fn index_members(
     changed
 }
 
-// Circular marker dependencies may restore slots or traits until this round.
-pub(super) const REMOVALS_ONLY: usize = 64;
+pub(super) struct Reconciliation<'a, 'b> {
+    rounds: usize,
+    max_depth: usize,
+    members: Vec<HashSet<&'a str>>,
+    eligibility: HashMap<&'b str, bool>,
+    pub(super) only_remove: bool,
+}
+
+impl<'a, 'b> Reconciliation<'a, 'b> {
+    pub(super) fn new(declarations: &Declarations<'_>, roots: usize) -> Self {
+        // An acyclic dependency path visits each candidate slot and each
+        // root's trait eligibility at most once. Independent cycles can have
+        // a very long combined period, so do not wait for them to synchronize.
+        let slots: usize = declarations.values().map(|d| d.inherited.len()).sum();
+        Self {
+            rounds: 0,
+            max_depth: slots + roots,
+            members: Vec::new(),
+            eligibility: HashMap::new(),
+            only_remove: false,
+        }
+    }
+
+    // Compare against one checkpoint, doubling the interval between snapshots.
+    // A repeated state proves a cycle; a long chain alone does not.
+    pub(super) fn record(
+        &mut self,
+        ordered: &[&str],
+        declarations: &Declarations<'a>,
+        eligible: &HashMap<&'b str, bool>,
+    ) {
+        if self.only_remove {
+            return;
+        }
+        self.rounds += 1;
+        let members = ordered.iter().map(|id| &declarations[*id].inherited);
+        if self.rounds >= self.max_depth
+            || (self.rounds > 1
+                && self.eligibility == *eligible
+                && members.clone().eq(&self.members))
+        {
+            self.only_remove = true;
+        } else if self.rounds.is_power_of_two() {
+            self.members = members.cloned().collect();
+            self.eligibility.clone_from(eligible);
+        }
+    }
+}
 
 pub(super) fn reconcile_members(
     ordered: &[&str],
@@ -142,7 +188,7 @@ pub(super) fn reconcile_members(
     declarations: &mut Declarations<'_>,
     traits: &BTreeMap<String, Traits>,
     exclusions: &Exclusions,
-    round: usize,
+    state: &Reconciliation<'_, '_>,
 ) -> bool {
     let mut rejected = HashSet::new();
     for &id in ordered {
@@ -164,12 +210,12 @@ pub(super) fn reconcile_members(
     }
     // Losing inherited privacy can restore an edge. For circular marker
     // dependencies eventually allow removals only, bounding recovery by slots.
-    (round != 0 || !rejected.is_empty())
+    (state.rounds != 0 || !rejected.is_empty())
         && index_members(
             ordered,
             parents,
             declarations,
-            round >= REMOVALS_ONLY,
+            state.only_remove,
             |id, parent| !rejected.contains(&(id, parent)),
         )
 }
