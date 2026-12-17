@@ -4,8 +4,6 @@ use crate::{EntityRef, Model, ResolvedShape, Traits, prelude};
 
 use super::is_kind;
 
-static NO_TRAITS: Traits = Traits::new();
-
 fn has_member_targets(kind: &str) -> bool {
     !matches!(kind, "enum" | "intEnum")
 }
@@ -31,6 +29,7 @@ fn target_kind(label: &str) -> TargetKind {
 
 #[derive(Clone, Copy)]
 struct MissingEdge<'a> {
+    owner: usize,
     label: &'static str,
     target: &'a str,
     kind: TargetKind,
@@ -58,7 +57,7 @@ pub(super) enum VertexId {
 pub(super) struct Vertex<'a> {
     pub id: VertexId,
     pub kind: &'static str,
-    pub traits: &'a Traits,
+    pub traits: Option<&'a Traits>,
     pub required_trait: Option<&'static str>,
     pub version: Option<&'a str>,
     pub unresolved_member: bool,
@@ -98,12 +97,14 @@ pub(super) struct Graph<'a> {
     pub ids: BTreeMap<String, usize>,
     pub root_count: usize,
     pub string_targets: Vec<usize>,
-    missing: BTreeMap<usize, Vec<MissingEdge<'a>>>,
-    missing_errors: BTreeMap<&'a str, usize>,
+    missing: Vec<MissingEdge<'a>>,
 }
 
 impl<'a> Graph<'a> {
-    pub(super) fn new(model: &'a Model) -> Self {
+    pub(super) fn new(
+        model: &'a Model,
+        missing_members: Option<&'a BTreeMap<String, String>>,
+    ) -> Self {
         let mut graph = Self::default();
         for shape in prelude::SHAPES {
             let id = format!("smithy.api#{}", shape.name);
@@ -131,10 +132,11 @@ impl<'a> Graph<'a> {
         }
         for index in 0..graph.nodes.len() {
             let traits = graph.nodes[index].traits;
-            for id in traits.keys() {
+            for id in traits.into_iter().flat_map(Traits::keys) {
                 let _ = graph.edge(index, "trait", id);
             }
         }
+        graph.link_declared(missing_members);
         graph
     }
 
@@ -143,11 +145,11 @@ impl<'a> Graph<'a> {
         self.push(
             VertexId::Known(id.to_owned()),
             kind,
-            model.schema_traits(id),
+            Some(model.schema_traits(id)),
         );
     }
 
-    fn push(&mut self, id: VertexId, kind: &'static str, traits: &'a Traits) {
+    fn push(&mut self, id: VertexId, kind: &'static str, traits: Option<&'a Traits>) {
         self.nodes.push(Vertex {
             id,
             kind,
@@ -181,18 +183,8 @@ impl<'a> Graph<'a> {
         kind: TargetKind,
     ) {
         if !self.edge(owner, label, target) {
-            // A declared error always implies a structure with @error. Include
-            // it before evaluating negations, even when the target is missing.
-            if kind == TargetKind::Error {
-                let dest = self.missing_errors.get(target).copied().unwrap_or_else(|| {
-                    let dest = self.placeholder(VertexId::Known(target.into()), kind);
-                    let _ = self.missing_errors.insert(target, dest);
-                    dest
-                });
-                self.link(owner, label, dest);
-                return;
-            }
-            self.missing.entry(owner).or_default().push(MissingEdge {
+            self.missing.push(MissingEdge {
+                owner,
                 label,
                 target,
                 kind,
@@ -200,53 +192,19 @@ impl<'a> Graph<'a> {
         }
     }
 
-    pub(super) fn has_declared_missing_neighbor(
-        &self,
-        sources: &BTreeSet<usize>,
-        labels: &[&str],
-    ) -> bool {
-        !self.missing.is_empty()
-            && sources.iter().any(|source| {
-                self.missing.get(source).is_some_and(|edges| {
-                    edges.iter().any(|edge| {
-                        !edge.target.is_empty()
-                            && is_selected_label(self.nodes[*source].kind, edge.label, labels)
-                    })
-                })
-            })
-    }
-
-    pub(super) fn with_missing_edges(
-        &self,
-        unavailable: &BTreeSet<&str>,
-        missing_members: &BTreeMap<String, String>,
-    ) -> Option<Self> {
-        if self.missing.is_empty() && unavailable.is_empty() {
-            return None;
-        }
-        let mut graph = self.clone();
-        // Only a traversal of an incomplete relationship can reach a placeholder.
-        // Starting shapes, lookup by ID, and the resolved model stay unchanged.
-        let edges: Vec<_> = self
-            .missing
-            .iter()
-            .flat_map(|(&owner, edges)| edges.iter().copied().map(move |edge| (owner, edge)))
-            .map(|(owner, mut edge)| {
-                if edge.target.is_empty()
-                    && let VertexId::Known(member) = &self.nodes[owner].id
-                    && let Some(target) = missing_members.get(member)
-                {
-                    edge.target = target;
-                }
-                (owner, edge)
-            })
-            .collect();
-        let mut data_requirements: BTreeMap<_, _> = self
-            .missing_errors
-            .keys()
-            .map(|&target| (target, Some(TargetKind::Error)))
-            .collect();
-        for &(_, MissingEdge { target, kind, .. }) in &edges {
+    // Declared edges exist before negation. Their endpoints are reachable
+    // through traversal only, never as starting shapes or by ID lookup.
+    fn link_declared(&mut self, missing_members: Option<&'a BTreeMap<String, String>>) {
+        let mut edges = std::mem::take(&mut self.missing);
+        let mut data_requirements = BTreeMap::new();
+        for edge in &mut edges {
+            if edge.target.is_empty()
+                && let VertexId::Known(member) = &self.nodes[edge.owner].id
+                && let Some(target) = missing_members.and_then(|map| map.get(member))
+            {
+                edge.target = target;
+            }
+            let MissingEdge { target, kind, .. } = *edge;
             let is_restricted_data = match kind {
                 TargetKind::Shape(kind) => kind != "dataType" && is_kind(kind, "dataType"),
                 TargetKind::StringFamily | TargetKind::Error => true,
@@ -258,23 +216,18 @@ impl<'a> Graph<'a> {
                 }
             }
         }
-        let mut missing_targets: BTreeMap<_, _> = self
-            .missing_errors
-            .iter()
-            .map(|(&target, &dest)| ((target, TargetKind::Error), dest))
-            .collect();
-        for (
+        let mut missing_targets = BTreeMap::new();
+        for MissingEdge {
             owner,
-            MissingEdge {
-                label,
-                target,
-                mut kind,
-            },
-        ) in edges
+            label,
+            target,
+            mut kind,
+        } in edges
         {
             if target.is_empty() {
-                let dest = graph.placeholder(VertexId::Anonymous, kind);
-                graph.link(owner, label, dest);
+                // Rejected member spellings imply no usable target identity.
+                let dest = self.placeholder(VertexId::Anonymous, kind);
+                self.link(owner, label, dest);
                 continue;
             }
             // Share a generic data reference with a unique restricted data
@@ -286,9 +239,16 @@ impl<'a> Graph<'a> {
             }
             let dest = *missing_targets
                 .entry((target, kind))
-                .or_insert_with(|| graph.placeholder(VertexId::Known(target.into()), kind));
-            graph.link(owner, label, dest);
+                .or_insert_with(|| self.placeholder(VertexId::Known(target.into()), kind));
+            self.link(owner, label, dest);
         }
+    }
+
+    pub(super) fn with_inherited_edges(&self, unavailable: &BTreeSet<&str>) -> Option<Self> {
+        if unavailable.is_empty() {
+            return None;
+        }
+        let mut graph = self.clone();
         for id in unavailable {
             let Some(&owner) = self.ids.get(*id) else {
                 continue;
@@ -314,8 +274,7 @@ impl<'a> Graph<'a> {
                 }
             }
         }
-        // A missing member may link to an existing error without adding a node.
-        (!self.missing.is_empty() || graph.nodes.len() != self.nodes.len()).then_some(graph)
+        (graph.nodes.len() != self.nodes.len()).then_some(graph)
     }
 
     fn placeholder(&mut self, id: VertexId, kind: TargetKind) -> usize {
@@ -325,7 +284,7 @@ impl<'a> Graph<'a> {
             TargetKind::Error => {
                 // Operation and service errors require @error, but the
                 // relationship says nothing about its client/server value.
-                self.push(id, "structure", &NO_TRAITS);
+                self.push(id, "structure", None);
                 self.nodes[dest].required_trait = Some(crate::operation::ERROR);
                 let _ = self.edge(dest, "trait", crate::operation::ERROR);
                 return dest;
@@ -335,7 +294,7 @@ impl<'a> Graph<'a> {
                 crate::aggregate::STRING_TARGET_KINDS[0]
             }
         };
-        self.push(id, kind, &NO_TRAITS);
+        self.push(id, kind, None);
         dest
     }
 
