@@ -33,6 +33,11 @@ functions are errors. Unknown relationship identifiers match no edges;
 Java also logs a warning. Each consumer retains a direct `mixin` edge to
 each declared parent. `>` selects direct parents, `<` selects direct
 consumers, and `~>` reaches ancestors transitively.
+For `structure:test(-[mixin]-> :not([trait|error]))`, pinned Java accepts
+a plain structure mixin and reports `TraitTarget` on the consumer when
+its parent has `@error("client")`. An unresolved parent guarantees `@mixin`,
+not the absence of `@error`.
+
 Nesting is capped at 100 levels including the outer expression, matching
 Java (99 nested `:test` calls pass; 100 fail). Traversal uses visited sets, not recursion
 over the model. The prelude catalog excludes documentation and synthetic

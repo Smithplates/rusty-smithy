@@ -2286,6 +2286,59 @@ fn expand_again(
     }
 }
 
+const IMPLICIT_ENUM_MIXINS: &str = r#"{"smithy":"2.0","shapes":{
+    "example#Old":{"type":"enum","traits":{"smithy.api#mixin":{}},
+                   "members":{"A":{"target":"smithy.api#Unit"}}},
+    "example#New":{"type":"enum","traits":{"smithy.api#mixin":{}},
+                   "members":{"A":{"target":"smithy.api#Unit","traits":{"smithy.api#enumValue":"new"}}}},
+    "example#Middle":{"type":"enum","mixins":[{"target":"example#Old"}],"traits":{"smithy.api#mixin":{}}},
+    "example#Child":{"type":"enum","mixins":[{"target":"example#Middle"}]},
+    "example#Override":{"type":"enum","mixins":[{"target":"example#Middle"}]},
+    "example#Override$A":{"type":"apply","traits":{"smithy.api#enumValue":"fixed"}}
+}}"#;
+
+#[test]
+fn json_expansion_keeps_inferred_enum_values_out_of_sparse_applies() {
+    let model = from_json_ast(IMPLICIT_ENUM_MIXINS).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    let idl = &to_idl(&model).unwrap()["example.smithy"];
+    for target in ["example#Middle$A", "example#Child$A"] {
+        assert!(!json.contains(&format!("\"{target}\"")), "{json}");
+        assert!(!idl.contains(&format!("apply {target} ")), "{idl}");
+    }
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+    let edited = json.replace(
+        r#""smithy.api#enumValue":"A""#,
+        r#""smithy.api#enumValue":"edited""#,
+    );
+    let reloaded = from_json_ast(&edited).unwrap();
+    assert_eq!(
+        reloaded.traits["example#Child$A"]["smithy.api#enumValue"],
+        Value::String("edited".into())
+    );
+}
+
+#[test_case(false; "mutable")]
+#[test_case(true; "consuming")]
+fn reexpansion_replaces_inherited_implicit_enum_values(consume: bool) {
+    let mut model = from_json_ast(IMPLICIT_ENUM_MIXINS).unwrap();
+    let mut parents = model.mixins.clone();
+    drop(parents.insert("example#Middle".into(), vec!["example#New".into()]));
+    expand_again(&mut model, &parents, consume).unwrap();
+    for (target, expected) in [
+        ("example#Middle$A", "new"),
+        ("example#Child$A", "new"),
+        ("example#Override$A", "fixed"),
+    ] {
+        assert_eq!(
+            model.traits[target]["smithy.api#enumValue"],
+            Value::String(expected.into()),
+            "{target}"
+        );
+    }
+    model.validate_mixins().unwrap();
+}
+
 #[test_case(false, "assembled"; "mutable assembled")]
 #[test_case(true, "assembled"; "consuming assembled")]
 #[test_case(false, "json"; "mutable JSON reload")]
