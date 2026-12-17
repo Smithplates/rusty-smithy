@@ -1,7 +1,8 @@
 mod node;
+mod tagged;
 mod traits;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 
@@ -12,7 +13,7 @@ use rusty_smithy_ast::{
 
 use crate::lexer::{Kind, Token, next_token};
 
-use self::node::NodeContext;
+use self::node::{BlockChoices, NodeContext};
 
 /// The first syntax or version error encountered in a document.
 #[derive(Debug, PartialEq, Eq)]
@@ -45,6 +46,28 @@ impl std::error::Error for ParseError {}
 /// versions, duplicate names or more than 64 nested node containers.
 pub fn parse_document(source: &str) -> Result<Document, ParseError> {
     let mut parser = Parser::new(source);
+    let first = parse_statements(&mut parser);
+    if first.is_ok() {
+        return first;
+    }
+    // A block can contain an entire apparent statement, including its line
+    // break. Reconsider completed statements only if the document fails.
+    for _ in 0..node::MAX_RETRIES {
+        if !parser.retry_statement() {
+            break;
+        }
+        parser = Parser {
+            alternatives: parser.alternatives,
+            ..Parser::new(source)
+        };
+        if let Ok(doc) = parse_statements(&mut parser) {
+            return Ok(doc);
+        }
+    }
+    first
+}
+
+fn parse_statements(parser: &mut Parser<'_>) -> Result<Document, ParseError> {
     parser.skip_whitespace();
     let mut statements = parser
         .documentation
@@ -89,8 +112,10 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
             }
             parser.parse_apply()?
         } else {
-            let annotations = parser.parse_annotations()?;
-            parser.parse_shape(has_namespace, annotations)?
+            parser.with_block_choices(|parser, choices| {
+                let annotations = parser.parse_annotations(choices)?;
+                parser.parse_shape(has_namespace, annotations, choices)
+            })?
         };
         statements.push(statement);
         parser.finish_statement(&mut statements)?;
@@ -98,7 +123,7 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
     Ok(Document {
         effective_version: parser.effective_version,
         statements,
-        dangling_documentation: parser.dangling_documentation,
+        dangling_documentation: std::mem::take(&mut parser.dangling_documentation),
     })
 }
 
@@ -116,21 +141,31 @@ struct Parser<'a> {
     documentation: Vec<SpannedText>,
     dangling_documentation: Vec<Range<usize>>,
     adjacent_documentation: Option<usize>,
+    alternatives: BTreeMap<usize, BlockChoices>,
+    #[cfg(test)]
+    preview_2_1: bool,
 }
 
 impl<'a> Parser<'a> {
     fn new(source: &'a str) -> Self {
         Self {
             source,
-            current: next_token(source, 0),
+            current: next_token(source, 0, false),
             effective_version: Version::V2_0,
             documentation: Vec::new(),
             dangling_documentation: Vec::new(),
             adjacent_documentation: None,
+            alternatives: BTreeMap::new(),
+            #[cfg(test)]
+            preview_2_1: false,
         }
     }
 
     fn supports_2_1_syntax(&self) -> bool {
+        #[cfg(test)]
+        if self.preview_2_1 {
+            return true;
+        }
         match self.effective_version {
             Version::V2_0 => false,
         }
@@ -155,7 +190,11 @@ impl<'a> Parser<'a> {
     }
 
     fn advance(&mut self) -> Range<usize> {
-        let next = next_token(self.source, self.current.span.end);
+        let next = next_token(
+            self.source,
+            self.current.span.end,
+            self.supports_2_1_syntax(),
+        );
         std::mem::replace(&mut self.current, next).span
     }
 
@@ -188,14 +227,30 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn finish_statement(&mut self, statements: &mut Vec<Statement>) -> Result<(), ParseError> {
-        self.skip_space();
+    fn require_statement_end(&self) -> Result<(), ParseError> {
+        let token = if self.current.kind == Kind::Space {
+            &next_token(
+                self.source,
+                self.current.span.end,
+                self.supports_2_1_syntax(),
+            )
+        } else {
+            &self.current
+        };
         if !matches!(
-            self.current.kind,
+            token.kind,
             Kind::Newline | Kind::Comment | Kind::Documentation | Kind::Eof
         ) {
-            return Err(self.error("expected a line break"));
+            return Err(ParseError {
+                span: token.span.clone(),
+                message: "expected a line break",
+            });
         }
+        Ok(())
+    }
+
+    fn finish_statement(&mut self, statements: &mut Vec<Statement>) -> Result<(), ParseError> {
+        self.require_statement_end()?;
         self.skip_whitespace();
         statements.extend(self.documentation.drain(..).map(documentation_statement));
         Ok(())
@@ -251,6 +306,7 @@ impl<'a> Parser<'a> {
         &mut self,
         has_namespace: bool,
         annotations: Annotations,
+        choices: &mut BlockChoices,
     ) -> Result<Statement, ParseError> {
         let scalar = match self.text() {
             "apply" => return Err(self.error("cannot annotate an apply statement")),
@@ -278,7 +334,7 @@ impl<'a> Parser<'a> {
         let (kind, end) = if let Some(scalar) = scalar {
             (ShapeKind::Simple(scalar), name_span.end)
         } else {
-            self.parse_structure()?
+            self.parse_structure(choices)?
         };
         Ok(Statement {
             span: start..end,
@@ -290,7 +346,10 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_structure(&mut self) -> Result<(ShapeKind, usize), ParseError> {
+    fn parse_structure(
+        &mut self,
+        choices: &mut BlockChoices,
+    ) -> Result<(ShapeKind, usize), ParseError> {
         let documentation_start = self.documentation.len();
         self.skip_whitespace();
         let _ = self.expect(Kind::LeftBrace, "expected opening brace for structure")?;
@@ -301,7 +360,7 @@ impl<'a> Parser<'a> {
             if matches!(self.current.kind, Kind::RightBrace | Kind::Eof) {
                 break;
             }
-            let annotations = self.parse_annotations()?;
+            let annotations = self.parse_annotations(choices)?;
             if !self.supports_2_1_syntax() && self.is_member_index_prefix() {
                 return Err(self.error("member indexes require Smithy 2.1"));
             }
@@ -376,7 +435,7 @@ impl<'a> Parser<'a> {
         let mut keys = HashSet::new();
         while self.current.kind == Kind::Dollar {
             let start = self.advance().start;
-            let key = self.parse_unique_key(&mut keys, "duplicate control key")?;
+            let key = self.parse_unique_key(|key| keys.insert(key), "duplicate control key")?;
             self.skip_space();
             let _ = self.expect(Kind::Colon, "expected colon after control key")?;
             self.skip_space();
@@ -391,7 +450,7 @@ impl<'a> Parser<'a> {
                 } else {
                     NodeContext::Ordinary
                 };
-                let value = self.parse_node(0, context)?;
+                let value = self.parse_node(context)?;
                 StatementKind::Control { key, value }
             };
             let span = start..self.current.span.start;

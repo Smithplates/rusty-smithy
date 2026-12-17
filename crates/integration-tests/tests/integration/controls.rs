@@ -176,12 +176,14 @@ fn selects_version_per_file(header: &str, declared: Option<&str>) {
 #[test_case("#\"unterminated", "expected node value"; "unterminated quote without tag")]
 #[test_case("# hex \"01\"", "expected node value"; "separated tag identifier")]
 #[test_case("#1 \"01\"", "expected node value"; "adjacent number")]
+#[test_case("#__ \"01\"", "expected node value"; "underscores without identifier")]
 #[test_case("#hex", "expected node value"; "missing opening quote")]
 #[test_case("#hex true", "expected node value"; "unquoted payload")]
 #[test_case("#hex\n\"01\"", "expected node value"; "newline before opening quote")]
 #[test_case("#hex\"01\"", "tagged string literals require Smithy 2.1"; "adjacent opening quote")]
 #[test_case("#hex \"01\"", "tagged string literals require Smithy 2.1"; "space before opening quote")]
 #[test_case("#hex\t\"", "tagged string literals require Smithy 2.1"; "tab before unterminated quote")]
+#[test_case("#_9unknown \t\"x\"", "tagged string literals require Smithy 2.1"; "unknown valid tag name")]
 fn distinguishes_tagged_string_prefixes(value: &str, message: &str) {
     let prefix = "$version: \"2.0\"\nmetadata a = ";
     let error = parse_document(&format!("{prefix}{value}")).unwrap_err();

@@ -43,10 +43,44 @@ impl Kind {
     }
 }
 
+pub(super) enum StringTag {
+    Regex,
+    Binary,
+    Hex,
+    Timestamp,
+}
+
+impl StringTag {
+    pub(super) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "re" => Some(Self::Regex),
+            "b" => Some(Self::Binary),
+            "hex" => Some(Self::Hex),
+            "timestamp" => Some(Self::Timestamp),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn tagged_literal_name(rest: &str) -> Option<&str> {
+    let body = rest.strip_prefix('#')?;
+    let end = identifier_len(body);
+    let name = &body[..end];
+    (crate::is_valid_identifier(name)
+        && body[end..].trim_start_matches([' ', '\t']).starts_with('"'))
+    .then_some(name)
+}
+
+pub(super) fn has_known_tagged_literal_prefix(rest: &str) -> bool {
+    tagged_literal_name(rest)
+        .and_then(StringTag::from_name)
+        .is_some()
+}
+
 /// Reads one token at a UTF-8 character boundary, including the end of the source.
-pub(super) fn next_token(source: &str, offset: usize) -> Token {
+pub(super) fn next_token(source: &str, offset: usize, allow_tags: bool) -> Token {
     let rest = &source[offset..];
-    let (kind, len) = scan_trivia(rest).unwrap_or_else(|| scan_non_trivia(rest));
+    let (kind, len) = scan_trivia(rest).unwrap_or_else(|| scan_non_trivia(rest, allow_tags));
     Token {
         kind,
         span: offset..offset + len,
@@ -82,13 +116,11 @@ fn scan_trivia(rest: &str) -> Option<(Kind, usize)> {
     })
 }
 
-fn scan_non_trivia(rest: &str) -> (Kind, usize) {
+fn scan_non_trivia(rest: &str, allow_tags: bool) -> (Kind, usize) {
     match rest.chars().next() {
-        Some('-' | '0'..='9') => scan_number(rest),
+        Some('-' | '0'..='9') => scan_number(rest, allow_tags),
         Some(ch) if is_identifier_char(ch) => {
-            let len = rest
-                .find(|ch| !is_identifier_char(ch))
-                .unwrap_or(rest.len());
+            let len = identifier_len(rest);
             let kind = if crate::is_valid_identifier(&rest[..len]) {
                 Kind::Identifier
             } else {
@@ -119,11 +151,16 @@ fn is_identifier_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
 
+fn identifier_len(rest: &str) -> usize {
+    rest.find(|ch| !is_identifier_char(ch))
+        .unwrap_or(rest.len())
+}
+
 fn is_disallowed_control(ch: char) -> bool {
     ch < ' ' && ch != '\t'
 }
 
-fn scan_number(rest: &str) -> (Kind, usize) {
+fn scan_number(rest: &str, allow_tags: bool) -> (Kind, usize) {
     let is_digit = |ch: char| ch.is_ascii_digit();
     let magnitude = rest.strip_prefix('-').unwrap_or(rest);
     let mut tail = magnitude.trim_start_matches(is_digit);
@@ -142,7 +179,7 @@ fn scan_number(rest: &str) -> (Kind, usize) {
         let digits = signed_digits.unwrap_or(exponent);
         let after = digits.trim_start_matches(is_digit);
         let has_digits = digits.len() != after.len();
-        if signed_digits.is_some() || !starts_adjacent_id(after, has_digits) {
+        if signed_digits.is_some() || !starts_adjacent_id(after, has_digits, allow_tags) {
             tail = after;
             valid &= has_digits;
         }
@@ -155,7 +192,10 @@ fn scan_number(rest: &str) -> (Kind, usize) {
 
 // Prefer an exponent unless it strands ID punctuation or an underscore-only
 // identifier. Without digits, keep e/E with an identifier but reject a lone e/E.
-fn starts_adjacent_id(after: &str, has_digits: bool) -> bool {
+fn starts_adjacent_id(after: &str, has_digits: bool, allow_tags: bool) -> bool {
+    if allow_tags && has_known_tagged_literal_prefix(after) {
+        return false;
+    }
     if after.starts_with('_') {
         return !has_digits
             || !after
@@ -203,7 +243,7 @@ mod tests {
     fn assert_token_progress(source: &str) {
         let mut offset = 0;
         loop {
-            let Token { kind, span } = next_token(source, offset);
+            let Token { kind, span } = next_token(source, offset, false);
             assert_eq!(span.start, offset);
             if kind == Kind::Eof {
                 assert_eq!(span, source.len()..source.len());
@@ -253,7 +293,7 @@ mod tests {
         for &(suffix, kind, lexeme) in cases {
             let source = format!("é{suffix}");
             assert_eq!(
-                next_token(&source, offset),
+                next_token(&source, offset, false),
                 Token {
                     kind,
                     span: offset..offset + lexeme.len(),

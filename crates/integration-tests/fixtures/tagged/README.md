@@ -1,0 +1,39 @@
+# Tagged strings (#34)
+
+Assemble `values.smithy` with [Smithy Java `4a9450b`](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/TaggedStringLiteral.java).
+Print each metadata value with `Node.printJson`. Both `"2.1"` and `"2"` give:
+
+```text
+quoted=["^\\d+\\\"$","iVBORw0KGgo=","iVBORw0KGgo=",1704067200.123]
+blocks=["^\\d+$","w6nwn5iACg==","gcH7",-0.001]
+```
+
+The private parser tests compare each tag with an ordinary node. Public Rust
+rejects `"2.1"` at the header pending the compatibility gate. Bare `"2"` still
+selects 2.0. For each `metadata x=#…` case in `tests/integration/nodes.rs`
+under explicit `"2.0"`, both loaders reject `#` at 2:12.
+
+Differences under the [2.1 grammar](https://smithy.io/2.0/spec/idl.html#tagged-string-literals):
+
+- Both split `[true#re"x"]` and `[1e2#b"x"]` into two values. Rust also splits
+  `[false#re "x"]` using the tag's optional `SP`; Java rejects it.
+- Java combines `#hex "a b"` into `"qw=="` and rejects `#hex "ff,00"`.
+  Rust requires adjacent `HexPair` digits and accepts commas as `WS` between pairs.
+  Both reject `#hex "f,f"`.
+- Rust accepts `//` and `///` as `WS` between hex pairs when terminated by LF
+  or CRLF. `//` limits its first scalar to tab, U+0020–U+002E, or
+  U+0030–U+10FFF. Java rejects `/` in hex contents. Both accept `#` comments
+  through the end of the literal.
+- Java removes a backslash followed by LF in `#b` and strips bare CR in `#re`.
+  Rust rejects both: `RawQuotedChar` excludes escaped newlines and `NL` requires LF.
+- Java rejects `#re """ \r\nfoo"""` with `Text block must start with a new line`.
+  Rust accepts it because `RawTextBlock` allows optional `SP` before `NL`.
+- Java accepts `2024-01-01T24:00:00Z` and `1970-06-30T23:59:60Z`.
+  Rust requires hours 00–23 and checks UTC leap seconds against the pinned
+  IERS Bulletin C 72 table, per [RFC 3339 §5.7](https://www.rfc-editor.org/rfc/rfc3339#section-5.7).
+  Rust projects `2017-01-01T00:59:60.123456+01:00` to `1483228799.123`,
+  matching the equivalent UTC spelling. Java rejects the offset spelling.
+- Java rejects `2024-01-01T00:00:00.1234567891Z`. RFC 3339 allows unbounded
+  fractional digits; Rust truncates to `1704067200.123`.
+- Java throws for invalid contents such as `#b "\400"` or `#hex "abc"`.
+  Rust returns a parse error spanning the literal body and delimiters.

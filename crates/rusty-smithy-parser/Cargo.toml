@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+base64 = "0.22.1"
+chrono = { version = "0.4.45", default-features = false }
 rusty-smithy-ast = { path = "../rusty-smithy-ast" }
 
 [dev-dependencies]

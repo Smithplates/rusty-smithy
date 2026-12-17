@@ -3,6 +3,10 @@ use std::str::Chars;
 
 /// Decodes a quoted or text-block token already validated by the lexer.
 pub(super) fn decode_string(text: &str) -> Option<String> {
+    decode_escapes(&raw_content(text)?)
+}
+
+pub(super) fn raw_content(text: &str) -> Option<Cow<'_, str>> {
     let is_text_block = text.starts_with("\"\"\"");
     let delimiter = if is_text_block { "\"\"\"" } else { "\"" };
     let body = text.strip_prefix(delimiter)?.strip_suffix(delimiter)?;
@@ -13,9 +17,9 @@ pub(super) fn decode_string(text: &str) -> Option<String> {
     };
     if is_text_block {
         let (_, content) = normalized.split_once('\n')?;
-        decode_escapes(&strip_incidental_spaces(content))
+        Some(Cow::Owned(strip_incidental_spaces(content)))
     } else {
-        decode_escapes(&normalized)
+        Some(normalized)
     }
 }
 
