@@ -33,32 +33,47 @@ struct File<'a> {
     declarations: &'a Declarations<'a>,
     failed_enum_values: &'a mut HashSet<String>,
     values: &'a LocatedTraits,
-    phase: Phase,
+    phase: Phase<'a>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Phase {
-    Relationships,
-    Remaining,
+#[derive(Clone, Copy)]
+pub(super) enum Phase<'a> {
+    Relationships(&'a HashSet<String>),
+    Remaining(&'a HashSet<String>),
 }
 
-impl Phase {
-    fn visits(self, traits: &[Trait]) -> bool {
-        self == Self::Remaining || traits.iter().any(is_relationship_spelling)
+impl Phase<'_> {
+    fn is_remaining(self) -> bool {
+        matches!(self, Self::Remaining(_))
     }
 
-    fn includes(self, is_root: bool, id: &str) -> bool {
-        (is_root && operation::is_relationship_trait(id)) == (self == Self::Relationships)
+    fn visits(self, traits: &[Trait]) -> bool {
+        self.is_remaining() || traits.iter().any(is_relationship_spelling)
+    }
+
+    fn includes(self, target: &str, id: &str, declarations: &Declarations<'_>) -> bool {
+        let (Self::Relationships(targets) | Self::Remaining(targets)) = self;
+        let early = !shape_id::is_member_id(target)
+            && operation::is_relationship_trait(
+                id,
+                || {
+                    declarations.get(target).is_some_and(|declaration| {
+                        matches!(declaration.shape.kind, ShapeKind::Operation { .. })
+                    })
+                },
+                || targets.contains(target),
+            );
+        early != self.is_remaining()
     }
 
     fn may_include(self, is_root: bool, annotation: &Trait) -> bool {
-        self == Self::Remaining || (is_root && is_relationship_spelling(annotation))
+        self.is_remaining() || (is_root && is_relationship_spelling(annotation))
     }
 }
 
 fn is_relationship_spelling(annotation: &Trait) -> bool {
     let name = annotation.id.value.as_str();
-    operation::is_relationship_trait(name)
+    operation::is_relationship_trait(name, || true, || true)
         || matches!(
             name,
             "trait" | "input" | "output" | "mixin" | "private" | "error"
@@ -98,7 +113,7 @@ impl Applications {
         (source, document): (&str, &Document),
         scope: Scope<'_>,
         declarations: &Declarations<'_>,
-        phase: Phase,
+        phase: Phase<'_>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Vec<Application> {
         let mut applications = Vec::new();
@@ -131,7 +146,7 @@ impl Applications {
                             &mut applications,
                             diagnostics,
                         );
-                        if phase == Phase::Remaining {
+                        if phase.is_remaining() {
                             file.attach_members(&id, shape, &mut applications, diagnostics);
                         }
                     }
@@ -147,7 +162,7 @@ impl Applications {
                         file.attach(&id, None, traits, None, &mut applications, diagnostics);
                         continue;
                     };
-                    if phase == Phase::Remaining {
+                    if phase.is_remaining() {
                         diagnostics.push(Diagnostic {
                             kind,
                             primary: SourceRange::new(source, &target.span),
@@ -389,7 +404,7 @@ impl File<'_> {
             phase,
             ..
         } = *self;
-        if let Some(doc) = documentation.filter(|_| phase == Phase::Remaining) {
+        if let Some(doc) = documentation.filter(|_| phase.is_remaining()) {
             applications.push(Application {
                 target: target.to_owned(),
                 id: "smithy.api#documentation".into(),
@@ -411,7 +426,7 @@ impl File<'_> {
             .filter(|annotation| phase.may_include(root, annotation))
         {
             let (id, exists, import) = shape_id::resolve(&annotation.id.value, scope, declarations);
-            if !phase.includes(root, &id) {
+            if !phase.includes(target, &id, declarations) {
                 continue;
             }
             let related = import.map(|target| SourceRange::new(source, &target.span));

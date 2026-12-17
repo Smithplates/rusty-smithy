@@ -1,6 +1,6 @@
 //! Assembly and semantic validation of Smithy documents.
 
-use std::collections::{BTreeMap, HashMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::convert::Infallible;
 use std::fmt;
 use std::ops::Range;
@@ -429,6 +429,7 @@ fn index_declarations<'a, E>(
 }
 
 struct FileState<'d> {
+    namespace: &'d str,
     imports: BTreeMap<&'d str, ImportBinding<'d>>,
     import_count: usize,
     diagnostics: Vec<Diagnostic>,
@@ -439,7 +440,7 @@ fn collect_file_state<'d, E>(
     declarations: &Declarations<'_>,
     effective: &mut traits::Applications,
     emit: &mut Emit<'_, E>,
-) -> Result<Vec<FileState<'d>>, E> {
+) -> Result<(Vec<FileState<'d>>, HashSet<String>), E> {
     let mut file_state = Vec::with_capacity(files.len());
     for (file_index, &(source, document)) in files.iter().enumerate() {
         let namespace = namespace(document);
@@ -450,29 +451,33 @@ fn collect_file_state<'d, E>(
             for diagnostic in diagnostics.drain(..) {
                 emit(diagnostic)?;
             }
-            effective.seed_io_markers(declarations);
         }
         let import_count = diagnostics.len();
-        // Later applications can affect relationships in earlier files.
-        let applications = effective.collect(
-            file_index,
-            (source, document),
-            Scope::File {
-                namespace,
-                imports: &imports,
-            },
-            declarations,
-            traits::Phase::Relationships,
-            &mut diagnostics,
-        );
-        effective.merge(applications, declarations, &mut diagnostics);
         file_state.push(FileState {
+            namespace,
             imports,
             import_count,
             diagnostics,
         });
     }
-    Ok(file_state)
+    let operation_targets = operation::referenced_targets(declarations, &file_state);
+    effective.seed_io_markers(declarations);
+    // Later applications can affect relationships in earlier files.
+    for (file_index, (&file, state)) in files.iter().zip(&mut file_state).enumerate() {
+        let applications = effective.collect(
+            file_index,
+            file,
+            Scope::File {
+                namespace: state.namespace,
+                imports: &state.imports,
+            },
+            declarations,
+            traits::Phase::Relationships(&operation_targets),
+            &mut state.diagnostics,
+        );
+        effective.merge(applications, declarations, &mut state.diagnostics);
+    }
+    Ok((file_state, operation_targets))
 }
 
 fn assemble_model<'d, E>(
@@ -481,7 +486,8 @@ fn assemble_model<'d, E>(
 ) -> Result<Model, E> {
     let declarations = index_declarations(files, emit)?;
     let mut effective = traits::Applications::default();
-    let file_state = collect_file_state(files, &declarations, &mut effective, emit)?;
+    let (file_state, operation_targets) =
+        collect_file_state(files, &declarations, &mut effective, emit)?;
     let mut resolved = BTreeMap::new();
     let mut aggregates = Vec::new();
     let mut insert = |id: String, file_index, source, shape: &'d Shape, definition| {
@@ -502,6 +508,7 @@ fn assemble_model<'d, E>(
     let mut io_uses = operation::IoUses::default();
     for (file_index, (&(source, document), state)) in files.iter().zip(file_state).enumerate() {
         let FileState {
+            namespace,
             imports,
             import_count,
             diagnostics: mut syntax,
@@ -509,7 +516,6 @@ fn assemble_model<'d, E>(
         for diagnostic in syntax.drain(..import_count) {
             emit(diagnostic)?;
         }
-        let namespace = namespace(document);
         let applications = effective.collect(
             file_index,
             (source, document),
@@ -518,7 +524,7 @@ fn assemble_model<'d, E>(
                 imports: &imports,
             },
             &declarations,
-            traits::Phase::Remaining,
+            traits::Phase::Remaining(&operation_targets),
             &mut syntax,
         );
         effective.merge(applications, &declarations, &mut syntax);
@@ -599,13 +605,6 @@ struct FileResolver<'a, 'd> {
 }
 
 impl FileResolver<'_, '_> {
-    fn scope(&self) -> Scope<'_> {
-        Scope::File {
-            namespace: self.namespace,
-            imports: self.imports,
-        }
-    }
-
     fn check_import_collision(&self, shape: &Shape, id: &str, diagnostics: &mut Vec<Diagnostic>) {
         if let Some(import) = self.imports.get(shape.name.value.as_str()) {
             diagnostics.push(Diagnostic {

@@ -1314,6 +1314,66 @@ fn stops_at_first_target_before_lowering_later_tag_arrays() {
     assert_eq!(&first[error.span], "Missing");
 }
 
+#[test_case(""; "without operations")]
+#[test_case("operation Read { input: Request }\nstructure Request {}"; "with an unrelated operation")]
+fn stops_at_first_target_before_lowering_unrelated_mixin_arrays(operation: &str) {
+    let first = format!("{HEADER}structure S {{ m: Missing }}\n{operation}");
+    let target = parse_document(&first).unwrap();
+    let local_traits = "\"smithy.api#documentation\",".repeat(16_384);
+    let application = parse_document(&format!(
+        "{HEADER}apply T @mixin(localTraits: [{local_traits}])"
+    ))
+    .unwrap();
+    let declaration = parse_document(&format!("{HEADER}structure T {{}}")).unwrap();
+    // Reuse the parsed application to stress lowering independently of parsing.
+    let mut files = vec![("first", &target), ("declaration", &declaration)];
+    files.extend(std::iter::repeat_n(("apply", &application), 64));
+    let error = assemble(&files).unwrap_err();
+    assert_eq!(error.source, "first");
+    assert_eq!(&first[error.span], "Missing");
+}
+
+#[test_case("@mixin(localTraits: [\"smithy.api#documentation\"])", true; "equal values coalesce")]
+#[test_case("@mixin", false; "different values retain the first location")]
+fn deferred_mixin_preserves_cross_file_application_order(annotation: &str, valid: bool) {
+    let source = format!("{HEADER}apply T @mixin(localTraits: [\"smithy.api#documentation\"])");
+    let application = parse_document(&source).unwrap();
+    let definition_source = format!("{HEADER}{annotation} structure T {{}}");
+    let definition = parse_document(&definition_source).unwrap();
+    let files = [("apply", &application), ("definition", &definition)];
+    if valid {
+        let model = assemble(&files).unwrap();
+        assert_eq!(
+            model.traits["example.traits#T"]["smithy.api#mixin"],
+            Value::Object(BTreeMap::from([(
+                "localTraits".into(),
+                Value::Array(vec![Value::String("smithy.api#documentation".into())]),
+            )]))
+        );
+    } else {
+        let report = assemble_with_diagnostics(&files);
+        let [finding] = report.diagnostics.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert_eq!(
+            finding.kind,
+            DiagnosticKind::TraitConflict {
+                target: "example.traits#T".into(),
+                trait_id: "smithy.api#mixin".into(),
+            }
+        );
+        assert_eq!(finding.primary.source, "definition");
+        assert_eq!(&definition_source[finding.primary.span.clone()], annotation);
+        let related = finding.related.as_ref().unwrap();
+        assert_eq!(related.source, "apply");
+        assert_eq!(
+            &source[related.span.clone()],
+            &source[source.find('@').unwrap()..]
+        );
+        assert_eq!(assemble(&files).unwrap_err(), finding.clone().into());
+    }
+}
+
 #[test]
 fn rejects_duplicate_decoded_argument() {
     let source = include_str!("../../fixtures/traits/duplicate.smithy");
