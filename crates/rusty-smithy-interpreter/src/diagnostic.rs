@@ -78,6 +78,8 @@ pub enum DiagnosticKind {
     UnknownImport(String),
     /// Relationship targeting an undefined shape.
     UnknownTarget(String),
+    /// A service or resource directly targets a private shape in another namespace.
+    PrivateTarget(String),
     /// Invalid service or resource relationship.
     InvalidRelationship {
         /// Property keyword.
@@ -130,6 +132,10 @@ pub enum DiagnosticKind {
     MixinKind(String),
     /// An inherited member resolves to incompatible targets.
     MixinConflict(String),
+    /// Two effective member IDs differ only in case.
+    MemberCaseConflict(String, String),
+    /// A `with` clause references a private mixin in a different namespace.
+    PrivateMixin(String),
     /// A mixin cannot be an ordinary relationship target.
     MixinTarget(String),
     /// Resource mixins may only contribute traits.
@@ -144,6 +150,8 @@ pub enum DiagnosticKind {
     UnknownTrait(String),
     /// A shape used as a trait without a trait definition.
     NotATrait(String),
+    /// A mixin used as a trait.
+    MixinTrait(String),
     /// Missing shape or member in an apply statement.
     UnknownApplyTarget(String),
     /// A trait cannot be added to a prelude definition.
@@ -181,6 +189,8 @@ pub enum DiagnosticKind {
     IndexTarget(String),
     /// Only services can require indexes across their closure.
     IndexedTarget(String),
+    /// The indexed trait requires an object value.
+    InvalidIndexedValue(String),
     /// Wire indexes must fit a positive unsigned 16-bit integer.
     IndexRange(String),
     /// An indexable member has no wire index.
@@ -217,17 +227,16 @@ impl Diagnostic {
     }
 }
 
+const MEMBER_INDEX_BOUNDS: &str = "member index must be between 1 and 2147483647";
+
 impl fmt::Display for DiagnosticKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidTraitValue {
                 target,
-                trait_id,
+                trait_id: id,
                 reason,
-            } => write!(
-                f,
-                "invalid trait value for {trait_id} on {target}: {reason}"
-            ),
+            } => write!(f, "invalid trait value for {id} on {target}: {reason}"),
             Self::UnknownTraitField(target, id, path) => {
                 write!(f, "unknown structure field {path} in {id} on {target}")
             }
@@ -251,6 +260,9 @@ impl fmt::Display for DiagnosticKind {
             Self::ResourceCycle(id) => write!(f, "resource containment cycle through {id}"),
             Self::MultipleBindings(id) => write!(f, "multiple bindings for {id}"),
             Self::InvalidResourceField(name) => write!(f, "invalid resource field {name}"),
+            Self::PrivateTarget(id) => {
+                write!(f, "cannot target private shape {id} across namespaces")
+            }
             Self::InvalidMemberTarget(id) => write!(
                 f,
                 "service, resource, operation or dedicated input/output {id} cannot be a member target"
@@ -275,6 +287,12 @@ impl fmt::Display for DiagnosticKind {
             Self::NotAMixin(id) => write!(f, "{id} is not a mixin"),
             Self::MixinKind(id) => write!(f, "incompatible mixin type for {id}"),
             Self::MixinConflict(id) => write!(f, "conflicting mixin member {id}"),
+            Self::MemberCaseConflict(id, earlier) => {
+                write!(f, "member {id} conflicts with {earlier} by case")
+            }
+            Self::PrivateMixin(id) => {
+                write!(f, "private mixin {id} cannot be used outside its namespace")
+            }
             Self::MixinTarget(id) => write!(f, "mixin {id} cannot be a relationship target"),
             Self::MixinResource(id) => write!(f, "resource mixin {id} cannot define properties"),
             Self::MixinIo(id) => write!(f, "operation mixin {id} cannot define input or output"),
@@ -282,17 +300,15 @@ impl fmt::Display for DiagnosticKind {
             Self::UnknownTraitValueTarget(id) => write!(f, "unknown trait value target {id}"),
             Self::UnknownTrait(id) => write!(f, "unknown trait {id}"),
             Self::NotATrait(id) => write!(f, "{id} is not a trait definition"),
+            Self::MixinTrait(id) => write!(f, "mixin {id} cannot be applied as a trait"),
             Self::UnknownApplyTarget(id) => write!(f, "unknown apply target {id}"),
             Self::ImmutablePrelude(id) => write!(f, "cannot apply traits to prelude shape {id}"),
-            Self::InvalidEnumValue(id, expected) => {
-                write!(f, "expected {expected} enum value for {id}")
-            }
+            Self::InvalidEnumValue(id, kind) => write!(f, "expected {kind} enum value for {id}"),
             Self::DuplicateEnumValue(id) => write!(f, "duplicate enum value for {id}"),
-            Self::InvalidMemberIndex => {
-                f.write_str("member index must be between 1 and 2147483647")
-            }
+            Self::InvalidMemberIndex => f.write_str(MEMBER_INDEX_BOUNDS),
             Self::IndexTarget(id) => write!(f, "idx cannot target {id}"),
             Self::IndexedTarget(id) => write!(f, "indexed cannot target {id}"),
+            Self::InvalidIndexedValue(id) => write!(f, "indexed on {id} must be an object"),
             Self::IndexRange(id) => {
                 write!(f, "idx on {id} must be an integer from 1 through 65535")
             }
