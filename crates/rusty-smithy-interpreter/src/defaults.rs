@@ -54,11 +54,12 @@ impl Model {
     pub(super) fn check_defaults<E>(
         &self,
         ordered: &[(&str, Aggregate<'_>)],
-        defaults: &Sources,
+        sources: &crate::ValidationSources,
         enum_values: &BTreeMap<&str, EnumValues<usize>>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        let mut cache = schema::ValidationCache::default();
+        let defaults = &sources.defaults;
+        let mut cache = schema::ValidationCache::for_assembly(self, sources);
         for (source, aggregate) in ordered {
             let Some((root, Origin::Named(origin))) = &aggregate.definition else {
                 continue;
