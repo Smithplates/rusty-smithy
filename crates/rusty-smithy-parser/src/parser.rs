@@ -334,10 +334,7 @@ impl<'a> Parser<'a> {
         } else {
             current
         };
-        if !matches!(
-            token.kind,
-            Kind::Newline | Kind::Comment | Kind::Documentation | Kind::Eof
-        ) {
+        if !token.kind.is_statement_end() {
             return Err(ParseError {
                 span: token.span.clone(),
                 message: "expected a line break",
@@ -849,7 +846,9 @@ impl<'a> Parser<'a> {
             {
                 recovery_start = end;
                 recoverable = true;
-            } else if matches!(self.current.kind, Kind::LeftBracket | Kind::LeftBrace) {
+            } else if self.current.kind.is_statement_end()
+                || matches!(self.current.kind, Kind::LeftBracket | Kind::LeftBrace)
+            {
                 recoverable = true;
             }
             let value = self.parse_node(context)?;
@@ -927,9 +926,7 @@ impl<'a> Parser<'a> {
                 let _ = complete_blocks.entry(start).or_insert(offset);
             }
             match kind {
-                Kind::Newline | Kind::Comment | Kind::Documentation | Kind::Eof
-                    if delimiters.is_empty() =>
-                {
+                kind if kind.is_statement_end() && delimiters.is_empty() => {
                     // A retry can also shift the opening of a later block.
                     return complete_blocks
                         .range(..start)

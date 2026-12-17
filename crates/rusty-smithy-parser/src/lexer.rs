@@ -36,6 +36,13 @@ pub(super) enum Kind {
 }
 
 impl Kind {
+    pub(super) fn is_statement_end(self) -> bool {
+        matches!(
+            self,
+            Self::Newline | Self::Comment | Self::Documentation | Self::Eof
+        )
+    }
+
     pub(super) fn is_whitespace(self) -> bool {
         matches!(
             self,
