@@ -35,23 +35,34 @@ pub(super) fn can_define_trait(kind: &str) -> bool {
     !matches!(kind, "operation" | "service" | "resource")
 }
 
-fn forbidden_trait_definition_kind(
-    target: &str,
-    declarations: &Declarations<'_>,
-) -> Option<&'static str> {
-    declarations
-        .get(target)
-        .map(|decl| decl.shape.kind.keyword())
-        .filter(|kind| !can_define_trait(kind))
+fn forbidden_trait_definition_kind(target: &str, declarations: &Declarations<'_>) -> Option<Kind> {
+    let shape_kind = declarations.get(target)?.shape.kind.keyword();
+    match shape_kind {
+        "operation" => Some(Kind::InvalidOperationTraitDefinition(target.into())),
+        _ if !can_define_trait(shape_kind) => Some(Kind::InvalidEntityTraitDefinition {
+            shape_kind,
+            id: target.into(),
+        }),
+        _ => None,
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Applications {
     values: BTreeMap<String, BTreeMap<String, (Value, Origin)>>,
+    arrays: HashMap<String, HashMap<String, ArrayEvidence>>,
     mixin_locations: MixinLocations,
 }
 
 pub(super) type Origins = BTreeMap<String, BTreeMap<String, Origin>>;
+// Inherited incomplete arrays participate in precedence without local sites.
+pub(super) type IncompleteArrays = HashMap<String, HashMap<String, Option<ArrayEvidence>>>;
+
+pub(super) struct ArrayEvidence {
+    pub length: usize,
+    pub origin: Origin,
+    incomplete: bool,
+}
 
 pub(super) struct Origin {
     pub first: SourceRange,
@@ -118,10 +129,45 @@ pub(super) struct Application {
     pub(super) target: String,
     pub(super) id: String,
     value: Option<Value>,
+    failed_array_len: Option<usize>,
     pub(super) is_apply: bool,
     location: SourceRange,
     kind: &'static str,
     is_user_trait_reference: bool,
+}
+
+impl Application {
+    fn record_array(&self, applications: &mut Applications, file_index: usize) {
+        let len = match &self.value {
+            Some(Value::Array(items)) if matches!(self.kind, "list" | "set") => Some(items.len()),
+            _ => self.failed_array_len,
+        };
+        let Some(len) = len else {
+            return;
+        };
+        let array = applications
+            .arrays
+            .entry(self.target.clone())
+            .or_default()
+            .entry(self.id.clone())
+            .or_insert_with(|| ArrayEvidence {
+                length: 0,
+                origin: Origin::new(self.location.clone(), file_index, false),
+                incomplete: false,
+            });
+        if len > 0 {
+            if array.length == 0 {
+                array.origin.first = self.location.clone();
+            } else {
+                array
+                    .origin
+                    .appended
+                    .push((array.length, self.location.clone()));
+            }
+        }
+        array.length += len;
+        array.incomplete |= self.failed_array_len.is_some();
+    }
 }
 
 struct File<'a> {
@@ -308,11 +354,17 @@ fn index_trait(index: &SpannedText) -> Option<Trait> {
     })
 }
 
-fn should_keep_failure(id: &str, kind: &str, node: Option<&Node>) -> bool {
-    matches!(id, defaults::ID | ENUM_VALUE | MIXIN)
-        || TRACKED.contains(&id)
-        || (matches!(kind, "list" | "set")
-            && node.is_some_and(|node| matches!(node.kind, NodeKind::Array(_))))
+fn should_keep_failure(id: &str) -> bool {
+    matches!(id, defaults::ID | ENUM_VALUE | MIXIN) || TRACKED.contains(&id)
+}
+
+fn failed_array_len(value: Option<&Value>, kind: &str, node: Option<&Node>) -> Option<usize> {
+    match node.map(|node| &node.kind) {
+        Some(NodeKind::Array(items)) if value.is_none() && matches!(kind, "list" | "set") => {
+            Some(items.len())
+        }
+        _ => None,
+    }
 }
 
 // Numeric trait equality can discard the original spelling.
@@ -444,27 +496,21 @@ impl Applications {
         sources: &mut ValidationSources,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        for Application {
-            target,
-            id,
-            value,
-            location,
-            kind,
-            is_user_trait_reference,
-            ..
-        } in applications
-        {
-            if is_user_trait_reference && !is_trait(&id) {
+        for application in applications {
+            if application.is_user_trait_reference && !is_trait(&application.id) {
                 continue;
             }
+            application.record_array(self, file_index);
+            let Application {
+                target,
+                id,
+                value,
+                location,
+                kind,
+                ..
+            } = application;
             let Some(value) = value else {
-                if matches!(kind, "list" | "set") {
-                    let _ = sources
-                        .incomplete_arrays
-                        .entry(target)
-                        .or_default()
-                        .insert(id);
-                } else if id == MIXIN {
+                if id == MIXIN {
                     let _ = self
                         .mixin_locations
                         .entry(target)
@@ -546,6 +592,16 @@ impl Applications {
         self,
         sources: &mut ValidationSources,
     ) -> (BTreeMap<String, Traits>, MixinLocations) {
+        for (target, mut arrays) in self.arrays {
+            arrays.retain(|_, evidence| evidence.incomplete);
+            if !arrays.is_empty() {
+                sources.incomplete_arrays.entry(target).or_default().extend(
+                    arrays
+                        .into_iter()
+                        .map(|(id, evidence)| (id, Some(evidence))),
+                );
+            }
+        }
         let ValidationSources {
             defaults,
             enum_values,
@@ -703,6 +759,7 @@ impl File<'_> {
                 target: target.to_owned(),
                 id: "smithy.api#documentation".into(),
                 value: Some(Value::String(doc.value.clone())),
+                failed_array_len: None,
                 is_apply: false,
                 location: SourceRange::new(source, &doc.span),
                 kind: "string",
@@ -742,16 +799,8 @@ impl File<'_> {
                 continue;
             };
             if id == TRAIT_ID
-                && let Some(shape_kind) = forbidden_trait_definition_kind(target, declarations)
+                && let Some(kind) = forbidden_trait_definition_kind(target, declarations)
             {
-                let kind = if shape_kind == "operation" {
-                    Kind::InvalidOperationTraitDefinition(target.into())
-                } else {
-                    Kind::InvalidEntityTraitDefinition {
-                        shape_kind,
-                        id: target.into(),
-                    }
-                };
                 diagnostics.push(Diagnostic {
                     kind,
                     primary: SourceRange::new(source, &annotation.span),
@@ -760,7 +809,9 @@ impl File<'_> {
                 continue;
             }
             let value = self.trait_value(annotation.value.as_ref(), &id, kind, diagnostics);
-            if value.is_none() && !should_keep_failure(&id, kind, annotation.value.as_ref()) {
+            let failed_array_len =
+                failed_array_len(value.as_ref(), kind, annotation.value.as_ref());
+            if value.is_none() && failed_array_len.is_none() && !should_keep_failure(&id) {
                 continue;
             }
             applications.push(Application {
@@ -768,6 +819,7 @@ impl File<'_> {
                 target: target.to_owned(),
                 id,
                 value,
+                failed_array_len,
                 location: SourceRange::new(source, &annotation.span),
                 kind,
                 is_user_trait_reference,
@@ -785,6 +837,7 @@ impl File<'_> {
                 target: target.to_owned(),
                 id: IDX.into(),
                 value: None,
+                failed_array_len: None,
                 is_apply: false,
                 location,
                 kind: "integer",
@@ -808,6 +861,7 @@ impl File<'_> {
             target: target.to_owned(),
             id: id.into(),
             value,
+            failed_array_len: None,
             location: SourceRange::new(self.source, &node.span),
             kind,
             is_user_trait_reference: false,
