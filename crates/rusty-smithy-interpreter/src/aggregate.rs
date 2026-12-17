@@ -134,7 +134,7 @@ impl<'a, 'd> MapKeys<'a, 'd> {
         }
     }
 
-    fn local_kind(self, target: &str, syntax: Option<&Target>) -> Option<&'static str> {
+    pub(super) fn local_kind(self, target: &str, syntax: Option<&Target>) -> Option<&'static str> {
         let Self::Local(declarations, file) = self else {
             return None;
         };
@@ -143,6 +143,17 @@ impl<'a, 'd> MapKeys<'a, 'd> {
             && matches!(syntax, Some(Target::Absolute(_) | Target::Relative(_))))
         .then(|| declaration.in_file(file).map(|shape| shape.kind.keyword()))
         .flatten()
+    }
+
+    pub(super) fn local_default<'s>(
+        self,
+        defaults: &'s crate::defaults::Sources,
+        id: &str,
+    ) -> Option<&'s crate::defaults::LocalDefault> {
+        let Self::Local(_, file) = self else {
+            return None;
+        };
+        defaults.local(file, id)
     }
 
     fn target_kind(
@@ -207,7 +218,7 @@ impl ResolvedShape {
 }
 
 impl Origin<'_> {
-    fn member_target(&self, resolved: &ResolvedShape, index: usize) -> Option<&Target> {
+    pub(super) fn member_target(&self, resolved: &ResolvedShape, index: usize) -> Option<&Target> {
         match self {
             Self::Named(origin) => origin.local_member(resolved, index).map(|m| &m.target),
             Self::Inline { target, .. } => match (target, index) {
@@ -217,22 +228,6 @@ impl Origin<'_> {
                 _ => None,
             },
         }
-    }
-
-    fn default_range(
-        &self,
-        source: &str,
-        shape: &ResolvedShape,
-        index: usize,
-    ) -> Option<SourceRange> {
-        let Self::Named(origin) = self else {
-            return None;
-        };
-        origin
-            .local_member(shape, index)?
-            .default
-            .as_ref()
-            .map(|node| SourceRange::new(source, &node.span))
     }
 
     fn span(
@@ -395,7 +390,7 @@ impl Model {
                         DiagnosticKind::InvalidDefaultTarget(target) => Self::default_origin(
                             map_keys,
                             defaults,
-                            (source, origin, shape),
+                            (origin, shape),
                             position,
                             target,
                         ),
@@ -404,6 +399,7 @@ impl Model {
                     kind,
                 })?;
             }
+            crate::defaults::check_local_values(id, shape, origin, map_keys, defaults, emit)?;
         }
         for (_, child) in inline {
             self.check_aggregate(file, child, recursive, defaults, case_conflicts, emit)?;
@@ -430,7 +426,7 @@ impl Model {
                 DiagnosticKind::InvalidDefaultTarget(target) => Self::default_origin(
                     map_keys,
                     defaults,
-                    (source, &origin, definition),
+                    (&origin, definition),
                     position,
                     target,
                 ),
@@ -442,6 +438,17 @@ impl Model {
                 kind,
             });
         }
+        let Ok(()) = crate::defaults::check_local_values(
+            id,
+            definition,
+            &origin,
+            map_keys,
+            defaults,
+            &mut |diagnostic| {
+                findings.push(diagnostic);
+                Ok::<_, std::convert::Infallible>(())
+            },
+        );
     }
 
     fn aggregate_errors(
@@ -543,7 +550,7 @@ impl Model {
     fn default_origin(
         scope: MapKeys<'_, '_>,
         defaults: &crate::defaults::Sources,
-        (source, origin, shape): (&str, &Origin<'_>, &ResolvedShape),
+        (origin, shape): (&Origin<'_>, &ResolvedShape),
         position: Position,
         id: &str,
     ) -> Option<SourceRange> {
@@ -552,9 +559,9 @@ impl Model {
             && scope
                 .local_kind(&member.target, origin.member_target(shape, index))
                 .is_some()
-            && let Some(site) = origin.default_range(source, shape, index)
+            && let Some(local) = scope.local_default(defaults, id)
         {
-            return Some(site);
+            return Some(local.location.clone());
         }
         defaults.locations.get(id).cloned()
     }
@@ -756,7 +763,7 @@ impl Model {
     }
 }
 
-fn is_invalid_structure_default_kind(kind: &str) -> bool {
+pub(super) fn is_invalid_structure_default_kind(kind: &str) -> bool {
     !matches!(kind, "list" | "map" | "enum" | "intEnum") && SimpleType::from_keyword(kind).is_none()
 }
 

@@ -178,6 +178,159 @@ fn repeated_defaults_use_the_local_target_kind(reverse: bool) {
     assert_eq!(&source[related.span.clone()], "\"x\"");
 }
 
+#[test_case(false, false; "string assignment first")]
+#[test_case(true, false; "integer assignment first")]
+#[test_case(false, true; "string annotation first")]
+#[test_case(true, true; "structure annotation first")]
+fn checks_each_repeated_default_application(reverse: bool, annotation: bool) {
+    let (owner, invalid_kind, expected) = if annotation {
+        (
+            "structure S {@default(\"x\") k: Key}",
+            "structure Key {}",
+            Kind::InvalidDefaultTarget("example#S$k".into()),
+        )
+    } else {
+        (
+            "structure S {\n k: Key = \"x\"\n}",
+            "integer Key",
+            Kind::InvalidDefaultValue("example#S$k".into()),
+        )
+    };
+    let valid = parse_document(&format!("{HEADER}string Key\n{owner}")).unwrap();
+    let source = format!("{HEADER}{invalid_kind}\n{owner}");
+    let invalid = parse_document(&source).unwrap();
+    let mut files = [("valid", &valid), ("invalid", &invalid)];
+    assert!(assemble(&files[..1]).is_ok());
+    let control = assemble_with_diagnostics(&files[1..]);
+    assert_eq!(control.diagnostics[0].kind, expected);
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert_eq!(report.diagnostics.len(), 2, "{report:?}");
+    let finding = report
+        .diagnostics
+        .iter()
+        .find(|d| d.kind == expected)
+        .unwrap_or_else(|| panic!("{report:?}"));
+    assert_eq!(finding.primary, control.diagnostics[0].primary);
+    if annotation {
+        let related = finding.related.as_ref().unwrap();
+        assert_eq!(related.source, "invalid");
+        assert_eq!(&source[related.span.clone()], "@default(\"x\")");
+    }
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == Kind::IncompatibleShape("example#Key".into()))
+    );
+}
+
+#[test_case(false; "list companion first")]
+#[test_case(true; "map companion first")]
+fn mixed_collection_recursion_requires_a_compatible_selection(reverse: bool) {
+    let doc = |body: &str| parse_document(&format!("{HEADER}{body}")).unwrap();
+    let a = doc("list A {member: B}\nlist C {member: String}");
+    let b = doc("map B {key: String, value: A}\nlist C {member: Integer}");
+    let control = doc("list A {member: B}\nmap B {key: String, value: A}");
+    let invalid = assemble_with_diagnostics(&[("control", &control)]);
+    assert_eq!(invalid.diagnostics.len(), 2, "{invalid:?}");
+    assert!(
+        invalid
+            .diagnostics
+            .iter()
+            .all(|d| matches!(d.kind, Kind::InvalidRecursion(_)))
+    );
+    let mut files = [("a", &a), ("b", &b)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(conflict.kind, Kind::IncompatibleShape("example#C".into()));
+}
+
+#[test_case(false, false; "inherited lowercase first")]
+#[test_case(true, false; "inherited uppercase first")]
+#[test_case(false, true; "conflicting local override on repeat")]
+#[test_case(true, true; "conflicting local override first")]
+fn locates_member_conflicts_at_the_occurrence_suppliers(reverse: bool, override_member: bool) {
+    let a = format!("{HEADER}@mixin structure M {{x: String}}\nstructure S with [M] {{}}");
+    let (mixin, consumer) = if override_member {
+        ("x", "X: String")
+    } else {
+        ("X", "")
+    };
+    let b = format!(
+        "{HEADER}@mixin structure M {{{mixin}: String}}\nstructure S with [M] {{{consumer}}}"
+    );
+    let lower = parse_document(&a).unwrap();
+    let upper = parse_document(&b).unwrap();
+    let mut files = [("a", &lower), ("b", &upper)];
+    assert!(assemble(&files[..1]).is_ok());
+    if !override_member {
+        assert!(assemble(&files[1..]).is_ok());
+    }
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let case = report
+        .diagnostics
+        .iter()
+        .find(
+            |d| matches!(&d.kind, Kind::MemberCaseConflict(id, _) if id.starts_with("example#S$")),
+        )
+        .unwrap_or_else(|| panic!("{report:?}"));
+    let related = case.related.as_ref().unwrap();
+    if override_member {
+        assert_eq!(case.primary.source, "b");
+        assert_eq!(&b[case.primary.span.clone()], "X");
+        assert_eq!(related.source, "b");
+        assert_eq!(&b[related.span.clone()], "x");
+    } else {
+        let (earlier, later, primary, previous) = if reverse {
+            (&b, &a, "x", "X")
+        } else {
+            (&a, &b, "X", "x")
+        };
+        assert_eq!(case.primary.source, files[1].0);
+        assert_eq!(&later[case.primary.span.clone()], primary);
+        assert_eq!(related.source, files[0].0);
+        assert_eq!(&earlier[related.span.clone()], previous);
+    }
+}
+
+#[test_case(false; "bad override follows the canonical mixin")]
+#[test_case(true; "bad override supplies the canonical mixin")]
+fn links_override_errors_to_the_local_mixin(reverse: bool) {
+    let valid = parse_document(&format!(
+        "{HEADER}@mixin structure M {{x: String}}\nstructure S with [M] {{}}"
+    ))
+    .unwrap();
+    let source =
+        format!("{HEADER}@mixin structure M {{x: String}}\nstructure S with [M] {{x: Integer}}");
+    let invalid = parse_document(&source).unwrap();
+    let mut files = [("valid", &valid), ("invalid", &invalid)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let error = report
+        .diagnostics
+        .iter()
+        .find(|d| d.kind == Kind::MixinConflict("example#S$x".into()))
+        .unwrap_or_else(|| panic!("{report:?}"));
+    let related = error.related.as_ref().unwrap();
+    assert_eq!(error.primary.source, "invalid");
+    assert_eq!(related.source, "invalid");
+    assert_eq!(related.span.start, source.find("M {").unwrap());
+    assert_eq!(&source[related.span.clone()], "M");
+}
+
 #[test_case(false, false; "split cycle forward")]
 #[test_case(true, false; "split cycle reverse")]
 #[test_case(false, true; "cycle in alternate file last")]
