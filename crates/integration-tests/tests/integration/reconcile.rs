@@ -1,5 +1,6 @@
 use rusty_smithy_interpreter::{
-    DiagnosticKind as Kind, MetadataValue, ResolvedShape, assemble, assemble_with_diagnostics,
+    Diagnostic, DiagnosticKind as Kind, MetadataValue, ResolvedShape, SourceRange, assemble,
+    assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
@@ -419,13 +420,20 @@ fn root_defaults_use_the_application_declaration(reverse: bool, applied: &str, p
     assert_eq!(local, control.diagnostics);
 }
 
-#[test_case(false, "string Key", "structure Key {}"; "valid elided default first")]
-#[test_case(true, "string Key", "structure Key {}"; "valid elided default last")]
-#[test_case(false, "structure Key {}", "string Key"; "forbidden elided default first")]
-#[test_case(true, "structure Key {}", "string Key"; "forbidden elided default last")]
-#[test_case(false, "integer Key", "string Key"; "invalid elided value first")]
-#[test_case(true, "integer Key", "string Key"; "invalid elided value last")]
-fn elided_defaults_use_the_occurrence_target(reverse: bool, applied_kind: &str, plain_kind: &str) {
+#[test_case(false, "string Key", "structure Key {}", "$k"; "valid elided default first")]
+#[test_case(true, "string Key", "structure Key {}", "$k"; "valid elided default last")]
+#[test_case(false, "structure Key {}", "string Key", "$k"; "forbidden elided default first")]
+#[test_case(true, "structure Key {}", "string Key", "$k"; "forbidden elided default last")]
+#[test_case(false, "integer Key", "string Key", "$k"; "invalid elided value first")]
+#[test_case(true, "integer Key", "string Key", "$k"; "invalid elided value last")]
+#[test_case(false, "string Key", "structure Key {}", ""; "inherited-only repeat last")]
+#[test_case(true, "string Key", "structure Key {}", ""; "inherited-only repeat first")]
+fn elided_defaults_use_the_occurrence_target(
+    reverse: bool,
+    applied_kind: &str,
+    plain_kind: &str,
+    plain_body: &str,
+) {
     let expected = match applied_kind {
         "structure Key {}" => Some(Kind::InvalidDefaultTarget("example#S$k".into())),
         "integer Key" => Some(Kind::InvalidDefaultValue("example#S$k".into())),
@@ -436,7 +444,7 @@ fn elided_defaults_use_the_occurrence_target(reverse: bool, applied_kind: &str, 
         format!("{HEADER}{applied_kind}\n{provider}\nstructure S with [M] {{@default(\"x\") $k}}");
     let applied = parse_document(&source).unwrap();
     let plain = parse_document(&format!(
-        "{HEADER}{plain_kind}\n{provider}\nstructure S with [M] {{$k}}"
+        "{HEADER}{plain_kind}\n{provider}\nstructure S with [M] {{{plain_body}}}"
     ))
     .unwrap();
     let mut files = [("applied", &applied), ("plain", &plain)];
@@ -460,6 +468,116 @@ fn elided_defaults_use_the_occurrence_target(reverse: bool, applied_kind: &str, 
         .partition(|finding| finding.kind == Kind::IncompatibleShape("example#Key".into()));
     assert_eq!(conflicts.len(), 1, "{conflicts:?}");
     assert_eq!(local, control.diagnostics);
+}
+
+#[test_case(false, false, false; "invalid root enum default first")]
+#[test_case(true, false, false; "invalid root enum default last")]
+#[test_case(false, true, false; "invalid elided enum default first")]
+#[test_case(true, true, false; "invalid elided enum default last")]
+#[test_case(false, false, true; "valid explicit enum wire default first")]
+#[test_case(true, false, true; "valid explicit enum wire default last")]
+#[test_case(false, true, true; "valid elided explicit enum wire default first")]
+#[test_case(true, true, true; "valid elided explicit enum wire default last")]
+fn contested_enum_defaults_check_wire_membership(reverse: bool, elided: bool, valid: bool) {
+    let members = if valid { "A = \"B\"\n" } else { "A" };
+    let annotation = r#"@default("B")"#;
+    let providers = "@mixin structure M {k: Key}";
+    let applied = if elided {
+        format!(
+            "{HEADER}enum Key {{{members}}}\n{providers}\nstructure S with [M] {{{annotation} $k}}"
+        )
+    } else {
+        format!("{HEADER}{annotation} enum Key {{{members}}}")
+    };
+    let plain = if elided {
+        format!("{HEADER}string Key\n{providers}\nstructure S with [M] {{$k}}")
+    } else {
+        format!("{HEADER}string Key")
+    };
+    let annotated = parse_document(&applied).unwrap();
+    let other = parse_document(&plain).unwrap();
+    let mut files = [("annotated", &annotated), ("other", &other)];
+    let control = assemble_with_diagnostics(&files[..1]);
+    let root = if elided { "example#S$k" } else { "example#Key" };
+    let application = applied.find(annotation).unwrap();
+    let expected = (!valid).then(|| Diagnostic {
+        kind: Kind::InvalidDefaultValue(root.into()),
+        primary: SourceRange {
+            source: "annotated".into(),
+            span: application..application + annotation.len(),
+        },
+        related: None,
+    });
+    assert_eq!(control.diagnostics, expected.as_slice());
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let (conflicts, local): (Vec<_>, Vec<_>) = report
+        .diagnostics
+        .into_iter()
+        .partition(|d| d.kind == Kind::IncompatibleShape("example#Key".into()));
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(local, expected.as_slice());
+}
+
+#[test_case(false; "canonical member order from separate file")]
+#[test_case(true; "canonical member order from consumer file")]
+fn compatible_structure_mixins_use_first_member_order(reverse: bool) {
+    let first = parse_document(&format!(
+        "{HEADER}@mixin structure M {{a: String, b: String}}"
+    ))
+    .unwrap();
+    let second = parse_document(&format!(
+        "{HEADER}@mixin structure M {{b: String, a: String}}\nstructure S with [M] {{}}"
+    ))
+    .unwrap();
+    let mut files = [("first", &first), ("second", &second)];
+    if reverse {
+        files.reverse();
+    }
+    let model = assemble(&files).unwrap();
+    let expected = if reverse { ["b", "a"] } else { ["a", "b"] };
+    for id in ["example#M", "example#S"] {
+        assert_eq!(
+            model.shapes[id]
+                .members()
+                .iter()
+                .map(|member| member.name.as_str())
+                .collect::<Vec<_>>(),
+            expected,
+        );
+    }
+}
+
+#[test_case(false; "canonical error order from separate file")]
+#[test_case(true; "canonical error order from consumer file")]
+fn compatible_operation_mixins_use_first_error_order(reverse: bool) {
+    let first = parse_document(&format!(
+        "{HEADER}@error(\"client\") structure A {{}}\n@error(\"client\") structure B {{}}\n\
+         @mixin operation M {{errors: [A, B]}}"
+    ))
+    .unwrap();
+    let second = parse_document(&format!(
+        "{HEADER}@mixin operation M {{errors: [B, A]}}\noperation O with [M] {{}}"
+    ))
+    .unwrap();
+    let mut files = [("first", &first), ("second", &second)];
+    if reverse {
+        files.reverse();
+    }
+    let model = assemble(&files).unwrap();
+    let expected = if reverse {
+        ["example#B", "example#A"]
+    } else {
+        ["example#A", "example#B"]
+    };
+    for id in ["example#M", "example#O"] {
+        let ResolvedShape::Operation(operation) = &model.shapes[id] else {
+            panic!("expected operation: {id}");
+        };
+        assert_eq!(operation.errors, expected);
+    }
 }
 
 #[test_case(false, "Missing"; "unresolved inherited override last")]
