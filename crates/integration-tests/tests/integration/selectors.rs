@@ -206,6 +206,8 @@ fn custom_selector_matches_root(selector: &str) {
 #[test_case(":not(string, blob)"; "incorrect arity")]
 #[test_case("structure > member["; "truncated")]
 #[test_case("[trait|foo =]"; "missing value")]
+#[test_case("[trait|(fir st)]"; "split property identifier")]
+#[test_case("[id|(first)]"; "first is not an id property")]
 #[test_case("[id|name = _]"; "underscore only identifier")]
 #[test_case("[id = example#1]"; "qualified id starts with digit")]
 #[test_case("[trait|range|min > 01]"; "leading zero in number")]
@@ -326,6 +328,10 @@ fn service_containment_selector(selector: &str, marked: &str, accepted: bool) {
 #[test_case("[service|version = '']", "@mark service Api {}", true; "omitted service version is empty")]
 #[test_case("[@service: @{id|name} = Api && @{version} = 1]", "@mark service Api { version: \"1\" }", true; "service scope preserves version and id")]
 #[test_case("[service|version ?= false]", "@mark string S", true; "nonservice has no version")]
+#[test_case("[id|name|(first) ?= false]", "@mark string S", true; "first on id name is absent")]
+#[test_case("[id|(length)|(first) ?= false]", "@mark string S", true; "first on numeric length is absent")]
+#[test_case("[service|version|(first) ?= false]", r#"@mark service Api { version: "1" }"#, true; "first on service version is absent")]
+#[test_case("[service|id|namespace|(first)|(length)]", "@mark service Api {}", false; "empty scalar result stays absent")]
 #[test_case("[trait|example#info|x ?= false]", "@trait structure info { x: Document }\n@info(x: null) @mark string S", true; "null field is absent")]
 #[test_case("[trait|example#info|x = '']", "@trait structure info { x: Document }\n@info(x: null) @mark string S", false; "null field is not empty text")]
 #[test_case("[trait|example#info|x|(values)]", "@trait structure info { x: Document }\n@info(x: [null]) @mark string S", true; "null element keeps projection present")]
@@ -429,8 +435,23 @@ fn check_marked_selector(selector: &str, body: &str, accepted: bool) {
 #[test_case(r#"["z"]"#, "(values)|(first)|(first) ?= false", true; "selection consumes projection")]
 #[test_case(r#"["z"]"#, "(first) ?= false", true; "array is not a projection")]
 #[test_case("{k: 1}", "(keys)|(first) = k", true; "object keys")]
-fn selects_first_projected_value(value: &str, path: &str, accepted: bool) {
+#[test_case(r#"["z"]"#, r"( values )|( \nfirst\t) = z", true; "whitespace around property identifiers")]
+#[test_case(r#"[{"(first)":"z"}]"#, "(values)|'(first)' = z", true; "quoted first on projection")]
+#[test_case(r#"{"(first)":"z"}"#, "(first) = z", false; "first cannot fall back to a field")]
+#[test_case(r#"{"(keys)":"z"}"#, "'(keys)' = z", true; "quoted keys")]
+#[test_case(r#"{"(values)":"z",other:"a"}"#, "'(values)' = a", false; "quoted values excludes other fields")]
+#[test_case(r#"{"(length)":"z"}"#, r#"\"(length)\" = z"#, true; "double quoted length")]
+fn selects_document_path(value: &str, path: &str, accepted: bool) {
     check_document_selector(value, &format!("[trait|example#info|x|{path}]"), accepted);
+}
+
+#[test]
+fn quoted_scope_and_relative_keys() {
+    check_document_selector(
+        r#"{"(values)":[{"(first)":"z","(keys)":"z","(length)":"y"}]}"#,
+        "[@trait|example#info|x|'(values)'|(values): @{'(first)'} = @{'(keys)'} && @{'(length)'} = y]",
+        true,
+    );
 }
 
 #[test_case(r#"[{}, {a:"yes",b:"yes"}]"#, true; "one element satisfies both")]
@@ -446,6 +467,7 @@ fn scoped_conjunction(value: &str, accepted: bool) {
 }
 
 #[test_case("@{a|(values)} {=} @{c|(values)} i", true; "set equality ignores duplicates")]
+#[test_case("@{a|(values)} {=} @{b|(values)}, @{c|(values)} i", true; "set membership reuses lhs across alternatives")]
 #[test_case("@{b|(values)} {=} @{d|(values)}", true; "set equality ignores order")]
 #[test_case("@{c|(values)} {!=} @{a|(values)} i", false; "equal projections fail inequality")]
 #[test_case("a {!=} a", true; "scalar operands are not equal sets")]
@@ -463,6 +485,45 @@ fn scoped_conjunction(value: &str, accepted: bool) {
 fn scoped_operands(assertion: &str, accepted: bool) {
     check_document_selector(
         r#"{a:["x","x"],b:["y","x"],c:["X"],d:["x","y"],empty:[]}"#,
+        &format!("[@trait|example#info|x: {assertion}]"),
+        accepted,
+    );
+}
+
+#[test_case("@{b|(values)} {=} @{b|(values)} i", false; "null never equals null")]
+#[test_case("@{b|(values)} {<} @{a|(values)} i", false; "null prevents subset")]
+#[test_case("@{a|(values)} {<<} @{b|(values)} i", true; "extra null prevents reverse subset")]
+#[test_case("@{b|(values)} {!=} @{b|(values)}", true; "null prevents case sensitive equality")]
+fn scoped_null_membership(assertion: &str, accepted: bool) {
+    check_document_selector(
+        r#"{a:["x"],b:[null,"X"]}"#,
+        &format!("[@trait|example#info|x: {assertion}]"),
+        accepted,
+    );
+}
+
+#[test]
+fn large_case_insensitive_projection_equality() {
+    let mut left = String::new();
+    let mut right = String::new();
+    for index in 0..8000 {
+        write!(left, "\"Item{index}\",").unwrap();
+        write!(right, "\"item{}\",", 7999 - index).unwrap();
+    }
+    check_document_selector(
+        &format!("{{a:[{left}],b:[{right}]}}"),
+        "[@trait|example#info|x: @{a|(values)} {=} @{b|(values)} i]",
+        true,
+    );
+}
+
+#[test_case("@{a|(values)} {=} @{b|(values)}", false; "set equality preserves number spelling")]
+#[test_case("@{a|(values)} = @{b|(values)}", false; "scalar equality preserves number spelling")]
+#[test_case("@{a|(values)} = 1e0 && @{b|(values)} = 1.0", true; "original exponent and decimal lexemes")]
+#[test_case("@{a|(values)} >= @{b|(values)} && @{a|(values)} <= @{b|(values)}", true; "numeric ordering ignores spelling")]
+fn scoped_number_lexemes(assertion: &str, accepted: bool) {
+    check_document_selector(
+        "{a:[1e0],b:[1.0]}",
         &format!("[@trait|example#info|x: {assertion}]"),
         accepted,
     );

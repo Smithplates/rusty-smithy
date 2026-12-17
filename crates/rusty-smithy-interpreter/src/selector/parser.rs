@@ -3,7 +3,7 @@ use rusty_smithy_ast::{Lifecycle, SimpleType};
 
 use super::{
     Predicate, Selector, Step,
-    attribute::{Attribute, Comparison, Operand},
+    attribute::{Attribute, Comparison, Operand, Segment, Segment::Key},
 };
 
 pub(super) fn parse(text: &str) -> Result<Selector<'_>, usize> {
@@ -176,7 +176,7 @@ impl<'a> Parser<'a> {
         let path = if scoped && self.0.starts_with(':') {
             Vec::new()
         } else {
-            let first = self.identifier()?;
+            let first = Key(self.identifier()?);
             let path = self.path(first)?;
             validate_root(&path)?;
             path
@@ -202,7 +202,7 @@ impl<'a> Parser<'a> {
         self.take("]").then_some(attribute)
     }
 
-    fn path(&mut self, first: &'a str) -> Option<Vec<&'a str>> {
+    fn path(&mut self, first: Segment<'a>) -> Option<Vec<Segment<'a>>> {
         let mut path = vec![first];
         self.skip_space();
         while self.take("|") {
@@ -212,23 +212,25 @@ impl<'a> Parser<'a> {
         Some(path)
     }
 
-    fn segment(&mut self) -> Option<&'a str> {
+    fn segment(&mut self) -> Option<Segment<'a>> {
         self.skip_space();
         if !self.take("(") {
-            return self.literal();
+            return self.literal().map(Key);
         }
+        self.skip_space();
         let property = self.identifier()?;
+        self.skip_space();
         self.take(")").then_some(())?;
         match property {
-            "first" => Some("(first)"),
-            "length" => Some("(length)"),
-            "values" => Some("(values)"),
-            "keys" => Some("(keys)"),
+            "first" => Some(Segment::First),
+            "length" => Some(Segment::Length),
+            "values" => Some(Segment::Values),
+            "keys" => Some(Segment::Keys),
             _ => None,
         }
     }
 
-    fn operand(&mut self, scope: Option<&[&str]>) -> Option<Operand<'a>> {
+    fn operand(&mut self, scope: Option<&[Segment<'_>]>) -> Option<Operand<'a>> {
         self.skip_space();
         let value = if self.take("@{") {
             let prefix = scope?;
@@ -237,7 +239,7 @@ impl<'a> Parser<'a> {
             self.take("}").then_some(())?;
             if prefix.is_empty() {
                 validate_root(&path)?;
-            } else if !prefix.starts_with(&["trait"]) {
+            } else if !matches!(prefix, [Key("trait"), ..]) {
                 validate_root(&[prefix, &path].concat())?;
             }
             Operand::Path(path)
@@ -248,7 +250,7 @@ impl<'a> Parser<'a> {
         Some(value)
     }
 
-    fn comparison(&mut self, scope: Option<&[&str]>) -> Option<Comparison<'a>> {
+    fn comparison(&mut self, scope: Option<&[Segment<'_>]>) -> Option<Comparison<'a>> {
         let operator = [
             "!=", "=", "^=", "$=", "*=", "?=", ">=", "<=", ">", "<", "{<}", "{<<}", "{=}", "{!=}",
         ]
@@ -296,18 +298,23 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn validate_root(path: &[&str]) -> Option<()> {
-    match path {
-        ["service"]
-        | ["service", "version"]
-        | ["service", "version", "(length)"]
-        | ["trait" | "var", ..] => Some(()),
-        ["id", tail @ ..] | ["service", "id", tail @ ..] => matches!(
+fn validate_root(path: &[Segment<'_>]) -> Option<()> {
+    // On a scalar, (first) and every subsequent lookup yield absence.
+    let scalar = |tail: &[Segment<'_>]| {
+        matches!(
             tail,
-            [] | ["(length)" | "name" | "member" | "namespace"]
-                | ["name" | "member" | "namespace", "(length)"]
+            [] | [Segment::Length] | [Segment::First, ..] | [Segment::Length, Segment::First, ..]
         )
-        .then_some(()),
+        .then_some(())
+    };
+    match path {
+        [Key("service")] | [Key("trait" | "var"), ..] => Some(()),
+        [Key("service"), Key("version"), tail @ ..] => scalar(tail),
+        [Key("id"), tail @ ..] | [Key("service"), Key("id"), tail @ ..] => match tail {
+            [Key("name" | "member" | "namespace"), rest @ ..] => scalar(rest),
+            [] | [Segment::Length, ..] => scalar(tail),
+            _ => None,
+        },
         _ => None,
     }
 }

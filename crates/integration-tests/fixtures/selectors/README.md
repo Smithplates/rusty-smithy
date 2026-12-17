@@ -37,6 +37,22 @@ the outer expression (Java: 100). Traversal uses visited sets, not recursion
 over the model. The prelude catalog excludes documentation and synthetic
 traits, so they are unavailable on prelude shapes.
 
+## Function property syntax
+
+The [Smithy 2.0 grammar](https://smithy.io/2.0/spec/selectors.html#grammar)
+allows whitespace between tokens. `SelectorFunctionProperty` has three
+tokens: `(`, an identifier and `)`. Rust accepts `( first )` but rejects
+`(fir st)`. Pinned Java rejects both.
+
+## Quoted property names
+
+The [selector grammar](https://smithy.io/2.0/spec/selectors.html#grammar)
+distinguishes `SelectorValue` from `SelectorFunctionProperty`. Rust looks up
+`'(first)'`, `'(keys)'`, `'(values)'` and `'(length)'` as literal object keys.
+For `x: [{"(first)":"z"}]`, `x|(values)|'(first)' = z` matches in Rust.
+Pinned Java's [parser](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/selector/SelectorParser.java#L615-L633)
+stores both forms as the same string, so Java selects the object instead.
+
 ## First projected value
 
 [Smithy projections](https://smithy.io/2.0/spec/selectors.html#projection-attribute)
@@ -48,6 +64,14 @@ with selector `[trait|example#info|x|(values)|(first) = z]` and reject it
 for `= a` (Java: `TraitTarget`). Both implementations flatten nested
 projections before selecting. An empty projection or a leading null gives
 an absent value. Applying `(first)` directly to an array also yields absence.
+
+An [ID name](https://smithy.io/2.0/spec/selectors.html#id-attribute) or
+[service version](https://smithy.io/2.0/spec/selectors.html#service-attribute)
+is text, not a projection. Both implementations match `[id|name|(first) ?= false]`
+and `[service|version|(first) ?= false]`. Further access on the
+[empty value](https://smithy.io/2.0/spec/selectors.html#empty-attributes)
+still yields absence. The `id` and `service` objects themselves do not list
+`(first)` as a valid property.
 
 Object order differs: for `{z: 0, a: 1}`, Java selects `z` from `(keys)`;
 Rust selects `a` because resolved object keys are sorted.
@@ -79,6 +103,19 @@ whole projections: `{<}` subset, `{<<}` proper subset, `{=}` equality,
 `["x","y"]` and equal to `["X"]` with `i`. An empty projection is a subset;
 a missing field is not. Scalars never satisfy set equality, so `a {!=} a`
 matches in both implementations.
+
+Projected nulls never match, even against another null. With `a:["x"]`
+and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
+@{b|(values)} i` and reject equality of `b` with itself.
+
+### Numeric spelling
+
+For `x: {a:[1e0],b:[1.0]}`, pinned Java renders both numbers as `1.0`.
+It accepts `[@trait|example.weather#info|x: @{a|(values)} {=} @{b|(values)}]`
+and rejects `@{a|(values)} = 1e0`. Rust preserves the original number
+spelling, so both results reverse. Scalar `=` and projection membership
+compare text. Use numeric comparisons (`<=` and `>=`) to compare values
+independently of spelling.
 
 ## Variables
 

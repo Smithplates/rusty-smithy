@@ -1,19 +1,30 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use rusty_smithy_ast::lexical::is_valid_number;
 
 use super::graph::Vertex;
 use super::variables::Context;
 use crate::{MetadataValue as Value, Traits};
+use Segment::Key;
+
+#[derive(Clone, Copy)]
+pub(super) enum Segment<'a> {
+    Key(&'a str),
+    First,
+    Keys,
+    Values,
+    Length,
+}
 
 pub(super) enum Attribute<'a> {
-    Plain(Vec<&'a str>, Option<Comparison<'a>>),
-    Scoped(Vec<&'a str>, Vec<(Operand<'a>, Comparison<'a>)>),
+    Plain(Vec<Segment<'a>>, Option<Comparison<'a>>),
+    Scoped(Vec<Segment<'a>>, Vec<(Operand<'a>, Comparison<'a>)>),
 }
 
 pub(super) enum Operand<'a> {
     Literal(&'a str),
-    Path(Vec<&'a str>),
+    Path(Vec<Segment<'a>>),
 }
 
 pub(super) struct Comparison<'a> {
@@ -35,35 +46,34 @@ enum Part<'a> {
 }
 
 impl Part<'_> {
-    fn descend(self, key: &str, out: &mut Vec<Self>) {
-        match (self, key) {
-            (Self::Shape(vertex, _) | Self::Service(vertex), "id") => {
+    fn descend(self, segment: Segment<'_>, out: &mut Vec<Self>) {
+        match (self, segment) {
+            (Self::Shape(vertex, _) | Self::Service(vertex), Key("id")) => {
                 out.push(Self::Id(&vertex.id));
             }
-            (Self::Shape(vertex, _), "trait") => out.push(Self::Traits(vertex.traits)),
-            // All captured shapes share the same bindings. Repeated var
-            // lookups need only one map, not a product of identical sets.
-            (Self::Shape(_, bindings), "var") if out.is_empty() => {
+            (Self::Shape(vertex, _), Key("trait")) => out.push(Self::Traits(vertex.traits)),
+            // Every captured shape sees the same bindings.
+            (Self::Shape(_, bindings), Key("var")) if out.is_empty() => {
                 out.push(Self::Variables(bindings));
             }
-            (Self::Variables(Some(context)), name) => {
+            (Self::Variables(Some(context)), Key(name)) => {
                 out.extend(
                     context
                         .shapes(name)
                         .map(|node| Self::Shape(node, Some(context))),
                 );
             }
-            (Self::Shape(vertex, _), "service") if vertex.kind == "service" => {
+            (Self::Shape(vertex, _), Key("service")) if vertex.kind == "service" => {
                 out.push(Self::Service(vertex));
             }
-            (Self::Service(vertex), "version") => out.extend(vertex.version.map(Self::Text)),
-            (Self::Id(id) | Self::Text(id), "(length)") => {
+            (Self::Service(vertex), Key("version")) => out.extend(vertex.version.map(Self::Text)),
+            (Self::Id(id) | Self::Text(id), Segment::Length) => {
                 out.push(Self::Length(id.chars().count()));
             }
-            (Self::Node(Value::String(value)), "(length)") => {
+            (Self::Node(Value::String(value)), Segment::Length) => {
                 out.push(Self::Length(value.chars().count()));
             }
-            (Self::Id(id), property) => {
+            (Self::Id(id), Key(property)) => {
                 if let Some((namespace, name)) = id.split_once('#') {
                     let member = name.split_once('$');
                     match property {
@@ -74,21 +84,23 @@ impl Part<'_> {
                     }
                 }
             }
-            (Self::Traits(map), "(keys)") => out.extend(map.keys().map(|id| Self::Id(id))),
-            (Self::Node(Value::Object(map)), "(keys)") => {
+            (Self::Traits(map), Segment::Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
+            (Self::Node(Value::Object(map)), Segment::Keys) => {
                 out.extend(map.keys().map(|key| Self::Text(key)));
             }
-            (Self::Traits(map) | Self::Node(Value::Object(map)), "(values)") => {
+            (Self::Traits(map) | Self::Node(Value::Object(map)), Segment::Values) => {
                 out.extend(map.values().map(Self::Node));
             }
-            (Self::Traits(map) | Self::Node(Value::Object(map)), "(length)") => {
+            (Self::Traits(map) | Self::Node(Value::Object(map)), Segment::Length) => {
                 out.push(Self::Length(map.len()));
             }
-            (Self::Node(Value::Array(items)), "(values)") => {
+            (Self::Node(Value::Array(items)), Segment::Values) => {
                 out.extend(items.iter().map(Self::Node));
             }
-            (Self::Node(Value::Array(items)), "(length)") => out.push(Self::Length(items.len())),
-            (ref part @ (Self::Traits(map) | Self::Node(Value::Object(map))), name) => {
+            (Self::Node(Value::Array(items)), Segment::Length) => {
+                out.push(Self::Length(items.len()));
+            }
+            (ref part @ (Self::Traits(map) | Self::Node(Value::Object(map))), Key(name)) => {
                 let node = if matches!(part, Self::Traits(_)) && !name.contains('#') {
                     map.get(&format!("smithy.api#{name}"))
                 } else {
@@ -104,8 +116,8 @@ impl Part<'_> {
         }
     }
 
-    fn text(&self) -> Option<Cow<'_, str>> {
-        Some(Cow::Borrowed(match self {
+    fn text(&self, insensitive: bool) -> Option<Cow<'_, str>> {
+        let text: &str = match self {
             Self::Shape(vertex, _) | Self::Service(vertex) => &vertex.id,
             Self::Id(s) | Self::Text(s) => s,
             Self::Node(Value::String(s) | Value::Number(s)) => s,
@@ -119,7 +131,12 @@ impl Part<'_> {
             Self::Node(Value::Null) => return None,
             Self::Length(n) => return Some(Cow::Owned(n.to_string())),
             _ => "",
-        }))
+        };
+        Some(if insensitive {
+            Cow::Owned(text.to_lowercase())
+        } else {
+            Cow::Borrowed(text)
+        })
     }
 }
 
@@ -129,45 +146,56 @@ struct Resolved<'a> {
 }
 
 impl<'a> Resolved<'a> {
-    fn resolve(scope: Part<'a>, path: &[&str]) -> Self {
+    fn resolve(scope: Part<'a>, path: &[Segment<'_>]) -> Self {
         let mut parts = vec![scope];
         // A projection stays projected through property lookups, even when
         // only one value survives. Selecting its first value consumes it.
         let mut projected = false;
-        for &key in path {
+        for &segment in path {
             if parts.is_empty() {
                 break;
             }
-            if projected && key == "(first)" {
+            if projected && matches!(segment, Segment::First) {
                 parts.truncate(1);
                 parts.retain(|part| !matches!(part, Part::Node(Value::Null)));
                 projected = false;
                 continue;
             }
             projected |= matches!(
-                (parts.first(), key),
+                (parts.first(), segment),
                 (
                     Some(Part::Traits(_) | Part::Node(Value::Object(_))),
-                    "(keys)" | "(values)"
-                ) | (Some(Part::Node(Value::Array(_))), "(values)")
-                    | (Some(Part::Variables(_)), _)
+                    Segment::Keys | Segment::Values
+                ) | (Some(Part::Node(Value::Array(_))), Segment::Values)
+                    | (Some(Part::Variables(_)), Key(_))
             );
             let mut next = Vec::new();
             for value in parts {
-                value.descend(key, &mut next);
+                value.descend(segment, &mut next);
             }
             parts = next;
         }
         Self { parts, projected }
     }
 
-    fn is_subset(&self, other: &Self, insensitive: bool) -> bool {
-        self.projected
-            && other.projected
-            && self
-                .parts
-                .iter()
-                .all(|a| other.parts.iter().any(|b| compare(a, b, "=", insensitive)))
+    fn index(&self, insensitive: bool) -> Option<ProjectionIndex<'_>> {
+        self.projected.then(|| {
+            ProjectionIndex(
+                self.parts
+                    .iter()
+                    .map(|part| part.text(insensitive))
+                    .collect(),
+            )
+        })
+    }
+}
+
+struct ProjectionIndex<'a>(HashSet<Option<Cow<'a, str>>>);
+
+impl ProjectionIndex<'_> {
+    fn is_subset(&self, other: &Self) -> bool {
+        // A projected null has no match, even against another null.
+        !self.0.contains(&None) && self.0.is_subset(&other.0)
     }
 }
 
@@ -207,45 +235,51 @@ impl Operand<'_> {
 
 impl Comparison<'_> {
     fn matches(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> bool {
+        if matches!(self.operator, "{<}" | "{<<}" | "{=}" | "{!=}") {
+            let left = lhs.index(self.insensitive);
+            return self.values.iter().any(|value| {
+                let rhs = value.resolve(scope);
+                let (Some(a), Some(b)) = (&left, rhs.index(self.insensitive)) else {
+                    return self.operator == "{!=}";
+                };
+                match self.operator {
+                    "{<}" => a.is_subset(&b),
+                    "{<<}" => a.is_subset(&b) && !b.is_subset(a),
+                    _ => (a.is_subset(&b) && b.is_subset(a)) == (self.operator == "{=}"),
+                }
+            });
+        }
         self.values.iter().any(|value| {
             let rhs = value.resolve(scope);
-            let i = self.insensitive;
             match self.operator {
                 "?=" => {
                     !rhs.projected
-                        && rhs.parts.first().and_then(Part::text).as_deref()
+                        && rhs
+                            .parts
+                            .first()
+                            .and_then(|part| part.text(false))
+                            .as_deref()
                             == Some(if lhs.parts.is_empty() {
                                 "false"
                             } else {
                                 "true"
                             })
                 }
-                "{<}" => lhs.is_subset(&rhs, i),
-                "{<<}" => lhs.is_subset(&rhs, i) && !rhs.is_subset(lhs, i),
-                "{=}" | "{!=}" => {
-                    (lhs.is_subset(&rhs, i) && rhs.is_subset(lhs, i)) == (self.operator == "{=}")
-                }
-                op => lhs
-                    .parts
-                    .iter()
-                    .any(|a| rhs.parts.iter().any(|b| compare(a, b, op, i))),
+                op => lhs.parts.iter().any(|a| {
+                    rhs.parts
+                        .iter()
+                        .any(|b| compare(a, b, op, self.insensitive))
+                }),
             }
         })
     }
 }
 
 fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
-    let (Some(text), Some(expected)) = (a.text(), b.text()) else {
+    let (Some(text), Some(expected)) = (a.text(insensitive), b.text(insensitive)) else {
         return false;
     };
-    let (lower, pattern);
-    let (left, right) = if insensitive {
-        lower = text.to_lowercase();
-        pattern = expected.to_lowercase();
-        (lower.as_str(), pattern.as_str())
-    } else {
-        (text.as_ref(), expected.as_ref())
-    };
+    let (left, right) = (text.as_ref(), expected.as_ref());
     match operator {
         "=" => left == right,
         "!=" => left != right,
