@@ -41,21 +41,29 @@ fn parse_idx(value: &MetadataValue) -> Option<(i32, bool)> {
     Some((index, is_decimal))
 }
 
+fn wire_index((index, is_decimal): (i32, bool)) -> Option<u16> {
+    // The provider accepts exact decimals; the integer trait definition does not.
+    u16::try_from(index).ok().filter(|&n| n != 0 && !is_decimal)
+}
+
+pub(super) fn is_valid_index(value: &MetadataValue) -> bool {
+    parse_idx(value).and_then(wire_index).is_some()
+}
+
 fn check_index<E>(
     id: &str,
     value: &MetadataValue,
     eligible: bool,
     emit: &mut impl FnMut(&str, Kind) -> Result<(), E>,
 ) -> Result<Option<u16>, E> {
-    let Some((index, is_decimal)) = parse_idx(value) else {
+    let Some(parsed) = parse_idx(value) else {
         emit(id, Kind::IndexRange(id.into()))?;
         return Ok(None);
     };
     if !eligible {
         emit(id, Kind::IndexTarget(id.into()))?;
     }
-    // The provider accepts exact decimals; the integer trait definition does not.
-    let index = u16::try_from(index).ok().filter(|&n| n != 0 && !is_decimal);
+    let index = wire_index(parsed);
     if index.is_none() {
         emit(id, Kind::IndexRange(id.into()))?;
     }
@@ -168,7 +176,11 @@ impl Model {
                     continue;
                 };
                 let _ = applications.remove(key.as_str());
-                if let Some(index) = check_index(&key, value, eligible, emit)? {
+                // Validate the retained application, but neither conflicting value
+                // establishes a position in the member sequence.
+                if let Some(index) = check_index(&key, value, eligible, emit)?
+                    && !sources.conflicting_indexes.contains(key.as_str())
+                {
                     indexes.push((index, key));
                 } else {
                     has_unknown_index = true;
