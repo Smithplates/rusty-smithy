@@ -92,6 +92,8 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
         statements,
         dangling_documentation: Vec::new(),
     };
+    let input_suffix = document.operation_input_suffix().to_owned();
+    let output_suffix = document.operation_output_suffix().to_owned();
     while parser.current.kind != Kind::Eof {
         let statement = if parser.text() == "apply" {
             if !has_namespace {
@@ -100,7 +102,7 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
             parser.parse_apply()?
         } else {
             let annotations = parser.parse_annotations()?;
-            parser.parse_shape(has_namespace, annotations, &document)?
+            parser.parse_shape(has_namespace, annotations, (&input_suffix, &output_suffix))?
         };
         document.statements.push(statement);
         parser.finish_statement(&mut document.statements)?;
@@ -256,7 +258,7 @@ impl Parser<'_> {
         &mut self,
         has_namespace: bool,
         annotations: Annotations,
-        document: &Document,
+        operation_suffixes: (&str, &str),
     ) -> Result<Statement, ParseError> {
         let scalar = match self.text() {
             "apply" => return Err(self.error("cannot annotate an apply statement")),
@@ -285,7 +287,7 @@ impl Parser<'_> {
         let (kind, end) = if let Some(scalar) = scalar {
             (ShapeKind::Simple(scalar), header_end)
         } else if &self.source[keyword.clone()] == "operation" {
-            self.parse_operation(&self.source[name_span.clone()], document)?
+            self.parse_operation(&self.source[name_span.clone()], operation_suffixes)?
         } else {
             let (kind, end) = self.parse_member_shape(&self.source[keyword])?;
             if mixins.is_empty()
@@ -469,7 +471,10 @@ impl Parser<'_> {
         let _ = self.expect(Kind::Colon, "expected colon after member name")?;
         self.skip_space();
         let target = self.parse_target(0)?;
-        Ok((target, self.current.span.start))
+        let end = target
+            .span()
+            .map_or(self.current.span.start, |span| span.end);
+        Ok((target, end))
     }
 
     fn parse_target(&mut self, depth: usize) -> Result<Target, ParseError> {

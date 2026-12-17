@@ -138,7 +138,6 @@ pub(super) fn expand<E>(
             })?;
         }
     }
-    model.infer_enum_values();
     Ok(())
 }
 
@@ -290,7 +289,7 @@ impl Model {
             self.shapes = staged.shapes;
             self.traits = staged.traits;
         }
-        self.infer_enum_values();
+        self.infer_enum_values(&HashSet::new());
         Ok(())
     }
 

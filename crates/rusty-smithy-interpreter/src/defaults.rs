@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use rusty_smithy_ast::timestamp;
+
 use crate::{
     Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value, Model,
     ResolvedShape, SourceRange,
@@ -16,10 +18,14 @@ impl Model {
     /// Returns the first forbidden, incompatible or missing default.
     pub fn validate_defaults(&self) -> Result<(), Kind> {
         for root in self.shapes.keys() {
-            self.visit_defaults(root, |_, _, kind| match kind {
-                Kind::InvalidBlobEncoding(_) => Ok(()),
-                _ => Err(kind),
-            })?;
+            self.visit_defaults(
+                root,
+                |_, target| matches!(self.shapes.get(target), Some(ResolvedShape::Operation(_))),
+                |_, _, kind| match kind {
+                    Kind::InvalidBlobEncoding(_) => Ok(()),
+                    _ => Err(kind),
+                },
+            )?;
         }
         Ok(())
     }
@@ -34,25 +40,30 @@ impl Model {
             let Some((root, Origin::Named(origin))) = &aggregate.definition else {
                 continue;
             };
-            self.visit_defaults(root, |index, id, kind| {
-                let primary = locations.get(id).cloned().unwrap_or_else(|| {
-                    SourceRange::new(source, origin.member_name_span(&self.shapes[root], index))
-                });
-                let related = if matches!(kind, Kind::DefaultMismatch(_)) {
-                    index.and_then(|i| {
-                        locations
-                            .get(&self.shapes[root].members()[i].target)
-                            .cloned()
+            self.visit_defaults(
+                root,
+                |i, _| origin.is_rejected(i),
+                |index, id, kind| {
+                    let primary = locations.get(id).cloned().unwrap_or_else(|| {
+                        let span = origin.member_name_span(&self.shapes[root], index);
+                        SourceRange::new(source, span)
+                    });
+                    let related = if matches!(kind, Kind::DefaultMismatch(_)) {
+                        index.and_then(|i| {
+                            locations
+                                .get(&self.shapes[root].members()[i].target)
+                                .cloned()
+                        })
+                    } else {
+                        None
+                    };
+                    emit(Diagnostic {
+                        kind,
+                        primary,
+                        related,
                     })
-                } else {
-                    None
-                };
-                emit(Diagnostic {
-                    kind,
-                    primary,
-                    related,
-                })
-            })?;
+                },
+            )?;
         }
         Ok(())
     }
@@ -60,6 +71,7 @@ impl Model {
     fn visit_defaults<E>(
         &self,
         root: &str,
+        is_rejected: impl Fn(usize, &str) -> bool,
         mut report: impl FnMut(Option<usize>, &str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let shape = &self.shapes[root];
@@ -73,8 +85,11 @@ impl Model {
         let ResolvedShape::Structure(members) = shape else {
             return Ok(());
         };
+        let namespace = root.split_once('#').map_or("", |(namespace, _)| namespace);
         for (i, member) in members.iter().enumerate() {
-            if self.is_invalid_structure_default_target(&member.target) {
+            if is_rejected(i, &member.target)
+                || self.is_invalid_structure_default_target(namespace, &member.target)
+            {
                 continue;
             }
             let id = format!("{root}${}", member.name);
@@ -120,9 +135,10 @@ impl Model {
 
     fn default_finding(&self, id: &str, target: &str, value: &Value) -> Option<Kind> {
         let shape = self.shapes.get(target);
+        let catalog = prelude::lookup(target);
         let keyword = shape
             .map(ResolvedShape::keyword)
-            .or_else(|| prelude::lookup(target).map(|shape| shape.kind))?;
+            .or_else(|| catalog.map(|shape| shape.kind))?;
         if keyword == "operation" {
             return Some(Kind::InvalidDefaultTarget(id.to_owned()));
         }
@@ -138,15 +154,19 @@ impl Model {
             (Value::Object(items), _) => items.is_empty() && matches!(keyword, "map" | "document"),
             (Value::Boolean(_), _) => matches!(keyword, "boolean" | "document"),
             (Value::String(text), _) => match keyword {
+                // Pinned catalog enum members carry one unescaped string trait.
+                "enum" => catalog?.members.iter().any(|member| {
+                    member
+                        .traits
+                        .strip_prefix(r#"{"smithy.api#enumValue":""#)
+                        .and_then(|value| value.strip_suffix(r#""}"#))
+                        == Some(text)
+                }),
                 "blob" if !is_base64(text) => {
                     return Some(Kind::InvalidBlobEncoding(id.to_owned()));
                 }
                 "string" | "blob" | "document" => true,
-                "timestamp" => {
-                    text.ends_with('Z')
-                        && matches!(text.as_bytes().get(10), Some(b'T' | b't'))
-                        && chrono::DateTime::parse_from_rfc3339(text).is_ok()
-                }
+                "timestamp" => is_timestamp_string(text),
                 "float" | "double" => matches!(text.as_str(), "Infinity" | "-Infinity" | "NaN"),
                 _ => false,
             },
@@ -156,11 +176,32 @@ impl Model {
                 "integer" => text.parse::<i32>().is_ok(),
                 "long" => text.parse::<i64>().is_ok(),
                 "bigInteger" => !text.contains(['.', 'e', 'E']),
-                "float" | "double" | "bigDecimal" | "timestamp" | "document" => true,
+                "float" => text.parse::<f32>().is_ok_and(f32::is_finite),
+                "double" => text.parse::<f64>().is_ok_and(f64::is_finite),
+                "timestamp" => {
+                    metadata::is_number_within_bounds(text, "-62135596800", "253402300799.999")
+                }
+                "bigDecimal" | "document" => true,
                 _ => false,
             },
         };
         (!valid).then(|| Kind::InvalidDefaultValue(id.to_owned()))
+    }
+}
+
+fn is_timestamp_string(text: &str) -> bool {
+    if !text.ends_with('Z') {
+        return false;
+    }
+    let Some((seconds, _)) = timestamp::parse_rfc3339(text) else {
+        return false;
+    };
+    match seconds {
+        -62_135_596_800..253_402_300_799 => true,
+        253_402_300_799 => text.split_once('.').is_none_or(|(_, fraction)| {
+            fraction.trim_end_matches('Z').trim_end_matches('0') <= "999"
+        }),
+        _ => false,
     }
 }
 

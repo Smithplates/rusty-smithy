@@ -94,6 +94,12 @@ fn read_shape(
             shape.object_or_empty("members")?.0
         }
         "list" | "map" => {
+            let allowed: &[&str] = if kind == "list" {
+                &["type", "traits", "member"]
+            } else {
+                &["type", "traits", "key", "value"]
+            };
+            shape.check_fields(allowed)?;
             let mut fields = shape.0;
             fields.retain(|(name, _)| !matches!(name.as_str(), "type" | "traits" | "mixins"));
             fields

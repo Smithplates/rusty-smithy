@@ -84,9 +84,10 @@ member targets.
 The model contains user declarations with absolute member targets. Errors
 identify the source file and byte range. See the [Java parity fixture](crates/integration-tests/fixtures/assembly).
 
-Lists require `member`; maps require `key` targeting a string and `value`.
-Unions require at least one alternative, reject case-only member name collisions,
-and may target `smithy.api#Unit`. Collection recursion must pass through a
+Lists require `member`; maps require `key` targeting a string or string enum
+(including visible catalog enums), and `value`. Shape and member IDs cannot differ only
+in case. Unions require at least one alternative and may target
+`smithy.api#Unit`. Collection recursion must pass through a
 structure or union. A union needs a terminating alternative; a structure needs
 all of its required targets to terminate. See the [aggregate fixtures](crates/integration-tests/fixtures/aggregates).
 

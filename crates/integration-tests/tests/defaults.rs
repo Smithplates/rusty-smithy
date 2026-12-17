@@ -12,6 +12,25 @@ const DATA: &str = include_str!("../fixtures/defaults/data.smithy");
 const JSON: &str = include_str!("../fixtures/defaults/expected/model.json");
 const JAVA_IDL: &str = include_str!("../fixtures/defaults/expected/idl/example.smithy");
 
+#[test_case("header", true; "catalog wire value")]
+#[test_case("HEADER", false; "catalog member name")]
+fn checks_catalog_enum_default(value: &str, valid: bool) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace smithy.api\nstructure KeySetting {{ location: HttpApiKeyLocations = \"{value}\"\n}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("auth", &doc)]);
+    if valid {
+        let model = report.model.unwrap();
+        assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+    } else {
+        assert!(matches!(
+            report.diagnostics[0].kind,
+            Kind::InvalidDefaultValue(_)
+        ));
+    }
+}
+
 #[test]
 fn preserves_assignment_and_omission() {
     let input =
@@ -132,8 +151,18 @@ fn locates_mixed_default_mismatch(local: &str, application: &str, primary: &str)
 #[test_case("BigInteger", "922337203685477580812345"; "arbitrary integer")]
 #[test_case("BigDecimal", "1.25e50"; "decimal")]
 #[test_case("Float", "\"NaN\""; "special float")]
+#[test_case("Float", "3.4028235e38"; "maximum finite float")]
+#[test_case("Double", "1.7976931348623157e308"; "maximum finite double")]
+#[test_case("Double", "\"Infinity\""; "positive infinity")]
+#[test_case("Double", "\"-Infinity\""; "negative infinity")]
 #[test_case("Timestamp", "\"2020-01-01T00:00:00Z\""; "timestamp")]
 #[test_case("Timestamp", "0.123"; "epoch")]
+#[test_case("Timestamp", "\"2016-12-31T23:59:60Z\""; "actual leap second")]
+#[test_case("Timestamp", "\"0001-01-01T00:00:00Z\""; "minimum timestamp string")]
+#[test_case("Timestamp", "\"9999-12-31T23:59:59.999Z\""; "maximum timestamp string")]
+#[test_case("Timestamp", "-62135596800"; "minimum epoch")]
+#[test_case("Timestamp", "253402300799999e-3"; "maximum epoch in exponent form")]
+#[test_case("Timestamp", "1e-999999999999999999999999999999999999999"; "tiny epoch with wide exponent")]
 #[test_case("Blob", "\"AA==\""; "blob")]
 #[test_case("Blob", "\"AA\""; "unpadded blob")]
 #[test_case("Document", "{}"; "document object")]
@@ -148,6 +177,99 @@ fn equivalent_to_annotation(target: &str, value: &str) {
     let annotated = model(&format!("{header} {{ @default({value}) field: {target} }}"));
     assert_eq!(assigned, annotated);
     assert!(assigned.traits["a#S$field"].contains_key("smithy.api#default"));
+    assert_eq!(
+        from_json_ast(&to_json_ast(&assigned).unwrap()).unwrap(),
+        assigned
+    );
+}
+
+#[test_case("operation Op {}\nstructure S { field: Op = null\n}", "Op", &Kind::InvalidMemberTarget("a#Op".into()), None; "operation null override")]
+#[test_case("operation Op {}\nstructure S { field: Op = 1\n}", "Op", &Kind::InvalidMemberTarget("a#Op".into()), None; "operation non-null default")]
+#[test_case("@trait integer Count\nstructure S { field: Count = false\n}", "Count", &Kind::TraitTarget("a#Count".into()), None; "trait definition")]
+#[test_case("use b#Count\noperation Run { input := { field: Count\n} }", "Count", &Kind::TraitTarget("b#Count".into()), Some("b#Count"); "inline imported trait inheritance")]
+#[test_case("structure S { field: smithy.api#HttpApiKeyLocations = \"HEADER\"\n}", "smithy.api#HttpApiKeyLocations", &Kind::UnknownTarget("smithy.api#HttpApiKeyLocations".into()), None; "private catalog enum")]
+#[test_case("structure S { field: smithy.api#TraitDiffRule = null\n}", "smithy.api#TraitDiffRule", &Kind::UnknownTarget("smithy.api#TraitDiffRule".into()), None; "private catalog structure")]
+fn rejected_member_target_reports_only_resolution(
+    body: &str,
+    target: &str,
+    kind: &Kind,
+    import: Option<&str>,
+) {
+    let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
+    let doc = parse_document(&source).unwrap();
+    let library =
+        parse_document("$version: \"2.0\"\nnamespace b\n@trait @default(3) integer Count").unwrap();
+    let report = assemble_with_diagnostics(&[("invalid", &doc), ("library", &library)]);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one diagnostic: {:?}", report.diagnostics);
+    };
+    assert_eq!(&error.kind, kind);
+    assert_eq!(error.primary.source, "invalid");
+    assert_eq!(&source[error.primary.span.clone()], target);
+    assert_eq!(
+        error.related.as_ref().map(|range| {
+            assert_eq!(range.source, "invalid");
+            &source[range.span.clone()]
+        }),
+        import
+    );
+}
+
+#[test]
+fn checks_eligible_defaults_after_target_diagnostics_in_source_order() {
+    let source = "$version: \"2.0\"\nnamespace a\n@trait integer Count\n\
+                  structure S {\n z: Integer = false\n rejected: Count = false\n a: Boolean = 1\n}";
+    let doc = parse_document(source).unwrap();
+    let report = assemble_with_diagnostics(&[("invalid", &doc)]);
+    assert!(report.model.is_none());
+    let findings: Vec<_> = report
+        .diagnostics
+        .into_iter()
+        .map(|error| (error.kind, &source[error.primary.span]))
+        .collect();
+    assert_eq!(
+        findings,
+        [
+            (Kind::TraitTarget("a#Count".into()), "Count"),
+            (Kind::InvalidDefaultValue("a#S$z".into()), "false"),
+            (Kind::InvalidDefaultValue("a#S$a".into()), "1"),
+        ]
+    );
+}
+
+#[test_case("Timestamp", "\"2000-01-01T12:15:60Z\""; "misplaced leap second")]
+#[test_case("Timestamp", "\"2000-01-01T23:59:60Z\""; "nonexistent leap second")]
+#[test_case("Timestamp", "\"0000-01-01T00:00:00Z\""; "year zero")]
+#[test_case("Timestamp", "\"9999-12-31T23:59:59.999000000001Z\""; "string above maximum")]
+#[test_case("Timestamp", "-62135596800.0000000000000000001"; "epoch below minimum")]
+#[test_case("Timestamp", "253402300799.9990000000000000001"; "epoch above maximum")]
+#[test_case("Timestamp", "253402300800"; "year 10000 epoch")]
+#[test_case("Timestamp", "1e999999999999999999999999999999999999999"; "epoch overflow with wide exponent")]
+#[test_case("Float", "1e40"; "float overflow")]
+#[test_case("Double", "1e400"; "double overflow")]
+#[test_case("Double", "-1e400"; "negative double overflow")]
+fn rejects_out_of_range_scalar_defaults(target: &str, value: &str) {
+    let source =
+        format!("$version: \"2.0\"\nnamespace a\nstructure S {{ field: {target} = {value}\n}}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("invalid", &doc)]);
+    assert!(report.model.is_none(), "accepted {value}");
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one diagnostic: {:?}", report.diagnostics);
+    };
+    assert_eq!(error.kind, Kind::InvalidDefaultValue("a#S$field".into()));
+    assert_eq!(&source[error.primary.span.clone()], value);
+
+    let zero = model(&format!(
+        "namespace a\nstructure S {{ field: {target} = 0\n}}"
+    ));
+    let json = to_json_ast(&zero).unwrap();
+    let invalid = json.replace(
+        "\"smithy.api#default\":0",
+        &format!("\"smithy.api#default\":{value}"),
+    );
+    assert!(from_json_ast(&invalid).unwrap_err().contains("a#S$field"));
 }
 
 #[test_case("structure S { field: Byte = 128\n}"; "byte overflow")]

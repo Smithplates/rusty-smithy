@@ -5,6 +5,8 @@
 
 use std::ops::Range;
 
+pub mod timestamp;
+
 /// Returns whether `value` matches the Smithy identifier grammar.
 ///
 /// Identifiers start with an ASCII letter or one or more underscores followed

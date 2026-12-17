@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 
 use rusty_smithy_ast::EnumKind;
 
@@ -13,16 +13,19 @@ pub const ENUM_VALUE: &str = "smithy.api#enumValue";
 pub const UNIT: &str = "smithy.api#Unit";
 
 impl Model {
-    pub(super) fn infer_enum_values(&mut self) {
+    pub(super) fn infer_enum_values(&mut self, failed_values: &HashSet<String>) {
         for (root, shape) in &self.shapes {
             if let ResolvedShape::Enum(EnumKind::String, members) = shape {
                 for member in members {
-                    let _ = self
-                        .traits
-                        .entry(format!("{root}${}", member.name))
-                        .or_default()
-                        .entry(ENUM_VALUE.into())
-                        .or_insert_with(|| MetadataValue::String(member.name.clone()));
+                    let id = format!("{root}${}", member.name);
+                    if !failed_values.contains(&id) {
+                        let _ = self
+                            .traits
+                            .entry(id)
+                            .or_default()
+                            .entry(ENUM_VALUE.into())
+                            .or_insert_with(|| MetadataValue::String(member.name.clone()));
+                    }
                 }
             }
         }
@@ -32,6 +35,7 @@ impl Model {
         &self,
         ordered: &[(&str, Aggregate<'_>)],
         locations: &BTreeMap<String, SourceRange>,
+        failed_values: &HashSet<String>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         for (source, aggregate) in ordered {
@@ -55,6 +59,9 @@ impl Model {
                     .traits
                     .get(&id)
                     .and_then(|traits| traits.get(ENUM_VALUE));
+                if value.is_none() && failed_values.contains(&id) {
+                    continue;
+                }
                 if let Err((kind, related)) = values.check(&id, value, i) {
                     emit(Diagnostic {
                         kind,

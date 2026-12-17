@@ -29,6 +29,24 @@ Differences observed with `$version: "2.0"`:
 - Java accepts `a: Long = 9223372036854775808`. Rust checks signed 64-bit bounds.
 - Java rejects `list L { member: String = "x"` followed by a newline and `}`
   during trait validation. Rust rejects `=` outside structures during parsing.
+- Both reject the misplaced leap second `"2000-01-01T12:15:60Z"` and
+  accept `"2016-12-31T23:59:60Z"`. Java accepts `"2000-01-01T23:59:60Z"`
+  even though no leap second occurred on that date.
+- Java accepts year `0000` and epochs outside the [Timestamp range],
+  including `253402300800`. Rust checks both spellings from
+  `0001-01-01T00:00:00Z` through `9999-12-31T23:59:59.999Z`.
+- Java accepts numeric `1e40` for `Float` and `1e400` for `Double`.
+  Rust rejects numeric overflow and permits the explicit strings
+  `"Infinity"`, `"-Infinity"`, and `"NaN"`.
+
+Both report one target error for `field: Op = null` when `Op` is an
+operation, and for `field: Count = false` when `Count` defines a trait.
+Rust highlights the target reference. Rust reports `UnknownTarget` for
+cross-namespace references to private prelude shapes regardless of the
+default. Java reports `DefaultTrait` for `"HEADER"` and `PrivateAccess` for
+`"header"`, the wire value of `smithy.api#HttpApiKeyLocations$HEADER`.
 
 Validation covers target types and root defaults. General constraint traits
 and format overrides are outside this increment.
+
+[Timestamp range]: https://smithy.io/2.0/spec/simple-types.html#timestamp

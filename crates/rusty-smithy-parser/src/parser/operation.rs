@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use rusty_smithy_ast::{
-    Document, OperationIo, OperationProperty, OperationPropertyKind as Property, Shape, ShapeKind,
+    OperationIo, OperationProperty, OperationPropertyKind as Property, Shape, ShapeKind,
     SpannedText,
 };
 
@@ -12,7 +12,7 @@ impl Parser<'_> {
     pub(super) fn parse_operation(
         &mut self,
         name: &str,
-        document: &Document,
+        (input_suffix, output_suffix): (&str, &str),
     ) -> Result<(ShapeKind, usize), ParseError> {
         self.skip_whitespace();
         let _ = self.expect(Kind::LeftBrace, "expected opening brace for operation")?;
@@ -41,14 +41,8 @@ impl Parser<'_> {
             let _ = self.expect(Kind::Colon, "expected colon after operation property")?;
             let start = key.start;
             let kind = match keyword {
-                "input" => {
-                    Property::Input(self.parse_io(name, document.operation_input_suffix(), key)?)
-                }
-                "output" => Property::Output(self.parse_io(
-                    name,
-                    document.operation_output_suffix(),
-                    key,
-                )?),
+                "input" => Property::Input(self.parse_io(name, input_suffix, key)?),
+                "output" => Property::Output(self.parse_io(name, output_suffix, key)?),
                 _ => Property::Errors(self.parse_errors()?),
             };
             properties.push(OperationProperty {
@@ -115,15 +109,15 @@ mod tests {
     use test_case::test_case;
 
     use super::{OperationIo, Property, ShapeKind};
-    use crate::{parse_document, parser::preview};
+    use crate::parser::preview;
 
     #[test_case("input", "[String]", "[]"; "list input")]
     #[test_case("output", "{Key: [String]}", "{}"; "map output")]
     fn preview_preserves_inline_collection_and_default(role: &str, target: &str, default: &str) {
         let source = format!("{{ {role} := {{ names: {target} = {default}\n}} }}");
-        let document = parse_document("namespace example").unwrap();
-        let (ShapeKind::Operation(properties), _) =
-            preview(&source).parse_operation("Read", &document).unwrap()
+        let (ShapeKind::Operation(properties), _) = preview(&source)
+            .parse_operation("Read", ("Input", "Output"))
+            .unwrap()
         else {
             panic!()
         };
@@ -147,9 +141,9 @@ mod tests {
             r#"{{ {role} := {{ @pattern(#re "^\d+$") 1. code: String = #re "123"
         }} }}"#
         );
-        let document = parse_document("namespace example").unwrap();
-        let (ShapeKind::Operation(properties), _) =
-            preview(&source).parse_operation("Read", &document).unwrap()
+        let (ShapeKind::Operation(properties), _) = preview(&source)
+            .parse_operation("Read", ("Input", "Output"))
+            .unwrap()
         else {
             panic!()
         };
