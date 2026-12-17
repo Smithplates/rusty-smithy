@@ -41,6 +41,7 @@ pub(super) struct ValidationCache<'a> {
     enums: BTreeMap<&'a str, EnumValues<usize>>,
     // Effective trait nodes are immutable during a pass.
     incomplete_arrays: HashSet<*const Value>,
+    incomplete_mixins: Option<&'a HashSet<String>>,
     pattern_nodes: HashMap<*const Value, Rc<CompiledPattern>>,
     legacy_enums: HashMap<*const Value, LegacyEnum<'a>>,
     bounds: HashMap<BoundsKey, Option<Bounds<'a>>>,
@@ -93,13 +94,17 @@ impl LegacyEnumError<'_> {
 }
 
 impl<'a> ValidationCache<'a> {
-    pub(super) fn for_assembly(model: &'a Model, sources: &ValidationSources) -> Self {
+    pub(super) fn for_assembly(model: &'a Model, sources: &'a ValidationSources) -> Self {
         // Mark retained nodes before visiting any consumers of their constraints.
         Self {
+            incomplete_mixins: Some(&sources.defaults.incomplete_mixins),
             incomplete_arrays: sources
                 .incomplete_arrays
                 .iter()
-                .filter_map(|(target, id)| model.traits.get(target)?.get(id))
+                .flat_map(|(target, ids)| {
+                    ids.iter()
+                        .filter_map(move |id| model.traits.get(target)?.get(id))
+                })
                 .map(std::ptr::from_ref)
                 .collect(),
             ..Self::default()
@@ -244,6 +249,10 @@ impl<'a> ValidationCache<'a> {
         valid
     }
 
+    fn has_incomplete_members(&self, id: &str) -> bool {
+        self.incomplete_mixins.is_some_and(|ids| ids.contains(id))
+    }
+
     fn id_ref_error(
         &mut self,
         model: &'a Model,
@@ -272,7 +281,7 @@ impl<'a> ValidationCache<'a> {
                 return None;
             }
             format!("shape ID {text} does not match selector {selector:?}")
-        } else if required {
+        } else if required && !(id.member.is_some() && self.has_incomplete_members(id.root)) {
             format!("shape ID {text:?} does not exist")
         } else {
             return None;
@@ -615,6 +624,9 @@ impl<'model, E> Visitor<'model, '_, E> {
         };
         if let Some(reason) = constraint_error(self.model, self.cache, shape.kind, value, effective)
         {
+            if depth == 0 && matches!(value, Value::Array(_)) {
+                self.index = reason.first_excess_index();
+            }
             self.invalid(format!("{path}: {}", reason.into_reason()))?;
         }
         match value {
@@ -715,6 +727,7 @@ impl<'model, E> Visitor<'model, '_, E> {
         path: &str,
         depth: usize,
     ) -> Result<(), E> {
+        let incomplete = self.cache.has_incomplete_members(shape.id);
         if shape.kind == "union" {
             let Some((name, value)) = entries.first_key_value().filter(|_| entries.len() == 1)
             else {
@@ -722,6 +735,9 @@ impl<'model, E> Visitor<'model, '_, E> {
             };
             let path = node_path(path, &[NodeStep::Field(name)]);
             let Some(member) = self.cache.member(self.model, shape, name) else {
+                if incomplete {
+                    return self.visit_open_node(value, &path, depth + 1);
+                }
                 return self.invalid(format!("{path}: unknown union member"));
             };
             return self.visit_member(member, value, &path, depth);
@@ -761,6 +777,9 @@ impl<'model, E> Visitor<'model, '_, E> {
         for (name, value) in unknown {
             let path = node_path(path, &[NodeStep::Field(name)]);
             self.visit_open_node(value, &path, depth + 1)?;
+            if incomplete {
+                continue;
+            }
             (self.report)(
                 self.index,
                 Kind::UnknownTraitField(self.target.into(), self.id.into(), path),
@@ -837,6 +856,19 @@ pub(super) enum ConstraintError<'a> {
 }
 
 impl ConstraintError<'_> {
+    // In a merged list, the first excess item has zero-based index max.
+    fn first_excess_index(&self) -> Option<usize> {
+        match self {
+            Self::Bound {
+                constraint: LENGTH,
+                name: "max",
+                limit,
+                ..
+            } => usize::try_from(limit.parse::<i64>().ok()?).ok(),
+            _ => None,
+        }
+    }
+
     pub(super) fn into_reason(self) -> String {
         match self {
             Self::InvalidBlobEncoding => "invalid Base64 blob".into(),

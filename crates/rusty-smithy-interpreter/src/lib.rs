@@ -684,7 +684,7 @@ struct ValidationSources {
     inherited: BTreeMap<String, std::collections::BTreeSet<String>>,
     missing_members: BTreeMap<String, String>,
     origins: traits::Origins,
-    incomplete_arrays: Vec<(String, String)>,
+    incomplete_arrays: HashMap<String, HashSet<String>>,
     defaults: defaults::Sources,
     enum_values: BTreeMap<String, SourceRange>,
     io_uses: operation::IoUses,

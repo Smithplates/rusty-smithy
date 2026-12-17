@@ -18,6 +18,15 @@ const SCHEMA: &str = include_str!("../fixtures/traits/schema.smithy");
 apply T @enum([{value:"y",documentation:Missing}])"#; "default enum missing last")]
 #[test_case(r#"@enum([{value:"y",documentation:Missing}]) @default("y") string T
 apply T @enum([{value:"x"}])"#; "default enum missing first")]
+#[test_case(r#"@mixin @enum([{value:"x"}]) string M
+apply M @enum([{value:"y",documentation:Missing}])
+@trait string t with [M]
+@t("y") string S"#; "inherited partial enum")]
+#[test_case(r#"@mixin @enum([{value:"x"}]) string M
+apply M @enum([{value:"y",documentation:Missing}])
+@mixin string Middle with [M]
+@trait string t with [Middle]
+@t("y") string S"#; "transitive partial enum")]
 #[test_case(r#"@trait @enum([{value:"x"}]) string t
 apply t @enum([{value:"y",documentation:Missing}])
 @t("y") string S"#; "enum missing last")]
@@ -44,6 +53,97 @@ fn incomplete_array_reports_only_resolution(body: &str) {
     );
     let fixed = parse_document(&source.replace("Missing", "String")).unwrap();
     drop(assemble(&[("schema", &fixed)]).unwrap());
+}
+
+#[test_case("@enum([{value:\"x\"}]) string t with [M]"; "local override")]
+#[test_case("string t with [M, Other]"; "later parent override")]
+fn complete_enum_overrides_partial_parent(consumer: &str) {
+    let doc = parse_document(&format!(
+        r#"{HEADER}@mixin @enum([{{value:"x"}}]) string M
+apply M @enum([{{value:"y",documentation:Missing}}])
+@mixin @enum([{{value:"x"}}]) string Other
+@trait {consumer}
+@t("y") string S"#
+    ))
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("schema", &doc)]);
+    assert_eq!(report.diagnostics.len(), 2, "{report:?}");
+    assert!(
+        matches!(&report.diagnostics[1].kind, DiagnosticKind::InvalidTraitValue { reason, .. } if reason.contains("not a member of smithy.api#enum")),
+        "{report:?}"
+    );
+}
+
+#[test_case("union", "v:\"y\"", None; "unknown alternative")]
+#[test_case("structure", "v:\"y\"", None; "unknown field")]
+#[test_case("union", "a:1", Some("expected string"); "known alternative type")]
+#[test_case("union", "a:1,v:1", Some("exactly one member"); "union cardinality")]
+#[test_case("structure", "a:1,v:1", Some("expected string"); "known field type")]
+fn incomplete_mixins_preserve_independent_checks(kind: &str, value: &str, reason: Option<&str>) {
+    let doc = parse_document(&format!(
+        "{HEADER}@trait {kind} t with [Missing] {{ a: String }}\n@t({value}) string S"
+    ))
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("schema", &doc)]);
+    assert_eq!(
+        report.diagnostics.len(),
+        1 + usize::from(reason.is_some()),
+        "{report:?}"
+    );
+    assert!(
+        matches!(&report.diagnostics[0].kind, DiagnosticKind::UnknownTarget(id) if id == "example.schema#Missing"),
+        "{report:?}"
+    );
+    if let Some(expected) = reason {
+        assert!(
+            matches!(&report.diagnostics[1].kind, DiagnosticKind::InvalidTraitValue { reason, .. } if reason.contains(expected)),
+            "{report:?}"
+        );
+    }
+}
+
+#[test_case("example.schema#Root$v", 1; "possibly inherited member")]
+#[test_case("example.schema#Absent$v", 2; "missing root")]
+fn incomplete_member_id_ref(id: &str, findings: usize) {
+    let doc = parse_document(&format!(
+        "{HEADER}structure Root with [Missing] {{}}\n@trait @idRef(failWhenMissing:true) string t\n@t(\"{id}\") string S"
+    )).unwrap();
+    let report = assemble_with_diagnostics(&[("schema", &doc)]);
+    assert_eq!(report.diagnostics.len(), findings, "{report:?}");
+    assert!(matches!(
+        report.diagnostics[0].kind,
+        DiagnosticKind::UnknownTarget(_)
+    ));
+    if let Some(error) = report.diagnostics.get(1) {
+        assert!(
+            error.kind.to_string().contains("does not exist"),
+            "{report:?}"
+        );
+    }
+}
+
+#[test_case(0, "first"; "first item")]
+#[test_case(1, "second"; "first excess before final apply")]
+#[test_case(2, "third"; "last item")]
+fn merged_length_blames_first_excess(max: usize, source: &str) {
+    let first = parse_document(&format!(
+        "{HEADER}@trait @length(max:{max}) list t {{ member: String }}\n@t([\"x\"]) string S"
+    ))
+    .unwrap();
+    let second = parse_document(&format!("{HEADER}apply S @t([\"y\"])")).unwrap();
+    let third = parse_document(&format!("{HEADER}apply S @t([\"z\"])")).unwrap();
+    let report =
+        assemble_with_diagnostics(&[("first", &first), ("second", &second), ("third", &third)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert!(
+        finding
+            .kind
+            .to_string()
+            .contains(&format!("length max {max}, found 3"))
+    );
+    assert_eq!(finding.primary.source, source);
 }
 
 #[test_case("[Missing]", r#"["x",1]"#; "missing first")]
