@@ -28,6 +28,7 @@ pub(super) enum Kind {
     Equals,
     Quoted,
     TextBlock,
+    UnterminatedTextBlock,
     Number,
     Invalid,
     Eof,
@@ -61,29 +62,49 @@ impl StringTag {
     }
 }
 
-pub(super) fn has_tagged_literal_prefix(rest: &str) -> bool {
-    let Some(body) = rest.strip_prefix('#') else {
-        return false;
-    };
-    let Some(end) = body.find(|ch| !is_identifier_char(ch)) else {
-        return false;
-    };
-    StringTag::from_name(&body[..end]).is_some()
-        && body[end..].trim_start_matches([' ', '\t']).starts_with('"')
+pub(super) fn tagged_literal_name(rest: &str) -> Option<&str> {
+    let body = rest.strip_prefix('#')?;
+    let end = identifier_len(body);
+    let name = &body[..end];
+    (crate::is_valid_identifier(name)
+        && body[end..].trim_start_matches([' ', '\t']).starts_with('"'))
+    .then_some(name)
+}
+
+pub(super) fn has_known_tagged_literal_prefix(rest: &str) -> bool {
+    tagged_literal_name(rest)
+        .and_then(StringTag::from_name)
+        .is_some()
 }
 
 /// Reads one token at a UTF-8 character boundary, including the end of the source.
 pub(super) fn next_token(source: &str, offset: usize, allow_tags: bool) -> Token {
     let rest = &source[offset..];
-    let (kind, len) = match rest.chars().next() {
-        Some(' ' | '\t') => (
+    let (kind, len) = scan_trivia(rest).unwrap_or_else(|| scan_non_trivia(rest, allow_tags));
+    Token {
+        kind,
+        span: offset..offset + len,
+    }
+}
+
+pub(super) fn after_trivia(mut rest: &str) -> &str {
+    while let Some((_, len)) = scan_trivia(rest) {
+        rest = &rest[len..];
+    }
+    rest
+}
+
+fn scan_trivia(rest: &str) -> Option<(Kind, usize)> {
+    Some(match rest.as_bytes().first() {
+        Some(b' ' | b'\t') => (
             Kind::Space,
             rest.find(|ch| !matches!(ch, ' ' | '\t'))
                 .unwrap_or(rest.len()),
         ),
-        Some('\n') => (Kind::Newline, 1),
-        Some('\r') if rest.starts_with("\r\n") => (Kind::Newline, 2),
-        Some('/') if rest.starts_with("//") => {
+        Some(b'\n') => (Kind::Newline, 1),
+        Some(b'\r') if rest.starts_with("\r\n") => (Kind::Newline, 2),
+        Some(b',') => (Kind::Comma, 1),
+        Some(b'/') if rest.starts_with("//") => {
             let kind = if rest.starts_with("///") {
                 Kind::Documentation
             } else {
@@ -91,11 +112,15 @@ pub(super) fn next_token(source: &str, offset: usize, allow_tags: bool) -> Token
             };
             (kind, rest.find(is_disallowed_control).unwrap_or(rest.len()))
         }
+        _ => return None,
+    })
+}
+
+fn scan_non_trivia(rest: &str, allow_tags: bool) -> (Kind, usize) {
+    match rest.chars().next() {
         Some('-' | '0'..='9') => scan_number(rest, allow_tags),
         Some(ch) if is_identifier_char(ch) => {
-            let len = rest
-                .find(|ch| !is_identifier_char(ch))
-                .unwrap_or(rest.len());
+            let len = identifier_len(rest);
             let kind = if crate::is_valid_identifier(&rest[..len]) {
                 Kind::Identifier
             } else {
@@ -103,7 +128,6 @@ pub(super) fn next_token(source: &str, offset: usize, allow_tags: bool) -> Token
             };
             (kind, len)
         }
-        Some(',') => (Kind::Comma, 1),
         Some('.') => (Kind::Dot, 1),
         Some('#') => (Kind::Hash, 1),
         Some('$') => (Kind::Dollar, 1),
@@ -120,15 +144,16 @@ pub(super) fn next_token(source: &str, offset: usize, allow_tags: bool) -> Token
         Some('"') => scan_string(rest, "\"", Kind::Quoted),
         Some(ch) => (Kind::Invalid, ch.len_utf8()),
         None => (Kind::Eof, 0),
-    };
-    Token {
-        kind,
-        span: offset..offset + len,
     }
 }
 
 fn is_identifier_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn identifier_len(rest: &str) -> usize {
+    rest.find(|ch| !is_identifier_char(ch))
+        .unwrap_or(rest.len())
 }
 
 fn is_disallowed_control(ch: char) -> bool {
@@ -168,7 +193,7 @@ fn scan_number(rest: &str, allow_tags: bool) -> (Kind, usize) {
 // Prefer an exponent unless it strands ID punctuation or an underscore-only
 // identifier. Without digits, keep e/E with an identifier but reject a lone e/E.
 fn starts_adjacent_id(after: &str, has_digits: bool, allow_tags: bool) -> bool {
-    if allow_tags && has_digits && has_tagged_literal_prefix(after) {
+    if allow_tags && has_known_tagged_literal_prefix(after) {
         return false;
     }
     if after.starts_with('_') {
@@ -187,21 +212,27 @@ fn has_text_block_opening(rest: &str) -> bool {
     })
 }
 
-fn scan_string(rest: &str, delimiter: &str, mut kind: Kind) -> (Kind, usize) {
+fn scan_string(rest: &str, delimiter: &str, kind: Kind) -> (Kind, usize) {
     let body = &rest[delimiter.len()..];
+    let mut token_kind = kind;
     let mut escaped = false;
     for (index, ch) in body.char_indices() {
         match ch {
             '"' if !escaped && body[index..].starts_with(delimiter) => {
-                return (kind, index + 2 * delimiter.len());
+                return (token_kind, index + 2 * delimiter.len());
             }
             '\n' | '\r' => {}
-            ch if is_disallowed_control(ch) => kind = Kind::Invalid,
+            ch if is_disallowed_control(ch) => token_kind = Kind::Invalid,
             _ => {}
         }
         escaped = ch == '\\' && !escaped;
     }
-    (Kind::Invalid, rest.len())
+    let unterminated = if kind == Kind::TextBlock {
+        Kind::UnterminatedTextBlock
+    } else {
+        Kind::Invalid
+    };
+    (unterminated, rest.len())
 }
 
 #[cfg(test)]
@@ -366,7 +397,7 @@ mod tests {
             ("\"\"\" \t\r\"\"\":", Kind::Quoted, "\"\""),
             ("\"\"\" \t\n\"\"\":", Kind::TextBlock, "\"\"\" \t\n\"\"\""),
             ("\"\"\"\n\0\"\"\":", Kind::Invalid, "\"\"\"\n\0\"\"\""),
-            ("\"\"\"\n\"\"", Kind::Invalid, "\"\"\"\n\"\""),
+            ("\"\"\"\n\"\"", Kind::UnterminatedTextBlock, "\"\"\"\n\"\""),
         ]);
     }
 }

@@ -1,317 +1,345 @@
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::ops::Range;
 
-use rusty_smithy_ast::{MAX_INLINE_DEPTH, Shape, SpannedText, Target};
+use rusty_smithy_ast::{MAX_INLINE_DEPTH, Shape, ShapeKind, Target};
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind, Emit, ImportBinding, MetadataValue, Model,
-    ResolvedMember, ResolvedShape, RootKind, Scope, ShapeId, SourceRange, UNIT,
-    aggregate::{Aggregate, Origin},
-    lookup_root, operation,
+    Declarations, Diagnostic, DiagnosticKind, FileResolver, MetadataValue, Model, ResolvedMember,
+    ResolvedShape, SourceRange, UNIT,
+    aggregate::{Aggregate, NamedOrigin, Origin},
+    binding::Elision,
+    is_indexed_declaration, operation, root_case_collision,
 };
 
-pub(super) enum MemberTarget {
-    Resolved(String),
-    Inherited,
-    // The private ID, if reported, suppresses a repeat on the same inherited target.
-    Failed(Option<String>),
-}
+type ShapeOrigin<'a> = (&'a str, &'a Range<usize>);
+pub(super) type Resolution<'a> = (
+    Model,
+    Vec<(&'a str, Aggregate<'a>)>,
+    crate::entity::Locations,
+);
 
 pub(super) struct Resolver<'a, 'd> {
-    pub declarations: &'d Declarations<'a>,
-    pub unknown_mixin_ancestors: Option<&'d HashSet<&'d str>>,
-    pub failed_member_targets: HashMap<String, HashMap<&'a str, Option<String>>>,
-    pub model: Model,
+    declarations: &'d Declarations<'a>,
+    folded_ids: HashMap<String, String>,
+    origins: BTreeMap<String, ShapeOrigin<'a>>,
+    model: Model,
+    ordered: Vec<(&'a str, Aggregate<'a>)>,
+    pub(super) rejected_overrides: HashSet<String>,
+    entities: crate::entity::Locations,
+    unknown_ancestors: HashSet<String>,
 }
 
 impl<'a, 'd> Resolver<'a, 'd> {
-    pub(super) fn new(declarations: &'d Declarations<'a>, model: Model) -> Self {
+    pub(super) fn new(
+        declarations: &'d Declarations<'a>,
+        folded_ids: HashMap<String, String>,
+        states: &[crate::FileState<'_>],
+        order: &[&str],
+        parents: &crate::mixins::Parents<'_>,
+    ) -> Self {
+        let mut entities = crate::entity::Locations::default();
+        let mut shapes = BTreeMap::new();
+        for (id, declaration) in declarations {
+            if let ShapeKind::Resource(properties) = &declaration.shape.kind {
+                let resource = entities.resolve(
+                    id,
+                    declaration.source,
+                    states[declaration.file_index].scope(),
+                    declarations,
+                    properties,
+                    false,
+                );
+                drop(shapes.insert(id.clone(), resource));
+            }
+        }
+        let mut unknown_ancestors = HashSet::new();
+        for &id in order {
+            if parents[id]
+                .iter()
+                .any(|p| !declarations.contains_key(p.id) || unknown_ancestors.contains(p.id))
+            {
+                let _ = unknown_ancestors.insert(id.to_owned());
+            }
+        }
         Self {
             declarations,
-            model,
-            unknown_mixin_ancestors: None,
-            failed_member_targets: HashMap::new(),
+            folded_ids,
+            origins: BTreeMap::new(),
+            model: Model {
+                shapes,
+                metadata: BTreeMap::new(),
+                traits: BTreeMap::new(),
+            },
+            ordered: Vec::new(),
+            rejected_overrides: HashSet::new(),
+            entities,
+            unknown_ancestors,
         }
     }
 
-    fn resolve_leaf<E>(
-        &self,
-        (source, owner): (&str, &str),
-        namespace: &str,
-        imports: &BTreeMap<&str, ImportBinding<'_>>,
-        text: &SpannedText,
-        is_inline: bool,
-        emit: &mut Emit<'_, E>,
-    ) -> Result<MemberTarget, E> {
-        let scope = Scope::File { namespace, imports };
-        let (id, binding) = ShapeId::split(&text.value).resolve(scope, self.declarations);
-        let root = binding.map_or_else(
-            || lookup_root(&id, namespace, self.declarations),
-            |import| import.kind,
-        );
-        let keyword = self.declarations.get(&id).map(|d| d.shape.kind.keyword());
-        let Err(kind) = self.model.check_member_target(&id, root, keyword) else {
-            if self.model.is_private_target(&id, owner) {
-                emit(private_target_diagnostic(
-                    self.declarations,
-                    &id,
-                    source,
-                    &text.span,
-                ))?;
-                return Ok(MemberTarget::Failed(Some(id)));
-            }
-            return Ok(MemberTarget::Resolved(id));
-        };
-        emit(Diagnostic {
-            kind,
-            primary: SourceRange::new(source, &text.span),
-            related: binding.map(|import| SourceRange::new(source, &import.target.span)),
-        })?;
-        // Keep declared IDs for mixin comparisons and later edge checks. Unknown
-        // targets can still recover from an inherited declaration.
-        if !is_inline && root.is_some() {
-            Ok(MemberTarget::Resolved(id))
-        } else {
-            Ok(MemberTarget::Failed(None))
-        }
+    pub(super) fn finish(self) -> Resolution<'a> {
+        (self.model, self.ordered, self.entities)
     }
 
-    pub(super) fn resolve_members<E>(
+    pub(super) fn resolve_shape(
         &mut self,
-        source: &'a str,
-        namespace: &str,
-        imports: &BTreeMap<&str, ImportBinding<'_>>,
+        file: &FileResolver<'_, 'a>,
+        id: String,
         shape: &'a Shape,
-        id: &str,
-        emit: &mut Emit<'_, E>,
-    ) -> Result<(Vec<ResolvedMember>, Aggregate<'a>), E> {
-        let mut aggregate = Aggregate::default();
-        let scope = Scope::File { namespace, imports };
-        let binding = crate::binding::Binding::resolve(
-            shape,
-            id,
-            source,
-            scope,
-            self.declarations,
-            &self.model,
-            emit,
-        )?;
-        let members = shape.kind.members();
-        let has_unknown_mixin = self
-            .unknown_mixin_ancestors
-            .is_some_and(|ancestors| ancestors.contains(id));
-        let mut fields = Vec::with_capacity(members.len());
-        let declaration = self.declarations.get(id);
-        for (index, member) in members.iter().enumerate() {
-            let name = member.name.value.as_str();
-            let inherited = declaration.is_some_and(|d| d.inherited.contains_key(name));
-            let target = if let Target::Elided(span) = &member.target {
-                binding.target(
-                    self,
-                    id,
-                    name,
-                    inherited || has_unknown_mixin,
-                    (source, span),
-                    emit,
-                )?
-            } else {
-                let (target, inline) =
-                    self.resolve((source, id), namespace, imports, &member.target, 0, emit)?;
-                aggregate.add_inline(index, inline);
-                target
-            };
-            let target = match target {
-                MemberTarget::Resolved(target) => target,
-                MemberTarget::Inherited if inherited => continue,
-                MemberTarget::Failed(private_target) if inherited => {
-                    if self.unknown_mixin_ancestors.is_some()
-                        && declaration.is_some_and(|d| std::ptr::eq(d.shape, shape))
-                    {
-                        drop(
-                            self.failed_member_targets
-                                .entry(id.into())
-                                .or_default()
-                                .insert(name, private_target),
-                        );
-                    }
-                    if matches!(member.target, Target::Elided(_)) {
-                        // Recover the slot from a mixin without replacing its origin.
-                        continue;
-                    }
-                    String::new()
+        io_uses: &mut operation::IoUses,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let (fields, aggregate) = self.resolve_members(file, &id, shape, diagnostics);
+        let definition = match &shape.kind {
+            ShapeKind::Resource(_) => {
+                let mut aggregate = aggregate;
+                if is_indexed_declaration(self.declarations.get(&id), file.file_index, shape) {
+                    aggregate.definition = Some((id, Origin::Named(NamedOrigin::new(shape))));
                 }
-                MemberTarget::Inherited | MemberTarget::Failed(_) => String::new(),
+                self.ordered.push((file.source, aggregate));
+                return;
+            }
+            ShapeKind::Service(properties) => self.entities.resolve(
+                &id,
+                file.source,
+                crate::Scope::File {
+                    namespace: file.namespace,
+                    imports: file.imports,
+                },
+                self.declarations,
+                properties,
+                true,
+            ),
+            ShapeKind::Operation { properties, .. } => {
+                ResolvedShape::Operation(operation::resolve(
+                    &id,
+                    properties,
+                    file,
+                    io_uses,
+                    &mut |id, shape, diagnostics| {
+                        let (fields, aggregate) =
+                            self.resolve_members(file, &id, shape, diagnostics);
+                        self.insert_shape(
+                            file,
+                            id,
+                            shape,
+                            ResolvedShape::Structure(fields),
+                            aggregate,
+                        );
+                    },
+                    diagnostics,
+                ))
+            }
+            ShapeKind::Simple(kind) => ResolvedShape::Simple(*kind),
+            ShapeKind::Enum { kind, .. } => ResolvedShape::Enum(*kind, fields),
+            ShapeKind::Structure { .. } => ResolvedShape::Structure(fields),
+            ShapeKind::List { .. } => ResolvedShape::List(fields),
+            ShapeKind::Map { .. } => ResolvedShape::Map(fields),
+            ShapeKind::Union { .. } => ResolvedShape::Union(fields),
+        };
+        self.insert_shape(file, id, shape, definition, aggregate);
+    }
+
+    fn insert_shape(
+        &mut self,
+        file: &FileResolver<'_, 'a>,
+        id: String,
+        shape: &'a Shape,
+        definition: ResolvedShape,
+        mut aggregate: Aggregate<'a>,
+    ) {
+        // Only the indexed named definition is checked. Keep inline descendants
+        // of duplicates for diagnostics.
+        if is_indexed_declaration(self.declarations.get(&id), file.file_index, shape)
+            && let Entry::Vacant(entry) = self.model.shapes.entry(id)
+        {
+            aggregate.definition =
+                Some((entry.key().clone(), Origin::Named(NamedOrigin::new(shape))));
+            let _ = entry.insert(definition);
+        }
+        self.ordered.push((file.source, aggregate));
+    }
+
+    fn resolve_members(
+        &mut self,
+        file: &FileResolver<'_, 'a>,
+        id: &str,
+        shape: &'a Shape,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> (Vec<ResolvedMember>, Aggregate<'a>) {
+        let members = shape.kind.members();
+        let mut fields = Vec::with_capacity(members.len());
+        let mut aggregate = Aggregate::default();
+        let is_mixed = !shape.mixins.is_empty()
+            && is_indexed_declaration(self.declarations.get(id), file.file_index, shape);
+        let mut local_names = HashSet::new();
+        let binding = file.binding(shape, &self.model, diagnostics);
+        for (index, member) in members.iter().enumerate() {
+            let inherited = is_mixed
+                && self.declarations[id]
+                    .inherited
+                    .contains(member.name.value.as_str());
+            let (target, rejected, inline) = if let Target::Elided(span) = &member.target {
+                let result = file.elide(
+                    &binding,
+                    &self.model,
+                    &member.name.value,
+                    span,
+                    inherited || self.unknown_ancestors.contains(id),
+                    diagnostics,
+                );
+                let (target, rejected) = match result {
+                    Elision::Resolved(id) => (id, false),
+                    Elision::Inherited => (String::new(), false),
+                    Elision::Failed => (String::new(), true),
+                };
+                (target, rejected, Aggregate::default())
+            } else if matches!(member.target, Target::EnumValue(_))
+                && !matches!(shape.kind, ShapeKind::Enum { .. })
+            {
+                // Preserve a malformed member without inventing a Unit edge.
+                (String::new(), true, Aggregate::default())
+            } else {
+                self.resolve(file, &member.target, 0, diagnostics)
             };
+            aggregate.add_inline(index, inline);
+            // A caller-edited AST may repeat a local declaration. Diagnose it
+            // before expansion can fold both declarations into one override.
+            if is_mixed && !local_names.insert(member.name.value.as_str()) {
+                let member_id = format!("{id}${}", member.name.value);
+                diagnostics.push(Diagnostic {
+                    kind: DiagnosticKind::MemberCaseConflict(member_id.clone(), member_id),
+                    primary: SourceRange::new(file.source, &member.name.span),
+                    related: None,
+                });
+                continue;
+            }
+            if rejected && inherited {
+                let _ = self
+                    .rejected_overrides
+                    .insert(format!("{id}${}", member.name.value));
+            }
             fields.push(ResolvedMember {
                 name: member.name.value.clone(),
-                // Keep positions for later diagnostics when resolution failed.
                 target,
             });
         }
-        Ok((fields, aggregate))
+        (fields, aggregate)
     }
 
-    fn resolve<E>(
+    fn reserve(
         &mut self,
-        consumer: (&'a str, &str),
-        namespace: &str,
-        imports: &BTreeMap<&str, ImportBinding<'_>>,
+        id: &str,
+        file: &FileResolver<'_, 'a>,
+        span: &'a Range<usize>,
+    ) -> Option<Diagnostic> {
+        let previous =
+            if self.declarations.contains_key(id) || crate::prelude::is_reserved_declaration(id) {
+                id.to_owned()
+            } else if let Some(previous) = root_case_collision(id, &mut self.folded_ids) {
+                previous
+            } else {
+                let _ = self.origins.insert(id.to_owned(), (file.source, span));
+                return None;
+            };
+        let related = self
+            .declarations
+            .get(&previous)
+            .map(|d| (d.source, &d.shape.name.span))
+            .or_else(|| self.origins.get(&previous).copied());
+        Some(Diagnostic {
+            kind: DiagnosticKind::DuplicateShape(id.to_owned()),
+            primary: SourceRange::new(file.source, span),
+            related: related.map(|(file, original)| SourceRange::new(file, original)),
+        })
+    }
+
+    fn resolve(
+        &mut self,
+        file: &FileResolver<'_, 'a>,
         target: &'a Target,
         depth: usize,
-        emit: &mut Emit<'_, E>,
-    ) -> Result<(MemberTarget, Aggregate<'a>), E> {
-        let (source, _) = consumer;
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> (String, bool, Aggregate<'a>) {
         let mut aggregate = Aggregate::default();
-        let span = match target {
+        let (first, second, span) = match target {
             Target::Elided(span) => {
-                emit(Diagnostic {
+                diagnostics.push(Diagnostic {
                     kind: DiagnosticKind::NestedElision,
-                    primary: SourceRange::new(source, span),
+                    primary: SourceRange::new(file.source, span),
                     related: None,
-                })?;
-                return Ok((MemberTarget::Failed(None), aggregate));
+                });
+                return (String::new(), true, aggregate);
             }
-            Target::EnumValue(_) => return Ok((MemberTarget::Resolved(UNIT.into()), aggregate)),
+            Target::EnumValue(_) => return (UNIT.into(), false, aggregate),
             Target::Absolute(text) | Target::Relative(text) => {
-                let id = self.resolve_leaf(consumer, namespace, imports, text, depth > 0, emit)?;
-                return Ok((id, aggregate));
+                let (id, rejected) = file.resolve_member_target(
+                    text,
+                    matches!(target, Target::Absolute(_)),
+                    depth != 0,
+                    diagnostics,
+                );
+                return (id, rejected, aggregate);
             }
             Target::List { span, .. } | Target::Map { span, .. } if depth >= MAX_INLINE_DEPTH => {
-                emit(Diagnostic {
+                diagnostics.push(Diagnostic {
                     kind: DiagnosticKind::InlineDepthExceeded,
-                    primary: SourceRange::new(source, span),
+                    primary: SourceRange::new(file.source, span),
                     related: None,
-                })?;
-                return Ok((MemberTarget::Failed(None), aggregate));
+                });
+                return (String::new(), true, aggregate);
             }
-            Target::List { span, .. } | Target::Map { span, .. } => span,
+            Target::List { member, span } => (("member", member), None, span),
+            Target::Map { key, value, span } => (("key", key), Some(("value", value)), span),
         };
         let mut complete = true;
-        let Some(shape) = inline_shape(target, |index, child| {
-            let (id, inline) =
-                self.resolve(consumer, namespace, imports, child, depth + 1, emit)?;
+        let mut members = Vec::with_capacity(1 + usize::from(second.is_some()));
+        for (index, (name, child)) in std::iter::once(first).chain(second).enumerate() {
+            let (id, rejected, inline) = self.resolve(file, child, depth + 1, diagnostics);
             aggregate.add_inline(index, inline);
-            if let MemberTarget::Resolved(id) = id {
-                Ok::<_, E>(Some(id))
-            } else {
-                complete = false;
-                Ok(Some(String::new()))
-            }
-        })?
-        else {
-            return Ok((MemberTarget::Failed(None), aggregate));
+            complete &= !rejected;
+            members.push(ResolvedMember {
+                name: name.into(),
+                target: id,
+            });
+        }
+        let shape = if second.is_some() {
+            ResolvedShape::Map(members)
+        } else {
+            ResolvedShape::List(members)
         };
-        let id = synthetic_id(namespace, &shape);
-        if !complete {
-            // Validate resolved siblings without letting an incomplete shape into the graph.
-            aggregate.definition = Some((
-                id,
-                Origin::Inline {
-                    target,
-                    span,
-                    incomplete: Some(shape),
-                },
-            ));
-            return Ok((MemberTarget::Failed(None), aggregate));
+        let id = synthetic_id(file.namespace, &shape);
+        if complete {
+            if self.origins.contains_key(&id) {
+                return (id, false, aggregate);
+            }
+            if let Some(diagnostic) = self.reserve(&id, file, span) {
+                diagnostics.push(diagnostic);
+                complete = false;
+            }
         }
-        if let Some(declaration) = self.declarations.get(&id) {
-            emit(Diagnostic {
-                kind: DiagnosticKind::DuplicateShape(id),
-                primary: SourceRange::new(source, span),
-                related: Some(SourceRange::new(
-                    declaration.source,
-                    &declaration.shape.name.span,
-                )),
-            })?;
-            return Ok((MemberTarget::Failed(None), aggregate));
-        }
-        if let Entry::Vacant(entry) = self.model.shapes.entry(id.clone()) {
-            let _ = entry.insert(shape);
-            aggregate.definition = Some((
-                id.clone(),
-                Origin::Inline {
-                    target,
-                    span,
-                    incomplete: None,
-                },
-            ));
+        let rejected = if complete {
+            let _previous_shape = self.model.shapes.insert(id.clone(), shape);
             let _previous = self.model.traits.entry(id.clone()).or_default().insert(
                 "smithy.api#synthetic".into(),
                 MetadataValue::Object(BTreeMap::new()),
             );
-        }
-        Ok((MemberTarget::Resolved(id), aggregate))
-    }
-}
-
-pub(super) fn private_target_diagnostic(
-    declarations: &Declarations<'_>,
-    id: &str,
-    source: &str,
-    span: &Range<usize>,
-) -> Diagnostic {
-    Diagnostic {
-        kind: DiagnosticKind::PrivateTarget(id.into()),
-        primary: SourceRange::new(source, span),
-        related: declarations
-            .get(id)
-            .map(|target| SourceRange::new(target.source, &target.shape.name.span)),
-    }
-}
-
-impl Model {
-    // The resolver has declarations, while later checks have effective shapes.
-    pub(super) fn check_member_target(
-        &self,
-        id: &str,
-        root: Option<RootKind>,
-        keyword: Option<&str>,
-    ) -> Result<(), DiagnosticKind> {
-        if matches!(root, Some(RootKind::Trait)) || self.has_trait_definition(id) {
-            Err(DiagnosticKind::TraitTarget(id.into()))
-        } else if self.is_mixin(id) {
-            Err(DiagnosticKind::MixinTarget(id.into()))
-        } else if root.is_none() {
-            Err(DiagnosticKind::UnknownTarget(id.into()))
-        } else if matches!(keyword, Some("operation" | "service" | "resource"))
-            || operation::is_io(self.traits.get(id))
-        {
-            Err(DiagnosticKind::InvalidMemberTarget(id.into()))
+            None
         } else {
-            Ok(())
-        }
-    }
-}
-
-fn inline_shape<'a, E>(
-    target: &'a Target,
-    mut resolve: impl FnMut(usize, &'a Target) -> Result<Option<String>, E>,
-) -> Result<Option<ResolvedShape>, E> {
-    Ok(match target {
-        Target::List { member, .. } => resolve(0, member)?.map(|target| {
-            ResolvedShape::List(vec![ResolvedMember {
-                name: "member".into(),
+            // Validate rejected collections without adding their edges to the graph.
+            Some(shape)
+        };
+        let resolved = if complete { id.clone() } else { String::new() };
+        aggregate.definition = Some((
+            id,
+            Origin::Inline {
                 target,
-            }])
-        }),
-        Target::Map { key, value, .. } => {
-            let key = resolve(0, key)?;
-            let value = resolve(1, value)?;
-            key.zip(value).map(|(key, value)| {
-                ResolvedShape::Map(vec![
-                    ResolvedMember {
-                        name: "key".into(),
-                        target: key,
-                    },
-                    ResolvedMember {
-                        name: "value".into(),
-                        target: value,
-                    },
-                ])
-            })
-        }
-        _ => None,
-    })
+                span,
+                rejected,
+            },
+        ));
+        (resolved, !complete, aggregate)
+    }
 }
 
 // Escape punctuation and the escape character itself. `_t` only starts a

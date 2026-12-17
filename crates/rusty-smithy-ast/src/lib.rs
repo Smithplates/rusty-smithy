@@ -5,6 +5,8 @@
 
 use std::ops::Range;
 
+pub mod timestamp;
+
 /// Returns whether `value` matches the Smithy identifier grammar.
 ///
 /// Identifiers start with an ASCII letter or one or more underscores followed
@@ -235,8 +237,13 @@ pub enum ShapeKind {
     Service(Vec<EntityProperty>),
     /// Resource relationships in source order.
     Resource(Vec<EntityProperty>),
-    /// Operation properties in source order, without implicit defaults.
-    Operation(Vec<OperationProperty>),
+    /// An operation before resolving relationships and applying defaults.
+    Operation {
+        /// Explicit properties in source order.
+        properties: Vec<OperationProperty>,
+        /// Raw `///` lines in source order, excluding those inside inline structures.
+        documentation: Vec<SpannedText>,
+    },
     /// A scalar declaration.
     Simple(SimpleType),
     /// A named or inline structure.
@@ -283,7 +290,7 @@ impl ShapeKind {
     #[must_use]
     pub fn members(&self) -> &[Member] {
         match self {
-            Self::Simple(_) | Self::Operation(_) | Self::Service(_) | Self::Resource(_) => &[],
+            Self::Simple(_) | Self::Operation { .. } | Self::Service(_) | Self::Resource(_) => &[],
             Self::Structure { members, .. }
             | Self::Enum { members, .. }
             | Self::List { members, .. }
@@ -297,7 +304,7 @@ impl ShapeKind {
     pub const fn keyword(&self) -> &'static str {
         match self {
             Self::Simple(kind) => kind.keyword(),
-            Self::Operation(_) => "operation",
+            Self::Operation { .. } => "operation",
             Self::Service(_) => "service",
             Self::Resource(_) => "resource",
             Self::Enum { kind, .. } => kind.keyword(),
@@ -551,7 +558,7 @@ pub const MAX_INLINE_DEPTH: usize = 3;
 pub enum Target {
     /// Target supplied by composition. The span covers `$` and the identifier.
     Elided(Range<usize>),
-    /// Implicit `smithy.api#Unit` with an optional `=` assignment.
+    /// Enum-only implicit `smithy.api#Unit` with an optional `=` assignment.
     EnumValue(Option<Node>),
     /// A name such as `City`, resolved in the declaring file's scope.
     Relative(SpannedText),
