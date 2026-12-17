@@ -98,10 +98,10 @@ impl Model {
             ("structure" | "union", Value::Object(entries)) => {
                 let index = cache.member_index(self, shape);
                 for (name, item) in entries {
-                    for member in index.named(name).into_iter().flatten() {
-                        if let Some(schema) = self.schema(&member.definition.target) {
-                            self.normalize_item(cache, &schema, item);
-                        }
+                    if let Some(member) = index.by_name.get(name.as_str())
+                        && let Some(schema) = self.schema(&member.definition.target)
+                    {
+                        self.normalize_item(cache, &schema, item);
                     }
                 }
             }

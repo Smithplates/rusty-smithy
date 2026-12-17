@@ -27,6 +27,8 @@ sparse collections, length and range. Unknown structure fields warn;
 unknown union members fail. Selectors, trait conflicts between different
 traits and specialized validators are separate work.
 See the [trait value comparison](crates/integration-tests/fixtures/traits#trait-values).
+`@pattern` uses a backtracking ECMAScript engine without a match-time limit.
+When processing untrusted models, run validation in a process with a time limit.
 Enum members target `smithy.api#Unit`. Assembly infers missing string values
 from member names after merging applications. Integer values must be explicit
 signed 32-bit integers. String enums can be map keys.
