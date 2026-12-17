@@ -802,6 +802,11 @@ impl<'a> Parser<'a> {
                 statements.push(Statement { span, kind });
             }
             self.finish_statement(statements)?;
+            // Recovery is local to one malformed control. Continue looking
+            // for a version, but parse all intervening controls strictly.
+            if self.control_error.is_some() {
+                self.control_pass = ControlPass::Normal;
+            }
         }
         let decision = self.control_version.get_or_insert(ControlVersion {
             offset: self.current.span.start,
@@ -825,10 +830,8 @@ impl<'a> Parser<'a> {
         let mut recoverable = duplicate;
         let value = self.parse_control_delimiter().and_then(|()| {
             let end = self.current.span.end;
-            // Only defer a malformed number if it is the entire value, and
-            // never skip a second unrelated error to find a version.
+            // Only defer a malformed number if it is the entire value.
             let bounded_number = self.current.kind == Kind::Invalid
-                && previous_error.is_none()
                 && matches!(self.text().as_bytes().first(), Some(b'-' | b'0'..=b'9'))
                 && self
                     .require_statement_end_at(&next_token(
