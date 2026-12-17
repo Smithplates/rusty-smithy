@@ -118,7 +118,7 @@ impl Model {
             (_, Some(ResolvedShape::Enum(_, members))) => self.matches_enum(target, members, value),
             (Value::Array(items), _) => items.is_empty() && matches!(keyword, "list" | "document"),
             (Value::Object(items), _) => items.is_empty() && matches!(keyword, "map" | "document"),
-            (Value::String(text), _) if keyword == "blob" && !is_base64(text) => {
+            (Value::String(text), _) if keyword == "blob" && base64_len(text).is_none() => {
                 return Some(Kind::InvalidBlobEncoding(id.to_owned()));
             }
             _ => is_scalar_value(keyword, value),
@@ -132,11 +132,7 @@ pub(super) fn is_scalar_value(keyword: &str, value: &Value) -> bool {
         Value::Boolean(_) => matches!(keyword, "boolean" | "document"),
         Value::String(text) => match keyword {
             "string" | "blob" | "document" => true,
-            "timestamp" => {
-                text.ends_with('Z')
-                    && matches!(text.as_bytes().get(10), Some(b'T' | b't'))
-                    && chrono::DateTime::parse_from_rfc3339(text).is_ok()
-            }
+            "timestamp" => parse_timestamp(text).is_some(),
             "float" | "double" => matches!(text.as_str(), "Infinity" | "-Infinity" | "NaN"),
             _ => false,
         },
@@ -153,12 +149,21 @@ pub(super) fn is_scalar_value(keyword: &str, value: &Value) -> bool {
     }
 }
 
+pub(super) fn parse_timestamp(text: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    if text.ends_with('Z') && matches!(text.as_bytes().get(10), Some(b'T' | b't')) {
+        chrono::DateTime::parse_from_rfc3339(text).ok()
+    } else {
+        None
+    }
+}
+
 // The Java decoder allows omitted padding but rejects partial or extra padding.
-fn is_base64(text: &str) -> bool {
+pub(super) fn base64_len(text: &str) -> Option<usize> {
     let data = text.trim_end_matches('=');
     let padding = text.len() - data.len();
-    matches!((data.len() % 4, padding), (0, 0) | (2, 0 | 2) | (3, 0 | 1))
+    (matches!((data.len() % 4, padding), (0, 0) | (2, 0 | 2) | (3, 0 | 1))
         && data
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')))
+    .then(|| data.len() / 4 * 3 + data.len() % 4 * 3 / 4)
 }

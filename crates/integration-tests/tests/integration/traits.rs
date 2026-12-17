@@ -404,7 +404,8 @@ fn json_mixin_expansion_fails_before_inherited_member_conflicts() {
 #[test]
 fn attaches_documentation_before_explicit_traits() {
     let doc = parse_document(SOURCE).unwrap();
-    assert_eq!(doc.dangling_documentation, []);
+    let empty: &[std::ops::Range<usize>] = &[];
+    assert_eq!(doc.dangling_documentation, empty);
     let [_, _, _, _, _, declaration, _, _] = doc.statements.as_slice() else {
         panic!("expected three raw documentation lines");
     };

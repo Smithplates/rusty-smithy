@@ -31,6 +31,7 @@ pub use entity::{EntityRef, ResolvedResource, ResolvedService};
 pub use enums::{ENUM_VALUE, EnumValues, UNIT};
 pub use metadata::MetadataValue;
 pub use operation::ResolvedOperation;
+pub use schema::normalize_trait_value;
 
 /// Effective applications keyed by absolute trait ID.
 pub type Traits = BTreeMap<String, MetadataValue>;
