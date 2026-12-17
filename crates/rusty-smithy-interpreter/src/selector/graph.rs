@@ -124,7 +124,12 @@ impl<'a> Graph<'a> {
         for (id, shape) in &model.shapes {
             if let Some(parents) = model.mixins.get(id) {
                 for parent in parents {
-                    let _ = graph.edge(graph.ids[id], "mixin", parent);
+                    graph.relationship(
+                        graph.ids[id],
+                        "mixin",
+                        parent,
+                        TargetKind::Shape(shape.keyword()),
+                    );
                 }
             }
             graph.connect(id, shape);

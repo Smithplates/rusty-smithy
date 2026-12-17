@@ -149,6 +149,10 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("resource:test(-[put]->)", "@noReplace @mark resource S { put: Missing }", false; "custom and prelude share a missing put")]
 #[test_case("operation:test(-[input]-> structure)", "@mark operation S { input: Missing }", false; "missing operation input")]
 #[test_case("operation:test(-[input]-> string)", "@mark operation S { input: Missing }", true; "required input kind cannot match")]
+#[test_case("structure:test(-[mixin]-> structure)", "@mark structure S with [Missing] {}", false; "missing direct mixin has the consumer kind")]
+#[test_case("structure:test(-[mixin]-> union)", "@mark structure S with [Missing] {}", true; "missing direct mixin cannot change kind")]
+#[test_case("structure:test(-[mixin]-> [id|name=Other])", "@mark structure S with [Missing] {}", true; "missing direct mixin retains its name")]
+#[test_case("structure:test(-[mixin]-> structure)[id|name=Other]", "@mark structure S with [Missing] {}", true; "missing direct mixin cannot repair a wrong suffix")]
 #[test_case("structure:test(> member)", "@mark structure S with [Missing] {}", false; "failed mixin can supply a member")]
 #[test_case("structure:test(> member[id|member=''])", "@mark structure S with [Missing] {}", true; "failed mixin cannot supply an empty member name")]
 #[test_case("structure:test(> member:not([id|namespace]))", "@mark structure S with [Missing] {}", true; "inherited member always has a namespace")]
@@ -187,6 +191,8 @@ fn incomplete_relationship_preserves_independent_errors(
     check_incomplete_relationship(selector, body, None, rejected);
 }
 
+#[test_case("structure -[mixin]-> structure < member", "structure S with [example#Missing] {}", false; "missing direct mixin shares a compatible member target")]
+#[test_case("service -[mixin]-> service < member", "service S with [Missing] {}", true; "missing direct mixin cannot share an incompatible member target")]
 #[test_case("operation -[input]-> structure < member", "operation Go { input: Missing }", false; "compatible input and member share the missing structure")]
 #[test_case("operation -[input]-> structure < member", "operation Go { input: Other }", true; "different missing IDs are disconnected")]
 #[test_case("operation -[input]-> structure < member", "operation Go { input: example#Missing }", false; "absolute and relative references share the missing ID")]

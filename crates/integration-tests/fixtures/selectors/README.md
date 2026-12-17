@@ -30,8 +30,9 @@ forward and reverse neighbors, `~>`, and basic `id`, `service` and `trait`
 paths including `(keys)`, `(values)` and `(length)`. Unknown functions
 yield no shapes as specified. Variables, scoped assertions, other attribute
 functions are errors. Unknown relationship identifiers match no edges;
-Java also logs a warning. The resolved model expands mixins without
-retaining mixin edges, so `>`, `<` and `~>` cannot traverse them.
+Java also logs a warning. Each consumer retains a direct `mixin` edge to
+each declared parent. `>` selects direct parents, `<` selects direct
+consumers, and `~>` reaches ancestors transitively.
 Nesting is capped at 100 levels including the outer expression, matching
 Java (99 nested `:test` calls pass; 100 fail). Traversal uses visited sets, not recursion
 over the model. The prelude catalog excludes documentation and synthetic
