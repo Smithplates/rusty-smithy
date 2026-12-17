@@ -377,6 +377,7 @@ impl Model {
         let mut invalid = BTreeSet::new();
         if !pending_unions.is_empty() {
             // Report only unions in a cycle, excluding incoming paths.
+            // Prune edges to terminating parents before copying the transpose.
             let is_blocked = |id: &str| {
                 pending_unions.contains(id) || remaining.get(id).is_some_and(|&count| count > 0)
             };

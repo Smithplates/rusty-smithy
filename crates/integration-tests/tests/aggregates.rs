@@ -179,7 +179,7 @@ fn reports_only_recursive_shapes(body: &str, expected: &[&str]) {
 }
 
 #[test_case(
-    "union A { next: I }\n@input structure I { @required next: Loop }\n\
+    "union A { next: I again: A }\n@input structure I { @required next: Loop }\n\
      structure Loop { @required next: Loop }",
     &[DiagnosticKind::InvalidMemberTarget("a#I".into()), DiagnosticKind::InvalidRecursion("a#Loop".into())];
     "rejected union alternative"
@@ -208,7 +208,7 @@ fn recursion_ignores_rejected_member_targets(body: &str, expected: &[DiagnosticK
 #[test_case("a", "union U { next: S }\nstructure S { @required next: L }\nlist L { member: U }"; "empty collection exit")]
 #[test_case("a", "structure S { child: S }"; "optional self edge")]
 #[test_case("a", "structure S { @required items: L }\nlist L { member: S }"; "required list exits through empty list")]
-#[test_case("a", "structure S { @required x: T @required y: T }\nstructure T { back: S }\nunion U { a: S b: S }"; "repeated union target with shared required target")]
+#[test_case("a", "structure S { @required x: T @required y: T }\nstructure T { back: S }\nunion U { a: S b: S again: U }"; "repeated union target with shared required target")]
 #[test_case("a", "@default([])\nlist L { member: String }\n@default({})\nmap M { key: String value: String }\nstructure S { @default([]) values: L }"; "legal collection defaults")]
 #[test_case("a", "union U { Item: String }\napply U$Item @documentation(\"text\")"; "spelled union member and apply")]
 #[test_case("smithy.api", "map Counts { key: Severity value: Integer }"; "private catalog enum key in its namespace")]
