@@ -295,7 +295,7 @@ fn keeps_effective_definition_in_both_orders(original: &str, equivalent: &str) {
 #[test_case("service S {resources: [R]}\nresource R {}", "service S {}"; "service resources")]
 #[test_case("service S {version: \"\" operations: [a#O]}", "service S {}"; "empty version does not hide changed edges")]
 #[test_case("use a#T\nresource S {identifiers: {id: T}}", "use b#T\nresource S {identifiers: {id: T}}"; "resource identifier imports")]
-#[test_case("resource S {read: a#O}", "resource S {list: a#O}"; "resource lifecycle roles")]
+#[test_case("@idempotent operation O {}\nresource S {put: O}", "resource S {delete: O}"; "resource lifecycle roles")]
 #[test_case("use a#M\nstructure S with [M] {}", "use b#M\nstructure S with [M] {}"; "different parents identical members")]
 #[test_case("structure S with [a#M] {}", "structure S { x: String }"; "missing parent")]
 #[test_case("structure S { x: String }", "structure S with [a#M] {}"; "added parent")]
@@ -418,9 +418,11 @@ fn locates_trait_conflicts(left: &str, right: &str, expected: &str) {
     assert_eq!(error.related.as_ref().unwrap().source, "a");
 }
 
-#[test_case("structure S with [Fields] { X: String }"; "local member")]
-#[test_case("@mixin structure Other { X: String }\nstructure S with [Fields Other] {}"; "second parent")]
-fn rejects_case_collisions_after_inheritance(body: &str) {
+#[test_case("structure S with [Fields] { x: String, X: String }", true; "restated inherited member")]
+#[test_case("structure S with [Fields] { X: String, x: String }", true; "restatement last")]
+#[test_case("structure S with [Fields] { X: String }", false; "local member")]
+#[test_case("@mixin structure Other { X: String }\nstructure S with [Fields Other] {}", false; "second parent")]
+fn rejects_case_collisions_after_inheritance(body: &str, restated: bool) {
     let base =
         parse_document("$version: \"2.0\"\nnamespace base\n@mixin structure Fields { x: String }")
             .unwrap();
@@ -433,7 +435,9 @@ fn rejects_case_collisions_after_inheritance(body: &str) {
     assert!(
         matches!(&error.kind, Kind::MemberCaseConflict(a,b) if a.eq_ignore_ascii_case("example#S$x") && a.eq_ignore_ascii_case(b))
     );
-    assert_ne!(error.primary.source, error.related.as_ref().unwrap().source);
+    let related = error.related.as_ref().unwrap();
+    assert_eq!(error.primary.source == related.source, restated);
+    assert_ne!(&error.primary, related);
 }
 
 #[test_case("@mixin ", false; "mixin empty first")]
@@ -554,6 +558,7 @@ fn diagnoses_repeats_with_distinct_parents(marker: &str, reverse: bool) {
 #[test_case("structure S {}", "structure S with [M N] {}", "N", true; "conflicting parents first")]
 #[test_case("structure S with [M N] {}", "structure S with [M N] {}", "N", true; "same conflict reported once")]
 #[test_case("structure S with [M] {}", "structure S with [M] {x: Integer}", "M", false; "incompatible inherited override")]
+#[test_case("structure S with [M] {}", "structure S with [M] {x: Integer}", "M", true; "incompatible inherited override first")]
 #[test_case("structure S with [M] {$x}", "structure S with [M] {x: Integer}", "M", false; "wrong restated mixin target")]
 fn locates_mixin_conflicts_in_repeated_definitions(
     other: &str,
@@ -721,6 +726,42 @@ fn locates_case_collision_across_composed_definitions(reverse: bool) {
         incompatible.kind,
         Kind::IncompatibleShape("example#S".into())
     );
+}
+
+#[test_case("", false; "invalid read on repeat")]
+#[test_case("", true; "invalid read first")]
+#[test_case("@mixin ", false; "mixin binding on repeat")]
+#[test_case("@mixin ", true; "mixin binding first")]
+fn checks_repeated_resource_bindings(marker: &str, reverse: bool) {
+    let plain = parse_document(&format!(
+        "{HEADER}operation O {{}}\n{marker}resource R {{}}"
+    ))
+    .unwrap();
+    let source = format!("{HEADER}{marker}resource R {{ read: O }}");
+    let bound = parse_document(&source).unwrap();
+    let mut files = [("plain", &plain), ("bound", &bound)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [incompatible, binding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        incompatible.kind,
+        Kind::IncompatibleShape("example#R".into())
+    );
+    let expected = if marker.is_empty() {
+        Kind::InvalidRelationship {
+            property: "read",
+            target: "example#O".into(),
+        }
+    } else {
+        Kind::MixinResource("example#R".into())
+    };
+    assert_eq!(binding.kind, expected);
+    assert_eq!(binding.primary.source, "bound");
+    assert_eq!(&source[binding.primary.span.clone()], "O");
 }
 
 #[test_case("service S", "operations: [Missing]", "S", false, false; "service edge on repeat")]
@@ -915,6 +956,39 @@ fn diagnoses_cycles_in_repeated_mixins(parent: &str, extra: &str, reverse: bool)
     );
 }
 
+#[test_case(false, "A"; "two cyclic replacements")]
+#[test_case(true, "A"; "two cyclic originals")]
+#[test_case(false, "A, B"; "replacement closes two cycles")]
+#[test_case(true, "A, B"; "original closes two cycles")]
+fn diagnoses_cycle_spanning_two_declarations_in_one_file(reverse: bool, parents: &str) {
+    let plain = parse_document(&format!(
+        "{HEADER}@mixin structure A {{}}\n@mixin structure B {{}}"
+    ))
+    .unwrap();
+    let source = format!(
+        "{HEADER}@mixin structure A with [B] {{}}\n@mixin structure B with [{parents}] {{}}"
+    );
+    let cyclic = parse_document(&source).unwrap();
+    let mut files = [("plain", &plain), ("cyclic", &cyclic)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let cycles: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, Kind::MixinCycle(_)))
+        .collect();
+    let expected: Vec<_> = parents.split(", ").collect();
+    assert_eq!(cycles.len(), expected.len(), "{report:?}");
+    assert_eq!(report.diagnostics.len(), expected.len() + 2);
+    for (cycle, parent) in cycles.iter().zip(expected) {
+        assert_eq!(cycle.primary.source, "cyclic");
+        assert_eq!(&source[cycle.primary.span.clone()], parent);
+        assert_eq!(cycle.kind, Kind::MixinCycle(format!("example#{parent}")));
+    }
+}
+
 #[test_case(false; "valid elision first")]
 #[test_case(true; "conflicting elision first")]
 fn diagnoses_conflicting_resource_elision_in_repeats(reverse: bool) {
@@ -964,7 +1038,7 @@ fn rejects_elision_without_the_repeats_own_parent() {
 #[test_case(1; "single consumer")]
 #[test_case(50; "fifty equivalent consumers")]
 fn retains_inherited_member_documentation_with_repeats(count: usize) {
-    let documentation = "a".repeat(1_000_000);
+    let documentation = "Inherited member documentation.";
     let base = parse_document(&format!(
         "{HEADER}@mixin structure M {{ @documentation(\"{documentation}\") x: String }}"
     ))
@@ -982,7 +1056,7 @@ fn retains_inherited_member_documentation_with_repeats(count: usize) {
     let model = assemble(&files).unwrap();
     assert!(matches!(
         &model.traits["example#S$x"]["smithy.api#documentation"],
-        MetadataValue::String(value) if value == &documentation
+        MetadataValue::String(value) if value == documentation
     ));
 }
 

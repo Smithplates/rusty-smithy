@@ -17,6 +17,37 @@ const ELIDED_JSON: &str = include_str!("../../fixtures/protocol-index/elided.jso
 const SHORT: &str = include_str!("../../fixtures/indexes/shorthand.smithy");
 const EXPLICIT: &str = include_str!("../../fixtures/indexes/explicit.smithy");
 
+#[test_case(false; "indexed service grows on repeat")]
+#[test_case(true; "indexed service shrinks on repeat")]
+fn checks_indexes_in_both_service_closures(reverse: bool) {
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let header = "$version: \"2.0\"\nnamespace example\n";
+    let empty =
+        parse_document(&format!("{header}@smithy.protocols#indexed service S {{}}")).unwrap();
+    let source = format!(
+        "{header}service S {{operations: [O]}}\noperation O {{input: Input}}\nstructure Input {{x: String}}"
+    );
+    let full = parse_document(&source).unwrap();
+    let mut files = [("empty", &empty), ("full", &full), ("protocol", &protocol)];
+    if reverse {
+        files.swap(0, 1);
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [incompatible, missing] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        incompatible.kind,
+        DiagnosticKind::IncompatibleShape("example#S".into())
+    );
+    assert_eq!(
+        missing.kind,
+        DiagnosticKind::MissingIndex("example#Input$x".into())
+    );
+    assert_eq!(missing.primary.source, "full");
+    assert_eq!(&source[missing.primary.span.clone()], "x");
+}
+
 #[test_case(false; "indexed elision first")]
 #[test_case(true; "explicit member first")]
 fn reconciles_indexed_bindings_like_java(reverse: bool) {
