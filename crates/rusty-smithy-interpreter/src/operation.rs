@@ -136,6 +136,16 @@ impl Model {
 }
 
 impl ResolvedOperation {
+    pub(crate) fn effective_relationships(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("input", self.input.as_str()),
+            ("output", self.output.as_str()),
+        ]
+        .into_iter()
+        .filter(|&(_, id)| id != UNIT)
+        .chain(self.errors.iter().map(|id| ("error", id.as_str())))
+    }
+
     pub(super) fn validate_mixin_io(
         &self,
         id: &str,
