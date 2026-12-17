@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 
 use rusty_smithy_ast::SpannedText;
+use rusty_smithy_parser::{is_valid_absolute_root_id, is_valid_identifier};
 
-use crate::{Declarations, prelude};
+use crate::{Declarations, Model, prelude};
 
 #[derive(Clone, Copy)]
 pub(super) enum Scope<'a> {
@@ -16,7 +17,7 @@ pub(super) enum Scope<'a> {
 }
 
 pub(super) struct ShapeId<'a> {
-    root: &'a str,
+    pub(super) root: &'a str,
     pub member: Option<&'a str>,
 }
 
@@ -75,11 +76,26 @@ impl<'a> ShapeId<'a> {
                         .any(|member| member.name.value == name)
             });
         }
-        prelude::lookup(self.root).is_some_and(|shape| {
-            shape.is_public
-                && self
-                    .member
-                    .is_none_or(|name| shape.members.iter().any(|member| member.name == name))
+        self.prelude_root().is_some_and(|shape| shape.is_public)
+    }
+
+    pub(super) fn is_absolute(&self) -> bool {
+        is_valid_absolute_root_id(self.root) && self.member.is_none_or(is_valid_identifier)
+    }
+
+    pub(super) fn exists_in_model(&self, model: &Model) -> bool {
+        if let Some(shape) = model.shapes.get(self.root) {
+            return self
+                .member
+                .is_none_or(|name| shape.members().iter().any(|member| member.name == name));
+        }
+        self.prelude_root().is_some()
+    }
+
+    fn prelude_root(&self) -> Option<&'static prelude::Shape> {
+        prelude::lookup(self.root).filter(|shape| {
+            self.member
+                .is_none_or(|name| shape.members.iter().any(|member| member.name == name))
         })
     }
 }
