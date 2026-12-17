@@ -520,20 +520,20 @@ fn indexed_service_checks_accepted_operation_targets(
 
 #[test_case(
     "@trait structure Target { name: String }",
-    DiagnosticKind::TraitTarget("example#Target".into());
+    &DiagnosticKind::TraitTarget("example#Target".into());
     "trait target"
 )]
 #[test_case(
     "operation Target { output: Data }",
-    DiagnosticKind::InvalidMemberTarget("example#Target".into());
+    &DiagnosticKind::InvalidMemberTarget("example#Target".into());
     "operation target"
 )]
 #[test_case(
     "map Target { key: Data, value: String }",
-    DiagnosticKind::InvalidMapKey("example#Data".into());
+    &DiagnosticKind::InvalidMapKey("example#Data".into());
     "map key target"
 )]
-fn rejected_member_edges_do_not_require_indexes(definition: &str, expected: DiagnosticKind) {
+fn rejected_member_edges_do_not_require_indexes(definition: &str, expected: &DiagnosticKind) {
     let source = format!(
         "namespace example\nuse smithy.protocols#indexed\nuse smithy.protocols#idx\n\
          @indexed service Api {{ operations: [Read] }}\n\
@@ -547,7 +547,7 @@ fn rejected_member_edges_do_not_require_indexes(definition: &str, expected: Diag
     let [error] = report.diagnostics.as_slice() else {
         panic!("{:?}", report.diagnostics);
     };
-    assert_eq!(error.kind, expected);
+    assert_eq!(&error.kind, expected);
 }
 
 #[test_case("", None; "reachable enum needs no indexes")]
