@@ -388,7 +388,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     model.check_aggregates(&ordered, &mut record)?;
     model.check_defaults(&ordered, &origins, &mut record)?;
     model.check_trait_values(&origins, &mut record)?;
-    entities.check(&model, &declarations, emit)?;
+    entities.check(&model, &declarations, &mut rejected, emit)?;
     model.check_conflicts(&origins, &declarations, &invalid_io, emit)?;
     model.check_selectors(&origins, &declarations, &invalid_io, &rejected, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
