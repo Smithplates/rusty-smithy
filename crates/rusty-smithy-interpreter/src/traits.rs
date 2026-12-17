@@ -48,6 +48,18 @@ fn index_trait(index: &SpannedText) -> Trait {
 }
 
 impl Applications {
+    pub(super) fn seed_io_markers(&mut self, declarations: &Declarations<'_>) {
+        // Seed before any explicit merge so marker conflicts point to the explicit application.
+        for (id, declaration) in declarations {
+            if let Some(marker) = declaration.io_marker {
+                drop(self.values.entry(id.clone()).or_default().insert(
+                    marker.into(),
+                    (Value::Object(BTreeMap::new()), declaration.name_range()),
+                ));
+            }
+        }
+    }
+
     pub(super) fn collect(
         &mut self,
         file_index: usize,
@@ -69,22 +81,12 @@ impl Applications {
         for statement in &document.statements {
             match &statement.kind {
                 StatementKind::Shape(shape) => {
-                    for (shape, marker) in crate::operation::definitions(shape) {
+                    for (shape, _) in crate::operation::definitions(shape) {
                         let Some(id) =
                             accepted_shape_id(file_index, namespace, shape, declarations)
                         else {
                             continue;
                         };
-                        if let Some(marker) = marker {
-                            // All files are collected before explicit applications are merged.
-                            drop(self.values.entry(id.clone()).or_default().insert(
-                                marker.into(),
-                                (
-                                    Value::Object(BTreeMap::new()),
-                                    SourceRange::new(source, &shape.name.span),
-                                ),
-                            ));
-                        }
                         file.attach(
                             &id,
                             shape.annotations.documentation.as_ref(),

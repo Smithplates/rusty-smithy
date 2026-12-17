@@ -311,6 +311,7 @@ struct Declaration<'a> {
     source: &'a str,
     shape: &'a Shape,
     members: HashMap<&'a str, &'a Range<usize>>,
+    io_marker: Option<&'static str>,
 }
 
 impl Declaration<'_> {
@@ -391,6 +392,7 @@ fn index_declarations<'a, E>(
                                 source,
                                 shape,
                                 members,
+                                io_marker: marker,
                             });
                             let Some(previous) = root_case_collision(entry.key(), &mut folded_ids)
                             else {
@@ -468,26 +470,20 @@ fn collect_file_state<'d, E>(
             diagnostics,
         });
     }
-    // Collect synthetic I/O markers before merging explicit applications from any file.
-    let applications: Vec<_> = files
-        .iter()
-        .zip(&mut file_state)
-        .enumerate()
-        .map(|(file_index, (&(source, document), state))| {
-            effective.collect(
-                file_index,
-                (source, document),
-                Scope::File {
-                    namespace: namespace(document),
-                    imports: &state.imports,
-                },
-                declarations,
-                &trait_definitions,
-                &mut state.diagnostics,
-            )
-        })
-        .collect();
-    for (state, applications) in file_state.iter_mut().zip(applications) {
+    effective.seed_io_markers(declarations);
+    for (file_index, (&(source, document), state)) in files.iter().zip(&mut file_state).enumerate()
+    {
+        let applications = effective.collect(
+            file_index,
+            (source, document),
+            Scope::File {
+                namespace: namespace(document),
+                imports: &state.imports,
+            },
+            declarations,
+            &trait_definitions,
+            &mut state.diagnostics,
+        );
         effective.merge(applications, declarations, &mut state.diagnostics);
     }
     Ok(file_state)
