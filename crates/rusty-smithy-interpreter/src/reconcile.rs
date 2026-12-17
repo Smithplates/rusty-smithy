@@ -452,7 +452,7 @@ pub(super) fn compare(
             // Keep the last declaration's explicit bindings, but replay them
             // in the first effective order when equivalent error sets differ.
             if canonical != &definition {
-                local.align_errors(canonical);
+                local.align_errors(canonical, model, &edges);
             }
             drop(model.introduced_bindings.insert(id.clone(), local));
         }
@@ -517,15 +517,30 @@ fn check_cases(
 }
 
 impl ResolvedShape {
-    fn align_errors(&mut self, canonical: &Self) {
+    fn align_errors(&mut self, canonical: &Self, model: &Model, parents: &[mixins::Parent<'_>]) {
         if let (Self::Operation(last), Self::Operation(first)) = (self, canonical) {
-            let explicit: HashSet<_> = std::mem::take(&mut last.errors).into_iter().collect();
-            last.errors = first
+            let inherited: HashSet<_> = parents
+                .iter()
+                .filter_map(|parent| match model.shapes.get(parent.id) {
+                    Some(Self::Operation(base)) => Some(&base.errors),
+                    _ => None,
+                })
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            let ordered = first
                 .errors
                 .iter()
-                .filter(|id| explicit.contains(*id))
-                .cloned()
-                .collect();
+                .filter(|id| !inherited.contains(id.as_str()));
+            // Explicit repeats of inherited errors do not affect effective order.
+            for (slot, id) in last
+                .errors
+                .iter_mut()
+                .filter(|id| !inherited.contains(id.as_str()))
+                .zip(ordered)
+            {
+                slot.clone_from(id);
+            }
         }
     }
 
