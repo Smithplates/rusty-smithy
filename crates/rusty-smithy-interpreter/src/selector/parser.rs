@@ -200,7 +200,9 @@ impl<'a> Parser<'a> {
         if !self.take("(") {
             return self.literal().map(Key);
         }
+        self.skip_space();
         let property = self.identifier()?;
+        self.skip_space();
         self.take(")").then_some(())?;
         match property {
             "first" => Some(Segment::First),
@@ -280,17 +282,22 @@ impl<'a> Parser<'a> {
 }
 
 fn validate_root(path: &[Segment<'_>]) -> Option<()> {
-    match path {
-        [Key("service")]
-        | [Key("service"), Key("version")]
-        | [Key("service"), Key("version"), Segment::Length]
-        | [Key("trait"), ..] => Some(()),
-        [Key("id"), tail @ ..] | [Key("service"), Key("id"), tail @ ..] => matches!(
+    // On a scalar, (first) and every subsequent lookup yield absence.
+    let scalar = |tail: &[Segment<'_>]| {
+        matches!(
             tail,
-            [] | [Segment::Length | Key("name" | "member" | "namespace")]
-                | [Key("name" | "member" | "namespace"), Segment::Length]
+            [] | [Segment::Length] | [Segment::First, ..] | [Segment::Length, Segment::First, ..]
         )
-        .then_some(()),
+        .then_some(())
+    };
+    match path {
+        [Key("service")] | [Key("trait"), ..] => Some(()),
+        [Key("service"), Key("version"), tail @ ..] => scalar(tail),
+        [Key("id"), tail @ ..] | [Key("service"), Key("id"), tail @ ..] => match tail {
+            [Key("name" | "member" | "namespace"), rest @ ..] => scalar(rest),
+            [] | [Segment::Length, ..] => scalar(tail),
+            _ => None,
+        },
         _ => None,
     }
 }
