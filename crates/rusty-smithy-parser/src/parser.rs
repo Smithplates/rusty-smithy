@@ -869,8 +869,9 @@ impl<'a> Parser<'a> {
         let mut tag_body_start = None;
         loop {
             let token = next_token(self.source, offset, self.supports_2_1_syntax());
+            let kind = token.kind;
             offset = token.span.end;
-            match token.kind {
+            match kind {
                 Kind::Newline | Kind::Comment | Kind::Documentation if delimiters.is_empty() => {
                     self.current = token;
                     return true;
@@ -896,11 +897,29 @@ impl<'a> Parser<'a> {
                     }
                     offset = member.span.end;
                 }
+                Kind::Identifier
+                    if delimiters.last() == Some(&Kind::RightBracket)
+                        && self.source[offset..].starts_with(['.', '#', '$']) =>
+                {
+                    // Use the array grammar to consume a qualified ID or
+                    // leave its adjacent tag for the next scan step.
+                    let saved = std::mem::replace(&mut self.current, token);
+                    let id = self.parse_node_identifier(
+                        NodeContext::ArrayElement,
+                        &mut BlockChoices::default(),
+                    );
+                    self.current = saved;
+                    if let Ok(id) = id {
+                        offset = id.end;
+                        identifier_end = None;
+                        continue;
+                    }
+                }
                 Kind::Hash
                     if delimiters.last() == Some(&Kind::RightBracket)
                         && identifier_end != Some(token.span.start) =>
                 {
-                    // A hash adjacent to an identifier may belong to a shape ID.
+                    // Don't expose a tag inside an ID that failed to parse.
                     tag_body_start =
                         tagged_literal_name(&self.source[token.span.start..]).map(|name| {
                             let body =
@@ -933,7 +952,7 @@ impl<'a> Parser<'a> {
             if delimiters.len() > MAX_NODE_DEPTH {
                 return false;
             }
-            identifier_end = (token.kind == Kind::Identifier).then_some(offset);
+            identifier_end = (kind == Kind::Identifier).then_some(offset);
         }
     }
 

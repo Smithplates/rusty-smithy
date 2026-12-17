@@ -184,6 +184,7 @@ const INVALID_OBJECT_STRING: &str = r#"$x:{a:#re"ok" b:"\q"}"#;
 const INVALID_ARRAY_WITH_HIDDEN_VERSION: &str =
     "$x:[#re\"ok\" \"\\q\" \"\"\"\n]\n$version:\"2.1\"\n\"\"\"]";
 const SPLIT_MULTILINE_TAG: &str = "$x:[#re\"\"\"\nabc\" !]";
+const SPLIT_TAG_AFTER_IDENTIFIER: &str = "$x:[String#re \"\"\"\nabc\" !]";
 const HIDDEN_VERSION_IN_COMPLETE_TAG: &str =
     "$x:[#re\"ok\" ! #re\"\"\"\nabc\" !]\n$version:\"2.1\"\n\"\"\"]";
 
@@ -199,6 +200,10 @@ const HIDDEN_VERSION_IN_COMPLETE_TAG: &str =
 #[test_case(SPLIT_MULTILINE_TAG, "2", "!", "expected node value"; "multiline split tag with bare major")]
 #[test_case("$x:[#re \t\"\"\"\r\nabc\" !]", "2.1", "!", "expected node value"; "multiline split tag with gap and CRLF")]
 #[test_case(HIDDEN_VERSION_IN_COMPLETE_TAG, "2", "!", "expected node value"; "real declaration after complete tagged block")]
+#[test_case(SPLIT_TAG_AFTER_IDENTIFIER, "2.1", "!", "expected node value"; "multiline tag after identifier with explicit minor")]
+#[test_case(SPLIT_TAG_AFTER_IDENTIFIER, "2", "!", "expected node value"; "multiline tag after identifier with bare major")]
+#[test_case("$x:[true#re \"\"\"\nabc\" !]", "2.1", "!", "expected node value"; "multiline tag after keyword")]
+#[test_case("$x:[example.ns#Shape$member#re \"\"\"\nabc\" !]", "2.1", "!", "expected node value"; "multiline tag after qualified member ID")]
 fn ordinary_control_syntax_error_matches_early_version(
     control: &str,
     version: &str,
@@ -225,10 +230,29 @@ fn ordinary_control_syntax_error_matches_early_version(
 #[test_case(HIDDEN_VERSION_IN_COMPLETE_TAG, ""; "complete tagged block hides latest version")]
 #[test_case(HIDDEN_VERSION_IN_COMPLETE_TAG, "$version:\"2.0\"\n"; "complete tagged block before real legacy version")]
 #[test_case("$x:[#re\"ok\" \"\"\"\nabc\" !]", "$version:\"2.1\"\n"; "unterminated plain block does not split")]
+#[test_case("$x:[#re\"ok\" example.ns#re \"\"\"\nabc\" !]", "$version:\"2.1\"\n"; "qualified shape ID does not expose a tagged block")]
+#[test_case("$x:[#re\"ok\" String#other \"\"\"\nabc\" !]", "$version:\"2.1\"\n"; "unregistered tag name remains a qualified shape ID")]
 fn ordinary_control_recovery_requires_a_real_boundary(control: &str, tail: &str) {
     let error = parse_document(&format!("{control}\n{tail}")).unwrap_err();
     assert_eq!(error.message, "tagged string literals require Smithy 2.1");
     assert_eq!(&control[error.span], "#");
+}
+
+#[test_case("String#re\"\"", "String"; "empty tag attached to relative identifier")]
+#[test_case("String#re \"\"", "String#re"; "separated empty string after qualified ID")]
+#[test_case("example.ns#re\"\"", "example.ns#re"; "empty string attached to dotted qualified ID")]
+fn preserves_empty_array_values_at_identifier_boundaries(value: &str, id: &str) {
+    let source = format!("$x:[{value}]\n$version:\"2.1\"\n");
+    let document = parse_document(&source).unwrap();
+    let StatementKind::Control { value, .. } = &document.statements[0].kind else {
+        panic!("expected control");
+    };
+    let NodeKind::Array(items) = &value.kind else {
+        panic!("expected array");
+    };
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].kind, NodeKind::ShapeId(id.into()));
+    assert_eq!(items[1].string_value(), Some(""));
 }
 
 #[test_case(rusty_smithy_ast::MAX_NODE_DEPTH, "expected node value", "!"; "at the recovery depth limit")]

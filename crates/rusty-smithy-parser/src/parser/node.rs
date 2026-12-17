@@ -278,7 +278,10 @@ impl Parser<'_> {
                 }
                 NodeKind::Number(self.text().to_owned())
             }
-            Kind::Identifier => self.parse_node_identifier(context, choices)?,
+            Kind::Identifier => {
+                let id = self.parse_node_identifier(context, choices)?;
+                identifier_kind(&self.source[id])
+            }
             Kind::Hash if self.supports_2_1_syntax() => {
                 self.parse_tagged_literal(depth, context, choices)?
             }
@@ -358,11 +361,11 @@ impl Parser<'_> {
         after_trivia(&self.source[end..]).starts_with(':')
     }
 
-    fn parse_node_identifier(
+    pub(super) fn parse_node_identifier(
         &mut self,
         context: NodeContext,
         choices: &mut BlockChoices,
-    ) -> Result<NodeKind, ParseError> {
+    ) -> Result<std::ops::Range<usize>, ParseError> {
         if context == NodeContext::ArrayElement
             && self.supports_2_1_syntax()
             && self.starts_array_tag(
@@ -371,7 +374,7 @@ impl Parser<'_> {
                 choices,
             )
         {
-            return Ok(identifier_kind(self.text()));
+            return Ok(self.current.span.clone());
         }
         let mut id = self.parse_root_or_member_id("expected node value")?;
         if context == NodeContext::TraitShorthand
@@ -381,7 +384,7 @@ impl Parser<'_> {
             id.end = id.start + boundary;
             self.current.span.end = id.end;
         }
-        Ok(identifier_kind(&self.source[id]))
+        Ok(id)
     }
 
     // Retrying e2#re as a tag also restores the exponent of 1e2.
