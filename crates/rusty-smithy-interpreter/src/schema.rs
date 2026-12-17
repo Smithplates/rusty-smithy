@@ -20,7 +20,12 @@ const PATTERN: &str = "smithy.api#pattern";
 const RANGE: &str = "smithy.api#range";
 const UNIQUE_ITEMS: &str = "smithy.api#uniqueItems";
 
-pub(super) type Patterns<'a> = HashMap<&'a str, Result<regress::Regex, regress::Error>>;
+#[derive(Default)]
+pub(super) struct ValidationCache<'a> {
+    patterns: HashMap<&'a str, Result<regress::Regex, regress::Error>>,
+    // Key by the borrowed trait node's identity; the model is immutable during a pass.
+    enum_definitions: HashMap<*const Value, bool>,
+}
 
 struct Catalog {
     members: BTreeMap<String, Vec<ResolvedMember>>,
@@ -122,13 +127,10 @@ impl Model {
     /// # Errors
     /// Returns the first value that violates its trait schema.
     pub fn validate_trait_values(&self) -> Result<(), Kind> {
-        let mut patterns = Patterns::new();
+        let mut cache = ValidationCache::default();
         for (target, traits) in &self.traits {
             for (id, value) in traits {
-                self.visit_trait_value(target, id, value, &mut patterns, |_, kind| match kind {
-                    Kind::UnknownTraitField(..) => Ok(()),
-                    _ => Err(kind),
-                })?;
+                self.visit_trait_value(target, id, value, &mut cache, reject_invalid_trait)?;
             }
         }
         Ok(())
@@ -149,13 +151,13 @@ impl Model {
             }
         }
         ordered.sort_unstable_by_key(|(_, _, origin)| origin.order);
-        let mut patterns = Patterns::new();
+        let mut cache = ValidationCache::default();
         for (target, id, origin) in ordered {
             self.visit_trait_value(
                 target,
                 id,
                 &self.traits[target][id],
-                &mut patterns,
+                &mut cache,
                 |index, kind| {
                     emit(Diagnostic {
                         kind,
@@ -173,7 +175,7 @@ impl Model {
         target: &str,
         id: &str,
         value: &'a Value,
-        patterns: &mut Patterns<'a>,
+        cache: &mut ValidationCache<'a>,
         mut report: impl FnMut(Option<usize>, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         // The protocol pass checks index values and the indexed marker's node type.
@@ -188,7 +190,7 @@ impl Model {
             id,
             index: None,
             report: &mut report,
-            patterns,
+            cache,
         };
         if matches!(id, LENGTH | RANGE)
             && let Value::Object(bounds) = value
@@ -199,12 +201,19 @@ impl Model {
         }
         if id == PATTERN
             && let Value::String(pattern) = value
-            && let Err(error) = compile_pattern(visitor.patterns, pattern)
+            && let Err(error) = visitor.cache.compile_pattern(pattern)
         {
             let reason = format!("$: invalid pattern {pattern:?}: {error}");
             visitor.invalid(reason)?;
         }
         visitor.visit(id, value, "$", 0, None)
+    }
+}
+
+fn reject_invalid_trait(_: Option<usize>, kind: Kind) -> Result<(), Kind> {
+    match kind {
+        Kind::UnknownTraitField(..) => Ok(()),
+        _ => Err(kind),
     }
 }
 
@@ -214,7 +223,7 @@ struct Visitor<'model, 'a, E> {
     id: &'a str,
     index: Option<usize>,
     report: &'a mut dyn FnMut(Option<usize>, Kind) -> Result<(), E>,
-    patterns: &'a mut Patterns<'model>,
+    cache: &'a mut ValidationCache<'model>,
 }
 
 impl<'model, E> Visitor<'model, '_, E> {
@@ -259,7 +268,7 @@ impl<'model, E> Visitor<'model, '_, E> {
         }
         if let Some(error) = constraint_error(
             self.model,
-            self.patterns,
+            self.cache,
             shape.kind,
             value,
             shape.traits,
@@ -396,7 +405,7 @@ pub(super) enum ConstraintError {
 
 pub(super) fn constraint_error<'a>(
     model: &Model,
-    patterns: &mut Patterns<'a>,
+    cache: &mut ValidationCache<'a>,
     kind: &str,
     value: &Value,
     target: &'a Traits,
@@ -415,7 +424,7 @@ pub(super) fn constraint_error<'a>(
         ("string" | "enum", Value::String(text)) => {
             if kind == "string"
                 && let Some(definitions) = effective(ENUM)
-                && let Some(error) = deprecated_enum_error(definitions, value, patterns)
+                && let Some(error) = deprecated_enum_error(definitions, value, cache)
             {
                 return Some(error);
             }
@@ -426,7 +435,7 @@ pub(super) fn constraint_error<'a>(
                 return Some(ConstraintError::Violation(reason));
             }
             if let Some(Value::String(pattern)) = effective(PATTERN)
-                && let Ok(regex) = compile_pattern(patterns, pattern)
+                && let Ok(regex) = cache.compile_pattern(pattern)
                 && regex
                     .find_from_ucs2(&text.encode_utf16().collect::<Vec<_>>(), 0)
                     .next()
@@ -466,7 +475,7 @@ pub(super) fn constraint_error<'a>(
 fn deprecated_enum_error<'a>(
     definitions: &'a Value,
     value: &Value,
-    patterns: &mut Patterns<'a>,
+    cache: &mut ValidationCache<'a>,
 ) -> Option<ConstraintError> {
     // The enum schema is entirely in the prelude.
     static PRELUDE: Model = Model {
@@ -485,15 +494,17 @@ fn deprecated_enum_error<'a>(
     }
 
     // Leave malformed enum definitions to trait validation.
-    PRELUDE
-        .visit_trait_value(ENUM, ENUM, definitions, patterns, |_, kind| match kind {
-            Kind::UnknownTraitField(..) => Ok(()),
-            _ => Err(()),
-        })
-        .ok()?;
-    Some(ConstraintError::Violation(format!(
-        "expected a wire value from {ENUM}"
-    )))
+    let key = std::ptr::from_ref(definitions);
+    let valid = if let Some(&valid) = cache.enum_definitions.get(&key) {
+        valid
+    } else {
+        let valid = PRELUDE
+            .visit_trait_value(ENUM, ENUM, definitions, cache, reject_invalid_trait)
+            .is_ok();
+        let _ = cache.enum_definitions.insert(key, valid);
+        valid
+    };
+    valid.then(|| ConstraintError::Violation(format!("expected a wire value from {ENUM}")))
 }
 
 // The Java decoder allows omitted padding but rejects partial or extra padding.
@@ -507,13 +518,12 @@ fn base64_len(text: &str) -> Option<usize> {
     .then(|| data.len() / 4 * 3 + data.len() % 4 * 3 / 4)
 }
 
-fn compile_pattern<'cache, 'a>(
-    patterns: &'cache mut Patterns<'a>,
-    pattern: &'a str,
-) -> &'cache Result<regress::Regex, regress::Error> {
-    patterns
-        .entry(pattern)
-        .or_insert_with(|| regress::Regex::from_unicode(pattern.encode_utf16().map(u32::from), ""))
+impl<'a> ValidationCache<'a> {
+    fn compile_pattern(&mut self, pattern: &'a str) -> &Result<regress::Regex, regress::Error> {
+        self.patterns.entry(pattern).or_insert_with(|| {
+            regress::Regex::from_unicode(pattern.encode_utf16().map(u32::from), "")
+        })
+    }
 }
 
 fn id_ref_error(model: &Model, text: &str, config: &BTreeMap<String, Value>) -> Option<String> {
@@ -541,13 +551,21 @@ fn bound_error(constraint: &str, bounds: &Value, actual: &str) -> Option<Constra
     let Value::Object(bounds) = bounds else {
         return None;
     };
-    for (name, invalid) in [("min", Ordering::Less), ("max", Ordering::Greater)] {
-        let Some(limit) = bounds
-            .get(name)
-            .filter(|value| constraint != LENGTH || defaults::is_scalar_value("long", value))
-            .and_then(node_text)
-            .filter(|s| is_valid_number(s))
-        else {
+    // A malformed constraint belongs to trait validation, even if its other bound is usable.
+    let read_bound = |name| match bounds.get(name) {
+        Some(value) if constraint != LENGTH || defaults::is_scalar_value("long", value) => {
+            node_text(value).filter(|s| is_valid_number(s)).map(Some)
+        }
+        Some(_) => None,
+        None => Some(None),
+    };
+    let min = read_bound("min")?;
+    let max = read_bound("max")?;
+    for (name, invalid, limit) in [
+        ("min", Ordering::Less, min),
+        ("max", Ordering::Greater, max),
+    ] {
+        let Some(limit) = limit else {
             continue;
         };
         if match actual {

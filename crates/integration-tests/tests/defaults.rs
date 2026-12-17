@@ -86,6 +86,95 @@ fn malformed_constraint_reports_only_trait_error(
     );
 }
 
+#[test_case("range", "double", "NaN", "max", "min", "1", "bigDecimal"; "range malformed maximum")]
+#[test_case("range", "double", "NaN", "min", "max", "1", "bigDecimal"; "range malformed minimum")]
+#[test_case("length", "string", "x", "max", "min", "2", "long"; "length malformed maximum")]
+#[test_case("length", "string", "x", "min", "max", "0", "long"; "length malformed minimum")]
+fn mixed_bounds_report_only_the_malformed_trait(
+    trait_name: &str,
+    kind: &str,
+    value: &str,
+    malformed: &str,
+    valid: &str,
+    limit: &str,
+    bound_kind: &str,
+) {
+    let header = "$version: \"2.0\"\nnamespace a\n";
+    let shape = format!("@default(\"{value}\") {kind} T");
+    let annotation = format!("@{trait_name}({malformed}: true, {valid}: {limit})");
+    let source = format!("{header}{annotation} {shape}");
+    let doc = parse_document(&source).unwrap();
+    let files = [("constraints", &doc)];
+    let trait_id = format!("smithy.api#{trait_name}");
+    let reason = format!("$.{malformed}: expected {bound_kind}");
+    let error = assemble(&files).unwrap_err();
+    assert!(error.message.contains(&reason), "{error:?}");
+    assert_eq!(&source[error.span], annotation);
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    assert!(
+        matches!(report.diagnostics.as_slice(), [d]
+            if matches!(&d.kind, Kind::InvalidTraitValue { trait_id: id, .. } if id == &trait_id)),
+        "{report:?}"
+    );
+
+    let json = format!(
+        r#"{{"smithy":"2.0","shapes":{{"a#T":{{"type":"{kind}","traits":{{"smithy.api#default":"{value}","{trait_id}":{{"{malformed}":true,"{valid}":{limit}}}}}}}}}}}"#
+    );
+    let mut assembled = model(&format!("{header}{shape}"));
+    drop(
+        assembled.traits.get_mut("a#T").unwrap().insert(
+            trait_id,
+            MetadataValue::Object(
+                [
+                    (malformed.into(), MetadataValue::Boolean(true)),
+                    (valid.into(), MetadataValue::Number(limit.into())),
+                ]
+                .into(),
+            ),
+        ),
+    );
+    for error in [
+        from_json_ast(&json).unwrap_err(),
+        to_json_ast(&assembled).unwrap_err(),
+        to_idl(&assembled).unwrap_err(),
+    ] {
+        assert!(error.contains(&reason), "{error}");
+    }
+}
+
+#[test]
+fn repeated_deprecated_enum_misses_use_each_effective_definition() {
+    let doc = parse_document(concat!(
+        "$version: \"2.0\"\nnamespace a\n",
+        "@enum([{value: \"ok\", future: true}]) string Valid\n",
+        "@enum([{value: \"ok\", name: true}]) string Malformed\n",
+        "structure S {\n",
+        "    a: Valid = \"missing\"\n",
+        "    b: Malformed = \"missing\"\n",
+        "    c: Valid = \"other\"\n",
+        "    d: Malformed = \"other\"\n",
+        "    e: Valid = \"ok\"\n",
+        "}"
+    ))
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("constraints", &doc)]);
+    assert!(report.model.is_none());
+    let kinds: Vec<_> = report.diagnostics.iter().map(|d| &d.kind).collect();
+    assert!(
+        matches!(
+            kinds.as_slice(),
+            [
+                Kind::DefaultConstraint(a, _),
+                Kind::DefaultConstraint(c, _),
+                Kind::UnknownTraitField(..),
+                Kind::InvalidTraitValue { target, .. },
+            ] if a == "a#S$a" && c == "a#S$c" && target == "a#Malformed"
+        ),
+        "{report:?}"
+    );
+}
+
 #[test_case("@length(max: 1) @default(\"AA==\") blob B"; "decoded bytes")]
 #[test_case("@length(max: 1) @default(\"🌷\") string S"; "unicode scalar")]
 #[test_case("@range(min: 2) integer N\nstructure S { @range(min: 1) n: N = 1\n}"; "member supersedes target range")]
