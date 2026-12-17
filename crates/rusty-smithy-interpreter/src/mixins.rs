@@ -184,7 +184,7 @@ pub(super) fn inherited_names<'a>(
             continue;
         }
         let Some(base) = declarations.get(parent.id) else {
-            unknown = true;
+            unknown |= !crate::is_prelude_id(parent.id);
             continue;
         };
         match status(parent.id, base.shape.kind.keyword()) {
@@ -366,29 +366,20 @@ impl<'a> Expansion<'a> {
         comparisons.retain(keep);
     }
 
-    // A resource-only mixin can change an elision several accepted edges away.
-    // Trace the affected names back from children to parents in one pass.
-    pub(super) fn elision_providers(
+    pub(super) fn record_contributions(
         &self,
-        varying: &HashSet<(&'a str, &'a str)>,
-    ) -> HashMap<&'a str, HashSet<&'a str>> {
-        let mut providers = HashMap::<_, HashSet<_>>::new();
-        for &(id, name) in varying {
-            let _ = providers.entry(id).or_default().insert(name);
-        }
-        for &(id, ref inheritance) in self.members.iter().rev() {
-            if let Some(mut names) = providers.remove(id) {
-                // A persistent disagreement never exports a target.
-                names.retain(|&name| {
-                    !inheritance.ambiguous.contains(name) || varying.contains(&(id, name))
-                });
-                for &parent in &inheritance.parents {
-                    providers.entry(parent).or_default().extend(&names);
+        model: &Model,
+        declarations: &Declarations<'a>,
+        contributions: &mut HashMap<(&'a str, &'a str), HashSet<&'a str>>,
+    ) {
+        for &(id, ref inheritance) in &self.members {
+            let names = &declarations[id].inherited;
+            for (parent, field) in inheritance.supplied_targets(model) {
+                if let Some(&name) = names.get(field.name.as_str()) {
+                    let _ = contributions.entry((id, name)).or_default().insert(parent);
                 }
-                drop(providers.insert(id, names));
             }
         }
-        providers
     }
 
     pub(super) fn inheritance_consumers(&self) -> HashMap<&'a str, Vec<&'a str>> {
@@ -498,7 +489,7 @@ pub(super) fn expand<'a>(
             exclusions,
             rejections,
         };
-        let (inheritance, failed) = composition.compose(
+        let inheritance = composition.compose(
             model,
             id,
             edges,
@@ -511,14 +502,17 @@ pub(super) fn expand<'a>(
         {
             drop(rejections.insert(id.into(), local));
         }
-        if !failed.is_empty() {
-            conflicting_elisions.extend(
-                elision_spans(declaration.shape)
-                    .into_keys()
-                    .filter(|name| inheritance.ambiguous.contains(*name))
-                    .map(|name| (id, name)),
-            );
-            conflicts.extend(failed);
+        if !inheritance.ambiguous.is_empty() {
+            let elisions = elision_spans(declaration.shape);
+            // Block every eligible supplier, including those that agreed before the conflict.
+            for (parent, field) in inheritance.supplied_targets(model) {
+                if inheritance.ambiguous.contains(&field.name)
+                    && let Some((&name, _)) = elisions.get_key_value(field.name.as_str())
+                {
+                    let _ = conflicts.insert((id, parent));
+                    let _ = conflicting_elisions.insert((id, name));
+                }
+            }
         }
         if diagnostics.len() == start && inheritance.is_complete(edges, |p| incomplete.contains(p))
         {
@@ -557,14 +551,13 @@ impl Composition<'_, '_> {
         (source, shape): (&str, &rusty_smithy_ast::Shape),
         (rejected, mut rejections): (&mut HashSet<String>, Option<&mut Rejections>),
         (diagnostics, failures): (&mut Vec<Diagnostic>, &mut Failures),
-    ) -> (Inheritance<'a>, HashSet<(&'a str, &'a str)>) {
+    ) -> Inheritance<'a> {
         let Self {
             declarations,
             relationships,
             exclusions,
             rejections: identities,
         } = *self;
-        let mut conflicts = HashSet::new();
         // Unmixed targets may still have unlowered annotations in later files.
         let is_directly_private = |target: &str, namespace: &str| {
             target
@@ -647,19 +640,7 @@ impl Composition<'_, '_> {
                 .filter_map(|p| identities.get(*p));
             original.merge(model.shapes[id].members(), rejections, accepted);
         }
-        // Block every supplier, including parents that agreed before the conflict.
-        if !inheritance.ambiguous.is_empty() && !elisions.is_empty() {
-            for &parent in &inheritance.parents {
-                if model.shapes[parent].members().iter().any(|field| {
-                    inheritance.ambiguous.contains(&field.name)
-                        && elisions.contains_key(field.name.as_str())
-                        && inheritance.supplies_target(parent, field)
-                }) {
-                    let _ = conflicts.insert((id, parent));
-                }
-            }
-        }
-        (inheritance, conflicts)
+        inheritance
     }
 }
 impl Inheritance<'_> {
@@ -695,15 +676,12 @@ impl Inheritance<'_> {
         rejected: &HashSet<String>,
     ) -> HashMap<&'d str, MemberOrigin<'d>> {
         let mut inherited_origins = HashMap::new();
-        for &parent in &self.parents {
-            for field in model.shapes[parent].members() {
-                if !self.ambiguous.contains(&field.name)
-                    && self.supplies_target(parent, field)
-                    && let Some((name, origin)) =
-                        member_origin(parent, &field.name, declarations, origins, rejected)
-                {
-                    let _ = inherited_origins.insert(name, origin);
-                }
+        for (parent, field) in self.supplied_targets(model) {
+            if !self.ambiguous.contains(&field.name)
+                && let Some((name, origin)) =
+                    member_origin(parent, &field.name, declarations, origins, rejected)
+            {
+                let _ = inherited_origins.insert(name, origin);
             }
         }
         inherited_origins
@@ -781,7 +759,11 @@ pub(super) fn parent_status(
     exclusions: &Exclusions,
 ) -> ParentStatus {
     match exclusions.get(parent) {
-        Some(MixinMarker::Unresolved) if keyword == parent_keyword => ParentStatus::Unresolved,
+        Some(MixinMarker::Unresolved)
+            if keyword == parent_keyword && !is_private_from(traits, parent, namespace(id)) =>
+        {
+            ParentStatus::Unresolved
+        }
         Some(MixinMarker::Valid(_))
             if check_parent(id, keyword, parent, parent_keyword, traits).is_ok() =>
         {
@@ -901,7 +883,10 @@ pub(super) fn inherit_shape_traits(
                 continue;
             };
             let marker = exclusions.get(parent);
-            if matches!(marker, Some(MixinMarker::Unresolved)) && parent_kind == local_kind {
+            if matches!(marker, Some(MixinMarker::Unresolved))
+                && parent_kind == local_kind
+                && !is_private_from(traits.get(parent), parent, namespace(id))
+            {
                 provisional.missing_parent(&include);
             }
             if let Some(MixinMarker::Valid(local)) = marker
@@ -914,7 +899,7 @@ pub(super) fn inherit_shape_traits(
                 };
                 let exports = |id: &str| include(id) && exported(id);
                 merge_candidates(&mut inherited, Some(values), parent, sources, exports);
-                provisional.inherit(parent, Some(values), sources, exports);
+                provisional.inherit(parent, sources, exports, |id| values.contains_key(id));
                 provisional.inherit_exports(parent, values, sources, local, exported);
                 if let Some(uncertain) = sources.uncertain_exports.get(parent) {
                     provisional.missing(|id| {
@@ -1250,7 +1235,9 @@ impl Model {
         inheritance: &mut Inheritance<'_>,
     ) -> Result<Option<&ResolvedShape>, Kind> {
         let Some(base) = self.shapes.get(parent) else {
-            inheritance.last_missing_parent = Some(inheritance.parents.len());
+            if !crate::is_prelude_id(parent) {
+                inheritance.last_missing_parent = Some(inheritance.parents.len());
+            }
             return Err(Kind::UnknownTarget(parent.into()));
         };
         // Marker errors have already been reported at their applications.
@@ -1258,6 +1245,9 @@ impl Model {
             Some(MixinMarker::Invalid) => return Ok(None),
             Some(MixinMarker::Unresolved) => {
                 if base.keyword() == local.keyword() {
+                    if self.is_target_private_from(parent, namespace(id)) {
+                        return Err(Kind::PrivateMixin(parent.into()));
+                    }
                     inheritance.last_missing_parent = Some(inheritance.parents.len());
                 }
                 return Ok(None);
@@ -1426,8 +1416,15 @@ impl Model {
         sources: &mut ValidationSources,
     ) {
         self.inherit_missing_edges(id, &inheritance, sources);
-        if sources.defaults.incomplete_mixins.contains(id) {
+        // Only eligible edges can pass on uncertainty about additional members.
+        if inheritance.last_missing_parent.is_some()
+            || inheritance
+                .parents
+                .iter()
+                .any(|&parent| sources.uncertain_member_suppliers.contains(parent))
+        {
             inheritance.record_provisional_member_constraints(self, id, sources);
+            let _ = sources.uncertain_member_suppliers.insert(id.into());
         }
         let mut member_traits = BTreeMap::<String, InheritedTraits<'_>>::new();
         for parent in &inheritance.parents {
@@ -1560,7 +1557,22 @@ impl InheritedApplications {
     }
 }
 
-impl Inheritance<'_> {
+impl<'a> Inheritance<'a> {
+    fn supplied_targets<'m>(
+        &self,
+        model: &'m Model,
+    ) -> impl Iterator<Item = (&'a str, &'m ResolvedMember)> {
+        self.parents.iter().flat_map(move |&parent| {
+            model.shapes[parent]
+                .members()
+                .iter()
+                .filter_map(move |field| {
+                    self.supplies_target(parent, field)
+                        .then_some((parent, field))
+                })
+        })
+    }
+
     fn supplies_target(&self, parent: &str, field: &ResolvedMember) -> bool {
         !field.target.is_empty()
             && !self
@@ -1577,6 +1589,7 @@ impl Inheritance<'_> {
         let Some(shape) = model.shapes.get(id) else {
             return;
         };
+        let is_string_enum = matches!(shape, ResolvedShape::Enum(EnumKind::String, _));
         let parents: Vec<_> = self
             .parents
             .iter()
@@ -1600,13 +1613,18 @@ impl Inheritance<'_> {
                 }
                 if fields.contains(member.name.as_str()) {
                     let parent_member = format!("{parent}${}", member.name);
+                    let values = model.traits.get(&parent_member);
                     constraints.inherit(
                         &parent_member,
-                        model.traits.get(&parent_member),
                         sources,
                         |_| true,
+                        // String enum members supply a value even before inference.
+                        |id| {
+                            (id == ENUM_VALUE && is_string_enum)
+                                || values.is_some_and(|values| values.contains_key(id))
+                        },
                     );
-                } else if sources.defaults.incomplete_mixins.contains(*parent) {
+                } else if sources.uncertain_member_suppliers.contains(*parent) {
                     constraints.missing(|_| true);
                 }
             }
@@ -1669,17 +1687,16 @@ impl ProvisionalTraits {
     fn inherit(
         &mut self,
         parent: &str,
-        values: Option<&Traits>,
         sources: &ValidationSources,
         include: impl Fn(&str) -> bool,
+        is_applied: impl Fn(&str) -> bool,
     ) {
         let status = sources.constraint_status(parent);
         let provisional = sources.provisional_constraints.get(parent);
         for id in CONSTRAINTS.into_iter().filter(|id| include(id)) {
             if provisional.is_some_and(|traits| traits.contains(id)) {
                 let _ = self.constraints.insert(id);
-            } else if status.has_failed(id) || values.is_some_and(|values| values.contains_key(id))
-            {
+            } else if status.has_failed(id) || is_applied(id) {
                 let _ = self.constraints.remove(id);
             }
         }

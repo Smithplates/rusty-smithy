@@ -291,6 +291,12 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> :is([trait|error=client], [trait|error=server], <) operation)", "@mark operation S { errors: [Missing] }", false; "mixed union still emits reverse neighbors")]
 #[test_case(&format!("operation:test(-[error]-> {}:is([trait|error=client], [trait|error=server]){})", ":test(".repeat(55), ")".repeat(55)), "@mark operation S { errors: [Missing] }", false; "deep local tests share one error choice")]
 #[test_case("operation:not(-[error]-> :is([trait|error=client], [trait|error=server]))", "@mark operation S { errors: [Missing] }", true; "cannot negate exhaustive error union")]
+#[test_case("operation:test(:is(-[error]-> [trait|error=client], -[error]-> [trait|error=server]))", MISSING_ERROR, false; "parallel traversals cover one error")]
+#[test_case("operation:not(:is(-[error]-> [trait|error=client], -[error]-> [trait|error=server]))", MISSING_ERROR, true; "cannot negate exhaustive parallel traversals")]
+#[test_case("operation:test(:is(-[error]-> [trait|error=client], > [trait|error=server] < operation))", MISSING_ERROR, false; "parallel traversals have different witnesses")]
+#[test_case("operation:in(:is(-[error]-> [trait|error=client], > [trait|error=server] < operation))", MISSING_ERROR, true; "parallel membership needs common witness")]
+#[test_case("operation :is(-[error]-> [trait|error=client], > [trait|error=server]) < operation", MISSING_ERROR, false; "parallel traversals share set suffix")]
+#[test_case("operation:test(:is(-[error]-> [trait|error=client], -[error]-> [trait|error=client]))", MISSING_ERROR, true; "repeated parallel client is conditional")]
 #[test_case("operation:test(-[error]-> :test([trait|error=client], [trait|smithy.api#error=server]))", "@mark operation S { errors: [Missing] }", false; "error test alternatives cover both values")]
 #[test_case("operation:test(-[error]-> :in(:each([trait|(values)=client], :not([trait|error=client]))))", "@mark operation S { errors: [Missing] }", false; "error membership covers complementary arms")]
 #[test_case("operation:test(-[error]-> :not(:is([trait|error=client], [trait|error=server])))", "@mark operation S { errors: [Missing] }", true; "endpoint cannot negate exhaustive error union")]
@@ -438,6 +444,7 @@ fn incomplete_relationship_preserves_independent_errors(
 }
 
 #[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server]))"; "local arms")]
+#[test_case("operation:test(:is(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server]))"; "parallel traversals need same error")]
 #[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client] < operation, [id|name=B][trait|error=server] < operation))"; "distinct prefixes reach same operation")]
 #[test_case("operation:in(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server] < operation) :is(< operation, operation))"; "membership suffix cannot combine independent errors")]
 fn separate_errors_cannot_complete_each_others_union(selector: &str) {
@@ -1300,6 +1307,10 @@ const ROOTED_SUFFIX: &str = ":recursive(> :not([trait|error=client])) structure"
 #[test_case(1024, &format!(":root(:is(structure, operation) {ROOTED_SUFFIX})"); "disconnected reachable choice 1024")]
 #[test_case(512, &format!(":root(:is(structure, operation -[error]->) {ROOTED_SUFFIX})"); "split before recursion 512")]
 #[test_case(1024, &format!(":root(:is(structure, operation -[error]->) {ROOTED_SUFFIX})"); "split before recursion 1024")]
+#[test_case(1024, &format!(":root(:is(structure, operation -[error]->) :is({ROOTED_SUFFIX}, blob))"); "split before wrapped recursion")]
+#[test_case(1024, &format!(":root(:is(structure, operation -[error]->) :is({ROOTED_SUFFIX}))"); "split before single arm recursion")]
+#[test_case(1024, &format!(":root(:is(structure, operation -[error]-> [trait|error=client]) {ROOTED_SUFFIX})"); "split inside union before shared recursion")]
+#[test_case(1024, &format!(":root({} {ROOTED_SUFFIX})", ":is(structure, operation, operation -[error]->, < operation) ".repeat(24)); "repeated mixed frontiers before recursion")]
 #[test_case(512, &format!(":root(:is(structure, operation -[error]->) :is(structure, [trait|error]) {ROOTED_SUFFIX})"); "split before filtered union and recursion")]
 #[test_case(1024, &format!(":root(:each(blob, :is(:root(structure), string)) {ROOTED_SUFFIX})"); "nested fixed starts before closure")]
 #[test_case(1024, &format!(":is(:is(structure, :root(blob)) {ROOTED_SUFFIX}, integer)"); "one shot union before closure")]

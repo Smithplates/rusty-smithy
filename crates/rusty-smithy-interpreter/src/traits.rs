@@ -192,6 +192,8 @@ pub(super) struct Origin {
     pub order: (usize, usize),
     pub is_synthetic: bool,
     pub is_inherited: bool,
+    // Inherited values and values covered by combined evidence keep their sites.
+    pub check_retained_value: bool,
     // Starting element of each subsequent array application.
     appended: Vec<(usize, SourceRange)>,
 }
@@ -215,6 +217,7 @@ impl Origin {
             order,
             is_synthetic,
             is_inherited: false,
+            check_retained_value: true,
             appended: Vec::new(),
         }
     }
@@ -224,6 +227,7 @@ impl Origin {
             first: self.first.clone(),
             order: self.order,
             is_inherited: true,
+            check_retained_value: false,
             is_synthetic: self.is_synthetic,
             appended: Vec::new(),
         }
@@ -942,11 +946,12 @@ impl Applications {
             for (id, array) in arrays {
                 let retained = traits.get(&target).and_then(|ids| ids.get(&id));
                 if let Some(evidence) = array.finish(retained) {
-                    // The merged list includes every complete contribution.
+                    // The combined evidence already covers the retained array.
                     if matches!(retained, Some(Value::Array(_)))
-                        && let Some(local) = origins.get_mut(&target)
+                        && let Some(origin) =
+                            origins.get_mut(&target).and_then(|ids| ids.get_mut(&id))
                     {
-                        drop(local.remove(&id));
+                        origin.check_retained_value = false;
                     }
                     let _ = sources
                         .incomplete_traits
