@@ -43,7 +43,8 @@ pub type Traits = BTreeMap<String, MetadataValue>;
 /// A model assembled from one or more Smithy documents.
 ///
 /// Equality compares the effective model and retained mixin relationships.
-/// It ignores whether a local enum wire value was inferred or assigned.
+/// It ignores replay details: local declaration order before composition,
+/// redundant member declarations and whether enum values were inferred.
 #[derive(Clone, Debug, Default)]
 pub struct Model {
     /// Assembled shapes keyed by absolute shape ID, including generated inline
@@ -57,6 +58,9 @@ pub struct Model {
     pub mixins: BTreeMap<String, Vec<String>>,
     /// Inherited trait IDs by target. Inherited members have an entry even without traits.
     pub inherited: BTreeMap<String, BTreeSet<String>>,
+    /// Local declarations in source order for consumers where a mixin
+    /// occupies a locally declared slot. Other consumers need no snapshot.
+    pub overlapping_declarations: BTreeMap<String, Vec<ResolvedMember>>,
     /// Locally inferred string enum values, keyed by absolute member ID.
     /// Remove an entry when explicitly assigning the member name as its wire value.
     pub inferred_enum_values: BTreeSet<String>,
@@ -152,7 +156,7 @@ pub trait ModelVisitor<'model> {
 pub struct MemberIter<'model> {
     id: &'model str,
     members: std::slice::Iter<'model, ResolvedMember>,
-    traits: &'model BTreeMap<String, Traits>,
+    model: &'model Model,
 }
 
 impl<'model> Iterator for MemberIter<'model> {
@@ -165,10 +169,28 @@ impl<'model> Iterator for MemberIter<'model> {
 }
 
 impl<'model> MemberIter<'model> {
+    /// Iterate local declarations in their original order. Applications on
+    /// inherited slots are omitted; serialize those separately as `apply`.
+    pub fn declarations(mut self) -> impl Iterator<Item = <Self as Iterator>::Item> {
+        let model = self.model;
+        let local = model.overlapping_declarations.get(self.id);
+        if let Some(members) = local {
+            self.members = members.iter();
+        }
+        let id = self.id;
+        self.filter_map(move |(member, traits)| {
+            if model.is_inherited_member(id, &member.name) {
+                local.map(|_| (member, None))
+            } else {
+                Some((member, traits))
+            }
+        })
+    }
+
     fn next_keyed(&mut self) -> Option<(String, &'model ResolvedMember, Option<&'model Traits>)> {
         let member = self.members.next()?;
         let key = format!("{}${}", self.id, member.name);
-        let traits = self.traits.get(&key);
+        let traits = self.model.traits.get(&key);
         Some((key, member, traits))
     }
 }
@@ -243,7 +265,7 @@ impl Model {
         MemberIter {
             id,
             members: shape.members().iter(),
-            traits: &self.traits,
+            model: self,
         }
     }
 }
@@ -1132,7 +1154,7 @@ fn validate_expansion<'a, E>(
 ) -> Result<ExpansionChecks<'a>, E> {
     sources.defaults.incomplete_mixins = std::mem::take(&mut expansion.incomplete);
     for (id, inheritance) in expansion.members.drain(..) {
-        model.inherit_member_traits(id, &inheritance, sources);
+        model.inherit_member_traits(id, inheritance, sources);
     }
     for (_, aggregate) in &mut *ordered {
         aggregate.align_members(&model.shapes);

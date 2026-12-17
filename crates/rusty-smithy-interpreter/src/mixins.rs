@@ -299,6 +299,7 @@ pub(super) fn reconcile_members(
 #[derive(Default)]
 pub(super) struct Inheritance<'a> {
     parents: Vec<&'a str>,
+    declarations: Vec<ResolvedMember>,
     // Position among accepted parents where the last unresolved parent would appear.
     last_missing_parent: Option<usize>,
     ambiguous: HashSet<String>,
@@ -608,6 +609,21 @@ impl Composition<'_, '_> {
     }
 }
 impl Inheritance<'_> {
+    fn record_declarations(
+        &mut self,
+        members: &[ResolvedMember],
+        slots: &HashMap<&str, (usize, usize)>,
+    ) {
+        // An elision supplied solely by a mixin has no independent target.
+        let local = members.iter().filter(|field| !field.target.is_empty());
+        if local
+            .clone()
+            .any(|field| slots.contains_key(field.name.as_str()))
+        {
+            self.declarations.extend(local.cloned());
+        }
+    }
+
     pub(super) fn member_origins<'d>(
         &self,
         model: &Model,
@@ -838,21 +854,16 @@ impl Model {
     /// # Errors
     /// Returns the first expansion error or inconsistent consumer.
     pub fn validate_mixins(&self) -> Result<(), Kind> {
-        if self.mixins.is_empty() && self.inherited.is_empty() {
+        if !self.has_mixin_provenance() {
             return self.validate_mixin_traits();
         }
-        // Replay only introduced applications. Effective members already occupy
-        // their inherited slots; composition checks their targets and order.
-        let mut replay = Self {
-            shapes: self.shapes.clone(),
-            traits: self.traits.clone(),
-            inferred_enum_values: self.inferred_enum_values.clone(),
-            ..Self::default()
-        };
-        for (target, names) in &self.inherited {
-            strip_inherited_traits(&mut replay.traits, target, names);
-        }
+        let mut replay = self.mixin_snapshot();
         replay.expand_mixins_in_place(&self.mixins)?;
+        for id in self.overlapping_declarations.keys() {
+            if replay.overlapping_declarations.get(id) != self.overlapping_declarations.get(id) {
+                return Err(Kind::MixinConflict(id.clone()));
+            }
+        }
         for id in self.mixins.keys() {
             if replay.mixins.get(id) != self.mixins.get(id)
                 || replay.shapes.get(id) != self.shapes.get(id)
@@ -897,21 +908,33 @@ impl Model {
             // With no edges, only validation can fail and it precedes all edits.
             return self.replay_mixins(parents);
         }
-        let mut staged = Self {
-            shapes: self.shapes.clone(),
-            traits: self.traits.clone(),
-            mixins: self.mixins.clone(),
-            inherited: self.inherited.clone(),
-            inferred_enum_values: self.inferred_enum_values.clone(),
-            ..Self::default()
-        };
+        let mut staged = self.mixin_snapshot();
         staged.replay_mixins(parents)?;
         self.shapes = staged.shapes;
         self.traits = staged.traits;
         self.mixins = staged.mixins;
         self.inherited = staged.inherited;
+        self.overlapping_declarations = staged.overlapping_declarations;
         self.inferred_enum_values = staged.inferred_enum_values;
         Ok(())
+    }
+
+    fn has_mixin_provenance(&self) -> bool {
+        !self.mixins.is_empty()
+            || !self.inherited.is_empty()
+            || !self.overlapping_declarations.is_empty()
+    }
+
+    fn mixin_snapshot(&self) -> Self {
+        Self {
+            shapes: self.shapes.clone(),
+            traits: self.traits.clone(),
+            mixins: self.mixins.clone(),
+            inherited: self.inherited.clone(),
+            overlapping_declarations: self.overlapping_declarations.clone(),
+            inferred_enum_values: self.inferred_enum_values.clone(),
+            ..Self::default()
+        }
     }
 
     /// Expand the ordered mixin relationships as in [`Self::expand_mixins`],
@@ -928,21 +951,19 @@ impl Model {
     }
 
     fn replay_mixins(&mut self, parents: &BTreeMap<String, Vec<String>>) -> Result<(), Kind> {
-        if !self.mixins.is_empty() || !self.inherited.is_empty() {
+        if self.has_mixin_provenance() {
             self.validate_mixins()?;
         }
-        let overrides = self.prepare_mixin_replay(parents);
-        self.expand_mixins_in_place(parents)?;
-        for target in overrides {
-            if !self.inherited.contains_key(&target) {
-                return Err(Kind::MixinConflict(target));
-            }
-        }
-        Ok(())
+        self.expand_mixins_in_place(parents)
     }
 
-    fn prepare_mixin_replay(&mut self, parents: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+    fn prepare_mixin_replay(
+        &mut self,
+        parents: &BTreeMap<String, Vec<String>>,
+    ) -> Result<Vec<String>, Kind> {
         let retains_mixins = |id: &str| parents.get(id).is_some_and(|edges| !edges.is_empty());
+        let mut declared = HashSet::new();
+        let mut declarations = std::mem::take(&mut self.overlapping_declarations);
         for id in self.mixins.keys().filter(|id| retains_mixins(id)) {
             if let Some(
                 ResolvedShape::Structure(members)
@@ -952,6 +973,15 @@ impl Model {
                 | ResolvedShape::Union(members),
             ) = self.shapes.get_mut(id)
             {
+                if let Some(local) = declarations.remove(id) {
+                    for member in &local {
+                        if !declared.insert(format!("{id}${}", member.name)) {
+                            return Err(Kind::MixinConflict(format!("{id}${}", member.name)));
+                        }
+                    }
+                    *members = local;
+                    continue;
+                }
                 members.retain(|member| {
                     !self
                         .inherited
@@ -966,18 +996,19 @@ impl Model {
                 .map_or((target.as_str(), false), |(id, _)| (id, true));
             if retains_mixins(id) {
                 strip_inherited_traits(&mut self.traits, &target, &names);
-                if member && self.traits.contains_key(&target) {
+                if member && self.traits.contains_key(&target) && !declared.contains(&target) {
                     overrides.push(target);
                 }
             }
         }
-        overrides
+        Ok(overrides)
     }
 
     fn expand_mixins_in_place(
         &mut self,
         parents: &BTreeMap<String, Vec<String>>,
     ) -> Result<(), Kind> {
+        let overrides = self.prepare_mixin_replay(parents)?;
         let mut parents = unique_parents(parents);
         let ordered = order(&mut parents, |_, parent| {
             Err(Kind::MixinCycle(parent.id.into()))
@@ -1010,11 +1041,16 @@ impl Model {
                 |_| false,
                 |_, kind, _| Err(kind),
             )?;
-            self.inherit_member_traits(id, &inheritance, &mut sources);
+            self.inherit_member_traits(id, inheritance, &mut sources);
         }
         self.mixins = direct_parents(&parents);
         self.inherited = std::mem::take(&mut sources.inherited);
         self.infer_enum_values(&sources);
+        for target in overrides {
+            if !self.inherited.contains_key(&target) {
+                return Err(Kind::MixinConflict(target));
+            }
+        }
         Ok(())
     }
 
@@ -1210,6 +1246,7 @@ impl Model {
                 }
             }
         }
+        inheritance.record_declarations(local.members(), &slots);
         for field in local.members() {
             if let Some(&(slot, position)) = slots.get(field.name.as_str()) {
                 if !inheritance.ambiguous.contains(&field.name)
@@ -1270,10 +1307,10 @@ impl Model {
     pub(super) fn inherit_member_traits(
         &mut self,
         id: &str,
-        inheritance: &Inheritance<'_>,
+        inheritance: Inheritance<'_>,
         sources: &mut ValidationSources,
     ) {
-        self.inherit_missing_edges(id, inheritance, sources);
+        self.inherit_missing_edges(id, &inheritance, sources);
         if sources.defaults.incomplete_mixins.contains(id) {
             inheritance.record_provisional_member_constraints(self, id, sources);
         }
@@ -1307,6 +1344,12 @@ impl Model {
             .collect();
         for (target, traits) in member_traits {
             traits.apply(target, &mut self.traits, sources);
+        }
+        if !inheritance.declarations.is_empty() {
+            drop(
+                self.overlapping_declarations
+                    .insert(id.into(), inheritance.declarations),
+            );
         }
     }
 }

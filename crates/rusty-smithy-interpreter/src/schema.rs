@@ -255,6 +255,7 @@ impl<'a> ValidationCache<'a> {
         static PRELUDE: Model = Model {
             mixins: BTreeMap::new(),
             inherited: BTreeMap::new(),
+            overlapping_declarations: BTreeMap::new(),
             inferred_enum_values: BTreeSet::new(),
             shapes: BTreeMap::new(),
             metadata: BTreeMap::new(),
