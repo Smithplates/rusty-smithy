@@ -2315,6 +2315,65 @@ fn reexpansion_restores_overlapping_declarations(consume: bool, origin: &str) {
     model.validate_mixins().unwrap();
 }
 
+#[test_case(false, ""; "mutable resource identifier")]
+#[test_case(true, ""; "consuming resource identifier")]
+#[test_case(false, "@required"; "mutable resource override")]
+#[test_case(true, "@required"; "consuming resource override")]
+fn reexpansion_preserves_resource_elisions(consume: bool, annotation: &str) {
+    let build = |parent: &str| {
+        let doc = parse_document(&format!(
+            "{HEADER}string Key\nresource R {{ identifiers: {{ id: String, key: Key }} }}\n\
+             @mixin structure Old {{ @documentation(\"old\") id: String, key: Key, extra: Boolean }}\n\
+             @mixin structure Empty {{}}\n\
+             @mixin structure Other {{ key: Key, id: String }}\n\
+             structure Child for R with [{parent}] {{ before: String, $key, {annotation} $id, after: Boolean }}"
+        ))
+        .unwrap();
+        assemble(&[("source", &doc)]).unwrap()
+    };
+    let mut model = build("Old");
+    let empty = build("Empty");
+    expand_again(&mut model, &empty.mixins, consume).unwrap();
+    assert_eq!(model, empty);
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), empty);
+
+    let other = build("Other");
+    expand_again(&mut model, &other.mixins, consume).unwrap();
+    assert_eq!(model, other);
+    assert_eq!(to_json_ast(&model).unwrap(), to_json_ast(&other).unwrap());
+    assert_eq!(to_idl(&model).unwrap(), to_idl(&other).unwrap());
+    expand_again(&mut model, &empty.mixins, consume).unwrap();
+    assert_eq!(model, empty);
+}
+
+#[test_case(false, ""; "mutable mixin only")]
+#[test_case(true, ""; "consuming mixin only")]
+#[test_case(false, "@required"; "mutable orphaned override")]
+#[test_case(true, "@required"; "consuming orphaned override")]
+fn resource_binding_does_not_supply_unrelated_elisions(consume: bool, annotation: &str) {
+    let doc = parse_document(&format!(
+        "{HEADER}resource R {{ identifiers: {{ id: String }} }}\n\
+         @mixin structure Old {{ id: String, extra: Boolean }}\n@mixin structure Empty {{}}\n\
+         structure Child for R with [Old] {{ $id, {annotation} $extra }}"
+    ))
+    .unwrap();
+    let mut model = assemble(&[("source", &doc)]).unwrap();
+    let parents = BTreeMap::from([("example#Child".into(), vec!["example#Empty".into()])]);
+    let result = expand_again(&mut model, &parents, consume);
+    if annotation.is_empty() {
+        result.unwrap();
+        let [member] = model.shapes["example#Child"].members() else {
+            panic!("expected only the resource identifier");
+        };
+        assert_eq!(member.name, "id");
+    } else {
+        assert_eq!(
+            result,
+            Err(Kind::MixinConflict("example#Child$extra".into()))
+        );
+    }
+}
+
 #[test_case(false; "mutable")]
 #[test_case(true; "consuming")]
 fn reexpansion_checks_the_original_local_target(consume: bool) {

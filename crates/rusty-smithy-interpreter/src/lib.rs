@@ -44,7 +44,7 @@ pub type Traits = BTreeMap<String, MetadataValue>;
 ///
 /// Equality compares the effective model and retained mixin relationships.
 /// It ignores replay details: local declaration order before composition,
-/// redundant member declarations and whether enum values were inferred.
+/// redundant member declarations, resource elisions and whether enum values were inferred.
 #[derive(Clone, Debug, Default)]
 pub struct Model {
     /// Assembled shapes keyed by absolute shape ID, including generated inline
@@ -61,6 +61,9 @@ pub struct Model {
     /// Local declarations in source order for consumers where a mixin
     /// occupies a locally declared slot. Other consumers need no snapshot.
     pub overlapping_declarations: BTreeMap<String, Vec<ResolvedMember>>,
+    /// Absolute member IDs resolved from a resource. Inherited elisions are
+    /// sparse on output, but remain local declarations for in-memory replay.
+    pub resource_elisions: BTreeSet<String>,
     /// Locally inferred string enum values, keyed by absolute member ID.
     /// Remove an entry when explicitly assigning the member name as its wire value.
     pub inferred_enum_values: BTreeSet<String>,
@@ -169,21 +172,25 @@ impl<'model> Iterator for MemberIter<'model> {
 }
 
 impl<'model> MemberIter<'model> {
-    /// Iterate local declarations in their original order. Applications on
-    /// inherited slots are omitted; serialize those separately as `apply`.
+    /// Iterate declarations for sparse output in their original order.
+    /// Omit inherited elisions and emit inherited slot overrides as `apply`.
     pub fn declarations(mut self) -> impl Iterator<Item = <Self as Iterator>::Item> {
         let model = self.model;
         let local = model.overlapping_declarations.get(self.id);
         if let Some(members) = local {
             self.members = members.iter();
         }
-        let id = self.id;
-        self.filter_map(move |(member, traits)| {
-            if model.is_inherited_member(id, &member.name) {
-                local.map(|_| (member, None))
-            } else {
-                Some((member, traits))
+        let mixed = model.mixins.contains_key(self.id);
+        std::iter::from_fn(move || {
+            while let Some((key, member, traits)) = self.next_keyed() {
+                if !mixed || !model.inherited.contains_key(&key) {
+                    return Some((member, traits));
+                }
+                if local.is_some() && !model.resource_elisions.contains(&key) {
+                    return Some((member, None));
+                }
             }
+            None
         })
     }
 
