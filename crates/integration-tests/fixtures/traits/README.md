@@ -1,5 +1,16 @@
 # Trait syntax comparison
 
+For `@documentation("ok") string S` and `apply S @documentation(false)`,
+pinned Java reports one `Model` error in either order. Rust also reports
+the type error at `@documentation(false)`, even when the conflict prevents
+that value from entering the model.
+
+For `@mixin structure M {}` and
+`apply M @mixin(localTraits:["smithy.api#documentation"])`, the same Java
+pin reports one `Model` conflict in either order. Rust also reports that
+`documentation` was not applied directly to `M`, including when another
+entry in `localTraits` is unresolved.
+
 Original Smithy 2.0 examples checked against
 [Java `4a9450b`](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlTraitParser.java).
 Assemble each file separately with `Model.assembler().addUnparsedModel(name,
@@ -209,6 +220,21 @@ Both skip the target's length check when a member has `@length(max:Missing)`.
 Java also reports an error constructing the member constraint from a string;
 Rust reports the unresolved ID without treating it as a string.
 
+With `@trait structure t { a: String b: Integer }`, both report a conflict
+between `@t(a:Missing,b:false)` and `apply S @t(a:"ok",b:1)` on `S`.
+Rust also checks the type of `b` in either order. Both report conflicting
+maxima for `@range(min:Missing,max:5)` and `@range(min:Missing,max:1)`;
+Java also tries to construct a numeric minimum from a string. Both reject
+the number in `@trait(conflicts:[Missing,42])` alongside the unresolved ID.
+Rust checks settled paths without making the failed marker effective.
+
+In either order, pinned Java reports a conflict for `@trait` and
+`apply t @trait(false)` on `structure t {}`, or `@t("ok")` and
+`apply S @t(false)` for `@trait string t`. For `@trait @length(max:1)
+list t { member: String }` with `@t([Missing,42])` and `apply S @t(false)`,
+Java also reports the unresolved ID. Rust checks both conflicting values
+in all three cases, including the list maximum and the type at `$[1]`.
+
 With `@mixin @range(min:1) integer M`, `@trait integer t with [M, Missing]`,
 and `@t(-1) string S`, both report the missing mixin and skip the range
 check. Java still reports only the missing mixin if `M` follows `Missing`
@@ -284,6 +310,10 @@ For `@trait(conflicts: [enumValue]) structure custom {}` and
 `enum E { @custom A }`, pinned Java reports `TraitConflict` at `A`.
 Rust links `@custom` to `A`, including the original mixin member name
 when the value is inferred on an inherited member.
+With an incompatible `@mixin structure Bad {}` in the parent list, Java
+(`4a9450b5`) reports only `Model`. Rust reports `MixinKind` and retains
+the conflict for a local `A` or one supplied by a valid sibling mixin.
+An unresolved assignment or possible inherited override blocks inference.
 
 Both retain known conflicts when a syntactic ID in `conflicts` is missing
 and report the missing reference. Rust omits pairs involving an application
