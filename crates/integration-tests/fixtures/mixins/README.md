@@ -26,6 +26,11 @@ a private operation error on both the declaring mixin and its consumer
 when neither can access it. Rust reports the rejected reference once and
 still checks visibility for valid inherited errors.
 
+Pinned Java `4a9450b` reports only the conflicting member target when the
+rejected override would form a required cycle. For bare `Missing` in
+`localTraits`, Java reports `SyntacticShapeIdTarget` and `TraitValue`; Rust
+reports `UnknownTraitValueTarget` at `Missing` for both annotations and applies.
+
 From this directory with JDK 25 and `root` set to the compiled Java checkout:
 
 ```sh

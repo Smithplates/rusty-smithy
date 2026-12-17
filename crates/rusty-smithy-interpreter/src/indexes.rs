@@ -3,9 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MemberIter, MetadataValue, Model,
-    ResolvedShape, SourceRange, Traits, aggregate::MemberCaseConflicts,
-    metadata::parse_exact_decimal_i32,
+    Diagnostic, DiagnosticKind as Kind, Emit, MemberIter, MetadataValue, Model, ResolvedShape,
+    SourceRange, Traits, aggregate::MemberCaseConflicts, metadata::parse_exact_decimal_i32,
 };
 
 pub(super) const IDX: &str = "smithy.protocols#idx";
@@ -79,7 +78,7 @@ impl Model {
 
     pub(super) fn check_indexes<E>(
         &self,
-        declarations: &Declarations<'_>,
+        location: impl Fn(&str) -> SourceRange,
         locations: &IndexLocations,
         case_conflicts: &MemberCaseConflicts<'_>,
         incomplete_mixins: &HashSet<String>,
@@ -94,13 +93,7 @@ impl Model {
             let primary = locations
                 .and_then(|ranges| ranges.get(id))
                 .cloned()
-                .unwrap_or_else(|| {
-                    let (root, name) = id.split_once('$').unwrap_or((id, ""));
-                    let declaration = &declarations[root];
-                    declaration
-                        .member_range(name)
-                        .unwrap_or_else(|| declaration.name_range())
-                });
+                .unwrap_or_else(|| location(id));
             emit(Diagnostic {
                 kind,
                 primary,

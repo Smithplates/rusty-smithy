@@ -7,8 +7,9 @@ use rusty_smithy_ast::{
 };
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, MetadataValue as Value, Scope,
-    SourceRange, TRAIT_ID, Traits, ValidationSources, defaults, enums,
+    Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, FileState,
+    MetadataValue as Value, Scope, SourceRange, TRAIT_ID, Traits, ValidationSources, defaults,
+    enums,
     indexes::{IDX, INDEXED},
     metadata,
     mixins::MIXIN,
@@ -108,6 +109,26 @@ struct Candidates<'a> {
     effective: RefCell<BTreeMap<String, Option<operation::TraitValue>>>,
 }
 
+impl<'a> Candidates<'a> {
+    fn matching(
+        &self,
+        id: &str,
+        declarations: &Declarations<'_>,
+    ) -> impl Iterator<Item = (&'a Trait, Scope<'a>)> {
+        let short = id.strip_prefix("smithy.api#").unwrap_or(id);
+        self.annotations.iter().flat_map(move |&(traits, scope)| {
+            traits.iter().filter_map(move |annotation| {
+                let name = annotation.id.value.as_str();
+                if name != id && name != short {
+                    return None;
+                }
+                let (resolved, exists, _) = shape_id::resolve(name, scope, declarations);
+                (exists && resolved == id).then_some((annotation, scope))
+            })
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Relationships<'a> {
     candidates: BTreeMap<String, Candidates<'a>>,
@@ -115,6 +136,18 @@ pub(super) struct Relationships<'a> {
 
 impl<'a> Relationships<'a> {
     pub(super) fn index(
+        files: &[(&str, &'a Document)],
+        file_state: &'a [FileState<'_>],
+        declarations: &Declarations<'_>,
+    ) -> Self {
+        let mut relationships = Self::default();
+        for (file_index, (&file, state)) in files.iter().zip(file_state).enumerate() {
+            relationships.index_file(file_index, file, state.scope(), declarations);
+        }
+        relationships
+    }
+
+    fn index_file(
         &mut self,
         file_index: usize,
         file: (&str, &'a Document),
@@ -141,6 +174,16 @@ impl<'a> Relationships<'a> {
         );
     }
 
+    pub(super) fn marked_roots(
+        &self,
+        declarations: &Declarations<'_>,
+    ) -> impl Iterator<Item = &str> {
+        self.candidates
+            .iter()
+            .filter(|(_, traits)| traits.matching(MIXIN, declarations).next().is_some())
+            .map(|(id, _)| id.as_str())
+    }
+
     pub(super) fn value(
         &self,
         target: &str,
@@ -159,24 +202,15 @@ impl<'a> Relationships<'a> {
         }
         // These prelude traits retain the first resolvable value. Lowering and
         // conflict diagnostics belong to the ordinary, source-ordered pass.
-        let short = id.strip_prefix("smithy.api#")?;
-        let value = candidates.annotations.iter().find_map(|&(traits, scope)| {
-            traits.iter().find_map(|annotation| {
-                let name = annotation.id.value.as_str();
-                if name != id && name != short {
-                    return None;
-                }
-                let (resolved, exists, _) = shape_id::resolve(name, scope, declarations);
-                if !exists || resolved != id {
-                    return None;
-                }
+        let value = candidates
+            .matching(id, declarations)
+            .find_map(|(annotation, scope)| {
                 let node = annotation.value.as_ref();
                 if node.is_some_and(|node| !metadata::has_resolved_ids(node, scope, declarations)) {
                     return None;
                 }
                 Some(operation::TraitValue::of_node(id, node))
-            })
-        });
+            });
         let _ = candidates.effective.borrow_mut().insert(id.into(), value);
         value
     }
@@ -197,11 +231,21 @@ fn index_trait(index: &SpannedText) -> Trait {
 }
 
 impl Applications {
-    pub(super) fn seed_io_markers(&mut self, declarations: &Declarations<'_>) {
+    pub(super) fn seed_io_markers(
+        &mut self,
+        declarations: &Declarations<'_>,
+        early: &HashSet<&str>,
+        remaining: &mut Self,
+    ) {
         // Seed before any explicit merge so marker conflicts point to the explicit application.
         for (id, declaration) in declarations {
             if let Some(marker) = declaration.io_marker {
-                drop(self.values.entry(id.clone()).or_default().insert(
+                let values = if early.contains(id.as_str()) {
+                    &mut self.values
+                } else {
+                    &mut remaining.values
+                };
+                drop(values.entry(id.clone()).or_default().insert(
                     marker.into(),
                     (
                         Value::Object(BTreeMap::new()),
@@ -217,14 +261,15 @@ impl Applications {
         (source, document): (&str, &Document),
         scope: Scope<'_>,
         declarations: &Declarations<'_>,
+        (early, preparing): (&HashSet<&str>, bool),
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Vec<Application> {
-        let mut applications = Vec::new();
         let file = File {
             source,
             scope,
             declarations,
         };
+        let mut applications = Vec::new();
         visit_roots(
             file_index,
             (source, document),
@@ -233,31 +278,35 @@ impl Applications {
             |_| true,
             |root| match root {
                 Ok(RootApplication { id, shape, traits }) => {
-                    let start = applications.len();
-                    file.attach(
-                        &id,
-                        shape.and_then(|shape| shape.annotations.documentation.as_ref()),
-                        traits,
-                        None,
-                        &mut applications,
-                        diagnostics,
-                    );
-                    if let Some(shape) = shape {
-                        file.attach_members(&id, shape, &mut applications, diagnostics);
-                    } else {
-                        for application in &mut applications[start..] {
-                            application.is_apply = true;
+                    let is_early = early.contains(id.as_str()) == preparing;
+                    if is_early {
+                        let start = applications.len();
+                        file.attach(
+                            &id,
+                            shape.and_then(|s| s.annotations.documentation.as_ref()),
+                            traits,
+                            None,
+                            &mut applications,
+                            diagnostics,
+                        );
+                        if shape.is_none() {
+                            for application in &mut applications[start..] {
+                                application.is_apply = true;
+                            }
                         }
                     }
+                    if !preparing && let Some(shape) = shape {
+                        file.attach_members(&id, shape, &mut applications, diagnostics);
+                    }
                 }
-                Err(diagnostic) => diagnostics.push(diagnostic),
+                Err(diagnostic) => {
+                    if !preparing {
+                        diagnostics.push(diagnostic);
+                    }
+                }
             },
         );
         applications
-    }
-
-    pub(super) fn has_mixin_markers(&self) -> bool {
-        !self.mixin_locations.is_empty()
     }
 
     pub(super) fn merge(
@@ -330,7 +379,16 @@ impl Applications {
             }
             match self.values.entry(target.clone()).or_default().entry(id) {
                 Entry::Vacant(entry) => {
-                    if entry.key() == MIXIN {
+                    if entry.key() == MIXIN && shape_id::is_member_id(&target) {
+                        diagnostics.push(Diagnostic {
+                            kind: Kind::InvalidMixinTrait {
+                                target: target.clone(),
+                                reason: "@mixin can only be applied to root shapes".into(),
+                            },
+                            primary: location.clone(),
+                            related: None,
+                        });
+                    } else if entry.key() == MIXIN {
                         drop(
                             self.mixin_locations
                                 .insert(target, (file_index, location.clone())),
@@ -541,11 +599,10 @@ impl File<'_> {
             {
                 (shape.kind, false)
             } else {
-                let (kind, related) = if exists {
-                    let related = related.or_else(|| shape_id::member_range(&id, declarations));
-                    (Kind::NotATrait(id), related)
+                let kind = if exists {
+                    Kind::NotATrait(id)
                 } else {
-                    (Kind::UnknownTrait(id), related)
+                    Kind::UnknownTrait(id)
                 };
                 diagnostics.push(Diagnostic {
                     kind,

@@ -300,7 +300,38 @@ fn checks_default_target_visibility_before_type(namespace: &str, expected: &Diag
     "operation O { output: Result }\nstructure Result {}\napply Result @output\nstructure S { @default(null) field: Result }",
     &[(DiagnosticKind::InvalidMemberTarget("a#Result".into()), "Result")]; "applied output structure member default"
 )]
-fn avoids_cascading_member_target_diagnostics(body: &str, expected: &[(DiagnosticKind, &str)]) {
+#[test_case(
+    "@mixin structure M { next: String }\nstructure S with [M] { @required NEXT: T }\n\
+     structure T { @required next: S }",
+    &[(DiagnosticKind::MemberCaseConflict("a#S$NEXT".into(), "a#S$next".into()), "NEXT")];
+    "case conflict with inherited member rejects required edge"
+)]
+#[test_case(
+    "@mixin structure M { next: String }\n\
+     structure S with [M] { @required NEXT: T @required loop: S }\n\
+     structure T { @required next: S }",
+    &[
+        (DiagnosticKind::MemberCaseConflict("a#S$NEXT".into(), "a#S$next".into()), "NEXT"),
+        (DiagnosticKind::InvalidRecursion("a#S".into()), "S"),
+    ]; "case conflict preserves accepted required cycle on same shape"
+)]
+#[test_case(
+    "@mixin structure M { next: String }\nstructure S with [M] { @required NEXT: T }\n\
+     structure T { @required next: S }\nunion Loop { again: Loop }",
+    &[
+        (DiagnosticKind::MemberCaseConflict("a#S$NEXT".into(), "a#S$next".into()), "NEXT"),
+        (DiagnosticKind::InvalidRecursion("a#Loop".into()), "Loop"),
+    ]; "case conflict preserves independent union cycle"
+)]
+#[test_case(
+    "@mixin union M { next: S }\nunion U with [M] { NEXT: String }\n\
+     structure S { @required next: U }",
+    &[
+        (DiagnosticKind::MemberCaseConflict("a#U$NEXT".into(), "a#U$next".into()), "NEXT"),
+        (DiagnosticKind::InvalidRecursion("a#U".into()), "U"),
+    ]; "rejected case conflicting alternative is not a union exit"
+)]
+fn avoids_cascading_aggregate_diagnostics(body: &str, expected: &[(DiagnosticKind, &str)]) {
     let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("a", &doc)]);

@@ -29,6 +29,12 @@ impl Sources {
         };
         let _ = failed.insert(target);
     }
+
+    fn is_default_known(&self, root: &str, id: &str) -> bool {
+        // A successful local application takes precedence over provisional inheritance.
+        self.locations.contains_key(id)
+            || (!self.incomplete_mixins.contains(root) && !self.unresolved.contains(id))
+    }
 }
 
 pub(super) fn check_number(id: &str, value: &Value) -> Option<Kind> {
@@ -93,13 +99,10 @@ impl Model {
         mut report: impl FnMut(Option<usize>, &str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let shape = &self.shapes[root];
-        let is_complete = !sources.incomplete_mixins.contains(root);
-        // Explicit defaults take precedence even when inherited values are provisional.
-        let is_known = |id: &str| is_complete || sources.locations.contains_key(id);
         // Aggregate validation owns forbidden aggregate and member locations.
         if !matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
             && let Some(value) = self.default_value(root)
-            && is_known(root)
+            && sources.is_default_known(root, root)
             && let Some(kind) = self.default_finding(root, root, value, enum_values)
         {
             report(None, root, kind)?;
@@ -108,20 +111,21 @@ impl Model {
             return Ok(());
         };
         let namespace = root.split_once('#').map_or("", |(namespace, _)| namespace);
+        let mut names = HashSet::new();
         for (i, member) in members.iter().enumerate() {
-            if member.target.is_empty()
+            if !names.insert(member.name.to_ascii_lowercase())
+                || member.target.is_empty()
                 || self.is_invalid_structure_default_target(namespace, &member.target)
             {
                 continue;
             }
             let id = format!("{root}${}", member.name);
-            let value = self.default_value(&id);
-            if value.is_none() && sources.unresolved.contains(&id) {
+            if !sources.is_default_known(root, &id) {
                 continue;
             }
-            if is_known(&id)
-                && let Some(kind) = value
-                    .and_then(|value| self.default_finding(&id, &member.target, value, enum_values))
+            let value = self.default_value(&id);
+            if let Some(kind) = value
+                .and_then(|value| self.default_finding(&id, &member.target, value, enum_values))
             {
                 let is_warning = matches!(kind, Kind::InvalidBlobEncoding(_));
                 report(Some(i), &id, kind)?;
@@ -129,8 +133,7 @@ impl Model {
                     continue;
                 }
             }
-            if is_complete
-                && !sources.incomplete_mixins.contains(&member.target)
+            if sources.is_default_known(&member.target, &member.target)
                 && let Some(kind) = self.member_default_mismatch(&id, &member.target, value)
             {
                 report(Some(i), &id, kind)?;
