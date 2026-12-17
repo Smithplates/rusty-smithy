@@ -19,7 +19,13 @@ pub(super) type Parents<'a> = BTreeMap<&'a str, Vec<Parent<'a>>>;
 // Absent: unmarked. None: the marker failed resolution or validation.
 pub(super) type Exclusions = HashMap<String, Option<HashSet<String>>>;
 // A failed application participates in precedence without supplying a value.
-type InheritedTraits<'a> = BTreeMap<&'a str, Option<(&'a Value, Option<&'a Origin>)>>;
+type InheritedTraits<'a> = BTreeMap<&'a str, Option<Candidate<'a>>>;
+
+struct Candidate<'a> {
+    value: &'a Value,
+    location: Option<&'a Origin>,
+    incomplete: bool,
+}
 
 pub(super) struct Parent<'a> {
     pub(super) id: &'a str,
@@ -521,9 +527,13 @@ pub(super) fn inherit_shape_traits(
                 && let Ok(values) =
                     check_parent(id, local_kind, parent, parent_kind, traits.get(parent))
             {
-                inherited.extend(trait_candidates(values, parent, &sources.origins, |id| {
-                    include(id) && !local.contains(id)
-                }));
+                inherited.extend(trait_candidates(
+                    values,
+                    parent,
+                    &sources.origins,
+                    sources.incomplete_arrays.get(parent),
+                    |id| include(id) && !local.contains(id),
+                ));
                 if include(defaults::ID)
                     && sources.defaults.unresolved.contains(parent)
                     && !local.contains(defaults::ID)
@@ -539,7 +549,7 @@ pub(super) fn inherit_shape_traits(
             &sources.origins,
             &mut sources.defaults,
         );
-        inherited.apply(id, traits, &mut sources.origins);
+        inherited.apply(id, traits, sources);
     }
 }
 
@@ -830,7 +840,10 @@ impl Model {
                         sources.defaults.unresolved.contains(&parent_member),
                         sources.defaults.failed_enum_values.contains(&parent_member),
                     ),
-                    &sources.origins,
+                    (
+                        &sources.origins,
+                        sources.incomplete_arrays.get(&parent_member),
+                    ),
                     &mut member_traits,
                 );
             }
@@ -849,7 +862,7 @@ impl Model {
             })
             .collect();
         for (target, traits) in member_traits {
-            traits.apply(target, &mut self.traits, &mut sources.origins);
+            traits.apply(target, &mut self.traits, sources);
         }
     }
 }
@@ -882,6 +895,7 @@ fn apply_inherited_fields(
 struct InheritedApplications {
     values: Traits,
     locations: BTreeMap<String, Origin>,
+    incomplete: HashSet<String>,
 }
 
 impl InheritedApplications {
@@ -889,17 +903,25 @@ impl InheritedApplications {
         self,
         target: impl Into<String>,
         traits: &mut BTreeMap<String, Traits>,
-        origins: &mut Origins,
+        sources: &mut ValidationSources,
     ) {
         if self.values.is_empty() && self.locations.is_empty() {
             return;
         }
         let target = target.into();
         if !self.locations.is_empty() {
-            origins
+            sources
+                .origins
                 .entry(target.clone())
                 .or_default()
                 .extend(self.locations);
+        }
+        if !self.incomplete.is_empty() {
+            sources
+                .incomplete_arrays
+                .entry(target.clone())
+                .or_default()
+                .extend(self.incomplete);
         }
         traits.entry(target).or_default().extend(self.values);
     }
@@ -937,7 +959,12 @@ fn resolve_inherited_traits(
     }
     let mut applications = InheritedApplications::default();
     for (id, candidate) in inherited {
-        let Some((value, location)) = candidate else {
+        let Some(Candidate {
+            value,
+            location,
+            incomplete,
+        }) = candidate
+        else {
             continue;
         };
         if local.is_some_and(|local| local.contains_key(id)) {
@@ -951,6 +978,9 @@ fn resolve_inherited_traits(
             }
         } else {
             drop(applications.values.insert(id.to_owned(), value.clone()));
+            if incomplete {
+                let _ = applications.incomplete.insert(id.to_owned());
+            }
         }
         if let Some(location) = location {
             drop(
@@ -967,8 +997,9 @@ fn trait_candidates<'a, 'p>(
     values: &'a Traits,
     parent: &'p str,
     origins: &'a Origins,
+    incomplete: Option<&'p HashSet<String>>,
     include: impl Fn(&str) -> bool + 'p,
-) -> impl Iterator<Item = (&'a str, Option<(&'a Value, Option<&'a Origin>)>)> + 'p
+) -> impl Iterator<Item = (&'a str, Option<Candidate<'a>>)> + 'p
 where
     'a: 'p,
 {
@@ -977,7 +1008,15 @@ where
         .filter(move |(id, value)| *id != MIXIN && include(id) && is_constructible_trait(id, value))
         .map(move |(id, value)| {
             let location = origins.get(parent).and_then(|values| values.get(id));
-            (id.as_str(), Some((value, location)))
+            let incomplete = incomplete.is_some_and(|ids| ids.contains(id));
+            (
+                id.as_str(),
+                Some(Candidate {
+                    value,
+                    location,
+                    incomplete,
+                }),
+            )
         })
 }
 
@@ -987,7 +1026,7 @@ fn merge_member_traits<'a>(
     parent: &str,
     values: Option<&'a Traits>,
     (failed_default, failed_enum): (bool, bool),
-    origins: &'a Origins,
+    (origins, incomplete): (&'a Origins, Option<&HashSet<String>>),
     inherited: &mut BTreeMap<String, InheritedTraits<'a>>,
 ) {
     let values = values.filter(|values| values.len() > 1 || !values.contains_key(MIXIN));
@@ -1005,7 +1044,13 @@ fn merge_member_traits<'a>(
     }
     if let Some(values) = values {
         // A member index on a mixin stays on its invalid original application.
-        candidates.extend(trait_candidates(values, parent, origins, |id| id != IDX));
+        candidates.extend(trait_candidates(
+            values,
+            parent,
+            origins,
+            incomplete,
+            |id| id != IDX,
+        ));
     }
     if failed_default {
         let _ = candidates.insert(defaults::ID, None);
