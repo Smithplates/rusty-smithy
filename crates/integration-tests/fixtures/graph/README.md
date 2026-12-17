@@ -209,6 +209,14 @@ after following each branch in its own closure. Pinned Java accepts the
 shared target for either concrete error value, reporting the duplicate
 operation binding independently.
 
+A reverse walk uses one candidate destination scope per state instead of
+accumulating combinations of excluded scopes. Separate valid paths can
+still reach the same service. A duplicate child under a resource-only fork
+is excluded from paths starting at that fork, while another root can still
+reach the shared child. Pinned Java reports `ResourceCycle` for the fork;
+Rust reports `MultipleBindings` and rejects the dependent trait target
+during recovery.
+
 With `operations: [Missing]`, `resources: [R]`, and
 `resource R { operations: [Read] }`, the selector
 `service -[operation]-> operation ~> structure > member:test(> string)`

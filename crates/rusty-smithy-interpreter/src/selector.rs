@@ -1316,10 +1316,10 @@ impl Graph<'_> {
         let starts = if selector.steps.iter().all(Step::is_filter) {
             applications
                 .iter()
-                .filter_map(|&(target, _)| self.ids.get(target).copied())
+                .filter_map(|&(target, _)| self.ids.get(target).map(|&i| self.root_vertex(i)))
                 .collect()
         } else {
-            (0..self.root_count).collect()
+            self.roots().collect()
         };
         let targets = self
             .evaluate_steps(
@@ -1690,7 +1690,7 @@ impl Graph<'_> {
                 } else {
                     // Ordinary root seeds can negate an uncertain match.
                     // Share the entire continuation under this evidence instead.
-                    states.extend((0..self.root_count).map(|i| (i, None)));
+                    states.extend(self.roots().map(|i| (i, None)));
                     layers.push(Layer::Root(root, inputs, states.clone()));
                     layers.extend(
                         self.error_layers(states, &arg.steps, evidence, fixed, goal, plans),
@@ -1986,7 +1986,7 @@ impl Graph<'_> {
                 current = union_outputs(local.into_iter());
             }
             Step::Root(_, arg, _) if matches!(goal, Goal::TargetSet) => {
-                return self.evaluate(arg, Rc::new((0..self.root_count).collect()), goal, evidence);
+                return self.evaluate(arg, Rc::new(self.roots().collect()), goal, evidence);
             }
             Step::Root(root, arg, cache) => {
                 let seed = cache[evidence.edge_index()].get_or_init(|| self.all(arg, evidence));
@@ -2025,11 +2025,7 @@ impl Graph<'_> {
     }
 
     fn all(&self, selector: &Selector<'_>, evidence: Evidence) -> Rc<Matches> {
-        self.apply_steps(
-            &selector.steps,
-            Rc::new((0..self.root_count).collect()),
-            evidence,
-        )
+        self.apply_steps(&selector.steps, Rc::new(self.roots().collect()), evidence)
     }
 
     fn closure(&self, starts: &Matches, evidence: Evidence) -> Matches {

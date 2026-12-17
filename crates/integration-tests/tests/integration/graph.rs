@@ -1409,6 +1409,110 @@ apply {target} @mark
     check_errors(&source, &errors);
 }
 
+#[test_case("resource", false; "either reverse path can support the destination")]
+#[test_case("resource[id|name=Kept]", false; "accepted binding still supports the destination")]
+#[test_case("resource[id|name=Rejected]", true; "binding accepted elsewhere cannot support the destination")]
+fn declared_reverse_evidence_keeps_alternate_paths(resource: &str, rejected: bool) {
+    let selector = format!(
+        "operation[id|name=Read] <-[operation]- {resource} <-[resource]- service{MISSING_OPERATION_TEST}"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+@mark service A {{ operations: [Missing], resources: [Kept, Rejected] }}
+service B {{ operations: [Read], resources: [Kept] }}
+resource Kept {{ operations: [Read] }}
+resource Rejected {{ operations: [Read] }}
+operation Read {{}}
+"#
+    );
+    let mut errors = vec![
+        missing_operation(),
+        (Kind::MultipleBindings("example#Read".into()), "Read"),
+        (Kind::MultipleBindings("example#Read".into()), "Read"),
+    ];
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#A".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
+#[test]
+fn recursive_reverse_evidence_scales_with_distinct_service_scopes() {
+    use std::fmt::Write as _;
+
+    let mut source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "service{MISSING_OPERATION_TEST} :root(operation[id|name=Read]) :recursive(<-[operation]- resource -[operation]-> operation)")
+structure mark {{}}
+service Anchor {{ operations: [Missing] }}
+@mark operation Read {{}}
+"#
+    );
+    let mut errors = vec![missing_operation()];
+    for index in 0..64 {
+        writeln!(
+            source,
+            "service A{index:02} {{ operations: [Read], resources: [R{index:02}] }}\n\
+             resource R{index:02} {{ operations: [Read] }}"
+        )
+        .unwrap();
+        errors.push((Kind::MultipleBindings("example#Read".into()), "Read"));
+    }
+    check_errors(&source, &errors);
+}
+
+#[test_case("Parent", "-[resource]-> resource[id|name=R] -[resource]-> resource[id|name=Child]", true; "resource fork cannot supply its duplicate child")]
+#[test_case("Top", "-[resource]-> resource[id|name=Parent] -[resource]-> resource[id|name=R] -[resource]-> resource[id|name=Child]", true; "linear resource prefix keeps its fork exclusions")]
+#[test_case("Other", "-[resource]-> resource[id|name=R] -[resource]-> resource[id|name=Child]", false; "another resource root keeps its shared child")]
+#[test_case("Parent", "-[resource]-> resource[id|name=Child]", false; "direct child of the resource fork stays eligible")]
+#[test_case("Parent", "-[resource]-> resource[id|name=R] :is(-[resource]-> resource[id|name=Child], :not(-[resource]-> resource[id|name=Child]) :root(resource[id|name=Child]))", true; "resource fork's rejected binding still defeats negation")]
+#[test_case("Parent", "-[resource]-> resource[id|name=R]:not(:not(-[resource]-> resource[id|name=Child])) :root(resource[id|name=Child])", true; "resource fork cannot supply the child under double negation")]
+fn declared_operation_evidence_scopes_resource_only_forks(
+    root: &str,
+    suffix: &str,
+    rejected: bool,
+) {
+    let selector =
+        format!("service{MISSING_OPERATION_TEST} :root(resource[id|name={root}]) {suffix}");
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service A {{ operations: [Missing] }}
+resource Top {{ resources: [Parent] }}
+resource Parent {{ resources: [R, Child] }}
+resource Other {{ resources: [R] }}
+resource R {{ resources: [Child] }}
+@mark resource Child {{}}
+"#
+    );
+    let mut errors = vec![
+        missing_operation(),
+        (Kind::MultipleBindings("example#Child".into()), "Child"),
+    ];
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#Child".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
 #[test_case("", "", "R", false; "both error choices reach the same terminal resource")]
 #[test_case(":root(", ")", "R", false; "root keeps the same terminal resource for both error choices")]
 #[test_case("", " -[operation]-> operation[id|name=Read]", "Read", true; "different intermediate scopes keep their operation exclusions")]
