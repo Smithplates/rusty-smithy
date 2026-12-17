@@ -287,6 +287,52 @@ fn parses_adjacent_empty_string_and_multiline_key(
     assert_eq!(&flag.kind, expected);
 }
 
+#[test_case("0 z:", ""; "later block")]
+#[test_case("0 z:[[", "]]"; "later nested array block")]
+#[test_case("[", "]"; "array block in adjacent pair")]
+fn retries_multiline_key_before_block(before: &str, after: &str) {
+    let source =
+        format!("{HEADER}@t(x:\"\"\"\ny\":{before}\"\"\"\nfoo: !\n\"\"\"{after}) string S");
+    let doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &doc.statements[2].kind else {
+        panic!("expected S")
+    };
+    let NodeKind::Object(entries) = &shape.annotations.traits[0].value.as_ref().unwrap().kind
+    else {
+        panic!("expected shorthand")
+    };
+    assert_eq!(entries[0].1.string_value(), Some(""));
+    assert_eq!(entries[1].0.value, "\ny");
+    let mut value = &entries.last().unwrap().1;
+    for _ in after.chars() {
+        let NodeKind::Array(values) = &value.kind else {
+            panic!("expected array")
+        };
+        value = &values[0];
+    }
+    assert_eq!(value.string_value(), Some("foo: !\n"));
+}
+
+#[test]
+fn splits_multiline_keys_on_both_sides_of_complete_block() {
+    let source = format!(
+        "{HEADER}@t(a:\"\"\"\nb\":0 c:\"\"\"\nfoo: !\n\"\"\"\n\
+         d:\"\"\"\ne\":1\n\"\"\"\n\
+         f:\"\"\"\ng\":2 h:\"\"\"\nbar: !\n\"\"\") string S"
+    );
+    let doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &doc.statements[2].kind else {
+        panic!("expected S")
+    };
+    let NodeKind::Object(entries) = &shape.annotations.traits[0].value.as_ref().unwrap().kind
+    else {
+        panic!("expected shorthand")
+    };
+    let keys: Vec<_> = entries.iter().map(|(key, _)| key.value.as_str()).collect();
+    assert_eq!(keys, ["a", "\nb", "c", "d", "f", "\ng", "h"]);
+    assert_eq!(entries[3].1.string_value(), Some("e\":1\n"));
+}
+
 #[test]
 fn shorthand_retry_discards_provisional_documentation() {
     let source =
