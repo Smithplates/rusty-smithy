@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use rusty_smithy_ast::{Member, Target};
+use rusty_smithy_ast::{Member, Shape, Target};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Model,
@@ -12,6 +12,7 @@ use crate::{
 const MIXIN: &str = "smithy.api#mixin";
 pub(super) type Parents = BTreeMap<String, Vec<String>>;
 pub(super) type MemberOrigins<'a> = BTreeMap<&'a str, (&'a str, &'a Member)>;
+pub(super) type Failures<'a> = BTreeMap<&'a str, (&'a str, Kind)>;
 
 pub(super) fn inherited_members<'a>(
     parents: &[String],
@@ -92,26 +93,53 @@ pub(super) fn index<'a, E>(
     Ok(ordered)
 }
 
-pub(super) fn expand<E>(
+pub(super) fn failure_diagnostic(
+    source: &str,
+    shape: &Shape,
+    parent: &str,
+    position: usize,
+    kind: Kind,
+    declarations: &Declarations<'_>,
+) -> Diagnostic {
+    let mut span = &shape.mixins[position].span;
+    if let Kind::ConflictingElision { member, .. } = &kind
+        && let Some(Target::Elided(elision)) = shape
+            .kind
+            .members()
+            .iter()
+            .find(|m| m.name.value == *member)
+            .map(|m| &m.target)
+    {
+        span = elision;
+    }
+    Diagnostic {
+        kind,
+        primary: SourceRange::new(source, span),
+        related: declarations
+            .get(parent)
+            .map(|d| SourceRange::new(d.source, &d.shape.name.span)),
+    }
+}
+
+pub(super) fn expand<'a, E>(
     model: &mut Model,
-    ordered: &[&str],
-    parents: &Parents,
+    ordered: &[&'a str],
+    parents: &'a Parents,
     declarations: &mut Declarations<'_>,
     emit: &mut Emit<'_, E>,
-) -> Result<(), E> {
+) -> Result<Failures<'a>, E> {
+    let mut failures = Failures::new();
     for &id in ordered {
         let declaration = &declarations[id];
-        let mut elision = None;
         let conflict = |first: &ResolvedMember, second: &ResolvedMember| {
             let name = &first.name;
-            let local = declaration
+            if declaration
                 .shape
                 .kind
                 .members()
                 .iter()
-                .find(|m| m.name.value == *name);
-            if let Some(Target::Elided(span)) = local.map(|m| &m.target) {
-                elision = Some(span);
+                .any(|m| m.name.value == *name && matches!(m.target, Target::Elided(_)))
+            {
                 Kind::ConflictingElision {
                     member: name.clone(),
                     first: first.target.clone(),
@@ -123,16 +151,15 @@ pub(super) fn expand<E>(
         };
         let inherited = if let Err((position, kind)) = model.inherit(id, &parents[id], conflict) {
             let parent = &parents[id][position];
-            emit(Diagnostic {
-                kind,
-                primary: SourceRange::new(
-                    declaration.source,
-                    elision.unwrap_or(&declaration.shape.mixins[position].span),
-                ),
-                related: declarations
-                    .get(parent)
-                    .map(|d| SourceRange::new(d.source, &d.shape.name.span)),
-            })?;
+            emit(failure_diagnostic(
+                declaration.source,
+                declaration.shape,
+                parent,
+                position,
+                kind.clone(),
+                declarations,
+            ))?;
+            drop(failures.insert(id, (parent.as_str(), kind)));
             MemberOrigins::new()
         } else {
             let inherited = inherited_members(&parents[id], declarations);
@@ -152,7 +179,7 @@ pub(super) fn expand<E>(
         }
     }
     model.infer_enum_values();
-    Ok(())
+    Ok(failures)
 }
 
 fn inherit_traits(into: &mut Traits, from: &Traits) {

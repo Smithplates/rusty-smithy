@@ -8,7 +8,7 @@ use crate::{
     Scope, ShapeId, SourceRange,
     aggregate::Origin,
     is_prelude_id,
-    mixins::{MemberOrigins, Parents, inherited_members},
+    mixins::{self, Failures, MemberOrigins, Parents, inherited_members},
     namespace, prelude, shapes,
 };
 
@@ -66,12 +66,11 @@ pub(super) fn index<'a, E>(
 ) -> Result<Index<'a>, E> {
     let mut index = Index::default();
     let mut members = BTreeMap::new();
-    let mut generated = BTreeSet::new();
     for &(source, document) in files {
         let namespace = namespace(document);
         let mut local = BTreeMap::new();
         let mut candidates = Vec::new();
-        for (shape, marker) in shapes(document) {
+        for (shape, generated_by) in shapes(document) {
             let name = &shape.name;
             let id = format!("{namespace}#{}", name.value);
             let primary = || SourceRange::new(source, &name.span);
@@ -87,7 +86,7 @@ pub(super) fn index<'a, E>(
                 index
                     .declarations
                     .get(&id)
-                    .filter(|_| marker.is_some() || generated.contains(&id))
+                    .filter(|d| d.generated_by != generated_by)
                     .map(|d| (d.source, &d.shape.name))
             });
             if let Some((file, original)) = previous {
@@ -119,14 +118,12 @@ pub(super) fn index<'a, E>(
                     )?;
                 }
             }
-            if marker.is_some() {
-                let _ = generated.insert(id.clone());
-            }
             let _ = local.insert(&name.value, (source, name));
             let _ = index.declarations.entry(id).or_insert_with(|| Declaration {
                 source,
                 shape,
                 inherited: BTreeMap::new(),
+                generated_by,
             });
             candidates.push(shape);
         }
@@ -227,6 +224,7 @@ pub(super) fn check_definitions<E>(
     model: &Model,
     mixins: &Parents,
     declarations: &Declarations<'_>,
+    failures: &Failures<'_>,
     emit: &mut Emit<'_, E>,
 ) -> Result<(), E> {
     for Candidate {
@@ -237,19 +235,40 @@ pub(super) fn check_definitions<E>(
         parents,
     } in repeated
     {
-        let composed = parents.is_empty()
-            || model
-                .compose(
-                    &mut definition,
-                    &parents,
-                    |_, _| Kind::IncompatibleShape(id.clone()),
-                    |_, _, _| {},
-                )
-                .is_ok();
-        if composed && !parents.is_empty() {
-            let inherited = inherited_members(&parents, declarations);
-            check_inherited_cases(&id, source, shape, &definition, &inherited, emit)?;
-        }
+        let composed = if parents.is_empty() {
+            true
+        } else {
+            match model.compose(
+                &mut definition,
+                &parents,
+                |_, _| Kind::IncompatibleShape(id.clone()),
+                |_, _, _| {},
+            ) {
+                Ok(()) => {
+                    let inherited = inherited_members(&parents, declarations);
+                    check_inherited_cases(&id, source, shape, &definition, &inherited, emit)?;
+                    true
+                }
+                Err((position, kind)) => {
+                    let parent = parents[position].as_str();
+                    if !matches!(kind, Kind::IncompatibleShape(_))
+                        && !failures
+                            .get(id.as_str())
+                            .is_some_and(|(first, cause)| *first == parent && *cause == kind)
+                    {
+                        emit(mixins::failure_diagnostic(
+                            source,
+                            shape,
+                            parent,
+                            position,
+                            kind,
+                            declarations,
+                        ))?;
+                    }
+                    false
+                }
+            }
+        };
         // Parent order affects overrides. A repeated parent contributes only once.
         let first = mixins.get(&id).map_or(&[][..], Vec::as_slice);
         if composed

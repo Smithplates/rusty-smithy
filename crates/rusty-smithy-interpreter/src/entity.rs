@@ -142,7 +142,9 @@ impl Locations {
         };
         for property in properties {
             match &property.kind {
-                Property::Version(text) => service.version = Some(text.value.clone()),
+                Property::Version(text) => {
+                    service.version = (!text.value.is_empty()).then(|| text.value.clone());
+                }
                 Property::Operations(ids) => {
                     operations.extend(ids.iter().map(|t| resolve("operations", t)));
                 }

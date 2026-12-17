@@ -289,6 +289,7 @@ struct Declaration<'a> {
     source: &'a str,
     shape: &'a Shape,
     inherited: mixins::MemberOrigins<'a>,
+    generated_by: Option<operation::InlineIo<'a>>,
 }
 
 fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {
@@ -375,8 +376,8 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     let mut model = resolver.model;
     let ordered = resolver.ordered;
     reconcile::check_generated(roots, &ordered, emit)?;
-    mixins::expand(&mut model, &order, &mixins, &mut declarations, emit)?;
-    reconcile::check_definitions(repeated, &model, &mixins, &declarations, emit)?;
+    let failures = mixins::expand(&mut model, &order, &mixins, &mut declarations, emit)?;
+    reconcile::check_definitions(repeated, &model, &mixins, &declarations, &failures, emit)?;
     model.check_enums(&ordered, &origins, emit)?;
     let mut rejected = selector::Rejected::default();
     let mut record = |diagnostic: Diagnostic| {
@@ -420,13 +421,21 @@ fn resolve_shapes<'a, E>(
                     related: Some(SourceRange::new(source, &import.span)),
                 })?;
             }
-            let fields = resolver.resolve_members(source, namespace, &imports, shape, &id, emit)?;
+            let original = &declarations[&id];
+            let is_first = std::ptr::eq(original.shape, shape);
+            let parents = (!is_first).then(|| reconcile::parents(shape, scope, declarations));
+            let inherited;
+            let names = if let Some(parents) = &parents {
+                inherited = mixins::inherited_members(parents, declarations);
+                &inherited
+            } else {
+                &original.inherited
+            };
+            let fields =
+                resolver.resolve_members(source, namespace, &imports, shape, names, emit)?;
             let definition = match &shape.kind {
                 ShapeKind::Resource(properties) => {
-                    if declarations
-                        .get(&id)
-                        .is_some_and(|d| std::ptr::eq(d.shape, shape))
-                    {
+                    if is_first {
                         resolver
                             .ordered
                             .push((id, source, aggregate::Origin::Named(shape)));
@@ -476,7 +485,8 @@ fn resolve_shapes<'a, E>(
                     source,
                     shape,
                     definition,
-                    parents: reconcile::parents(shape, scope, declarations),
+                    parents: parents
+                        .unwrap_or_else(|| reconcile::parents(shape, scope, declarations)),
                 }),
             }
         }
@@ -495,7 +505,7 @@ fn namespace(document: &Document) -> &str {
         .unwrap_or_default()
 }
 
-fn shapes(document: &Document) -> impl Iterator<Item = (&Shape, Option<&'static str>)> {
+fn shapes(document: &Document) -> impl Iterator<Item = (&Shape, Option<operation::InlineIo<'_>>)> {
     document
         .statements
         .iter()
