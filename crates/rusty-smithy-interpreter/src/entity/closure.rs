@@ -11,7 +11,7 @@ use crate::{
 
 impl Model {
     // Enter/leave frames keep deep containment independent of the call stack.
-    pub(super) fn check_containment<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
+    pub(crate) fn check_containment<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
         let mut active = BTreeSet::new();
         let mut done = BTreeSet::new();
         let mut order = Vec::new();
@@ -156,7 +156,7 @@ impl Model {
         seen
     }
 
-    pub(super) fn check_service<'a, E>(
+    pub(crate) fn check_service<'a, E>(
         &'a self,
         root: &'a str,
         service: &ResolvedService,

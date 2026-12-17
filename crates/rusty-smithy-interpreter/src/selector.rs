@@ -11,7 +11,7 @@ use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, Traits,
     ValidationSources, defaults, indexes,
 };
-use graph::{Graph, Vertex};
+use graph::{EvidenceGraphs, Graph, Vertex};
 
 mod attribute;
 mod graph;
@@ -1581,7 +1581,7 @@ fn is_kind(kind: &str, selector: &str) -> bool {
     }
 }
 
-impl Graph<'_> {
+impl<'a> Graph<'a> {
     fn select(
         &self,
         selector: &Selector<'_>,
@@ -1733,7 +1733,7 @@ impl Graph<'_> {
 
     fn possible_targets(
         &self,
-        (model, evidence): (&Model, &OnceCell<Option<[Self; 2]>>),
+        (model, evidence): (&Model, &OnceCell<Option<EvidenceGraphs<'a>>>),
         selector: &str,
         steps: &Selector<'_>,
         applications: &[(&str, &str)],
@@ -1741,19 +1741,22 @@ impl Graph<'_> {
         let mut matches = self.typed_targets(selector, steps, applications);
         // Only matches relying on declared service operations need to
         // survive removal of rejected relationships. Never add
-        // matches created by negation on either reduced graph.
-        let select = |graph: &Self| {
-            let steps = parser::parse(selector).ok()?;
-            Some(graph.typed_targets(selector, &steps, applications))
-        };
+        // matches created by negation on a reduced graph.
         if !matches.is_empty()
-            && let Some([valid, independent]) = evidence.get_or_init(|| self.evidence_graphs(model))
-            && let Some(independent) = select(independent)
-            && !matches.is_subset(&independent)
-            && let Some(valid) = select(valid)
+            && let Some(graphs) = evidence.get_or_init(|| self.evidence_graphs(model))
         {
-            Rc::make_mut(&mut matches)
-                .retain(|index| independent.contains(index) || valid.contains(index));
+            let mut supported = Matches::new();
+            for graph in graphs.views() {
+                let Ok(steps) = parser::parse(selector) else {
+                    break;
+                };
+                let targets = graph.typed_targets(selector, &steps, applications);
+                supported.extend(matches.intersection(&targets).copied());
+                if supported.len() == matches.len() {
+                    break;
+                }
+            }
+            Rc::make_mut(&mut matches).retain(|index| supported.contains(index));
         }
         matches
     }
@@ -2459,12 +2462,12 @@ impl Graph<'_> {
         }
     }
 
-    fn root_seeds<'a>(
+    fn root_seeds<'cache>(
         &self,
         arg: &Selector<'_>,
-        cache: &'a RootCache,
+        cache: &'cache RootCache,
         evidence: Evidence,
-    ) -> &'a Rc<Matches> {
+    ) -> &'cache Rc<Matches> {
         cache.seeds[evidence.index()].get_or_init(|| {
             if evidence.is_ordinary() && !evidence.probes_mixins() {
                 return self.all(arg, evidence);

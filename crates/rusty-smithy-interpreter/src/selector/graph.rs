@@ -194,10 +194,48 @@ pub(super) struct Graph<'a> {
     pub open_trait_sources: Vec<usize>,
     trait_definitions: Vec<usize>,
     pub string_targets: Vec<usize>,
-    pub uncertain_edges: BTreeSet<(usize, &'static str, usize)>,
+    pub uncertain_edges: BTreeSet<Edge>,
     declared_operations: Vec<(usize, usize)>,
     rejected_member_edges: Vec<(usize, usize)>,
     missing: Vec<MissingEdge<'a>>,
+}
+
+type Edge = (usize, &'static str, usize);
+type BindingScopes = BTreeMap<BTreeSet<Edge>, BTreeSet<usize>>;
+
+pub(super) struct EvidenceGraphs<'a> {
+    independent: Graph<'a>,
+    valid: Graph<'a>,
+    scopes: BindingScopes,
+}
+
+impl<'a> EvidenceGraphs<'a> {
+    pub(super) fn views(&self) -> impl Iterator<Item = Cow<'_, Graph<'a>>> {
+        let scoped = self.scopes.keys().map(|excluded| {
+            let mut graph = self.valid.clone();
+            graph.uncertain_edges.extend(excluded);
+            let unavailable = self
+                .scopes
+                .iter()
+                .filter(|(bindings, _)| !bindings.is_subset(excluded))
+                .flat_map(|(_, services)| services);
+            // A service path can contribute only where its closure's
+            // exclusions are enforced, even if a :root supplies the placeholder.
+            for &service in unavailable {
+                graph.uncertain_edges.extend(
+                    self.valid.nodes[service]
+                        .edges(false)
+                        .iter()
+                        .filter(|(label, _)| matches!(*label, "operation" | "resource"))
+                        .map(|&(label, dest)| (service, label, dest)),
+                );
+            }
+            Cow::Owned(graph)
+        });
+        std::iter::once(Cow::Borrowed(&self.independent))
+            .chain(self.scopes.is_empty().then_some(Cow::Borrowed(&self.valid)))
+            .chain(scoped)
+    }
 }
 
 impl<'a> Graph<'a> {
@@ -369,7 +407,7 @@ impl<'a> Graph<'a> {
         }
     }
 
-    pub(super) fn evidence_graphs(&self, model: &Model) -> Option<[Self; 2]> {
+    pub(super) fn evidence_graphs(&self, model: &Model) -> Option<EvidenceGraphs<'a>> {
         if self.declared_operations.is_empty() {
             return None;
         }
@@ -432,7 +470,14 @@ impl<'a> Graph<'a> {
                 }
             }
         }
-        self.mark_invalid_entity_graph(model, &mut mark_uncertain);
+        let Ok(()) = model.check_containment(&mut |id, edge, _| {
+            mark_uncertain(
+                self.ids[id],
+                relationship_label(edge.role),
+                self.ids.get(edge.target).copied(),
+            );
+            Ok::<_, Infallible>(())
+        });
         self.mark_invalid_resource_bindings(model, mark_uncertain);
         if !self.rejected_member_edges.is_empty() {
             valid
@@ -444,7 +489,8 @@ impl<'a> Graph<'a> {
                         .map(|&(owner, target)| (owner, "", target)),
                 );
         }
-        let mut valid = valid?;
+        let scopes = self.operation_binding_scopes(model);
+        let mut valid = valid.or_else(|| (!scopes.is_empty()).then(|| self.clone()))?;
         valid.independent = OnceCell::new();
         let mut independent = self.clone();
         independent.independent = OnceCell::new();
@@ -453,38 +499,63 @@ impl<'a> Graph<'a> {
                 .iter()
                 .map(|&(owner, dest)| (owner, "operation", dest)),
         );
-        Some([valid, independent])
+        Some(EvidenceGraphs {
+            independent,
+            valid,
+            scopes,
+        })
     }
 
-    fn mark_invalid_entity_graph(
+    fn operation_binding_scopes(&self, model: &Model) -> BindingScopes {
+        let mut scopes = BindingScopes::new();
+        for (id, shape) in &model.shapes {
+            if let ResolvedShape::Service(service) = shape {
+                let bindings = self.rejected_operation_bindings(model, id, service);
+                let _ = scopes.entry(bindings).or_default().insert(self.ids[id]);
+            }
+        }
+        if scopes.keys().all(BTreeSet::is_empty) {
+            scopes.clear();
+        } else if scopes.len() > 1 {
+            // Also keep a view for witnesses that require several closures.
+            let combined = scopes.keys().flatten().copied().collect();
+            let _ = scopes.entry(combined).or_default();
+        }
+        scopes
+    }
+
+    fn rejected_operation_bindings(
         &self,
         model: &Model,
-        mut mark_uncertain: impl FnMut(usize, &'static str, Option<usize>),
-    ) {
+        id: &str,
+        service: &crate::ResolvedService,
+    ) -> BTreeSet<Edge> {
         let mut rejected_bindings = BTreeMap::<_, BTreeSet<_>>::new();
-        let Ok(()) = model.check_entity_graph(None, &mut |id, edge, kind| {
-            if matches!(
-                kind,
-                DiagnosticKind::ResourceCycle(_) | DiagnosticKind::MultipleBindings(_)
-            ) {
-                let owner = self.ids[id];
-                let dest = self.ids[edge.target];
-                if self.nodes[dest].kind == "operation" {
-                    let _ = rejected_bindings.entry(owner).or_default().insert(dest);
-                } else {
-                    mark_uncertain(owner, relationship_label(edge.role), Some(dest));
+        let Ok(()) = model.check_service(
+            id,
+            service,
+            None,
+            &mut BTreeSet::new(),
+            &mut |id, edge, kind| {
+                if matches!(kind, DiagnosticKind::MultipleBindings(_)) {
+                    let _ = rejected_bindings
+                        .entry(self.ids[id])
+                        .or_default()
+                        .insert(self.ids[edge.target]);
                 }
-            }
-            Ok::<_, Infallible>(())
-        });
+                Ok::<_, Infallible>(())
+            },
+        );
+        let mut bindings = BTreeSet::new();
         for (owner, rejected) in rejected_bindings {
             // A duplicate owner is reported once even if it binds several roles.
             for &(label, dest) in self.nodes[owner].edges(false) {
                 if label != "trait" && rejected.contains(&dest) {
-                    mark_uncertain(owner, label, Some(dest));
+                    let _ = bindings.insert((owner, label, dest));
                 }
             }
         }
+        bindings
     }
 
     fn mark_invalid_resource_bindings(

@@ -1127,6 +1127,126 @@ resource R {{ read: Read, operations: [Read] }}
     );
 }
 
+const SHARED_RESOURCE_DIRECT: &str = "-[resource]-> resource -[operation]-> operation";
+const SHARED_RESOURCE_DOUBLE_NEGATION: &str = "-[resource]-> resource :is(:not(:not(-[operation]-> operation[id|name=Read])) :root(operation[id|name=Read]), -[operation]-> operation[id|name=Sibling])";
+
+#[test_case("A", SHARED_RESOURCE_DIRECT, false, false; "earlier conflicting closure cannot hide direct traversal")]
+#[test_case("Z", SHARED_RESOURCE_DIRECT, false, false; "later conflicting closure cannot hide direct traversal")]
+#[test_case("A", SHARED_RESOURCE_DOUBLE_NEGATION, false, false; "earlier conflicting closure cannot hide double negation")]
+#[test_case("Z", SHARED_RESOURCE_DOUBLE_NEGATION, false, false; "later conflicting closure cannot hide double negation")]
+#[test_case("A", SHARED_RESOURCE_DIRECT, true, false; "other unresolved closure cannot hide the shared binding")]
+#[test_case("Z", SHARED_RESOURCE_DOUBLE_NEGATION, true, false; "other unresolved closure cannot hide the shared binding under double negation")]
+#[test_case("A", ":test(-[operation]-> operation[id|name=Read]) -[resource]-> resource -[operation]-> operation[id|name=Read]", true, true; "earlier conflicting closure still rejects both owners")]
+#[test_case("Z", ":test(-[operation]-> operation[id|name=Read]) -[resource]-> resource -[operation]-> operation[id|name=Read]", true, true; "later conflicting closure still rejects both owners")]
+#[test_case("A", ":test(-[operation]-> operation[id|name=Read]) -[resource]-> resource:not(:not(-[operation]-> operation[id|name=Read])) :root(operation[id|name=Read])", true, true; "conflicting closure still rejects both owners under double negation")]
+fn declared_operation_evidence_scopes_shared_resources(
+    conflicting: &str,
+    suffix: &str,
+    both_unresolved: bool,
+    same_closure: bool,
+) {
+    let (service, operation) = if same_closure {
+        (conflicting, "Absent")
+    } else {
+        ("Other", "Missing")
+    };
+    let selector = format!(
+        "service[id|name={service}]:test(-[operation]-> operation[id|name={operation}]) {suffix}"
+    );
+    let unresolved = if both_unresolved { ", Absent" } else { "" };
+    let sibling_mark = if same_closure { "" } else { "@mark " };
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Other {{ operations: [Missing], resources: [R] }}
+resource R {{ operations: [Read, Sibling] }}
+@mark operation Read {{}}
+{sibling_mark}operation Sibling {{}}
+service {conflicting} {{ operations: [Read{unresolved}], resources: [R] }}
+"#
+    );
+    let mut errors = vec![missing_operation()];
+    if both_unresolved {
+        let index = usize::from(conflicting > "Other");
+        errors.insert(
+            index,
+            (Kind::UnknownTarget("example#Absent".into()), "Absent"),
+        );
+    }
+    errors.push((Kind::MultipleBindings("example#Read".into()), "Read"));
+    if same_closure {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#Read".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
+#[test_case("Read", true; "root witness cannot bypass another closure's rejection")]
+#[test_case("Sibling", false; "root witness can support a valid sibling in another closure")]
+fn declared_operation_evidence_applies_scope_after_root(target: &str, rejected: bool) {
+    let selector = format!(
+        "service[id|name=A]:test(:root(service[id|name=Other] -[operation]-> operation[id|name=Missing])) -[resource]-> resource -[operation]-> operation[id|name={target}]"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Other {{ operations: [Missing], resources: [R] }}
+service A {{ operations: [Read], resources: [R] }}
+resource R {{ operations: [Read, Sibling] }}
+operation Read {{}}
+operation Sibling {{}}
+apply {target} @mark
+"#
+    );
+    let mut errors = vec![
+        missing_operation(),
+        (Kind::MultipleBindings("example#Read".into()), "Read"),
+    ];
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: format!("example#{target}"),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
+#[test]
+fn declared_operation_evidence_keeps_witnesses_from_multiple_closures() {
+    check_errors(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "service[id|name=A]:test(-[operation]-> operation[id|name=Missing]):test(:root(service[id|name=B] -[operation]-> operation[id|name=Absent])) -[resource]-> resource -[operation]-> operation[id|name=Sibling]")
+structure mark {}
+service A { operations: [Missing, Read], resources: [R] }
+service B { operations: [Absent, Write], resources: [S] }
+resource R { operations: [Read, Sibling] }
+resource S { operations: [Write] }
+operation Read {}
+operation Write {}
+@mark operation Sibling {}
+"#,
+        &[
+            missing_operation(),
+            (Kind::UnknownTarget("example#Absent".into()), "Absent"),
+            (Kind::MultipleBindings("example#Read".into()), "Read"),
+            (Kind::MultipleBindings("example#Write".into()), "Write"),
+        ],
+    );
+}
+
 #[test_case(false, ":test(-[resource]-> resource[id|name=R])", true; "self containment cannot support a direct test")]
 #[test_case(false, ":not(-[resource]-> resource[id|name=R])", true; "self containment still defeats negation")]
 #[test_case(false, ":not(:not(-[resource]-> resource[id|name=R]))", true; "self containment cannot support double negation")]
