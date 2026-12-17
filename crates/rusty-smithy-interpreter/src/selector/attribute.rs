@@ -12,7 +12,10 @@ use rusty_smithy_ast::{
 
 use super::graph::{SYNTHETIC_ENUM, Vertex, VertexId};
 use super::variables::Context;
-use crate::{MetadataValue as Value, Traits, metadata};
+use crate::{
+    MetadataValue as Value, Traits, metadata,
+    operation::{ERROR, ERROR_CLASSES},
+};
 use Segment::Key;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -116,6 +119,7 @@ enum Part<'a> {
     Id(&'a str),
     PartialId(Option<&'a str>),
     Text(&'a str),
+    ErrorClass,
     UnknownText(Option<usize>),
     NonemptyText,
     UnknownIdentifier,
@@ -155,6 +159,7 @@ impl<'a> Part<'a> {
                 Self::PartialId(None)
             }
             (Self::PartialId(None), Self::PartialId(None))
+            | (Self::ErrorClass, Self::ErrorClass)
             | (Self::UnknownIdentifier, Self::UnknownIdentifier) => self,
             (Self::Text(a), Self::Text(b)) if a == b => self,
             (Self::UnknownNamespace, Self::UnknownNamespace | Self::UnknownIdentifier)
@@ -234,6 +239,14 @@ impl<'a> Part<'a> {
         }
     }
 
+    fn unknown_trait_value(name: &str) -> Self {
+        if matches!(name, "error" | ERROR) {
+            Self::ErrorClass
+        } else {
+            Self::UnknownNode
+        }
+    }
+
     fn descend_map(
         self,
         map: &'a Traits,
@@ -267,10 +280,11 @@ impl<'a> Part<'a> {
                 let id = vertex.map_or(Cow::Borrowed(name), |_| trait_id(Some(map), name));
                 let value = map.get(id.as_ref());
                 if let Some(vertex) = vertex.filter(|vertex| vertex.may_inherit(&id)) {
+                    let candidate = Self::unknown_trait_value(&id);
                     if value.is_none() || vertex.may_inherit_null(&id) {
-                        *optional = Some(Self::UnknownNode);
+                        *optional = Some(candidate);
                     } else {
-                        out.push(Self::UnknownNode);
+                        out.push(candidate);
                     }
                     return;
                 }
@@ -308,6 +322,7 @@ impl<'a> Part<'a> {
                 out.push(Self::Length(id.encode_utf16().count()));
             }
             (Self::UnknownText(Some(length)), Segment::Length) => out.push(Self::Length(length)),
+            (Self::ErrorClass, Segment::Length) => out.push(Self::Length(ERROR_CLASSES[0].len())),
             (Self::Length(n), Segment::Length) => out.push(Self::Length(n.to_string().len())),
             (Self::PartialId(Some(owner)), Segment::Length) => {
                 out.push(Self::AtLeast(owner.encode_utf16().count() + 2));
@@ -359,9 +374,12 @@ impl<'a> Part<'a> {
             }
             (Self::UnknownNode, Segment::Length) => *optional = Some(Self::AtLeast(0)),
             (Self::RequiredTrait(..) | Self::UnknownTraits, Key(id)) if id.contains('$') => {}
+            (Self::UnknownTraits, Key(name)) => {
+                *optional = Some(Self::unknown_trait_value(name));
+            }
             (Self::RequiredTrait(_, vertex, _), Key(name)) => {
                 if vertex.eligible_traits.is_none() || vertex.may_inherit(&trait_id(None, name)) {
-                    *optional = Some(Self::UnknownNode);
+                    *optional = Some(Self::unknown_trait_value(name));
                 }
             }
             (
@@ -396,6 +414,7 @@ impl<'a> Part<'a> {
                 !matches!(vertex.id, VertexId::Known(_))
             }
             Self::PartialId(_)
+            | Self::ErrorClass
             | Self::UnknownText(_)
             | Self::NonemptyText
             | Self::UnknownIdentifier
@@ -410,6 +429,7 @@ impl<'a> Part<'a> {
         matches!(
             self,
             Self::PartialId(_)
+                | Self::ErrorClass
                 | Self::UnknownIdentifier
                 | Self::UnknownNamespace
                 | Self::NonemptyText
@@ -472,6 +492,7 @@ impl<'a> Part<'a> {
             }
             Self::Node(Value::Null)
             | Self::PartialId(_)
+            | Self::ErrorClass
             | Self::UnknownText(_)
             | Self::NonemptyText
             | Self::UnknownIdentifier
@@ -508,6 +529,7 @@ impl<'a> Part<'a> {
             Self::UnknownIdentifier => is_valid_identifier(expected),
             Self::UnknownNamespace => is_valid_namespace(expected),
             Self::NonemptyText => !expected.is_empty(),
+            Self::ErrorClass => ERROR_CLASSES.contains(&expected),
             _ => self.minimum_length().map_or_else(
                 || self.has_unknown_text(),
                 |bound| is_possible_length(expected, bound),
@@ -517,6 +539,13 @@ impl<'a> Part<'a> {
     }
 
     fn text_equality(self, other: Self, insensitive: bool) -> Option<bool> {
+        if matches!(self, Self::ErrorClass) {
+            let [client, server] = ERROR_CLASSES.map(|value| other.text_equals(value, insensitive));
+            return client.filter(|_| client == server);
+        }
+        if matches!(other, Self::ErrorClass) {
+            return other.text_equality(self, insensitive);
+        }
         if let Some(text) = self.text(insensitive) {
             return other.text_equals(&text, insensitive);
         }
@@ -542,6 +571,9 @@ impl<'a> Part<'a> {
             return self.has_nonempty_unknown_text();
         }
         match (self, operator) {
+            (Self::ErrorClass, _) => ERROR_CLASSES
+                .into_iter()
+                .all(|value| matches_fragment(value, expected, operator)),
             (Self::PartialId(_), "*=") if expected == "#" => true,
             (Self::PartialId(Some(owner)), "^=" | "*=") => {
                 let prefix = inherited_id_prefix(owner, insensitive);
@@ -1432,6 +1464,16 @@ fn may_match_unknown_fragment(
 }
 
 fn may_compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
+    if matches!(a, Part::ErrorClass) {
+        return ERROR_CLASSES
+            .into_iter()
+            .any(|value| may_compare(&Part::Text(value), b, operator, insensitive));
+    }
+    if matches!(b, Part::ErrorClass) {
+        return ERROR_CLASSES
+            .into_iter()
+            .any(|value| may_compare(a, &Part::Text(value), operator, insensitive));
+    }
     if operator == "!=" {
         // An optional value can be absent yet still have known text.
         return !matches!(a, Part::Node(Value::Null))

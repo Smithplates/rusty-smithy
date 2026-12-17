@@ -54,8 +54,10 @@ impl TraitValue {
     }
 }
 
+pub(super) const ERROR_CLASSES: [&str; 2] = ["client", "server"];
+
 fn is_error_class(value: &str) -> bool {
-    matches!(value, "client" | "server")
+    ERROR_CLASSES.contains(&value)
 }
 
 fn is_optional_marker(value: Option<TraitValue>) -> bool {

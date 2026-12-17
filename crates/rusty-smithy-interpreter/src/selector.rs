@@ -2253,7 +2253,7 @@ impl Graph<'_> {
     fn matches_filter(&self, step: &Step<'_>, i: usize, evidence: Evidence) -> bool {
         let node = self.vertex(i);
         if node.requires_error() {
-            let mut choices = ["client", "server"]
+            let mut choices = crate::operation::ERROR_CLASSES
                 .into_iter()
                 .map(|value| self.error_filter((i, Some(value)), step, evidence));
             return if evidence.allows_unknown_errors() {
@@ -2261,6 +2261,12 @@ impl Graph<'_> {
             } else {
                 choices.all(|choice| choice == Some(true))
             };
+        }
+        if node.traits.is_none() && matches!(step, Step::Not(arg) if arg.selector.reads_traits()) {
+            // Negating a trait test on a placeholder needs definite evidence.
+            return self
+                .error_filter((i, None), step, evidence)
+                .unwrap_or(evidence.allows_unknown_errors());
         }
         match step {
             Step::Type(name) => is_kind(node.kind, name),
