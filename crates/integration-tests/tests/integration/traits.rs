@@ -254,12 +254,18 @@ fn parses_shorthand_key_boundaries(pair: &str, kind: &NodeKind, text: &str, key:
     assert_eq!(flag.kind, NodeKind::Boolean(false));
 }
 
-#[test_case("\n", ""; "LF")]
-#[test_case("\r\n", " \t"; "CRLF with opening whitespace")]
-fn parses_adjacent_empty_string_and_multiline_key(line_break: &str, space: &str) {
+#[test_case("\n", "", "false", &NodeKind::Boolean(false); "LF")]
+#[test_case("\r\n", " \t", "false", &NodeKind::Boolean(false); "CRLF with opening whitespace")]
+#[test_case("\n", "", "\"\"\"\nfoo: // text\"\"\"", &NodeKind::String("foo: // text".into()); "comment-like block before shape statement")]
+fn parses_adjacent_empty_string_and_multiline_key(
+    line_break: &str,
+    space: &str,
+    raw: &str,
+    expected: &NodeKind,
+) {
     let key = format!("{space}{line_break}y");
     let quoted_key = format!("\"{key}\"");
-    let source = format!("{HEADER}@t(x:\"\"{quoted_key}:false) string S");
+    let source = format!("{HEADER}@t(x:\"\"{quoted_key}:{raw})\nstring S");
     let doc = parse_document(&source).unwrap();
     let StatementKind::Shape(shape) = &doc.statements[2].kind else {
         panic!("expected S");
@@ -276,7 +282,7 @@ fn parses_adjacent_empty_string_and_multiline_key(line_break: &str, space: &str)
     assert_eq!(&source[value.span.clone()], "\"\"");
     assert_eq!(second.value, key.replace("\r\n", "\n"));
     assert_eq!(&source[second.span.clone()], quoted_key);
-    assert_eq!(flag.kind, NodeKind::Boolean(false));
+    assert_eq!(&flag.kind, expected);
 }
 
 #[test]
@@ -306,6 +312,9 @@ fn complete_shorthand_blocks_with_key_like_content() {
 #[test_case("!", "\nz: // \"\"\")\n\"ok\"", 2; "comment before later value")]
 #[test_case("!", "\nz:[// \"\"\")\n\"ok\"]", 2; "comment before later array value")]
 #[test_case("", "\nz: // \"\"\")\n\"ok\"", 2; "trailing colon and comment before value")]
+#[test_case("!", "\nz // \"\"\")\n:0", 2; "comment before colon")]
+#[test_case("", "\n\"z\" // \"\"\")\n:0", 2; "comment after quoted key")]
+#[test_case("", "\nz:{k // \"\"\")\n:0}", 2; "comment after nested key")]
 #[test_case("!", "\nz:\"\"\"w:foo\":0", 3; "colon inside following quoted key")]
 #[test_case("!", "\nz:[\"\"\")\"]", 2; "adjacent array strings inside later pair")]
 #[test_case("", "\nz:[\"\"\")\"]", 2; "adjacent array strings after trailing colon")]
