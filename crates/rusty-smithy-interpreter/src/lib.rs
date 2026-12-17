@@ -563,16 +563,37 @@ fn check_mixin_markers(
     files: &mut [Vec<Diagnostic>],
     declarations: &Declarations<'_>,
 ) -> mixins::Exclusions {
+    let is_incomplete = |target: &str, id: &str| {
+        (id == defaults::ID && sources.defaults.unresolved.contains(target))
+            || (schema::CONSTRAINTS.contains(&id)
+                && sources
+                    .incomplete_traits
+                    .get(target)
+                    .is_some_and(|ids| ids.contains(id)))
+    };
+    // Only the retained marker supplies exclusions.
+    for (target, id, evidence) in &sources.evidence {
+        if id == mixins::MIXIN
+            && let Some(config @ MetadataValue::Object(_)) = evidence.node.known_root()
+            && let Err(reason) = mixins::local_traits(
+                config,
+                &schema::GapNodes::new(config, &evidence.node.gaps),
+                |key| has_trait(traits, target, key) || is_incomplete(target, key),
+            )
+        {
+            files[evidence.origin.order.0].push(Diagnostic {
+                kind: DiagnosticKind::InvalidMixinTrait {
+                    target: target.clone(),
+                    reason,
+                },
+                primary: evidence.origin.first.clone(),
+                related: None,
+            });
+        }
+    }
     let Ok(mut exclusions) = mixins::mixin_exclusions(
         traits,
-        |target, id| {
-            (id == defaults::ID && sources.defaults.unresolved.contains(target))
-                || (schema::CONSTRAINTS.contains(&id)
-                    && sources
-                        .incomplete_traits
-                        .get(target)
-                        .is_some_and(|ids| ids.contains(id)))
-        },
+        is_incomplete,
         |id| operation::is_operation(id, declarations),
         |id, kind| {
             let (file_index, primary) = locations.remove(id).expect("indexed mixin application");
