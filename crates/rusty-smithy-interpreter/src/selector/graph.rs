@@ -133,6 +133,7 @@ pub(super) struct Graph<'a> {
     pub root_count: usize,
     pub has_missing_errors: bool,
     pub string_targets: Vec<usize>,
+    blocked_operations: BTreeSet<usize>,
     missing: Vec<MissingEdge<'a>>,
 }
 
@@ -198,7 +199,34 @@ impl<'a> Graph<'a> {
             }
         }
         graph.link_declared(recovery.map(|r| r.missing_members));
+        if recovery.is_some_and(|r| r.service.is_none()) {
+            // Shared endpoints must retain every owner for reverse predicates.
+            for dest in graph.root_count..graph.nodes.len() {
+                if let [("operation", owner)] = graph.nodes[dest].reverse.as_slice()
+                    && graph.nodes[*owner].kind == "service"
+                {
+                    let _ = graph.blocked_operations.insert(dest);
+                }
+            }
+        }
         graph
+    }
+
+    pub(super) fn without_blocked_operations(&self) -> Option<Self> {
+        if self.blocked_operations.is_empty() {
+            return None;
+        }
+        let mut graph = self.clone();
+        for dest in std::mem::take(&mut graph.blocked_operations) {
+            graph.nodes[dest].reverse.clear();
+        }
+        for node in &mut graph.nodes {
+            if node.kind == "service" {
+                node.forward
+                    .retain(|(_, dest)| !self.blocked_operations.contains(dest));
+            }
+        }
+        Some(graph)
     }
 
     fn add(&mut self, id: &str, kind: &'static str, model: &'a Model) {

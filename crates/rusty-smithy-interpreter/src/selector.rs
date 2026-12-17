@@ -575,6 +575,25 @@ impl Graph<'_> {
         steps: &Selector<'_>,
         applications: &[(&str, &str)],
     ) -> Rc<Matches> {
+        let mut matches = self.typed_targets(selector, steps, applications);
+        // A declared operation defeats negation, but cannot alone justify
+        // a positive match when another error blocks recovery.
+        if !matches.is_empty()
+            && let Some(graph) = self.without_blocked_operations()
+            && let Ok(steps) = parser::parse(selector)
+        {
+            let independent = graph.typed_targets(selector, &steps, applications);
+            Rc::make_mut(&mut matches).retain(|index| independent.contains(index));
+        }
+        matches
+    }
+
+    fn typed_targets(
+        &self,
+        selector: &str,
+        steps: &Selector<'_>,
+        applications: &[(&str, &str)],
+    ) -> Rc<Matches> {
         let mut recovered = self.recover_data_targets(selector, steps, applications);
         if !self.string_targets.is_empty()
             && let Ok(steps) = parser::parse(selector)
@@ -989,6 +1008,7 @@ fn constraint(traits: &Traits) -> Option<&str> {
 }
 
 pub(super) struct Recovery<'a> {
+    pub service: Option<&'a str>,
     pub unavailable_mixins: &'a BTreeSet<&'a str>,
     pub missing_errors: &'a BTreeMap<String, BTreeSet<String>>,
     pub missing_members: &'a BTreeMap<String, String>,
@@ -1032,9 +1052,11 @@ impl Model {
         sources: &ValidationSources,
         declarations: &Declarations<'_>,
         rejected: &Rejected,
+        service: Option<&str>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let recovery = Recovery {
+            service,
             missing_errors: &sources.io_uses.missing_errors,
             missing_members: &sources.missing_members,
             unavailable_mixins: &sources
@@ -1044,7 +1066,7 @@ impl Model {
                 .map(String::as_str)
                 .collect(),
         };
-        self.visit_selectors(Some(&recovery), |target, id, kind| {
+        self.check_recovered_selectors(&recovery, |target, id, kind| {
             // Dedicated checks already report these invalid targets.
             if rejected.0.get(target).is_some_and(|ids| ids.contains(id))
                 || (matches!(
@@ -1079,10 +1101,55 @@ impl Model {
         })
     }
 
-    fn visit_selectors<E>(
+    fn check_recovered_selectors<E>(
         &self,
-        recovery: Option<&Recovery<'_>>,
+        recovery: &Recovery<'_>,
         mut report: impl FnMut(&str, &str, DiagnosticKind) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let Some(service) = recovery.service else {
+            return self.visit_selectors(Some(recovery), report);
+        };
+        let mut original = Vec::new();
+        let mut failed = BTreeSet::new();
+        self.visit_selectors(Some(recovery), |target, id, kind| {
+            if matches!(kind, DiagnosticKind::InvalidTraitTarget { .. }) {
+                let _ = failed.insert((target, id));
+            }
+            original.push((target, id, kind));
+            Ok::<(), E>(())
+        })?;
+        if !failed.is_empty()
+            && let Some(corrected) = self.repair_service_operation(service)
+        {
+            // A fresh visit isolates predicate and :root caches. A new failure
+            // invalidates the replacement, even if it fixed another application.
+            let mut remaining = BTreeSet::new();
+            let checked = corrected.visit_selectors(None, |target, id, kind| {
+                if !matches!(kind, DiagnosticKind::InvalidTraitTarget { .. })
+                    || !failed.contains(&(target, id))
+                {
+                    return Err(());
+                }
+                let _ = remaining.insert((target, id));
+                Ok(())
+            });
+            if checked.is_ok() {
+                original.retain(|&(target, id, ref kind)| {
+                    !matches!(kind, DiagnosticKind::InvalidTraitTarget { .. })
+                        || remaining.contains(&(target, id))
+                });
+            }
+        }
+        for (target, id, kind) in original {
+            report(target, id, kind)?;
+        }
+        Ok(())
+    }
+
+    fn visit_selectors<'a, E>(
+        &'a self,
+        recovery: Option<&Recovery<'_>>,
+        mut report: impl FnMut(&'a str, &'a str, DiagnosticKind) -> Result<(), E>,
     ) -> Result<(), E> {
         if self.traits.is_empty() {
             return Ok(());

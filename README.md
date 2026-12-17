@@ -24,7 +24,8 @@ sparse collections, length and range. Unknown structure fields warn;
 unknown union members fail. Assembly and interchange also check declared
 trait conflicts and [trait selectors](crates/integration-tests/fixtures/selectors)
 against effective shapes and members after mixin expansion and reconciliation.
-See the [trait value comparison](crates/integration-tests/fixtures/traits#trait-values).
+See the [trait value comparison](crates/integration-tests/fixtures/traits#trait-values)
+and [recursive service validation corpus](crates/integration-tests/fixtures/graph).
 Enum members target `smithy.api#Unit`. Assembly infers missing string values
 from member names after merging applications. Integer values must be explicit
 signed 32-bit integers. String enums can be map keys.

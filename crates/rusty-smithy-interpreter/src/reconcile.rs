@@ -21,11 +21,12 @@ impl Graph {
         &mut self,
         files: &[(&'a str, &'a Document)],
         index: Index<'a>,
+        blocked: bool,
         mut local: impl FnMut(Diagnostic),
     ) -> Model {
         let mut entities = Vec::new();
         let checks = (&self.omitted, &mut entities);
-        let Ok(model) = crate::assemble_pass(files, index, Some(checks), &mut |d| {
+        let Ok(model) = crate::assemble_pass(files, index, Some(checks), blocked, &mut |d| {
             match d.kind {
                 Kind::MixinCycle(_) | Kind::ReusedOperationIo(_) => self.early.push(d),
                 Kind::MissingIndex(_) | Kind::DuplicateIndex(..) | Kind::IndexGap(..) => {
@@ -43,11 +44,12 @@ impl Graph {
 pub(super) fn validate<'a, E>(
     files: &[(&'a str, &'a Document)],
     index: Index<'a>,
+    blocked: bool,
     emit: &mut Emit<'_, E>,
 ) -> Result<Model, E> {
     let mut local = Vec::new();
     let mut graph = Graph::default();
-    let model = graph.collect(files, index, |d| local.push(d));
+    let model = graph.collect(files, index, blocked, |d| local.push(d));
     let conflicts: BTreeSet<_> = local
         .iter()
         .filter_map(|d| match &d.kind {
@@ -120,7 +122,7 @@ fn witnesses(files: &[(&str, &Document)], conflicts: &BTreeSet<&str>) -> Graph {
             retained
         });
         folded.retain(|_, id| declarations.contains_key(id));
-        drop(graph.collect(files, (declarations, folded), |_| {}));
+        drop(graph.collect(files, (declarations, folded), true, |_| {}));
         let mut fresh = HashSet::new();
         for (source, target) in [
             (graph.early, &mut results.early),

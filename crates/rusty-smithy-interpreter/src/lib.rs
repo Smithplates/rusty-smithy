@@ -769,20 +769,30 @@ fn assemble_model<'d, E>(
     emit: &mut Emit<'_, E>,
 ) -> Result<Model, E> {
     let mut folded_ids = HashMap::new();
-    let declarations = index_declarations(files, &mut folded_ids, emit)?;
+    let mut blocked = false;
+    let declarations = index_declarations(files, &mut folded_ids, &mut |d| {
+        blocked |= d.severity() >= Severity::Danger;
+        emit(d)
+    })?;
     let index = (declarations, folded_ids);
     if index.0.values().any(|d| !d.repeats.is_empty()) {
-        return reconcile::validate(files, index, emit);
+        return reconcile::validate(files, index, blocked, emit);
     }
-    assemble_pass(files, index, None, emit)
+    assemble_pass(files, index, None, blocked, emit)
 }
 
 fn assemble_pass<'d, E>(
     files: &[(&'d str, &'d Document)],
     (mut declarations, folded_ids): reconcile::Index<'d>,
     graph: Option<reconcile::EntityChecks<'_>>,
-    emit: &mut Emit<'_, E>,
+    blocked: bool,
+    output: &mut Emit<'_, E>,
 ) -> Result<Model, E> {
+    let mut errors = 0;
+    let emit: &mut Emit<'_, E> = &mut |d| {
+        errors += usize::from(d.severity() >= Severity::Danger);
+        output(d)
+    };
     let mut raw_mixins = BTreeMap::new();
     let file_state = collect_file_state(files, &declarations, &mut raw_mixins, emit)?;
     let mut parents = mixins::unique_parents(&raw_mixins);
@@ -845,7 +855,7 @@ fn assemble_pass<'d, E>(
         &mut record,
     )?;
     comparisons.into_iter().try_for_each(&mut record)?;
-    validate_relationships(
+    let service = validate_relationships(
         &model,
         &declarations,
         (&entities, graph),
@@ -854,8 +864,26 @@ fn assemble_pass<'d, E>(
         (&expansion, &rejected),
         &mut record,
     )?;
-    model.check_selectors(&sources, &declarations, &invalid, emit)?;
-    model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
+    if let Some(owner) = service
+        && !blocked
+        && errors == 1
+    {
+        // Metadata errors also block repair. Keep their diagnostics last.
+        let mut metadata = Vec::new();
+        model.metadata = metadata::assemble_metadata(files, &declarations, &mut |d| {
+            metadata.push(d);
+            Ok::<_, E>(())
+        })?;
+        let retry = metadata
+            .iter()
+            .all(|d| d.severity() == Severity::Warning)
+            .then_some(owner.as_str());
+        model.check_selectors(&sources, &declarations, &invalid, retry, output)?;
+        metadata.into_iter().try_for_each(output)?;
+    } else {
+        model.check_selectors(&sources, &declarations, &invalid, None, output)?;
+        model.metadata = metadata::assemble_metadata(files, &declarations, output)?;
+    }
     Ok(model)
 }
 
@@ -1031,10 +1059,23 @@ fn validate_relationships<'a, E>(
     checks: ExpansionChecks<'_>,
     (expansion, rejected): (&mixins::Expansion<'a>, &HashSet<String>),
     emit: &mut Emit<'_, E>,
-) -> Result<(), E> {
+) -> Result<Option<String>, E> {
+    let mut service = None;
     entities.check(
         declarations,
-        |report| model.check_entity_targets(|target| declarations.contains_key(target), report),
+        |report| {
+            model.check_entity_targets(
+                |target| declarations.contains_key(target),
+                &mut |id, edge, kind| {
+                    if edge.role == "operations"
+                        && matches!(model.shapes.get(id), Some(ResolvedShape::Service(_)))
+                    {
+                        service = Some(id.to_owned());
+                    }
+                    report(id, edge, kind)
+                },
+            )
+        },
         emit,
     )?;
     let (omitted, mut graph) = graph.unzip();
@@ -1063,7 +1104,8 @@ fn validate_relationships<'a, E>(
         |report| model.check_resource_bindings(report),
         &mut |d| collect(d, emit),
     )?;
-    model.check_conflicts(&sources.origins, declarations, &sources.io_uses, emit)
+    model.check_conflicts(&sources.origins, declarations, &sources.io_uses, emit)?;
+    Ok(service.filter(|_| graph.is_none_or(|events| events.is_empty())))
 }
 
 fn validate_expansion<'a, E>(
