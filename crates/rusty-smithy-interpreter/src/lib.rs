@@ -1318,6 +1318,9 @@ fn check_expanded_enums<'a, E>(
     if selected.is_none() {
         expansion
             .local_mixins
+            .settle_root_defaults(declarations, &mut sources.defaults);
+        expansion
+            .local_mixins
             .check_enum_occurrences(declarations, model, sources, emit)?;
     }
     expansion.diagnostics.drain(..).try_for_each(&mut *emit)?;
