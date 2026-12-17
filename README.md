@@ -163,7 +163,9 @@ take precedence.
 Resource mixins contribute traits only. Ordinary relationships cannot target
 mixins. IDL and JSON writers preserve direct mixins and emit only locally
 introduced applications on inherited members. They also preserve local
-service properties and operation errors, including explicit repeats of inherited values.
+service properties and operation errors, including explicit repeats of inherited
+values. Operation input and output are local and can be edited directly on
+`ResolvedOperation` before re-expansion or serialization.
 
 Assembly and interchange check relationship kinds, identifier and property
 bindings, lifecycle traits, containment cycles and case-insensitive collisions
@@ -181,9 +183,17 @@ same resolver. A missing import never falls back to a local or prelude shape.
 
 ## Exchange assembled models
 
+When upgrading hand-built models, add `..Model::default()` to struct literals
+to initialize the new `introduced_bindings` field. For models with mixins,
+start with local declarations and call `model.expand_mixins(&parents)?`.
+This records local service bindings and operation errors before inheritance.
+Setting `model.mixins` on already expanded shapes cannot recover that information.
+
 `Model::visit` lends metadata and all assembled shapes, including synthetic
-collections, to a fallible visitor. The two writers in
-`rusty_smithy_serialization` use this traversal:
+collections, to a fallible visitor. The writers in `rusty_smithy_serialization`
+use `Model::visit_introduced_bindings` to borrow local service bindings and
+operation errors. `ModelVisitor::visit_operation_bindings` receives either
+error list according to the traversal, along with the current input and output:
 
 ```rust
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};

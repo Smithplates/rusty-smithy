@@ -1,10 +1,12 @@
 //! Effective inheritance through the public model API.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 
-use rusty_smithy_ast::StatementKind;
+use rusty_smithy_ast::{SimpleType, StatementKind};
 use rusty_smithy_interpreter::{
-    DiagnosticKind as Kind, MetadataValue as Value, Model, ResolvedShape, assemble,
+    DiagnosticKind as Kind, IntroducedBindings, MetadataValue as Value, Model, ModelVisitor,
+    OperationRef, ResolvedOperation, ResolvedService, ResolvedShape, UNIT, assemble,
     assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
@@ -794,15 +796,20 @@ fn writers_reject_duplicate_constructed_operation_errors(json: bool, introduced:
     ))
     .unwrap();
     let mut model = assemble(&[("model", &doc)]).unwrap();
-    let bindings = if introduced {
-        &mut model.introduced_bindings
+    let errors = if introduced {
+        let IntroducedBindings::Operation(errors) =
+            model.introduced_bindings.get_mut("example#O").unwrap()
+        else {
+            panic!("expected introduced operation errors");
+        };
+        errors
     } else {
-        &mut model.shapes
+        let ResolvedShape::Operation(operation) = model.shapes.get_mut("example#O").unwrap() else {
+            panic!("expected operation");
+        };
+        &mut operation.errors
     };
-    let ResolvedShape::Operation(operation) = bindings.get_mut("example#O").unwrap() else {
-        panic!("expected operation");
-    };
-    operation.errors.push("example#E".into());
+    errors.push("example#E".into());
     let error = if json {
         to_json_ast(&model).unwrap_err()
     } else {
@@ -1580,6 +1587,44 @@ fn rejects_inconsistent_service_bindings(change: &str) {
     assert!(to_idl(&model).is_err());
 }
 
+#[test_case("missing"; "missing empty operation provenance")]
+#[test_case("stale"; "stale operation provenance")]
+#[test_case("wrong kind"; "service provenance on operation")]
+#[test_case("absent shape"; "operation provenance without shape")]
+fn rejects_inconsistent_operation_bindings(change: &str) {
+    let source = format!(
+        "{HEADER}@error(\"client\") structure E {{}}\n@error(\"client\") structure Other {{}}\n\
+         @mixin operation Base {{ errors: [E] }}\noperation O with [Base] {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let mut model = assemble(&[("api", &doc)]).unwrap();
+    let id = "example#O";
+    match change {
+        "missing" => model.introduced_bindings.clear(),
+        "stale" => {
+            drop(model.introduced_bindings.insert(
+                id.into(),
+                IntroducedBindings::Operation(vec!["example#Other".into()]),
+            ));
+        }
+        "wrong kind" => {
+            drop(model.introduced_bindings.insert(
+                id.into(),
+                IntroducedBindings::Service(ResolvedService::default()),
+            ));
+        }
+        "absent shape" => drop(model.shapes.remove(id)),
+        _ => unreachable!(),
+    }
+    let expected = Kind::MixinConflict(id.into());
+    assert_eq!(model.validate_mixins(), Err(expected.clone()));
+    let edges = model.mixins.clone();
+    assert_eq!(model.expand_mixins(&edges), Err(expected.clone()));
+    assert_eq!(model.clone().into_expanded_mixins(&edges), Err(expected));
+    assert!(to_json_ast(&model).is_err());
+    assert!(to_idl(&model).is_err());
+}
+
 #[test]
 fn operation_inherits_errors_and_inline_input_members() {
     let source = format!(
@@ -2310,22 +2355,93 @@ fn first_mixin_expansion_rejects_duplicate_operation_errors(mutable: bool) {
     }
 }
 
-#[test_case(false, Some("Base"), "one", "example#Old"; "mutable same graph")]
-#[test_case(true, Some("Base"), "one", "example#Old"; "consuming same graph")]
-#[test_case(false, Some("Other"), "two", "example#New"; "mutable replaced parent")]
-#[test_case(true, Some("Other"), "two", "example#New"; "consuming replaced parent")]
-#[test_case(false, None, "one", "example#Old"; "mutable empty graph")]
-#[test_case(true, None, "one", "example#Old"; "consuming empty graph")]
+#[test_case("example#NewIo", "example#Response"; "edit input")]
+#[test_case("example#Request", "example#NewIo"; "edit output")]
+#[test_case("example#NewIo", "example#NewIo"; "edit input and output")]
+#[test_case(UNIT, UNIT; "edit input and output to Unit")]
+fn preserves_mixed_operation_io_edits(input: &str, output: &str) {
+    #[derive(Default)]
+    struct OperationVisitor<'a>(Option<OperationRef<'a>>);
+
+    impl<'a> ModelVisitor<'a> for OperationVisitor<'a> {
+        type Error = Infallible;
+
+        fn visit_metadata(&mut self, _: &str, _: &Value) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn visit_simple(&mut self, _: &str, _: SimpleType) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn visit_operation_bindings(
+            &mut self,
+            id: &'a str,
+            operation: OperationRef<'a>,
+            _: &ResolvedOperation,
+        ) -> Result<(), Self::Error> {
+            if id == "example#O" {
+                self.0 = Some(operation);
+            }
+            Ok(())
+        }
+    }
+
+    let source = format!(
+        "{HEADER}@error(\"client\") structure Old {{}}\n@error(\"server\") structure Local {{}}\n\
+         @mixin operation Base {{ errors: [Old] }}\n\
+         structure Request {{}}\nstructure Response {{}}\nstructure NewIo {{}}\n\
+         operation O with [Base] {{ input: Request, output: Response, errors: [Local] }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let mut model = assemble(&[("api", &doc)]).unwrap();
+    let ResolvedShape::Operation(operation) = model.shapes.get_mut("example#O").unwrap() else {
+        panic!("expected operation");
+    };
+    operation.input = input.into();
+    operation.output = output.into();
+    assert_eq!(operation.errors, ["example#Old", "example#Local"]);
+    model.validate_mixins().unwrap();
+
+    let mut visitor = OperationVisitor::default();
+    model.visit(&mut visitor).unwrap();
+    let operation = visitor.0.unwrap();
+    assert_eq!((operation.input, operation.output), (input, output));
+    assert_eq!(operation.errors, ["example#Old", "example#Local"]);
+    model.visit_introduced_bindings(&mut visitor).unwrap();
+    let operation = visitor.0.unwrap();
+    assert_eq!((operation.input, operation.output), (input, output));
+    assert_eq!(operation.errors, ["example#Local"]);
+
+    let parents = model.mixins.clone();
+    let mut replay = model.clone();
+    replay.expand_mixins(&parents).unwrap();
+    assert_eq!(replay, model);
+    assert_eq!(replay.into_expanded_mixins(&parents).unwrap(), model);
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+    let files = to_idl(&model).unwrap();
+    let reload = parse_document(&files["example.smithy"]).unwrap();
+    assert_eq!(assemble(&[("reload", &reload)]).unwrap(), model);
+}
+
+#[test_case(false, Some("Base"), "one", "example#Old", "example#A"; "mutable same graph")]
+#[test_case(true, Some("Base"), "one", "example#Old", "example#A"; "consuming same graph")]
+#[test_case(false, Some("Other"), "two", "example#New", "example#B"; "mutable replaced parent")]
+#[test_case(true, Some("Other"), "two", "example#New", "example#B"; "consuming replaced parent")]
+#[test_case(false, None, "one", "example#Old", "example#A"; "mutable empty graph")]
+#[test_case(true, None, "one", "example#Old", "example#A"; "consuming empty graph")]
 fn reexpands_introduced_service_bindings(
     consume: bool,
     parent: Option<&str>,
     version: &str,
     inherited_error: &str,
+    inherited_operation: &str,
 ) {
     let doc = parse_document(&format!(
-        "{HEADER}@mixin service Base {{ version: \"one\" }}\n\
-         @mixin service Other {{ version: \"two\" }}\n\
+        "{HEADER}@mixin service Base {{ version: \"one\", operations: [A] }}\n\
+         @mixin service Other {{ version: \"two\", operations: [B] }}\n\
          service Child with [Base] {{}}\n\
+         operation A {{}}\noperation B {{}}\n\
          @error(\"client\") structure Old {{}}\n\
          @error(\"client\") structure New {{}}\n\
          @error(\"client\") structure Local {{}}\n\
@@ -2350,15 +2466,16 @@ fn reexpands_introduced_service_bindings(
         panic!("expected service");
     };
     assert_eq!(child.version.as_deref(), Some(version));
+    assert_eq!(child.operations, [inherited_operation.into()].into());
     if parent.is_some() {
-        let ResolvedShape::Service(local) = &model.introduced_bindings["example#Child"] else {
+        let IntroducedBindings::Service(local) = &model.introduced_bindings["example#Child"] else {
             panic!("expected introduced service bindings");
         };
-        assert_eq!(local.version, None);
-        let ResolvedShape::Operation(local) = &model.introduced_bindings["example#Get"] else {
+        assert_eq!(local, &ResolvedService::default());
+        let IntroducedBindings::Operation(local) = &model.introduced_bindings["example#Get"] else {
             panic!("expected introduced operation bindings");
         };
-        assert_eq!(local.errors, ["example#Local"]);
+        assert_eq!(local, &["example#Local"]);
     } else {
         assert!(model.introduced_bindings.is_empty());
     }

@@ -1,6 +1,6 @@
 use rusty_smithy_interpreter::{
-    Diagnostic, DiagnosticKind as Kind, MetadataValue, ResolvedShape, SourceRange, assemble,
-    assemble_with_diagnostics,
+    Diagnostic, DiagnosticKind as Kind, IntroducedBindings, MetadataValue, ResolvedShape,
+    SourceRange, assemble, assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
@@ -1199,10 +1199,10 @@ fn compatible_operation_mixins_use_first_error_order(reverse: bool) {
         assert_eq!(operation.errors, expected);
     }
     assert_eq!(model.shapes["example#O"], model.shapes["example#M"]);
-    let ResolvedShape::Operation(local) = &model.introduced_bindings["example#O"] else {
+    let IntroducedBindings::Operation(local) = &model.introduced_bindings["example#O"] else {
         panic!("expected introduced operation bindings");
     };
-    assert_eq!(local.errors, Vec::<String>::new());
+    assert_eq!(local, &Vec::<String>::new());
     let mut expanded = model.clone();
     expanded.expand_mixins(&model.mixins).unwrap();
     assert_eq!(expanded, model);
@@ -2390,10 +2390,10 @@ fn preserves_first_operation_error_order(
         assert_eq!(op.errors, expected);
     } else {
         assert_eq!(op.errors, ["example#C", expected[0], expected[1]]);
-        let ResolvedShape::Operation(local) = &model.introduced_bindings["example#O"] else {
+        let IntroducedBindings::Operation(local) = &model.introduced_bindings["example#O"] else {
             panic!("expected introduced operation bindings");
         };
-        assert_eq!(local.errors, introduced);
+        assert_eq!(local, introduced);
     }
     assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
     let output = to_idl(&model).unwrap();

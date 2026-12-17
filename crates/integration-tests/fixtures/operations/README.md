@@ -22,6 +22,12 @@ probe, reversing compatible declarations with `errors: [A B]` and
 `errors: [B C A]` over a mixin with `errors: [C]` changed whether the serialized
 local list included `C`.
 
+Java `4a9450b` accepts a consumer of `@mixin operation Base { errors: [Old] }`
+with named input and output structures or explicit `Unit`. Its JSON retains
+the consumer's I/O targets and emits only its declared errors. Rust also
+preserves I/O changes made on the resolved consumer through mixin replay and
+both writers.
+
 The offline tests compare compact JSON byte for byte and reload both writers'
 IDL. Java emits 2.1 headers and can inline default-named I/O. The fixture
 loader changes only the header to 2.0. Rust emits explicit named references.

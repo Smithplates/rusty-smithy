@@ -157,6 +157,38 @@ and objects. Their `name` and `value` fields still compare as nonempty text.
 An enum wire value also matches the empty prefix, suffix and substring in
 Java `4a9450b`. Rust preserves all three comparisons when the key is missing.
 
+For `enum E with [Base] { Y }`, Java `4a9450b` accepts either enum alias
+on a resolved `@mixin enum Base { X }`. Negating that parent match or
+negating `[trait|enum|(length)>1]` on `E` gives `TraitTarget`. If `Base`
+is missing, Java reports the missing mixin. Rust still knows that `Base`
+has both the `@mixin` and synthetic enum keys. On `E`, Rust retains `Y`
+and any settled wire value, but the parent may supply more members. A
+complete enum has an exact array length. On legacy `@enum` strings the
+aliases still look up the ordinary trait.
+The missing mixin's enum containers still compare as empty text.
+Its documentation has no child properties, but its tags may have values.
+
+Java `4a9450b` follows the member edge of a resolved enum mixin in both
+directions and rejects empty `enum` and `intEnum` shapes. Rust uses an
+unnamed member on an unresolved enum mixin and on an incomplete enum with
+no known members. An empty-enum selector cannot make another trait eligible.
+A later resolved parent can replace an enum member's documentation and
+tags in Java. Rust keeps those synthetic fields provisional until the
+effective member traits settle; `@deprecated` and the `internal` tag
+still project when their marker keys are known.
+
+Java `4a9450b` exposes `enumValue` and its trait edge on resolved string
+and integer enum members. Rust retains both for a missing mixin member;
+it does not assume the wire value. Java rejects negating documentation
+when the parent member supplies it. Rust also rejects that negation
+when the parent is missing because its member could supply documentation
+by name or through either direction of the trait edge.
+
+Java rejects empty lists, maps, and unions, and accepts empty structures.
+Rust retains a member on missing mixin parents of the first three kinds.
+Selectors requiring an empty list, map, or union cannot supply optional
+traits; selectors requiring an empty structure still can.
+
 Both implementations accept repeated `(length)`
 on ID components and service versions. `[service|version|missing ?= false]`
 matches a service: the scalar version has no `missing` property. ID
@@ -325,6 +357,9 @@ third errors both being servers leaves one assignment uncovered.
 Adding narrower copies of those arms with a fourth error guard does not
 change the match. Rust removes subsumed conjunctions before applying the
 mixed-alternative limit.
+The exclusion also rejects either value inherited through an operation
+mixin. A separate server arm complements the top-down guard and admits
+both values. Rust retains this match when the inherited error is missing.
 Wrapping the client exclusion in `:test` or `:in`, even nested across an
 `:is(operation, service)` filter, still rejects both values in Java `4a9450b`.
 An alternative `operation` arm admits client; `service` does not. Traversing

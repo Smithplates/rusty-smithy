@@ -2281,8 +2281,10 @@ impl Graph<'_> {
         match step {
             Step::Type(name) => Some(is_kind(node.kind, name)),
             Step::Attribute(_) | Step::Local(_) => match state.1 {
-                Some(value) => attribute::with_error(value, |scope| step.local_match(node, scope)),
-                None => attribute::alternatives(None, |scope| step.local_match(node, scope)),
+                Some(value) => {
+                    attribute::with_error(self, value, |scope| step.local_match(node, scope))
+                }
+                None => attribute::alternatives(self, None, |scope| step.local_match(node, scope)),
             },
             Step::Test(args) => local_result(
                 args.iter()
@@ -2327,7 +2329,7 @@ impl Graph<'_> {
             Step::Attribute(_) | Step::Local(_) if node.eligible_traits.is_some() => self
                 .error_filter((i, None), step, evidence)
                 .unwrap_or(evidence.allows_inherited_traits()),
-            Step::Attribute(attr) => attr.matches(node, None),
+            Step::Attribute(attr) => attr.matches(self, node, None),
             Step::Local(_) => self
                 .error_filter((i, None), step, evidence)
                 .unwrap_or(evidence.allows_unknown_errors()),

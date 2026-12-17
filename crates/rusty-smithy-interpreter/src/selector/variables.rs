@@ -252,7 +252,7 @@ impl Coverage {
     // independently, but synthesize only the first combined emission.
     fn include(&mut self, context: &Context<'_>, node: &Vertex<'_>, arm: &Selector<'_>) -> Arm {
         let endpoint = OnceCell::new();
-        let [client, server] = choices(Some(context), &endpoint, |scope| {
+        let [client, server] = choices(context.graph, Some(context), &endpoint, |scope| {
             arm.local_match(node, scope)
         })
         .map(|result| result == Some(true));
@@ -1222,7 +1222,9 @@ impl<'a> Context<'a> {
     ) -> bool {
         loop {
             let endpoint = OnceCell::new();
-            let outcomes = choices(Some(self), &endpoint, |scope| step.local_match(node, scope));
+            let outcomes = choices(self.graph, Some(self), &endpoint, |scope| {
+                step.local_match(node, scope)
+            });
             let allow_unknown = evidence.allows_unknown_errors()
                 || (evidence.probes_mixins() && node.eligible_traits.is_some());
             let [client, server] = outcomes.map(|hit| hit.unwrap_or(allow_unknown));
@@ -1372,9 +1374,11 @@ impl<'a> Context<'a> {
         }
         match step {
             Step::Type(name) => is_kind(node.kind, name),
-            Step::Attribute(attr) => attr.matches(node, Some(self)),
+            Step::Attribute(attr) => attr.matches(self.graph, node, Some(self)),
             Step::Local(_) => {
-                alternatives(Some(self), |scope| step.local_match(node, scope)) == Some(true)
+                alternatives(self.graph, Some(self), |scope| {
+                    step.local_match(node, scope)
+                }) == Some(true)
             }
             _ if self.probe.is_none() && node.traits.is_none() && !step.uses_variables() => {
                 graph.matches_filter(step, i, Evidence::ORDINARY)
@@ -1431,13 +1435,14 @@ impl<'a> Context<'a> {
                 if arg.selector.is_local
                     && (graph.has_required_traits || step.uses_variables()) =>
             {
-                alternatives(Some(self), |scope| step.local_match(node, scope)).unwrap_or_else(
-                    || {
-                        graph.has_missing_errors
-                            && matches!(step, Step::Not(_))
-                            && !self.possible(i, &arg.selector.steps, &self.bindings)
-                    },
-                )
+                alternatives(self.graph, Some(self), |scope| {
+                    step.local_match(node, scope)
+                })
+                .unwrap_or_else(|| {
+                    graph.has_missing_errors
+                        && matches!(step, Step::Not(_))
+                        && !self.possible(i, &arg.selector.steps, &self.bindings)
+                })
             }
             Step::Not(arg) => !self.test(i, arg, Check::Negated),
             Step::In(arg) => self.test(i, arg, Check::Membership),
@@ -1450,7 +1455,9 @@ impl<'a> Context<'a> {
     fn first_store_input(&self, source: &Matches, filters: &[Step<'_>]) -> Option<usize> {
         'candidate: for &i in source {
             for step in filters {
-                if !alternatives(None, |scope| step.local_match(self.graph.vertex(i), scope))? {
+                if !alternatives(self.graph, None, |scope| {
+                    step.local_match(self.graph.vertex(i), scope)
+                })? {
                     continue 'candidate;
                 }
             }
@@ -1482,7 +1489,7 @@ impl<'a> Context<'a> {
         let mut reads = BTreeSet::from([name]);
         for step in &tail[prefix..] {
             if step.is_independent_filter()
-                && alternatives(None, |scope| {
+                && alternatives(self.graph, None, |scope| {
                     step.local_match(self.graph.vertex(first), scope)
                 }) == Some(true)
             {

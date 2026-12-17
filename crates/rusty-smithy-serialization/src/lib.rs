@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rusty_smithy_ast::{is_valid_absolute_root_id, is_valid_identifier};
 use rusty_smithy_interpreter::{
-    DiagnosticKind, ENUM_VALUE, EntityRef, MetadataValue, Model, ResolvedOperation, ResolvedShape,
+    DiagnosticKind, ENUM_VALUE, EntityRef, MetadataValue, Model, OperationRef, ResolvedShape,
     prelude,
 };
 
@@ -41,10 +41,10 @@ fn add_targets<'a>(fields: &mut Fields<'a>, name: &'static str, ids: &'a BTreeSe
     }
 }
 
-fn operation_fields(operation: &ResolvedOperation) -> Fields<'_> {
+fn operation_fields(operation: OperationRef<'_>) -> Fields<'_> {
     let mut fields = vec![
-        ("input", Field::Target(&operation.input)),
-        ("output", Field::Target(&operation.output)),
+        ("input", Field::Target(operation.input)),
+        ("output", Field::Target(operation.output)),
     ];
     if !operation.errors.is_empty() {
         fields.push((

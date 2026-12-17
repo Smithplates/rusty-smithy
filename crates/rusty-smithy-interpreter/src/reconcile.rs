@@ -1,7 +1,7 @@
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind as Kind, Emit, Model, ResolvedMember, ResolvedShape,
-    SourceRange, aggregate::TargetKinds, entity, mixins, namespace, operation, shape_id,
-    top_level_shapes,
+    Declarations, Diagnostic, DiagnosticKind as Kind, Emit, IntroducedBindings, Model,
+    ResolvedMember, ResolvedShape, SourceRange, aggregate::TargetKinds, entity, mixins, namespace,
+    operation, shape_id, top_level_shapes,
 };
 use rusty_smithy_ast::{
     Document, EntityPropertyKind as Property, Shape, ShapeKind, SpannedText, Target,
@@ -523,10 +523,13 @@ pub(super) fn compare(
     {
         let first = &declarations[&id];
         let edges = mixins::distinct(&raw, |parent| cyclic.contains(parent));
-        let local = model
-            .introduced_bindings
-            .contains_key(&id)
-            .then(|| definition.clone());
+        let local = if model.introduced_bindings.contains_key(&id) {
+            IntroducedBindings::capture(&definition)
+        } else {
+            None
+        };
+        let same_parents =
+            mixins::has_same_parents(parents.get(id.as_str()).map(Vec::as_slice), &edges);
         let mut origins = HashMap::new();
         let mut complete = true;
         let mut local_rejected = candidate_rejections.rejected_members(&id);
@@ -565,7 +568,7 @@ pub(super) fn compare(
         );
         let canonical = &model.shapes[&id];
         let rejections = composition.rejections.get(&id).unwrap_or(&empty);
-        if !mixins::has_same_parents(parents.get(id.as_str()).map(Vec::as_slice), &edges)
+        if !same_parents
             || !canonical.is_equivalent(&definition, (rejections, &candidate_rejections))
         {
             let names = cases.entry(id.clone()).or_insert_with(|| {
@@ -715,34 +718,41 @@ fn check_cases(
     }
 }
 
-impl ResolvedShape {
-    fn align_errors(&mut self, canonical: &Self, model: &Model, parents: &[mixins::Parent<'_>]) {
-        if let (Self::Operation(last), Self::Operation(first)) = (self, canonical) {
-            let inherited: HashSet<_> = parents
-                .iter()
-                .filter_map(|parent| match model.shapes.get(parent.id) {
-                    Some(Self::Operation(base)) => Some(&base.errors),
-                    _ => None,
-                })
-                .flatten()
-                .map(String::as_str)
-                .collect();
-            let ordered = first
-                .errors
-                .iter()
-                .filter(|id| !inherited.contains(id.as_str()));
-            // Explicit repeats of inherited errors do not affect effective order.
-            for (slot, id) in last
-                .errors
-                .iter_mut()
-                .filter(|id| !inherited.contains(id.as_str()))
-                .zip(ordered)
-            {
-                slot.clone_from(id);
-            }
+impl IntroducedBindings {
+    fn align_errors(
+        &mut self,
+        canonical: &ResolvedShape,
+        model: &Model,
+        parents: &[mixins::Parent<'_>],
+    ) {
+        let (Self::Operation(last), ResolvedShape::Operation(first)) = (self, canonical) else {
+            return;
+        };
+        let inherited: HashSet<_> = parents
+            .iter()
+            .filter_map(|parent| match model.shapes.get(parent.id) {
+                Some(ResolvedShape::Operation(base)) => Some(&base.errors),
+                _ => None,
+            })
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        let ordered = first
+            .errors
+            .iter()
+            .filter(|id| !inherited.contains(id.as_str()));
+        // Explicit repeats of inherited errors do not affect effective order.
+        for (slot, id) in last
+            .iter_mut()
+            .filter(|id| !inherited.contains(id.as_str()))
+            .zip(ordered)
+        {
+            slot.clone_from(id);
         }
     }
+}
 
+impl ResolvedShape {
     pub(super) fn is_equivalent(
         &self,
         other: &Self,

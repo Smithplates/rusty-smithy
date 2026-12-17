@@ -3,7 +3,8 @@ use std::fmt::Write;
 
 use rusty_smithy_ast::{EnumKind, SimpleType};
 use rusty_smithy_interpreter::{
-    ENUM_VALUE, EntityRef, MemberIter, MetadataValue, Model, ModelVisitor, ResolvedOperation,
+    ENUM_VALUE, EntityRef, MemberIter, MetadataValue, Model, ModelVisitor, OperationRef,
+    ResolvedOperation,
 };
 
 use crate::{Field, Fields, validate_for_write};
@@ -154,10 +155,11 @@ impl<'a> ModelVisitor<'a> for IdlWriter<'a> {
         Ok(())
     }
 
-    fn visit_operation(
+    fn visit_operation_bindings(
         &mut self,
         id: &'a str,
-        operation: &ResolvedOperation,
+        operation: OperationRef<'a>,
+        _effective: &ResolvedOperation,
     ) -> Result<(), Self::Error> {
         self.write_fields(id, "operation", crate::operation_fields(operation))
     }

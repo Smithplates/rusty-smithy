@@ -46,7 +46,7 @@ static KINDS: LazyLock<Vec<Kind>> = LazyLock::new(|| {
             owner: None,
             has_members: false,
         };
-        if is_kind(kind, "aggregateType") || matches!(kind, "enum" | "intEnum") {
+        if is_kind(kind, "aggregateType") || graph::requires_members(kind) {
             kinds.push(Kind {
                 has_members: true,
                 ..shape
@@ -57,7 +57,9 @@ static KINDS: LazyLock<Vec<Kind>> = LazyLock::new(|| {
                 has_members: false,
             });
         }
-        kinds.push(shape);
+        if !graph::requires_members(kind) {
+            kinds.push(shape);
+        }
     }
     assert!(kinds.len() <= u64::BITS as usize);
     kinds

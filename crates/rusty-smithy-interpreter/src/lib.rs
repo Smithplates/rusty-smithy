@@ -43,7 +43,7 @@ pub type Traits = BTreeMap<String, MetadataValue>;
 
 /// A model assembled from one or more Smithy documents.
 ///
-/// Equality compares the effective model and retained mixin relationships.
+/// Equality compares the effective model, direct mixin edges and binding provenance.
 /// It ignores replay details: local declaration order before composition,
 /// redundant member declarations, resource elisions and whether enum values were inferred.
 #[derive(Clone, Debug, Default)]
@@ -59,8 +59,8 @@ pub struct Model {
     pub mixins: BTreeMap<String, Vec<String>>,
     /// Inherited trait IDs by target. Inherited members have an entry even without traits.
     pub inherited: BTreeMap<String, BTreeSet<String>>,
-    /// Service and operation bindings before composition, keyed by mixin consumer.
-    pub introduced_bindings: BTreeMap<String, ResolvedShape>,
+    /// Locally declared service bindings and operation errors, keyed by mixin consumer.
+    pub introduced_bindings: BTreeMap<String, IntroducedBindings>,
     /// Local declarations in source order for consumers where a mixin
     /// occupies a locally declared slot. Other consumers need no snapshot.
     pub overlapping_declarations: BTreeMap<String, Vec<ResolvedMember>>,
@@ -84,6 +84,37 @@ impl PartialEq for Model {
 }
 
 impl Eq for Model {}
+
+/// Local relationships retained for replay of a service or operation with mixins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IntroducedBindings {
+    /// The complete service definition before composition.
+    Service(ResolvedService),
+    /// Explicit operation errors, including repeats of inherited errors.
+    /// An empty list means all effective errors were inherited, if any.
+    Operation(Vec<String>),
+}
+
+impl IntroducedBindings {
+    fn capture(shape: &ResolvedShape) -> Option<Self> {
+        match shape {
+            ResolvedShape::Service(service) => Some(Self::Service(service.clone())),
+            ResolvedShape::Operation(operation) => Some(Self::Operation(operation.errors.clone())),
+            _ => None,
+        }
+    }
+}
+
+/// Borrowed operation relationships for traversal.
+#[derive(Clone, Copy, Debug)]
+pub struct OperationRef<'model> {
+    /// Effective input, with an explicit Unit default.
+    pub input: &'model str,
+    /// Effective output, with an explicit Unit default.
+    pub output: &'model str,
+    /// Effective or locally introduced errors, according to the traversal.
+    pub errors: &'model [String],
+}
 
 /// A fallible transformation over resolved definitions, without copying the model.
 pub trait ModelVisitor<'model> {
@@ -132,7 +163,7 @@ pub trait ModelVisitor<'model> {
         Ok(())
     }
 
-    /// Visit an operation with absolute relationships and explicit Unit defaults.
+    /// Visit an effective operation with absolute relationships and explicit Unit defaults.
     ///
     /// # Errors
     /// Returns the visitor's error when it cannot process the operation.
@@ -142,6 +173,20 @@ pub trait ModelVisitor<'model> {
         _operation: &'model ResolvedOperation,
     ) -> Result<(), Self::Error> {
         Ok(())
+    }
+
+    /// Visit operation bindings for the current traversal. Defaults to visiting
+    /// the effective operation through [`Self::visit_operation`].
+    ///
+    /// # Errors
+    /// Returns the visitor's error when it cannot process the operation.
+    fn visit_operation_bindings(
+        &mut self,
+        id: &'model str,
+        _bindings: OperationRef<'model>,
+        effective: &'model ResolvedOperation,
+    ) -> Result<(), Self::Error> {
+        self.visit_operation(id, effective)
     }
 
     /// Visit a service or resource with resolved relationships.
@@ -247,10 +292,12 @@ impl Model {
         &'model self,
         visitor: &mut V,
     ) -> Result<(), V::Error> {
-        self.visit_shapes(visitor, |_, shape| shape)
+        self.visit_shapes(visitor, |_| None)
     }
 
-    /// Like [`Self::visit`], but emit only declared service and operation bindings.
+    /// Like [`Self::visit`], with declared service bindings and operation errors.
+    /// Override [`ModelVisitor::visit_operation_bindings`] to receive declared
+    /// errors alongside the operation's current input and output.
     ///
     /// # Errors
     /// Returns the first visitor error.
@@ -258,26 +305,39 @@ impl Model {
         &'model self,
         visitor: &mut V,
     ) -> Result<(), V::Error> {
-        self.visit_shapes(visitor, |id, shape| {
-            self.introduced_bindings.get(id).unwrap_or(shape)
-        })
+        self.visit_shapes(visitor, |id| self.introduced_bindings.get(id))
     }
 
     fn visit_shapes<'model, V: ModelVisitor<'model>>(
         &'model self,
         visitor: &mut V,
-        select: impl Fn(&str, &'model ResolvedShape) -> &'model ResolvedShape,
+        introduced: impl Fn(&str) -> Option<&'model IntroducedBindings>,
     ) -> Result<(), V::Error> {
         for (key, value) in &self.metadata {
             visitor.visit_metadata(key, value)?;
         }
         for (id, shape) in &self.shapes {
-            let shape = select(id, shape);
             if let ResolvedShape::Simple(kind) = shape {
                 visitor.visit_simple(id, *kind)?;
             } else if let ResolvedShape::Operation(operation) = shape {
-                visitor.visit_operation(id, operation)?;
+                let errors = match introduced(id) {
+                    Some(IntroducedBindings::Operation(errors)) => errors,
+                    _ => &operation.errors,
+                };
+                visitor.visit_operation_bindings(
+                    id,
+                    OperationRef {
+                        input: &operation.input,
+                        output: &operation.output,
+                        errors,
+                    },
+                    operation,
+                )?;
             } else if let Some(entity) = shape.entity() {
+                let entity = match introduced(id) {
+                    Some(IntroducedBindings::Service(service)) => EntityRef::Service(service),
+                    _ => entity,
+                };
                 visitor.visit_entity(id, entity)?;
             } else {
                 visitor.visit_aggregate(

@@ -14,20 +14,30 @@ use crate::{
 
 pub(super) const SYNTHETIC_ENUM: &str = "smithy.synthetic#enum";
 
-fn enum_definition(member: &Vertex<'_>) -> Option<Value> {
+fn enum_definition(member: &Vertex<'_>, recovery: Option<&super::Recovery<'_>>) -> Option<Value> {
     let VertexId::Known(id) = &member.id else {
         return None;
     };
     let traits = member.traits.as_deref()?;
-    let Value::String(value) = traits.get(ENUM_VALUE)? else {
-        return None;
+    // The selector-only entry can keep its known name when the effective
+    // wire value is unavailable. Null marks that required, unknown field.
+    let value = match traits.get(ENUM_VALUE) {
+        _ if recovery
+            .and_then(|r| r.settled_traits.get(id))
+            .is_some_and(|settled| !settled.contains(ENUM_VALUE)) =>
+        {
+            Value::Null
+        }
+        Some(Value::String(value)) => Value::String(value.clone()),
+        _ if recovery.is_some() => Value::Null,
+        _ => return None,
     };
     let mut fields = Traits::from([
         (
             "name".into(),
             Value::String(ShapeId::split(id).member?.into()),
         ),
-        ("value".into(), Value::String(value.clone())),
+        ("value".into(), value),
     ]);
     if let Some(doc) = traits.get("smithy.api#documentation") {
         drop(fields.insert("documentation".into(), doc.clone()));
@@ -51,8 +61,16 @@ fn enum_definition(member: &Vertex<'_>) -> Option<Value> {
     Some(Value::Object(fields))
 }
 
+fn is_enum(kind: &str) -> bool {
+    matches!(kind, "enum" | "intEnum")
+}
+
+pub(super) fn requires_members(kind: &str) -> bool {
+    is_enum(kind) || matches!(kind, "list" | "map" | "union")
+}
+
 fn has_member_targets(kind: &str) -> bool {
-    !matches!(kind, "enum" | "intEnum")
+    !is_enum(kind)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -167,6 +185,7 @@ pub(super) struct Vertex<'a> {
     pub required_trait: Option<&'static str>,
     pub version: Option<&'a str>,
     pub unresolved_member: bool,
+    pub incomplete_enum_members: bool,
     forward: Vec<(&'static str, usize)>,
     reverse: Vec<(&'static str, usize)>,
 }
@@ -498,6 +517,12 @@ impl<'a> Graph<'a> {
                 }
             }
             graph.connect(id, shape);
+            if shape.keyword() == "enum"
+                && recovery.is_some_and(|r| r.unavailable_mixins.contains(id.as_str()))
+            {
+                let index = graph.ids[id];
+                graph.nodes_mut()[index].incomplete_enum_members = true;
+            }
         }
         for index in 0..graph.nodes.len() {
             let Some(Cow::Borrowed(traits)) = graph.nodes[index].traits else {
@@ -509,12 +534,15 @@ impl<'a> Graph<'a> {
             for id in traits.keys() {
                 let _ = graph.edge(index, "trait", id);
             }
-            // Java exposes the synthetic key only for string enums whose
-            // effective members all have string values. It has no model edge.
+            // The synthetic enum key has no model edge.
             if graph.nodes[index].kind == "enum"
                 && let Some(items) = graph
                     .neighbors(index, false, &["member"], Evidence::ORDINARY)
-                    .map(|i| enum_definition(&graph.nodes[i]))
+                    .map(|i| {
+                        let partial =
+                            recovery.filter(|_| graph.nodes[index].incomplete_enum_members);
+                        enum_definition(&graph.nodes[i], partial)
+                    })
                     .collect::<Option<Vec<_>>>()
             {
                 let mut view = traits.clone();
@@ -523,6 +551,7 @@ impl<'a> Graph<'a> {
             }
         }
         if let Some(recovery) = recovery {
+            graph.link_required_members(recovery.unavailable_mixins);
             for (owner, errors) in recovery.missing_errors {
                 if let Some(&source) = graph.ids.get(owner) {
                     for target in errors {
@@ -550,6 +579,20 @@ impl<'a> Graph<'a> {
         graph
     }
 
+    fn link_required_members(&mut self, unavailable_mixins: &BTreeSet<&str>) {
+        for &id in unavailable_mixins {
+            if let Some(&index) = self.ids.get(id)
+                && requires_members(self.nodes[index].kind)
+                && !self.nodes[index]
+                    .edges(false)
+                    .iter()
+                    .any(|&(label, _)| label == "member")
+            {
+                self.link_inherited_member(index, id);
+            }
+        }
+    }
+
     fn open_traits(&mut self, recovery: Option<&'a super::Recovery<'_>>) {
         for (id, settled) in recovery.into_iter().flat_map(|r| r.settled_traits) {
             if let Some(&i) = self.ids.get(id) {
@@ -557,22 +600,23 @@ impl<'a> Graph<'a> {
                 self.open_trait_sources.push(i);
             }
         }
-        if self.open_trait_sources.is_empty() {
+        self.index_eligible_traits(0);
+    }
+
+    fn index_eligible_traits(&mut self, first_source: usize) {
+        let sources = &self.open_trait_sources[first_source..];
+        if sources.is_empty() {
             return;
         }
         self.has_required_traits = true;
         // Parse each definition once; members with different owner kinds
         // can inherit different traits even though their vertex kinds match.
         let mut groups = BTreeMap::<_, (Vec<usize>, BTreeMap<String, bool>)>::new();
-        for &i in &self.open_trait_sources {
+        for &i in sources {
             let node = &self.nodes[i];
-            let owner = node
-                .edges(true)
-                .iter()
-                .find_map(|&(label, j)| (label == "member").then_some(self.nodes[j].kind));
             let kind = Kind {
                 name: node.kind,
-                owner,
+                owner: self.member_owner_kind(node),
                 has_members: node
                     .edges(false)
                     .iter()
@@ -606,6 +650,13 @@ impl<'a> Graph<'a> {
                 self.nodes_mut()[i].eligible_traits = Some(Rc::clone(&traits));
             }
         }
+    }
+
+    pub(super) fn member_owner_kind(&self, member: &Vertex<'_>) -> Option<&'static str> {
+        member
+            .edges(true)
+            .iter()
+            .find_map(|&(label, i)| (label == "member").then_some(self.nodes[i].kind))
     }
 
     pub(super) fn evidence_graphs(&self, model: &Model) -> Option<[Self; 2]> {
@@ -1210,6 +1261,7 @@ impl<'a> Graph<'a> {
             required_trait: None,
             version: None,
             unresolved_member: false,
+            incomplete_enum_members: false,
             forward: Vec::new(),
             reverse: Vec::new(),
         });
@@ -1307,6 +1359,9 @@ impl<'a> Graph<'a> {
             if label == "mixin" && self.nodes[dest].required_trait.is_none() {
                 self.open_trait_sources.push(dest);
                 self.require_trait(dest, crate::mixins::MIXIN);
+                if requires_members(self.nodes[dest].kind) {
+                    self.link_inherited_member(dest, target);
+                }
             }
             self.link(owner, label, dest);
         }
@@ -1324,26 +1379,42 @@ impl<'a> Graph<'a> {
             };
             let kind = self.nodes[owner].kind;
             let inherited: &[&str] = match kind {
-                "structure" | "union" | "list" | "map" | "enum" | "intEnum" => &["member"],
+                "structure" => &["member"],
+                _ if requires_members(kind)
+                    && self.nodes[owner].edges(false).iter().any(|&(label, i)| {
+                        label == "member" && matches!(self.nodes[i].id, VertexId::Known(_))
+                    }) =>
+                {
+                    &["member"]
+                }
                 "service" => &["operation", "resource", "error"],
                 "operation" => &["error"],
                 _ => &[],
             };
             for &label in inherited {
-                let identity = if label == "member" {
-                    VertexId::InheritedMember((*id).into())
+                if label == "member" {
+                    graph.link_inherited_member(owner, id);
                 } else {
-                    VertexId::Anonymous
-                };
-                let dest = graph.placeholder(identity, target_kind(label));
-                graph.link(owner, label, dest);
-                if label == "member" && has_member_targets(kind) {
-                    let target = graph.placeholder(VertexId::Anonymous, target_kind(""));
-                    graph.link(dest, "", target);
+                    let dest = graph.placeholder(VertexId::Anonymous, target_kind(label));
+                    graph.link(owner, label, dest);
                 }
             }
         }
+        // A possible member must not make the owner's nonemptiness definite.
+        graph.index_eligible_traits(self.open_trait_sources.len());
         (graph.nodes.len() != self.nodes.len()).then_some(graph)
+    }
+
+    fn link_inherited_member(&mut self, owner: usize, id: &str) {
+        let member = self.placeholder(VertexId::InheritedMember(id.into()), target_kind("member"));
+        self.link(owner, "member", member);
+        self.open_trait_sources.push(member);
+        if has_member_targets(self.nodes[owner].kind) {
+            let target = self.placeholder(VertexId::Anonymous, target_kind(""));
+            self.link(member, "", target);
+        } else {
+            self.require_trait(member, ENUM_VALUE);
+        }
     }
 
     fn require_trait(&mut self, index: usize, id: &'static str) {
