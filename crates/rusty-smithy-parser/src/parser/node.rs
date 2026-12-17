@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 use rusty_smithy_ast::{Node, NodeKind, SpannedText, Statement, StatementKind};
 
@@ -101,19 +101,6 @@ impl Parser<'_> {
             }),
             _ => Err(self.error(EXPECTED_KEY)),
         }
-    }
-
-    pub(super) fn parse_unique_key(
-        &mut self,
-        insert: impl FnOnce(String) -> bool,
-        duplicate_message: &'static str,
-    ) -> Result<SpannedText, ParseError> {
-        let key = self.decode_current_key()?;
-        if !insert(key.value.clone()) {
-            return Err(self.error(duplicate_message));
-        }
-        let _ = self.advance();
-        Ok(key)
     }
 
     pub(super) fn decode_current_string(
@@ -334,17 +321,18 @@ impl Parser<'_> {
         let mut entries = Vec::new();
         let mut keys = HashMap::new();
         while self.current.kind != closing {
-            let key = self.parse_unique_key(
-                |key| {
+            let key = self.decode_current_key()?;
+            match keys.entry(key.value.clone()) {
+                Entry::Vacant(entry) => {
                     let origin = choices.alternative.filter(|&offset| offset >= start);
-                    if let Some(first) = keys.insert(key, origin) {
-                        choices.preferred = first;
-                        return false;
-                    }
-                    true
-                },
-                "duplicate object key",
-            )?;
+                    let _ = entry.insert(origin);
+                }
+                Entry::Occupied(first) => {
+                    choices.preferred = choices.preferred.or(*first.get());
+                    self.defer_control_error(self.error("duplicate object key"))?;
+                }
+            }
+            let _ = self.advance();
             self.skip_whitespace();
             let _ = self.expect(Kind::Colon, "expected : after object key")?;
             self.skip_whitespace();

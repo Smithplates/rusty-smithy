@@ -9,8 +9,8 @@ use std::fmt;
 use std::ops::Range;
 
 use rusty_smithy_ast::{
-    Annotations, Document, EnumKind, Member, Node, ResourceBinding, Shape, ShapeKind, SimpleType,
-    SpannedText, Statement, StatementKind, Target, Version,
+    Annotations, Document, EnumKind, Member, Node, NodeKind, ResourceBinding, Shape, ShapeKind,
+    SimpleType, SpannedText, Statement, StatementKind, Target, Version,
 };
 
 use crate::lexer::{Kind, Token, next_token};
@@ -817,16 +817,27 @@ impl<'a> Parser<'a> {
         let start = self.current.span.start;
         // A prior deferred error doesn't let this control skip its own syntax errors.
         let previous_error = self.control_error.take();
+        let mut recovery_start = start;
         let value = self.parse_control_delimiter().and_then(|()| {
             let value = self.parse_node(context)?;
-            self.require_statement_end()?;
+            if let Err(error) = self.require_statement_end() {
+                // Keep the grammar's value boundary so adjacent strings
+                // aren't rescanned as a block. Check a member ID followed
+                // by a colon for an apparent same-line control.
+                if !matches!(&value.kind, NodeKind::ShapeId(id) if id.contains('$'))
+                    || !self.is_followed_by_colon(value.span.end)
+                {
+                    recovery_start = value.span.end;
+                }
+                return Err(error);
+            }
             Ok(value)
         });
         let value_error = self.control_error.take();
         let can_recover = duplicate || value_error.is_some();
         self.control_error = previous_error.or(value_error);
         match value {
-            Err(_) if can_recover && self.recover_control_boundary(start) => Ok(None),
+            Err(_) if can_recover && self.recover_control_boundary(recovery_start) => Ok(None),
             result => result.map(Some),
         }
     }

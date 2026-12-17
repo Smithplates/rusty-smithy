@@ -168,6 +168,43 @@ fn duplicate_control_reports_same_error_before_version(prefix: &str, key: &str, 
 
 const AMBIGUOUS_CONTROL: &str = "$x:[#re\"\"\"\nabc\"]\n";
 const BLOCK_DUPLICATE: &str = "$x:[\"\"\"\n\" \"\"\" #hex\"zz\"]\n";
+const DUPLICATE_OBJECT_KEY: &str = "$x:{a:#re\"ok\" a:1}\n";
+const DUPLICATE_EMPTY_ARRAY: &str = "$x:#re\"ok\"\n$x:[\"\"\"\"] !\n";
+
+#[test_case(DUPLICATE_OBJECT_KEY, "2.1", 14..15, "duplicate object key"; "object key with explicit minor")]
+#[test_case(DUPLICATE_OBJECT_KEY, "2", 14..15, "duplicate object key"; "object key with bare major")]
+#[test_case(DUPLICATE_EMPTY_ARRAY, "2.1", 12..13, "duplicate control key"; "adjacent empty strings with explicit minor")]
+#[test_case(DUPLICATE_EMPTY_ARRAY, "2", 12..13, "duplicate control key"; "adjacent empty strings with bare major")]
+#[test_case("$x:{a:#re\"ok\" a:[!]} !\n", "2.1", 14..15, "duplicate object key"; "malformed value after duplicate object key")]
+#[test_case("$x:#re\"ok\"\n$x:[\"\"\"\n$version:\"2.0\"\n\"\"\"] !\n", "2.1", 12..13, "duplicate control key"; "hidden legacy version before explicit minor")]
+fn duplicate_diagnostic_survives_control_value_recovery(
+    controls: &str,
+    version: &str,
+    span: std::ops::Range<usize>,
+    message: &str,
+) {
+    let declaration = format!("$version:\"{version}\"\n");
+    let late = parse_document(&format!("{controls}{declaration}")).unwrap_err();
+    let early = parse_document(&format!("{declaration}{controls}")).unwrap_err();
+    assert_eq!(late.message, message);
+    assert_eq!(late.span, span);
+    assert_eq!(early.message, message);
+    assert_eq!(
+        early.span,
+        declaration.len() + span.start..declaration.len() + span.end
+    );
+}
+
+#[test_case(DUPLICATE_OBJECT_KEY, ""; "object key with omitted version")]
+#[test_case(DUPLICATE_OBJECT_KEY, "$version:\"2.0\"\n"; "object key with legacy version")]
+#[test_case(DUPLICATE_EMPTY_ARRAY, ""; "adjacent empty strings with omitted version")]
+#[test_case("$x:#re\"ok\"\n$x:[\"\"\"\n$version:\"2.1\"\n\"\"\"] !\n", ""; "duplicate control with hidden latest version")]
+#[test_case("$x:{a:#re\"ok\" a:\"\"\"\n$version:\"2.1\"\n\"\"\"}\n", ""; "duplicate object key with hidden latest version")]
+fn duplicate_recovery_cannot_enable_latest_syntax(controls: &str, declaration: &str) {
+    let error = parse_document(&format!("{controls}{declaration}")).unwrap_err();
+    assert_eq!(error.message, "tagged string literals require Smithy 2.1");
+    assert_eq!(&controls[error.span], "#");
+}
 
 #[test_case("2.1"; "explicit minor")]
 #[test_case("2"; "bare major")]
