@@ -89,7 +89,8 @@ fn rejects_case_insensitive_prelude_declaration(namespace: &str, name: &str, can
 #[test_case("Smithy.API#required"; "namespace case")]
 #[test_case("Smithy.API#Required"; "namespace and shape name case")]
 #[test_case("smithy.api#traitdiffrule"; "private shape name case")]
-fn rejects_case_insensitive_prelude_declaration_in_serialization(id: &str) {
+#[test_case("smithy.api#TraitDiffRule"; "exact private ID")]
+fn rejects_reserved_prelude_declaration_in_serialization(id: &str) {
     let json = format!(r#"{{"smithy":"2.0","shapes":{{"{id}":{{"type":"string"}}}}}}"#);
     let expected = format!("invalid user shape ID: {id}");
     assert_eq!(from_json_ast(&json).unwrap_err(), expected);

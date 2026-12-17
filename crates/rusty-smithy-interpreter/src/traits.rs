@@ -119,9 +119,14 @@ impl Applications {
     }
 
     pub(super) fn has_trait(&self, target: &str, trait_id: &str) -> bool {
+        self.trait_value(target, trait_id).is_some()
+    }
+
+    pub(super) fn trait_value(&self, target: &str, trait_id: &str) -> Option<&Value> {
         self.values
-            .get(target)
-            .is_some_and(|values| values.contains_key(trait_id))
+            .get(target)?
+            .get(trait_id)
+            .map(|(value, _)| value)
     }
 
     pub(super) fn merge(
@@ -146,34 +151,39 @@ impl Applications {
             // Numeric trait equality can discard the original spelling.
             let invalid = if id == defaults::ID {
                 defaults::check_number(&target, &value).map(|kind| (defaults::ID, kind))
-            } else if id == ENUM_VALUE
-                && let Some((root, _)) = target.split_once('$')
-                && let Some((_, shape)) = declarations.get(root)
-                && matches!(
-                    shape.kind,
-                    ShapeKind::Enum {
+            } else if id == ENUM_VALUE {
+                let member_shape = target
+                    .split_once('$')
+                    .and_then(|(root, _)| declarations.get(root))
+                    .map(|(_, shape)| &shape.kind);
+                match member_shape {
+                    Some(ShapeKind::Enum {
                         kind: EnumKind::Integer,
                         ..
-                    }
-                )
-            {
-                enums::integer_value(&target, Some(&value))
-                    .err()
-                    .map(|kind| (ENUM_VALUE, kind))
+                    }) => enums::integer_value(&target, Some(&value)).err(),
+                    Some(ShapeKind::Enum {
+                        kind: EnumKind::String,
+                        ..
+                    }) => None,
+                    _ => Some(Kind::InvalidEnumValueTarget(target.clone())),
+                }
+                .map(|kind| (ENUM_VALUE, kind))
             } else {
                 None
             };
             if let Some((trait_id, kind)) = invalid {
+                if !matches!(kind, Kind::InvalidEnumValueTarget(_)) {
+                    let _ = self
+                        .failed_values
+                        .entry(trait_id)
+                        .or_default()
+                        .insert(target);
+                }
                 diagnostics.push(Diagnostic {
                     kind,
                     primary: location,
                     related: None,
                 });
-                let _ = self
-                    .failed_values
-                    .entry(trait_id)
-                    .or_default()
-                    .insert(target);
                 continue;
             }
             match self.values.entry(target.clone()).or_default().entry(id) {

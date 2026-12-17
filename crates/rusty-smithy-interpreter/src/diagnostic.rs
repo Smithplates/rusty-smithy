@@ -113,6 +113,8 @@ pub enum DiagnosticKind {
     MemberCaseCollision(String),
     /// The default trait cannot apply to this shape or member.
     InvalidDefaultTarget(String),
+    /// The enumValue trait can only apply to enum and intEnum members.
+    InvalidEnumValueTarget(String),
     /// Map key targeting a non-string shape.
     InvalidMapKey(String),
     /// Non-union member targeting the prelude unit type.
@@ -208,6 +210,7 @@ impl fmt::Display for DiagnosticKind {
             Self::UnexpectedEnumIndex(id) => write!(f, "member index shorthand cannot apply to {id}"),
             Self::MemberCaseCollision(id) => write!(f, "case-insensitive member ID collision: {id}"),
             Self::InvalidDefaultTarget(id) => write!(f, "smithy.api#default cannot apply to {id}"),
+            Self::InvalidEnumValueTarget(id) => write!(f, "{} cannot apply to {id}", crate::ENUM_VALUE),
             Self::InvalidMapKey(id) => write!(f, "map key must target a string, found {id}"),
             Self::UnitTarget(id) => {
                 write!(f, "only union members can target smithy.api#Unit: {id}")
