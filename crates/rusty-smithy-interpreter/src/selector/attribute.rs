@@ -77,7 +77,11 @@ impl Part<'_> {
             (Self::Id(id) | Self::Text(id), Segment::Length) => {
                 out.push(Self::Length(id.chars().count()));
             }
-            (Self::RequiredTrait(..), Segment::Length) => out.push(Self::PositiveLength),
+            (Self::Length(n), Segment::Length) => out.push(Self::Length(n.to_string().len())),
+            (
+                Self::RequiredTrait(..) | Self::UnknownLength | Self::PositiveLength,
+                Segment::Length,
+            ) => out.push(Self::PositiveLength),
             (Self::PartialId(_) | Self::UnknownText, Segment::Length) => {
                 out.push(Self::UnknownLength);
             }
@@ -294,25 +298,7 @@ impl ProjectionIndex<'_> {
 }
 
 impl Attribute<'_> {
-    pub(super) fn error_match(&self, vertex: &Vertex<'_>, error: &str) -> Option<bool> {
-        let matched = self.matches(vertex, Some(error));
-        let path = match self {
-            Self::Plain(path, _) | Self::Scoped(path, _) => path.as_slice(),
-        };
-        // Unavailable traits may supply other keys, values and fields.
-        if !matched
-            && matches!(path, [Key("trait"), ..])
-            && !matches!(
-                path,
-                [Key("trait"), Key("error" | crate::operation::ERROR), ..]
-            )
-        {
-            return None;
-        }
-        Some(matched)
-    }
-
-    pub(super) fn matches(&self, vertex: &Vertex<'_>, error: Option<&str>) -> bool {
+    pub(super) fn matches(&self, vertex: &Vertex<'_>, error: Option<&str>) -> Option<bool> {
         let root = Part::Shape(vertex, error);
         match self {
             Self::Plain(path, comparison) => {
@@ -320,27 +306,33 @@ impl Attribute<'_> {
                     && vertex.required_trait.is_none()
                     && comparison.is_none()
                 {
-                    return vertex
-                        .traits
-                        .is_some_and(|map| trait_value(map, id).is_some());
+                    return Some(
+                        vertex
+                            .traits
+                            .is_some_and(|map| trait_value(map, id).is_some()),
+                    );
                 }
-                let Some(lhs) = Resolved::resolve(root, path) else {
-                    return false;
-                };
-                comparison
-                    .as_ref()
-                    .map_or_else(|| !lhs.parts.is_empty(), |test| test.matches(&lhs, root))
+                let lhs = Resolved::resolve(root, path)?;
+                comparison.as_ref().map_or_else(
+                    || Some(!lhs.parts.is_empty()),
+                    |test| test.result(&lhs, root),
+                )
             }
             // Bind once per element, not once per assertion.
             Self::Scoped(path, assertions) => {
-                Resolved::resolve(root, path).is_some_and(|resolved| {
-                    resolved.parts.into_iter().any(|scope| {
-                        assertions.iter().all(|(lhs, test)| {
-                            lhs.resolve(scope)
-                                .is_some_and(|value| test.matches(&value, scope))
-                        })
-                    })
-                })
+                let resolved = Resolved::resolve(root, path)?;
+                let matched = super::local_result(
+                    resolved.parts.into_iter().map(|scope| {
+                        super::local_result(
+                            assertions
+                                .iter()
+                                .map(|(lhs, test)| test.result(&lhs.resolve(scope)?, scope)),
+                            false,
+                        )
+                    }),
+                    true,
+                );
+                matched.filter(|matched| *matched || !resolved.incomplete)
             }
         }
     }
@@ -356,6 +348,35 @@ impl Operand<'_> {
 }
 
 impl Comparison<'_> {
+    fn result(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> Option<bool> {
+        if self.matches(lhs, scope) {
+            return Some(true);
+        }
+        if lhs.incomplete {
+            return None;
+        }
+        if let [Part::PositiveLength] = lhs.parts.as_slice() {
+            let impossible = self.values.iter().all(|value| {
+                let Operand::Literal(text) = value else {
+                    return false;
+                };
+                match self.operator {
+                    "=" => !is_positive_length(text),
+                    "<" | "<=" => !compare(
+                        &Part::Length(1),
+                        &Part::Text(text),
+                        self.operator,
+                        self.insensitive,
+                    ),
+                    "?=" => true,
+                    _ => false,
+                }
+            });
+            return impossible.then_some(false);
+        }
+        (!lhs.parts.iter().any(Part::is_unknown)).then_some(false)
+    }
+
     fn matches(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> bool {
         let mut values = self.values.iter().filter_map(|value| value.resolve(scope));
         if self.operator == "!="
@@ -442,6 +463,10 @@ impl Comparison<'_> {
     }
 }
 
+fn is_positive_length(text: &str) -> bool {
+    matches!(text.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
+}
+
 fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
     // Only the lower bound is known. Never substitute it for an exact count.
     if matches!(a, Part::PositiveLength) && matches!(operator, ">" | ">=") {
@@ -453,9 +478,9 @@ fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> boo
     if operator == "!="
         && let (Part::PositiveLength, other) | (other, Part::PositiveLength) = (a, b)
     {
-        return other.text(insensitive).is_some_and(|text| {
-            !matches!(text.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
-        });
+        return other
+            .text(insensitive)
+            .is_some_and(|text| !is_positive_length(&text));
     }
     if matches!(operator, "<" | "<=" | ">" | ">=") {
         let (Some(left), Some(right)) = (a.number(), b.number()) else {
