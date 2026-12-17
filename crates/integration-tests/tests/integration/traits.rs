@@ -259,6 +259,9 @@ fn parses_shorthand_key_boundaries(pair: &str, kind: &NodeKind, text: &str, key:
 #[test_case("\n", "", "\"\"\"\nfoo: // text\"\"\"", &NodeKind::String("foo: // text".into()); "comment-like block before shape statement")]
 #[test_case("\n", "", "\"\"\"\nfoo: [// text\"\"\"", &NodeKind::String("foo: [// text".into()); "unmatched bracket and comment in block")]
 #[test_case("\n", "", "\"\"\"\nfoo: \"text\"\"\"", &NodeKind::String("foo: \"text".into()); "unmatched quote in block")]
+#[test_case("\n", "", "\"\"\"\n) !\n\"\"\"", &NodeKind::String(") !\n".into()); "provisional close before invalid token")]
+#[test_case("\n", "", "\"\"\"\n) @other string !\n\"\"\"", &NodeKind::String(") @other string !\n".into()); "provisional close before incomplete annotated shape")]
+#[test_case("\n", "", "\"\"\"\n) string T !\n\"\"\"", &NodeKind::String(") string T !\n".into()); "provisional close before invalid statement end")]
 fn parses_adjacent_empty_string_and_multiline_key(
     line_break: &str,
     space: &str,
@@ -331,6 +334,79 @@ fn splits_multiline_keys_on_both_sides_of_complete_block() {
     let keys: Vec<_> = entries.iter().map(|(key, _)| key.value.as_str()).collect();
     assert_eq!(keys, ["a", "\nb", "c", "d", "f", "\ng", "h"]);
     assert_eq!(entries[3].1.string_value(), Some("e\":1\n"));
+}
+
+#[test_case(7, "d"; "seven unrelated alternatives")]
+#[test_case(80, "\"\\u0064\""; "decoded duplicate beyond retry budget")]
+fn retries_block_that_exposed_original_key(count: usize, duplicate: &str) {
+    use std::fmt::Write as _;
+
+    let mut source = format!("{HEADER}@t(x:\"\"\"\ny\":0 z:\"\"\"\nd:0 // \"\"\"\n");
+    for i in 0..count {
+        writeln!(
+            source,
+            "a{i}:\"\"\"\nb{i}\":0 c{i}:\"\"\"\nd{i}:0 // \"\"\""
+        )
+        .unwrap();
+    }
+    write!(source, "{duplicate}:1) string S").unwrap();
+    let doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &doc.statements[2].kind else {
+        panic!("expected S")
+    };
+    let NodeKind::Object(entries) = &shape.annotations.traits[0].value.as_ref().unwrap().kind
+    else {
+        panic!("expected shorthand")
+    };
+    assert_eq!(entries.len(), 4 + 2 * count);
+    assert_eq!(entries[0].1.string_value(), Some(""));
+    assert_eq!(entries[2].1.string_value(), Some("d:0 //"));
+    assert_eq!(entries.last().unwrap().0.value, "d");
+}
+
+#[test]
+fn retries_second_duplicate_when_first_block_cannot_split() {
+    let source = format!(
+        "{HEADER}/// attached\n@t(a:\"\"\"\nb\":!\n\"\"\" d:0 x:\"\"\"\ny\":0 z:\"\"\"\nd:1 // \"\"\"\n) string S"
+    );
+    let doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &doc.statements[3].kind else {
+        panic!("expected S")
+    };
+    assert_eq!(
+        shape.annotations.documentation.as_ref().unwrap().value,
+        "attached"
+    );
+    assert_eq!(doc.dangling_documentation, []);
+    let NodeKind::Object(entries) = &shape.annotations.traits[0].value.as_ref().unwrap().kind
+    else {
+        panic!("expected shorthand")
+    };
+    assert_eq!(entries[0].1.string_value(), Some("b\":!\n"));
+    assert_eq!(entries[2].1.string_value(), Some(""));
+    assert_eq!(entries[4].1.string_value(), Some("d:1 //"));
+}
+
+#[test_case("apply S ", ""; "single apply")]
+#[test_case("apply S { ", " }"; "apply block")]
+#[test_case("structure S { ", " member: String }"; "structure member")]
+fn checks_enclosing_trait_boundary(prefix: &str, suffix: &str) {
+    let source = format!("{HEADER}{prefix}@t(x:\"\"\"\ny\":\"\"\"\n) !\n\"\"\"){suffix}");
+    let doc = parse_document(&source).unwrap();
+    let traits = match &doc.statements[2].kind {
+        StatementKind::Apply { traits, .. } => traits,
+        StatementKind::Shape(shape) => {
+            let ShapeKind::Structure { members, .. } = &shape.kind else {
+                panic!("expected structure")
+            };
+            &members[0].annotations.traits
+        }
+        _ => panic!("expected apply or structure"),
+    };
+    let NodeKind::Object(entries) = &traits[0].value.as_ref().unwrap().kind else {
+        panic!("expected shorthand")
+    };
+    assert_eq!(entries[1].1.string_value(), Some(") !\n"));
 }
 
 #[test]
