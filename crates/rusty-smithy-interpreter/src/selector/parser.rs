@@ -37,15 +37,20 @@ impl Effect {
 }
 
 impl Step<'_> {
-    // A traversal, even inside a predicate, can observe a different endpoint.
+    // Predicates retain the input. Only the prefix of their argument can
+    // observe its choice; traversing union arms end the enclosing group.
     fn local_error_reads(&self) -> Option<usize> {
         match self {
             Self::Type(_) => Some(0),
             Self::Attribute(attr) => Some(usize::from(attr.observes_error())),
             Self::Local(_) => Some(1),
-            Self::Test(arg) | Self::Not(arg) | Self::In(arg) => {
-                arg.steps.steps.iter().map(Self::local_error_reads).sum()
-            }
+            Self::Test(arg) | Self::Not(arg) | Self::In(arg) => Some(
+                arg.steps
+                    .steps
+                    .iter()
+                    .map_while(Self::local_error_reads)
+                    .sum(),
+            ),
             Self::Union(arms) => arms
                 .iter()
                 .flat_map(|arm| &arm.steps)

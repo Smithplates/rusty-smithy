@@ -191,7 +191,15 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:test(> member > :not([trait|error ?= false][trait|(keys)=smithy.api#error]))", MISSING_DATA, false; "absent error key cannot be projected")]
 #[test_case("structure:test(> member > :not([trait|error ?= false][trait|(keys)|(first)=smithy.api#error]))", MISSING_DATA, false; "absent error key cannot be first")]
 #[test_case("structure:test(> member > :not([trait|error ?= false][trait|(keys)=smithy.api#error,example#other]))", MISSING_DATA, true; "absent error key permits other keys")]
-#[test_case("structure:test(> member > :not([trait|error ?= false][trait|(keys)=smithy.api#error i]))", MISSING_DATA, true; "absent error key permits other casing")]
+#[test_case("structure:test(> member > :not([trait|error ?= false][trait|(keys)=smithy.api#error i]))", MISSING_DATA, false; "absent error key excludes prelude collisions")]
+#[test_case("structure:test(> member > :not([trait|error ?= false][trait|(keys)|(first)=SMITHY.API#ERROR i]))", MISSING_DATA, false; "absent error key cannot be first after folding")]
+#[test_case("structure:test(> member > :not([trait|error=client] :test(< member) [trait|error=server]))", MISSING_DATA, false; "nested traversal returns to same error choice")]
+#[test_case("structure:test(> member > :not([trait|error=client] :test([trait|error=server] < member)))", MISSING_DATA, false; "nested traversal prefix shares the input error choice")]
+#[test_case("structure:test(> member > :not([trait|error ?= false] :test([trait|error] < member)))", MISSING_DATA, false; "nested traversal prefix preserves assigned error absence")]
+#[test_case("structure:test(> member > :not([trait|error=client] :in([trait|error=server] < member >)))", MISSING_DATA, false; "nested membership prefix shares the input error choice")]
+#[test_case("structure:test(> member > :not([trait|error=client] :test(:root([trait|error=server]))))", "@mark structure S { x: Missing }\n@error(\"server\") structure Failure {}", true; "nested root starts an independent error choice")]
+#[test_case("structure:test(> member > :not([trait|error=client] :test(:is([trait|error=server], < member)) [trait|error=server]))", MISSING_DATA, false; "traversing predicate union preserves the outer input")]
+#[test_case("operation:test([trait|error ?= false] :not(-[error]-> [trait|error=server]) [trait|error ?= false], :test(-[error]-> [trait|error=server]))", MISSING_ERROR, false; "local group retains a guarded exclusion witness")]
 #[test_case("structure:test(> member > :not([trait|error=client][trait|error=server] < member))", MISSING_DATA, false; "local error choice contradiction blocks traversal")]
 #[test_case("resource:not(:is(-[read]->, -[put]-> *))", "@mark resource S { put: Missing }", true; "declared missing put supplies an existence alternative")]
 #[test_case("resource:not(-[put]-> [trait|documentation])", "@mark resource S { put: Missing }", false; "missing put does not guarantee a destination trait")]
@@ -673,6 +681,9 @@ fn incomplete_relationship_preserves_independent_errors(
 #[test_case("enum :not([trait|enum|(values)|(first)|deprecated=false])", false; "first enum entry cannot have false deprecation")]
 #[test_case("enum [trait|enum|(values)|(first)|documentation|x ?= false]", false; "first enum entry documentation is scalar")]
 #[test_case("enum :not([trait|enum|(values)|tags|(values)])", true; "enum entry tags may contain text")]
+#[test_case("enum :not([trait|enum|(values)|(first)|deprecated|(length)])", false; "enum entry deprecation is not a string")]
+#[test_case("enum :not([trait|enum|(values)|(values)|(values)|(first)=marker])", true; "enum field values may project tags")]
+#[test_case("enum :not([trait|enum|(values)|(values)|(first)|(values)=marker])", true; "first enum field may be tags")]
 #[test_case("enum :not([trait|enum|(values)|tags])", true; "enum entry cannot exclude tags")]
 #[test_case("string :not(enum) [trait|enum|(values)|name]", true; "plain string has no required enum entry")]
 #[test_case("enum [trait|enum|(values)|value=X]", true; "enum probe invents no wire value")]
@@ -1671,6 +1682,26 @@ fn check_distinct_errors(count: usize, selector: &str) {
         .unwrap();
     }
     check_unknown_targets(selector, &body, count);
+}
+
+#[test]
+fn nested_traversal_can_reach_an_independent_error_choice() {
+    let text = marked_selector_source(
+        "structure:test(> member > [id|name=Missing] :not([trait|error=client] :test(< member < structure > member > [trait|error=server])))",
+        "@mark structure S { x: Missing, y: Other }",
+    );
+    let document = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &document)]);
+    let [first, second, error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert!(matches!(&first.kind, DiagnosticKind::UnknownTarget(id) if id == "example#Missing"));
+    assert!(matches!(&second.kind, DiagnosticKind::UnknownTarget(id) if id == "example#Other"));
+    assert!(
+        matches!(&error.kind, DiagnosticKind::InvalidTraitTarget { target, trait_id, .. }
+        if target == "example#S" && trait_id == "example#mark")
+    );
+    assert_eq!(&text[error.primary.span.clone()], "@mark");
 }
 
 fn check_unknown_targets(selector: &str, body: &str, count: usize) {

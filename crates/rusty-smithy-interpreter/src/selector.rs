@@ -381,33 +381,15 @@ fn local_result(results: impl Iterator<Item = Option<bool>>, decisive: bool) -> 
     result
 }
 
-fn optional_error_result(check: impl Fn(Option<&'static str>) -> Option<bool>) -> Option<bool> {
-    let absent = check(None)?;
-    crate::operation::ERROR_CLASSES
+fn optional_error_result(check: impl Fn(ErrorValue) -> Option<bool>) -> Option<bool> {
+    let absent = check(ErrorValue::Absent)?;
+    ErrorValue::PRESENT
         .into_iter()
-        .all(|value| check(Some(value)) == Some(absent))
+        .all(|value| check(value) == Some(absent))
         .then_some(absent)
 }
 
 impl Step<'_> {
-    fn local_match(&self, node: &graph::Vertex<'_>, error: Option<&str>) -> Option<bool> {
-        let sequence = |steps: &[Step<'_>]| {
-            local_result(
-                steps.iter().map(|step| step.local_match(node, error)),
-                false,
-            )
-        };
-        match self {
-            Self::Type(name) => Some(is_kind(node.kind, name)),
-            Self::Attribute(attr) => attr.matches(node, error),
-            Self::Local(steps) => sequence(steps),
-            Self::Test(arg) | Self::In(arg) => sequence(&arg.steps.steps),
-            Self::Not(arg) => sequence(&arg.steps.steps).map(|matched| !matched),
-            Self::Union(arms) => local_result(arms.iter().map(|arm| sequence(&arm.steps)), true),
-            _ => None,
-        }
-    }
-
     fn is_filter(&self) -> bool {
         matches!(
             self,
@@ -425,6 +407,20 @@ impl Step<'_> {
             Self::Union(args) => ErrorFlow::union(args).branches,
             Self::Root(_, arg, _) => arg.error_flow().branches,
             Self::Recursive(arg, _) => arg.needs_error_choices(false),
+            _ => false,
+        }
+    }
+
+    fn has_guarded_filter(&self) -> bool {
+        match self {
+            Self::TopDown(_) => true,
+            Self::Test(arg) | Self::In(arg) | Self::Not(arg) => {
+                arg.steps.needs_error_choices(false)
+            }
+            Self::Local(steps) => steps.iter().any(Self::has_guarded_filter),
+            Self::Union(arms) => arms
+                .iter()
+                .any(|arm| arm.steps.iter().any(Self::has_guarded_filter)),
             _ => false,
         }
     }
@@ -463,6 +459,46 @@ impl ErrorFlow {
         flow.branches |= parallel && args.iter().any(Selector::reads_error_value);
         flow
     }
+
+    fn of(steps: &[Step<'_>]) -> Self {
+        let mut flow = Self::default();
+        for step in steps {
+            match step {
+                // A shared target can also be reached through a member or
+                // property, or backwards from the required trait.
+                Step::Recursive(arg, _) => {
+                    flow.branches = arg.needs_error_choices(flow.reaches_error);
+                    flow.reaches_error = true;
+                }
+                Step::Neighbor(..) | Step::Closure | Step::TopDown(_) => {
+                    flow.reaches_error = true;
+                }
+                Step::Test(arg) | Step::In(arg) | Step::Not(arg) => {
+                    flow.reaches_error |= arg.steps.error_flow().reaches_error;
+                }
+                Step::Local(steps) => {
+                    flow.reaches_error |= Self::of(steps).reaches_error;
+                }
+                Step::Root(_, arg, _) => {
+                    // A root resets the vertex, but reaching it may still
+                    // depend on the error value tested by its prefix.
+                    let root = arg.error_flow();
+                    flow.branches = root.branches;
+                    flow.reaches_error |= root.reaches_error;
+                }
+                Step::Union(args) => {
+                    let arms = Self::union(args);
+                    flow.branches = flow.reaches_error || arms.branches;
+                    flow.reaches_error |= arms.reaches_error;
+                }
+                _ => {}
+            }
+            if flow.branches {
+                break;
+            }
+        }
+        flow
+    }
 }
 
 impl Selector<'_> {
@@ -472,7 +508,7 @@ impl Selector<'_> {
     fn presence_gates(
         &self,
         graph: &Graph<'_>,
-        i: usize,
+        state: ErrorState,
         gates: &mut Vec<Option<bool>>,
         preserve_input: bool,
     ) -> bool {
@@ -480,12 +516,15 @@ impl Selector<'_> {
             match step {
                 Step::Root(..) => return !preserve_input,
                 Step::Type(_) | Step::Attribute(_) | Step::Local(_) => {
-                    gates.push(graph.error_filter((i, None), step));
+                    if step.has_guarded_filter() {
+                        return false;
+                    }
+                    gates.push(graph.error_filter(state, step));
                 }
                 Step::Test(arg) | Step::Not(arg) | Step::In(arg) => {
                     if !arg
                         .steps
-                        .presence_gates(graph, i, gates, matches!(step, Step::In(_)))
+                        .presence_gates(graph, state, gates, matches!(step, Step::In(_)))
                     {
                         return false;
                     }
@@ -494,7 +533,7 @@ impl Selector<'_> {
                     let local = preserve_input || index + 1 < self.steps.len();
                     if !args
                         .iter()
-                        .all(|arm| arm.presence_gates(graph, i, gates, local))
+                        .all(|arm| arm.presence_gates(graph, state, gates, local))
                     {
                         return false;
                     }
@@ -514,40 +553,7 @@ impl Selector<'_> {
     }
 
     fn error_flow(&self) -> ErrorFlow {
-        let mut flow = ErrorFlow::default();
-        for step in &self.steps {
-            match step {
-                // A shared target can also be reached through a member or
-                // property, or backwards from the required trait.
-                Step::Recursive(arg, _) => {
-                    flow.branches = arg.needs_error_choices(flow.reaches_error);
-                    flow.reaches_error = true;
-                }
-                Step::Neighbor(..) | Step::Closure | Step::TopDown(_) => {
-                    flow.reaches_error = true;
-                }
-                Step::Test(arg) | Step::In(arg) | Step::Not(arg) => {
-                    flow.reaches_error |= arg.steps.error_flow().reaches_error;
-                }
-                Step::Root(_, arg, _) => {
-                    // A root resets the vertex, but reaching it may still
-                    // depend on the error value tested by its prefix.
-                    let root = arg.error_flow();
-                    flow.branches = root.branches;
-                    flow.reaches_error |= root.reaches_error;
-                }
-                Step::Union(args) => {
-                    let arms = ErrorFlow::union(args);
-                    flow.branches = flow.reaches_error || arms.branches;
-                    flow.reaches_error |= arms.reaches_error;
-                }
-                _ => {}
-            }
-            if flow.branches {
-                break;
-            }
-        }
-        flow
+        ErrorFlow::of(&self.steps)
     }
 }
 
@@ -572,19 +578,36 @@ impl Evidence {
     }
 }
 
-type ErrorState = (usize, Option<&'static str>);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ErrorValue {
+    Unassigned,
+    Client,
+    Server,
+    Absent,
+}
+
+impl ErrorValue {
+    const PRESENT: [Self; 2] = [Self::Client, Self::Server];
+    const OPTIONAL: [Self; 3] = [Self::Absent, Self::Client, Self::Server];
+    const FRONTIER: [Self; 4] = [Self::Unassigned, Self::Client, Self::Server, Self::Absent];
+
+    fn class(self) -> Option<&'static str> {
+        match self {
+            Self::Client => Some(crate::operation::ERROR_CLASSES[0]),
+            Self::Server => Some(crate::operation::ERROR_CLASSES[1]),
+            Self::Unassigned | Self::Absent => None,
+        }
+    }
+}
+
+type ErrorState = (usize, ErrorValue);
 type States = BTreeSet<ErrorState>;
 type Results = BTreeMap<ErrorState, Output>;
 
 // Local recursive filters preserve the assumed value. Give each assumption
 // its own range above the ordinary vertices in the shared frontier algorithm.
 fn frontier_index(vertices: usize, (i, value): ErrorState) -> usize {
-    i + vertices
-        * match value {
-            Some("client") => 1,
-            Some(_) => 2,
-            None => 0,
-        }
+    i + vertices * value as usize
 }
 
 // Build the reachable states forward, then feed final outputs back through
@@ -898,7 +921,7 @@ impl Layer {
                             return (state, output.clone());
                         }
                         let branch = |value| {
-                            let choice = (state.0, Some(value));
+                            let choice = (state.0, value);
                             let mut output = outputs[&choice].clone();
                             // A local filter may split a fresh recursive exit.
                             // Release only this split so the suffix can test
@@ -911,8 +934,8 @@ impl Layer {
                             }
                             output
                         };
-                        let client = branch("client");
-                        let server = branch("server");
+                        let client = branch(ErrorValue::Client);
+                        let server = branch(ErrorValue::Server);
                         let output =
                             Output::choose(state.0, [client, server], goal, cache, *evidence);
                         (state, output)
@@ -933,6 +956,16 @@ enum Witness {
 }
 
 impl Witness {
+    fn check(resolve: impl Fn(Evidence) -> Self) -> Option<bool> {
+        if matches!(resolve(Evidence::Definite), Self::Pass) {
+            Some(true)
+        } else if matches!(resolve(Evidence::Possible), Self::Fail) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     fn from_output(output: &Output, goal: Goal) -> Self {
         if goal.satisfied(output) {
             return Self::Pass;
@@ -956,10 +989,11 @@ impl Witness {
     }
 
     fn under(self, (id, value): ErrorState) -> Self {
-        if let (Some(value), Self::Conditional(pins)) = (value, &self)
+        if value != ErrorValue::Unassigned
+            && let Self::Conditional(pins) = &self
             && let Ok(index) = pins.binary_search_by_key(&id, |pin| pin.0)
         {
-            if pins[index].1 == usize::from(value == "server") {
+            if ErrorValue::PRESENT[pins[index].1] == value {
                 return Self::Pass;
             }
             if pins.len() == 1 {
@@ -1072,7 +1106,7 @@ impl<'a> Predicate<'a> {
                 && self.steps.error_flow().branches
             {
                 return matches!(
-                    self.witness(graph, (i, None), goal, Evidence::Definite),
+                    self.witness(graph, (i, ErrorValue::Unassigned), goal, Evidence::Definite),
                     Witness::Pass
                 );
             }
@@ -1112,7 +1146,7 @@ impl<'a> Predicate<'a> {
         let key = if matches!(goal, Goal::Exists)
             && (state.0 < graph.root_count
                 || matches!(self.steps.steps.first(), Some(Step::Root(..))))
-            && self.steps.presence_gates(graph, state.0, &mut gates, false)
+            && self.steps.presence_gates(graph, state, &mut gates, false)
         {
             Projection::Gates(gates)
         } else {
@@ -1136,19 +1170,7 @@ impl<'a> Predicate<'a> {
             {
                 return graph.error_filter(state, step);
             }
-            if matches!(
-                self.witness(graph, state, goal, Evidence::Definite),
-                Witness::Pass
-            ) {
-                Some(true)
-            } else if !matches!(
-                self.witness(graph, state, goal, Evidence::Possible),
-                Witness::Fail
-            ) {
-                None
-            } else {
-                Some(false)
-            }
+            Witness::check(|evidence| self.witness(graph, state, goal, evidence))
         })
     }
 }
@@ -1445,7 +1467,10 @@ impl Graph<'_> {
             ..ErrorCache::default()
         };
         let cache = cache.as_deref_mut().unwrap_or(&mut temporary);
-        let states = starts.iter().map(|&i| (i, None)).collect();
+        let states = starts
+            .iter()
+            .map(|&i| (i, ErrorValue::Unassigned))
+            .collect();
         self.resolve_errors(states, steps, goal, Evidence::Ordinary, cache)
     }
 
@@ -1500,7 +1525,7 @@ impl Graph<'_> {
     }
 
     fn is_fresh_error(&self, (i, value): ErrorState) -> bool {
-        value.is_none() && self.nodes[i].required_trait.is_some()
+        value == ErrorValue::Unassigned && self.nodes[i].required_trait.is_some()
     }
 
     fn split_errors(&self, states: &mut States, evidence: Evidence, layers: &mut Vec<Layer>) {
@@ -1508,7 +1533,7 @@ impl Graph<'_> {
             let inputs = std::mem::take(states);
             for &state in &inputs {
                 if self.is_fresh_error(state) {
-                    states.extend([(state.0, Some("client")), (state.0, Some("server"))]);
+                    states.extend(ErrorValue::PRESENT.map(|value| (state.0, value)));
                 } else {
                     let _ = states.insert(state);
                 }
@@ -1595,7 +1620,7 @@ impl Graph<'_> {
                 } else {
                     // Ordinary root seeds can negate an uncertain match.
                     // Share the entire continuation under this evidence instead.
-                    states.extend((0..self.root_count).map(|i| (i, None)));
+                    states.extend((0..self.root_count).map(|i| (i, ErrorValue::Unassigned)));
                     layers.push(Layer::Root(root, inputs, states.clone()));
                     layers.extend(
                         self.error_layers(states, &arg.steps, evidence, fixed, goal, plans),
@@ -1640,14 +1665,7 @@ impl Graph<'_> {
         evidence: Evidence,
         fixed: &RootAnswers,
     ) -> Layer {
-        let guarded = match step {
-            Step::TopDown(_) => true,
-            Step::Test(arg) | Step::In(arg) | Step::Not(arg) => {
-                arg.steps.needs_error_choices(false)
-            }
-            _ => false,
-        };
-        if guarded {
+        if step.has_guarded_filter() {
             let filters = inputs
                 .into_iter()
                 .map(|state| {
@@ -1662,7 +1680,8 @@ impl Graph<'_> {
         let mut roots = BTreeMap::new();
         for state in inputs {
             let path: Vec<_> = if step.is_filter() {
-                let matched = if evidence == Evidence::Ordinary && state.1.is_none() {
+                let matched = if evidence == Evidence::Ordinary && state.1 == ErrorValue::Unassigned
+                {
                     self.matches_filter(step, state.0)
                 } else {
                     self.error_filter(state, step)
@@ -1711,7 +1730,7 @@ impl Graph<'_> {
         state: ErrorState,
         evidence: Evidence,
     ) -> Vec<(ErrorState, Witness)> {
-        let mode = if evidence == Evidence::Ordinary && state.1.is_some() {
+        let mode = if evidence == Evidence::Ordinary && state.1 != ErrorValue::Unassigned {
             Evidence::Definite
         } else {
             evidence
@@ -1728,6 +1747,7 @@ impl Graph<'_> {
             Step::Test(arg) => arg.witness(self, state, Goal::Exists, mode),
             Step::In(arg) => arg.witness(self, state, Goal::Contains(state.0), mode),
             Step::Not(arg) => self.predicate_witness(arg, state, mode, true),
+            Step::Local(steps) => self.local_witness(steps, state, mode),
             _ => Witness::Fail,
         };
         if matches!(witness, Witness::Fail) {
@@ -1739,10 +1759,7 @@ impl Graph<'_> {
 
     fn frontier_state(&self, index: usize) -> ErrorState {
         let count = self.nodes.len();
-        (
-            index % count,
-            [None, Some("client"), Some("server")][index / count],
-        )
+        (index % count, ErrorValue::FRONTIER[index / count])
     }
 
     fn error_frontier(
@@ -1780,15 +1797,53 @@ impl Graph<'_> {
         )
     }
 
+    fn has_unassigned_optional_error(&self, (i, value): ErrorState) -> bool {
+        let node = &self.nodes[i];
+        value == ErrorValue::Unassigned && node.traits.is_none() && node.required_trait.is_none()
+    }
+
+    // Resolve grouped filters without turning their endpoint guards into
+    // booleans. An optional input choice is scoped to the group.
+    fn local_witness(&self, steps: &[Step<'_>], state: ErrorState, mode: Evidence) -> Witness {
+        let evaluate = |value| {
+            self.resolve_errors(
+                States::from([(state.0, value)]),
+                steps,
+                Goal::Exists,
+                mode,
+                &mut ErrorCache::default(),
+            )
+        };
+        if !self.has_unassigned_optional_error(state) {
+            return Witness::from_output(&evaluate(state.1), Goal::Exists);
+        }
+        let branches = ErrorValue::OPTIONAL.into_iter().map(evaluate);
+        if mode == Evidence::Possible {
+            Witness::from_output(&Output::union(branches), Goal::Exists)
+        } else {
+            branches
+                .map(|output| Witness::from_output(&output, Goal::Exists))
+                .fold(Witness::Pass, |shared, branch| shared.and(branch, mode))
+        }
+    }
+
     fn error_filter(&self, state: ErrorState, step: &Step<'_>) -> Option<bool> {
         let node = &self.nodes[state.0];
         match step {
-            Step::Attribute(_) | Step::Local(_)
-                if node.traits.is_none() && node.required_trait.is_none() =>
-            {
-                optional_error_result(|class| step.local_match(node, class))
+            Step::Local(steps) if step.has_guarded_filter() => {
+                Witness::check(|mode| self.local_witness(steps, state, mode))
             }
-            Step::Type(_) | Step::Attribute(_) | Step::Local(_) => step.local_match(node, state.1),
+            Step::Attribute(_) | Step::Local(_) if self.has_unassigned_optional_error(state) => {
+                optional_error_result(|value| self.error_filter((state.0, value), step))
+            }
+            Step::Type(name) => Some(is_kind(node.kind, name)),
+            Step::Attribute(attr) => attr.matches(node, state.1.class()),
+            Step::Local(steps) => self.local_sequence(state, steps),
+            Step::Union(arms) => local_result(
+                arms.iter()
+                    .map(|arm| self.local_sequence(state, &arm.steps)),
+                true,
+            ),
             Step::Test(arg) => arg.check(self, state, Goal::Exists),
             Step::Not(arg) => arg.check(self, state, Goal::Exists).map(|value| !value),
             Step::In(arg) => arg.check(self, state, Goal::Contains(state.0)),
@@ -1796,20 +1851,27 @@ impl Graph<'_> {
         }
     }
 
+    fn local_sequence(&self, state: ErrorState, steps: &[Step<'_>]) -> Option<bool> {
+        local_result(
+            steps.iter().map(|step| self.error_filter(state, step)),
+            false,
+        )
+    }
+
     fn matches_filter(&self, step: &Step<'_>, i: usize) -> bool {
         if self.nodes[i].required_trait.is_some() {
-            return crate::operation::ERROR_CLASSES
+            return ErrorValue::PRESENT
                 .into_iter()
-                .all(|value| self.error_filter((i, Some(value)), step) == Some(true));
+                .all(|value| self.error_filter((i, value), step) == Some(true));
         }
-        if self.nodes[i].traits.is_none() {
+        let state = (i, ErrorValue::Unassigned);
+        if self.nodes[i].traits.is_none()
+            || matches!(step, Step::Type(_) | Step::Attribute(_) | Step::Local(_))
+        {
             // Negating an unknown predicate cannot prove a placeholder matches.
-            return self.error_filter((i, None), step) == Some(true);
+            return self.error_filter(state, step) == Some(true);
         }
         match step {
-            Step::Type(_) | Step::Attribute(_) | Step::Local(_) => {
-                step.local_match(&self.nodes[i], None) == Some(true)
-            }
             Step::Test(arg) => arg.test(self, i, false),
             Step::Not(arg) => !arg.test(self, i, false),
             Step::In(arg) => arg.test(self, i, true),
@@ -1978,7 +2040,9 @@ impl Graph<'_> {
                 continue;
             }
             let mut matched = match inherited {
-                Witness::Fail => self.predicate_witness(&args[0], (i, None), evidence, false),
+                Witness::Fail => {
+                    self.predicate_witness(&args[0], (i, ErrorValue::Unassigned), evidence, false)
+                }
                 Witness::Conditional(_) => {
                     // A child may also qualify independently.
                     pending.push((i, Witness::Fail));
@@ -1990,12 +2054,12 @@ impl Graph<'_> {
                 && let Some(arg) = args.get(1)
             {
                 matched = matched.and(
-                    self.predicate_witness(arg, (i, None), evidence, true),
+                    self.predicate_witness(arg, (i, ErrorValue::Unassigned), evidence, true),
                     evidence,
                 );
             }
             if !matches!(matched, Witness::Fail) {
-                result.push(((i, None), matched.clone()));
+                result.push(((i, ErrorValue::Unassigned), matched.clone()));
             }
             pending.extend(
                 node.neighbors(false, &["resource", "operation"])

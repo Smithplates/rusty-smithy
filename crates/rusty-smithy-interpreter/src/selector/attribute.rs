@@ -46,6 +46,8 @@ enum Part<'a> {
     },
     NonErrorKey,
     Tags,
+    EnumField,
+    Deprecated,
     UnknownNode,
     Node(&'a Value),
     Length(usize),
@@ -118,7 +120,7 @@ fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
 
 impl Part<'_> {
     fn has_unknown_text(self) -> bool {
-        matches!(self, Self::UnknownText) || self.has_nonempty_unknown_text()
+        matches!(self, Self::UnknownText | Self::EnumField) || self.has_nonempty_unknown_text()
     }
 
     fn has_nonempty_unknown_text(self) -> bool {
@@ -137,7 +139,7 @@ impl Part<'_> {
         match self {
             Self::PartialId(None) => is_valid_absolute_root_id(expected),
             Self::NonErrorKey => {
-                (insensitive || expected != crate::operation::ERROR)
+                !expected.eq_ignore_ascii_case(crate::operation::ERROR)
                     && is_valid_absolute_root_id(expected)
             }
             Self::PartialId(Some(owner)) => {
@@ -190,8 +192,9 @@ impl Part<'_> {
 
     fn optional_enum_field(key: &Segment<'_>) -> Option<Self> {
         match key {
-            Segment::Name("documentation") | Segment::Values => Some(Self::UnknownText),
-            Segment::Name("deprecated") => Some(Self::Text("true")),
+            Segment::Name("documentation") => Some(Self::UnknownText),
+            Segment::Values => Some(Self::EnumField),
+            Segment::Name("deprecated") => Some(Self::Deprecated),
             Segment::Name("tags") => Some(Self::Tags),
             Segment::Keys => Some(Self::UnknownIdentifier),
             _ => None,
@@ -564,8 +567,17 @@ impl Attribute<'_> {
             projected |= matches!(key, Segment::Keys | Segment::Values);
             let mut next = Vec::new();
             if let Some(other) = optional {
-                other.descend(key, &mut next);
-                optional = next.pop();
+                if matches!(other, Part::EnumField) {
+                    // Only tags can yield elements. A Boolean has no length.
+                    optional = match key {
+                        Segment::Values => Some(Part::UnknownText),
+                        Segment::Length => Some(Part::UnknownLength(0)),
+                        _ => None,
+                    };
+                } else {
+                    other.descend(key, &mut next);
+                    optional = next.pop();
+                }
             }
             for value in parts {
                 if optional.is_none() && matches!(value, Part::EnumEntry) {
@@ -615,9 +627,9 @@ impl Attribute<'_> {
             if other.has_unknown_text() {
                 return self.bound_match(other).filter(|matched| !matched);
             }
-            if let Part::Text(text) = other
+            if matches!(other, Part::Deprecated)
                 && !self.operator.is_empty()
-                && !self.compare(text)
+                && !self.compare("true")
             {
                 return Some(false);
             }
