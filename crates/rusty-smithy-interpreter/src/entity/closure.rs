@@ -113,8 +113,11 @@ impl Model {
             };
             if let Some(entity) = shape.entity() {
                 pending.extend(entity.relationships().into_iter().filter_map(|edge| {
-                    (!check_targets || self.check_relationship(id, edge.role, edge.target).is_ok())
-                        .then_some(edge.target)
+                    (!check_targets
+                        || self
+                            .check_relationship(id, edge.role, edge.target, None)
+                            .is_ok())
+                    .then_some(edge.target)
                 }));
             } else if let ResolvedShape::Operation(op) = shape {
                 let is_mixin = check_targets && self.is_mixin(id);
@@ -127,6 +130,7 @@ impl Model {
                                     role,
                                     target,
                                     is_mixin,
+                                    None,
                                 )
                                 .is_ok()))
                     .then_some(target)

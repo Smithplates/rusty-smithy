@@ -64,6 +64,52 @@ fn changing_resource_only_provider_closes_marker_cycle(reverse: bool, marker: Op
     );
 }
 
+#[test_case("Mark Bridge A", "@input @mixin(localTraits: [input])", "", "", "ns#Z"; "local marker and unrelated inherited member")]
+#[test_case("Mark Bridge", "@input @mixin(localTraits: [input])", "", "", "ns#Z"; "downstream mixin absent")]
+#[test_case("A Mark Bridge", "@mixin", "", "", "ns#Z"; "later parent overrides marker")]
+#[test_case("Mark Bridge A", "@mixin", "", "", "ns#A"; "winning inherited marker closes cycle")]
+#[test_case("Mark Bridge A", "@private @mixin", "", "", "ns#A"; "stable privacy does not mask changing input")]
+#[test_case("Mark Bridge A", "@input @mixin(localTraits: [input])", "Bridge", "", "ns#A"; "relevant member closes cycle despite local marker")]
+#[test_case("Mark Bridge A", "@input @mixin(localTraits: [input])", "", "other: Boolean", "ns#Z"; "ignored override on unrelated member")]
+fn marker_cycle_follows_contributions(
+    parents: &str,
+    marker: &str,
+    extra: &str,
+    local: &str,
+    expected: &str,
+) {
+    let source = format!(
+        "{HEADER}@mixin @input structure Mark {{id: String}}\n\
+         @mixin structure Fields {{id: Integer}}\n\
+         resource R {{properties: {{id: Z}}}}\n\
+         @mixin structure Provider for R {{$id}}\n\
+         @mixin structure Bridge with [Fields Provider] {{$id}}\n\
+         structure Z with [{parents}] {{$id {local}}}\n\
+         @mixin @input structure MarkOther {{other: String}}\n\
+         @mixin structure OtherFields {{other: Integer}}\n\
+         resource Back {{properties: {{other: Z}}}}\n\
+         @mixin structure Other for Back {{$other}}\n\
+         @mixin structure OtherBridge with [OtherFields Other] {{$other}}\n\
+         {marker} structure A with [MarkOther OtherBridge {extra}] {{$other}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let files = [("api", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    let mut roots = report.diagnostics.iter().filter_map(|d| match &d.kind {
+        Kind::UnstableMixinTargets(id) => Some((id.as_str(), &source[d.primary.span.clone()])),
+        _ => None,
+    });
+    assert_eq!(
+        roots.next(),
+        Some((expected, expected.strip_prefix("ns#").unwrap())),
+        "{report:?}"
+    );
+    assert!(roots.next().is_none());
+    let strict = assemble(&files).unwrap_err();
+    assert_eq!(strict.span, report.diagnostics[0].primary.span);
+    assert_eq!(strict.message, report.diagnostics[0].kind.to_string());
+}
+
 #[test_case(false, true; "private identifier first")]
 #[test_case(true, true; "private identifier last")]
 #[test_case(false, false; "conflicting resource first")]

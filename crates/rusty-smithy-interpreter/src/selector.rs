@@ -47,6 +47,7 @@ enum Seed {
 }
 
 type Fixed = BTreeMap<Seed, Rc<Matches>>;
+type RootAnswers = BTreeMap<Seed, Output>;
 type Cache = RefCell<Fixed>;
 type SeedUnions = (Vec<Seed>, Vec<Seed>);
 
@@ -54,11 +55,26 @@ type SeedUnions = (Vec<Seed>, Vec<Seed>);
 struct ErrorCache {
     position: usize,
     transient: bool,
-    roots: Fixed,
+    roots: RootAnswers,
     intersections: BTreeMap<SeedUnions, (Seed, Rc<Matches>)>,
 }
 
 impl ErrorCache {
+    fn root(&mut self, root: Seed, evaluate: impl FnOnce() -> Output) -> Output {
+        self.roots
+            .entry(root)
+            .or_insert_with(|| {
+                let mut output = evaluate();
+                let pending = output.pending.take();
+                Output {
+                    local: Rc::default(),
+                    fixed: Fixed::from([(root, output.collect())]),
+                    pending,
+                }
+            })
+            .clone()
+    }
+
     // Intersect the two unions once per distinct combination of seeds.
     fn intersect(&mut self, a: &Fixed, b: &Fixed) -> (Seed, Rc<Matches>) {
         let mut key = (a.keys().copied().collect(), b.keys().copied().collect());
@@ -97,8 +113,12 @@ impl Output {
         let mut fixed = Fixed::new();
         let mut pending = None;
         let local = union_outputs(outputs.map(|output| {
+            fixed.extend(output.fixed);
             if let Some(paths) = output.pending {
                 if let Some(previous) = &mut pending {
+                    if Rc::ptr_eq(previous, &paths) {
+                        return output.local;
+                    }
                     let combined: &mut BTreeMap<_, _> = Rc::make_mut(previous);
                     for (&id, pair) in paths.iter() {
                         let entry: &mut [Self; 2] = combined.entry(id).or_default();
@@ -110,7 +130,6 @@ impl Output {
                     pending = Some(paths);
                 }
             }
-            fixed.extend(output.fixed);
             output.local
         }));
         Self {
@@ -190,6 +209,27 @@ impl Output {
 
     fn collect(self) -> Rc<Matches> {
         union_outputs(std::iter::once(self.local).chain(self.fixed.into_values()))
+    }
+
+    // Seed identities belong to a single round's cache. Keep the actual
+    // witnesses, including those waiting for a complementary traversal.
+    fn materialize(mut self) -> Self {
+        if let Some(paths) = &mut self.pending
+            && paths
+                .values()
+                .flatten()
+                .any(|branch| !branch.fixed.is_empty())
+        {
+            for branch in Rc::make_mut(paths).values_mut().flatten() {
+                branch.local = std::mem::take(branch).collect();
+            }
+        }
+        let pending = self.pending.take();
+        Self {
+            local: self.collect(),
+            fixed: Fixed::new(),
+            pending,
+        }
     }
 }
 
@@ -288,7 +328,7 @@ enum Step<'a> {
     Neighbor(bool, Vec<&'a str>),
     Closure,
     Union(Vec<Selector<'a>>),
-    Test(Vec<Predicate<'a>>),
+    Test(Predicate<'a>),
     Not(Predicate<'a>),
     In(Predicate<'a>),
     Root(usize, Selector<'a>, OnceCell<Rc<Matches>>),
@@ -335,10 +375,8 @@ impl Step<'_> {
                 // An empty scope can read traits through relative operands.
                 matches!(path.first(), None | Some(attribute::Segment::Key("trait")))
             }
-            Self::Test(args) | Self::TopDown(args) => {
-                args.iter().any(|arg| arg.steps.reads_error_value())
-            }
-            Self::Not(arg) | Self::In(arg) => arg.steps.reads_error_value(),
+            Self::TopDown(args) => args.iter().any(|arg| arg.steps.reads_error_value()),
+            Self::Test(arg) | Self::Not(arg) | Self::In(arg) => arg.steps.reads_error_value(),
             Self::Union(args) => args.iter().any(Selector::reads_error_value),
             Self::Root(_, arg, _) | Self::Recursive(arg, _) => arg.reads_error_value(),
             _ => false,
@@ -391,7 +429,13 @@ impl Selector<'_> {
                 Step::Neighbor(..) | Step::Closure | Step::TopDown(_) => {
                     flow.reaches_error = true;
                 }
-                Step::Root(_, arg, _) => flow = arg.error_flow(),
+                Step::Root(_, arg, _) => {
+                    // A root resets the vertex, but reaching it may still
+                    // depend on the error value tested by its prefix.
+                    let root = arg.error_flow();
+                    flow.branches = root.branches;
+                    flow.reaches_error |= root.reaches_error;
+                }
                 Step::Union(args) => {
                     let arms = ErrorFlow::union(args);
                     flow.branches = flow.reaches_error || arms.branches;
@@ -511,18 +555,24 @@ impl Recursion {
                 // Root continuations change as more exits become reachable.
                 let paths = Layer::resolve(round, &exits, goal, &mut ErrorCache::default());
                 for (state, output) in paths {
-                    let set = output.collect();
+                    let output = output.materialize();
                     let previous = reached.entry(state).or_default();
-                    if set.len() <= previous.local.len() {
+                    if *previous == output {
                         continue;
                     }
-                    previous.local = set;
+                    *previous = output;
                     if !stops.contains(&state)
                         && let Some(exit) = exits.get_mut(&state)
                     {
-                        *exit =
-                            Output::union([suffix[&state].clone(), previous.clone()].into_iter());
-                        changed = true;
+                        // A new pin can complete an earlier path without
+                        // growing the definite set. Accumulate both so the
+                        // finite set of witnesses only grows around cycles.
+                        let next = Output::union([exit.clone(), previous.clone()].into_iter())
+                            .complete(goal, &mut ErrorCache::default());
+                        if *exit != next {
+                            *exit = next;
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -653,12 +703,7 @@ impl Layer {
             _ => Output::union(Self::resolve(layers, suffix, goal, cache).into_values()),
         };
         if let Some(root) = outer_root {
-            let shared = cache.roots.entry(root).or_insert_with(|| output.collect());
-            Output {
-                local: Rc::default(),
-                fixed: Fixed::from([(root, Rc::clone(shared))]),
-                pending: None,
-            }
+            cache.root(root, || output)
         } else {
             output
         }
@@ -692,22 +737,12 @@ impl Layer {
                     })
                     .collect(),
                 Self::Root(root, inputs, seeds) => {
-                    let shared = cache.roots.entry(*root).or_insert_with(|| {
-                        Output::union(seeds.iter().map(|state| outputs[state].clone())).collect()
+                    let shared = cache.root(*root, || {
+                        Output::union(seeds.iter().map(|state| outputs[state].clone()))
                     });
-                    let fixed = Fixed::from([(*root, Rc::clone(shared))]);
                     inputs
                         .iter()
-                        .map(|&state| {
-                            (
-                                state,
-                                Output {
-                                    local: Rc::default(),
-                                    fixed: fixed.clone(),
-                                    pending: None,
-                                },
-                            )
-                        })
+                        .map(|&state| (state, shared.clone()))
                         .collect()
                 }
                 Self::Union(arms) => {
@@ -1205,7 +1240,7 @@ impl Graph<'_> {
                 &mut pending,
                 &arg.steps,
                 evidence,
-                &Fixed::new(),
+                &RootAnswers::new(),
                 Goal::Set,
                 plans,
             );
@@ -1230,7 +1265,7 @@ impl Graph<'_> {
         states: &mut States,
         steps: &[Step<'_>],
         evidence: Evidence,
-        fixed: &Fixed,
+        fixed: &RootAnswers,
         final_goal: Goal,
         plans: &mut Plans,
     ) -> Vec<Layer> {
@@ -1302,7 +1337,7 @@ impl Graph<'_> {
         states: &mut States,
         step: &Step<'_>,
         evidence: Evidence,
-        fixed: &Fixed,
+        fixed: &RootAnswers,
     ) -> Layer {
         let mut paths = Vec::new();
         let mut roots = BTreeMap::new();
@@ -1404,17 +1439,7 @@ impl Graph<'_> {
         match step {
             Step::Type(name) => Some(is_kind(node.kind, name)),
             Step::Attribute(attr) => attr.matches(node, state.1),
-            Step::Test(args) => {
-                let mut result = Some(false);
-                for arg in args {
-                    match arg.check(self, state, Goal::Exists) {
-                        Some(true) => return Some(true),
-                        None => result = None,
-                        Some(false) => {}
-                    }
-                }
-                result
-            }
+            Step::Test(arg) => arg.check(self, state, Goal::Exists),
             Step::Not(arg) => arg.check(self, state, Goal::Exists).map(|value| !value),
             Step::In(arg) => arg.check(self, state, Goal::Contains(state.0)),
             _ => None,
@@ -1430,7 +1455,7 @@ impl Graph<'_> {
         match step {
             Step::Type(name) => is_kind(self.nodes[i].kind, name),
             Step::Attribute(attr) => attr.matches(&self.nodes[i], None) == Some(true),
-            Step::Test(args) => args.iter().any(|arg| arg.test(self, i, false)),
+            Step::Test(arg) => arg.test(self, i, false),
             Step::Not(arg) => !arg.test(self, i, false),
             Step::In(arg) => arg.test(self, i, true),
             _ => false,
