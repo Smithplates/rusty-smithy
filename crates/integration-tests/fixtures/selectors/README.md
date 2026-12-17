@@ -125,6 +125,13 @@ both resolved error values and rejects the negation with both arms wrapped.
 It also accepts `operation:test(-[error]-> :is([trait|error=client]
 :root(operation -[error]-> [trait|error=client]), [trait|error=server]))`.
 Rust reuses the assumption when the root reaches the same unresolved error.
+For both resolved values Java `4a9450b` accepts a client arm that negates
+a server test after returning via `:root(operation -[error]-> ...)` or
+`< operation -[error]-> ...`. It also accepts the client traversal wrapped
+in `:not(:not(...))` or `:topdown(...)` alongside a server traversal, and
+both alternatives wrapped in `:test(:root(...))`. Rust preserves the
+endpoint condition through these predicates and shares root existence
+results across inputs.
 For `:is([trait|error=client], [trait|error=server] < operation)`, the
 suffix `:is(< operation, operation)` reaches the operation for either value.
 Java `4a9450b` accepts both resolved values with and without `:in`. Replacing
@@ -229,10 +236,11 @@ Java accepts `>= '0.0'` as a numeric comparison but rejects `= '0.0'`
 as a text comparison on a length. A second `(length)` before `(first)`
 counts digits and raises the lower bound to one.
 
-After `trait|(keys)|(first)`, the ID's `name` and `namespace` have positive
-length when present. Rust retains this bound for unresolved errors because
-`@error` guarantees a key. An unresolved input may have no trait keys, so a
-positive length comparison is not guaranteed.
+Java `4a9450b` accepts `!= ''` on `trait|(keys)|(first)`, its `name` and
+its `namespace` on a client error. It also accepts `:not([trait|(keys)|(first)|name = ''])`.
+Rust retains these facts and the positive length bound for unresolved errors
+because `@error` guarantees a key. An unresolved input may have no keys:
+absence matches neither `= ''` nor `!= ''`.
 
 An [ID name](https://smithy.io/2.0/spec/selectors.html#id-attribute) or
 [service version](https://smithy.io/2.0/spec/selectors.html#service-attribute)

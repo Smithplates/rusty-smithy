@@ -295,6 +295,7 @@ impl<'a> Part<'a> {
         let possible = match self {
             // The comparison has already folded the expected text if needed.
             Self::PartialId(None) => is_valid_absolute_root_id(expected),
+            Self::NonemptyText => !expected.is_empty(),
             _ => self.minimum_length().map_or_else(
                 || self.has_unknown_text(),
                 |bound| is_possible_length(expected, bound),
@@ -691,6 +692,12 @@ fn compare_numbers(left: &str, right: &str, operator: &str) -> bool {
 }
 
 fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
+    if matches!(operator, "^=" | "$=" | "*=")
+        && matches!(a, Part::PartialId(_) | Part::NonemptyText)
+        && b.text(insensitive).as_deref() == Some("")
+    {
+        return true;
+    }
     // Only the lower bound is known. Never substitute it for an exact count.
     if let Some(minimum) = a.minimum_length()
         && matches!(operator, ">" | ">=")

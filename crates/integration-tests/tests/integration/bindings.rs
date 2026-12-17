@@ -64,17 +64,20 @@ fn changing_resource_only_provider_closes_marker_cycle(reverse: bool, marker: Op
     );
 }
 
-#[test_case("Mark Bridge A", "@input @mixin(localTraits: [input])", "", "", "ns#Z"; "local marker and unrelated inherited member")]
-#[test_case("Mark Bridge", "@input @mixin(localTraits: [input])", "", "", "ns#Z"; "downstream mixin absent")]
-#[test_case("A Mark Bridge", "@mixin", "", "", "ns#Z"; "later parent overrides marker")]
-#[test_case("Mark Bridge A", "@mixin", "", "", "ns#A"; "winning inherited marker closes cycle")]
-#[test_case("Mark Bridge A", "@private @mixin", "", "", "ns#A"; "stable privacy does not mask changing input")]
-#[test_case("Mark Bridge A", "@input @mixin(localTraits: [input])", "Bridge", "", "ns#A"; "relevant member closes cycle despite local marker")]
-#[test_case("Mark Bridge A", "@input @mixin(localTraits: [input])", "", "other: Boolean", "ns#Z"; "ignored override on unrelated member")]
+#[test_case("Mark Bridge A", "@input @mixin(localTraits: [input])", "", "", "", "ns#Z"; "local marker and unrelated inherited member")]
+#[test_case("Mark Bridge A", "@input @mixin(localTraits: [input])", "", "id: String", "", "ns#Z"; "stable agreeing member cannot connect unrelated changes")]
+#[test_case("Mark Bridge", "@input @mixin(localTraits: [input])", "", "id: String", "", "ns#Z"; "stable member without consumer edge")]
+#[test_case("Mark Bridge", "@input @mixin(localTraits: [input])", "", "", "", "ns#Z"; "downstream mixin absent")]
+#[test_case("A Mark Bridge", "@mixin", "", "", "", "ns#Z"; "later parent overrides marker")]
+#[test_case("Mark Bridge A", "@mixin", "", "", "", "ns#A"; "winning inherited marker closes cycle")]
+#[test_case("Mark Bridge A", "@private @mixin", "", "", "", "ns#A"; "stable privacy does not mask changing input")]
+#[test_case("Mark Bridge A", "@input @mixin(localTraits: [input])", "Bridge", "", "", "ns#A"; "relevant member closes cycle despite local marker")]
+#[test_case("Mark Bridge A", "@input @mixin(localTraits: [input])", "", "", "other: Boolean", "ns#Z"; "ignored override on unrelated member")]
 fn marker_cycle_follows_contributions(
     parents: &str,
     marker: &str,
     extra: &str,
+    member: &str,
     local: &str,
     expected: &str,
 ) {
@@ -90,7 +93,7 @@ fn marker_cycle_follows_contributions(
          resource Back {{properties: {{other: Z}}}}\n\
          @mixin structure Other for Back {{$other}}\n\
          @mixin structure OtherBridge with [OtherFields Other] {{$other}}\n\
-         {marker} structure A with [MarkOther OtherBridge {extra}] {{$other}}"
+         {marker} structure A with [MarkOther OtherBridge {extra}] {{$other {member}}}"
     );
     let doc = parse_document(&source).unwrap();
     let files = [("api", &doc)];
@@ -108,6 +111,66 @@ fn marker_cycle_follows_contributions(
     let strict = assemble(&files).unwrap_err();
     assert_eq!(strict.span, report.diagnostics[0].primary.span);
     assert_eq!(strict.message, report.diagnostics[0].kind.to_string());
+}
+
+#[test_case("ns", "ns", "ns", "@input", false, "ns#Z"; "same namespace ignores varying privacy")]
+#[test_case("ns", "ns", "ns", "@input", true, "ns#Z"; "explicit same namespace checks IO but not privacy")]
+#[test_case("data", "ns", "ns", "@error(\"client\")", false, "ns#A"; "resource checks target privacy")]
+#[test_case("ns", "data", "ns", "@error(\"client\")", false, "ns#A"; "eliding provider checks target privacy")]
+#[test_case("ns", "data", "ns", "@error(\"client\")", true, "ns#A"; "explicit provider checks target privacy")]
+#[test_case("ns", "ns", "data", "@error(\"client\")", false, "ns#A"; "inheriting bridge checks target privacy")]
+fn marker_cycle_uses_target_visibility(
+    resource: &str,
+    provider: &str,
+    bridge: &str,
+    mark: &str,
+    explicit: bool,
+    expected: &str,
+) {
+    let roots = parse_document(&format!(
+        "{HEADER}@mixin {mark} structure Mark {{id: String}}\n\
+         @mixin structure Fields {{id: Integer}}\n\
+         structure Z with [Mark {bridge}#Bridge A] {{$id}}\n\
+         @mixin @input @private structure MarkOther {{other: String}}\n\
+         @mixin structure OtherFields {{other: Integer}}\n\
+         @input @mixin(localTraits: [input]) structure A with [MarkOther {bridge}#OtherBridge] {{$other}}"
+    )).unwrap();
+    let resources = parse_document(&format!(
+        "namespace {resource}\nresource R {{properties: {{id: ns#Z}}}}\n\
+         resource Back {{properties: {{other: ns#Z}}}}"
+    ))
+    .unwrap();
+    let other = if explicit {
+        "{other: ns#Z}".to_owned()
+    } else {
+        format!("for {resource}#Back {{$other}}")
+    };
+    let providers = parse_document(&format!(
+        "namespace {provider}\n@mixin structure Provider for {resource}#R {{$id}}\n\
+         @mixin structure Other {other}"
+    ))
+    .unwrap();
+    let bridges = parse_document(&format!(
+        "namespace {bridge}\n@mixin structure Bridge with [ns#Fields {provider}#Provider] {{$id}}\n\
+         @mixin structure OtherBridge with [ns#OtherFields {provider}#Other] {{$other}}"
+    ))
+    .unwrap();
+    let files = [
+        ("roots", &roots),
+        ("resources", &resources),
+        ("providers", &providers),
+        ("bridges", &bridges),
+    ];
+    let report = assemble_with_diagnostics(&files);
+    let origins: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter_map(|d| match &d.kind {
+            Kind::UnstableMixinTargets(id) => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(origins, [expected], "{report:?}");
 }
 
 #[test_case(false, true; "private identifier first")]
@@ -1023,17 +1086,19 @@ fn unstable_marker_origin_ignores_consumers(
     assert_eq!(strict.message, report.diagnostics[0].kind.to_string());
 }
 
-#[test_case("A", "S", "ns#S"; "rejected consumer identifier")]
-#[test_case("Integer", "S", "ns#S"; "rejected prelude identifier")]
-#[test_case("String", "A", "ns#A"; "intermittently eligible consumer property closes cycle")]
+#[test_case("A", "S", "", "ns#S"; "rejected consumer identifier")]
+#[test_case("Integer", "S", "", "ns#S"; "rejected prelude identifier")]
+#[test_case("String", "A", "", "ns#S"; "changing id cannot affect marker supplied through origin")]
+#[test_case("String", "A", "@input", "ns#A"; "intermittently eligible consumer property closes cycle")]
 fn unstable_origin_uses_only_eligible_resource_candidates(
     identifier: &str,
     property: &str,
+    marker: &str,
     expected: &str,
 ) {
     let source = format!(
         "{HEADER}@mixin @input structure Fields {{origin: Integer}}\n\
-         @mixin structure Extra {{id: Integer}}\n\
+         @mixin {marker} structure Extra {{id: Integer}}\n\
          resource R {{identifiers: {{origin: String, id: {identifier}}} properties: {{origin: S, id: {property}}}}}\n\
          @mixin structure Provider for R {{$origin $id}}\n\
          structure S with [Fields Extra Provider] {{$origin $id}}\n\

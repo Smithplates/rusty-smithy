@@ -34,6 +34,8 @@ on separate lines unless noted. `/` separates files.
 | Smithy 2.1 `structure S {field: {Key: String}}` beside `string Key` / same beside `integer Key` | `Key` conflict and equivalent `S` note in both orders; integer-only control reports `Target` | Public AST assembly retains the reused map's key span and reports `InvalidMapKey` only in the integer-backed file, plus `IncompatibleShape` on `Key` |
 | `structure S for R {$id}` in both files; only one `R` also defines property `id: Integer` beside identifier `id: String` | `R` conflict and equivalent `S` note in both orders; ambiguous-only control reports `ResourceIdentifier` and `ResourceOperationInputOutput` | `ConflictingElision` only at the ambiguous `$id`, and `IncompatibleShape` on `R` and `S` in both orders |
 | Repeated `M` with key `Key` or `R` with identifier `Key`, beside `string Key` / `operation Key {}`; repeated `O` with input `Key`, beside `structure Key {}` / `string Key` | `Key` conflict and equivalent dependent shapes; invalid-only controls report `Target` | The invalid file alone gets `InvalidMemberTarget`, `InvalidRelationship`, or `InvalidOperationTarget`, respectively, in both orders |
+| `A with [M] {$x}` beside `M.x: String` / `A with [M] {x: Integer}` beside `M.x: Integer` | `M` conflict in both orders; Java reports a member conflict and `A` conflict only with the string definition first. Both files are valid alone. | Both `M` and effective `A` conflict in both orders; neither file has an invalid override |
+| Repeated `S` assigns `"x"` to `k: Key`, beside `string Key` / `structure Key {}` | `Key` conflict and equivalent `S` note in both orders; structure-only control reports `DefaultTrait` and `TraitTarget` | `InvalidDefaultTarget` on the structure-backed occurrence and `IncompatibleShape` on `Key` |
 | `S` elides the same private target through a resource and a mixin in one file and through just the mixin in another | Equivalent `S` note and one `PrivateAccess` | One `PrivateTarget` per `$x` in both orders |
 | `@documentation("a") string S` / same with `"b"` | Conflicting trait | `TraitConflict` |
 | `string Foo` / `string foo`, or `structure S { x: String X: String }` | `ShapeIdConflict` on each ID | One error linking both names |
@@ -128,6 +130,10 @@ always rejects the model. Further graph errors are supplementary.
   target declared in the same file are checked independently of selection.
   Other map-key checks that depend on a changing target kind use the
   selection containing the map occurrence. Never traverse a union of alternatives.
+  Recursion also excludes edges whose visibility depends on an omitted
+  mixin. Java reports only the unrelated definition conflict in this case;
+  without the conflict, Java reports `PrivateAccess` and `ShapeRecursion`,
+  while Rust reports the inaccessible reference.
   The budget and greedy ordering may omit downstream errors or change which
   source is reported. These passes do not try every combination.
 
