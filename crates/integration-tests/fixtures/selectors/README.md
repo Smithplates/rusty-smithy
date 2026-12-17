@@ -34,7 +34,9 @@ unknown labels with a warning. The resolved model expands mixins without
 retaining mixin edges, so `>`, `<` and `~>` cannot traverse them.
 Nesting is capped at 64 levels including
 the outer expression (Java: 100). Traversal uses visited sets, not recursion
-over the model. The prelude catalog excludes documentation and synthetic traits.
+over the model. The prelude catalog excludes synthetic traits but retains
+documentation. Pinned Java and Rust both match `[trait|documentation]`
+on `smithy.api#required` and `smithy.api#http$method`.
 
 Like Java `4a9450b`, the selector graph derives `smithy.synthetic#enum`
 from effective string enum members and exposes `smithy.api#enum` as a lookup

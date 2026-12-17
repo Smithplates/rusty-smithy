@@ -13,7 +13,7 @@ pub struct Shape {
     pub is_public: bool,
     /// Whether the shape defines a trait.
     pub is_trait: bool,
-    /// JSON object keyed by absolute trait ID, excluding docs and synthetic traits.
+    /// JSON object keyed by absolute trait ID, excluding synthetic traits.
     pub traits: &'static str,
     /// Members in declaration order.
     pub members: &'static [Member],

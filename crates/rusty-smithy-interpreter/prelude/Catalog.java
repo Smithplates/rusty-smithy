@@ -45,7 +45,7 @@ class Catalog {
     private static String traits(Shape shape) {
         var result = Node.objectNodeBuilder();
         shape.getAllTraits().forEach((id, trait) -> {
-            if (!trait.isSynthetic() && !id.getName().equals("documentation")) {
+            if (!trait.isSynthetic()) {
                 result.withMember(id.toString(), trait.toNode());
             }
         });

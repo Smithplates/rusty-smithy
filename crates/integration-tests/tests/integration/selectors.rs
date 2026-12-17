@@ -552,6 +552,9 @@ fn rejects_prelude_target(body: &str) {
 #[test_case("[@id: 'S' = @{name} && @{namespace} = other, EXAMPLE i]"; "literal lhs and alternatives")]
 #[test_case("[@trait|length: @{min} > 1.9999999999999999999999 && @{max} ?= false]"; "numeric and absent relative fields")]
 #[test_case("[@: @{id|name} = z, @{id|name}]"; "relative rhs alternative")]
+#[test_case("string:test(:root([id=smithy.api#required][trait|documentation *= 'as required']))"; "prelude root documentation")]
+#[test_case("string:test(:root([id=smithy.api#http] > member[id|member=method][trait|documentation = 'The HTTP method of the operation.']))"; "prelude member documentation")]
+#[test_case("string:test(:root([id=smithy.api#required] -[trait]-> [id=smithy.api#documentation]))"; "prelude documentation edge")]
 #[test_case("[id=example#T] :recursive(>) string"; "recursive result")]
 #[test_case(&format!("{}string{}", ":test(".repeat(63), ")".repeat(63)); "deep valid predicate")]
 fn custom_selector_matches_root(selector: &str) {

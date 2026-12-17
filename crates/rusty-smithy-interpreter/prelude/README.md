@@ -3,7 +3,7 @@
 `catalog.in` projects the [pinned prelude](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/resources/software/amazon/smithy/model/loader/prelude.smithy)
 into a sorted Rust slice: 21 public data shapes, 88 trait definitions,
 36 private definitions and 144 members. Trait JSON retains selectors,
-defaults and constraints but omits documentation and synthetic traits.
+defaults, constraints and documentation but omits synthetic traits.
 Protocol models are separate. Assembly needs neither Java nor network access.
 
 Smithy, Copyright 2019 Amazon.com, Inc. or its affiliates. All Rights Reserved.
