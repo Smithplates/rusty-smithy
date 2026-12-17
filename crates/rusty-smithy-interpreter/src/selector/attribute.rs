@@ -229,6 +229,16 @@ impl<'a> Part<'a> {
         }
     }
 
+    fn shape_traits(vertex: &'a Vertex<'a>, scope: Scope<'a>) -> Self {
+        match vertex.required_trait {
+            Some(id) => Self::RequiredTrait(id, vertex, scope),
+            None => vertex
+                .traits
+                .as_deref()
+                .map_or(Self::UnknownTraits, Self::Traits),
+        }
+    }
+
     fn descend(self, segment: Segment<'_>, out: &mut Vec<Self>, optional: &mut Option<Self>) {
         match (self, segment) {
             (Self::Shape(vertex, _) | Self::Service(vertex), Key("id")) => {
@@ -238,13 +248,9 @@ impl<'a> Part<'a> {
                     VertexId::Anonymous => Self::PartialId(None),
                 });
             }
-            (Self::Shape(vertex, scope), Key("trait")) => match vertex.required_trait {
-                Some(id) => out.push(Self::RequiredTrait(id, vertex, scope)),
-                None => match vertex.traits.as_deref() {
-                    Some(map) => out.push(Self::Traits(map)),
-                    None => out.push(Self::UnknownTraits),
-                },
-            },
+            (Self::Shape(vertex, scope), Key("trait")) => {
+                out.push(Self::shape_traits(vertex, scope));
+            }
             (Self::Shape(vertex, _), Key("service")) if vertex.kind == "service" => {
                 out.push(Self::Service(vertex));
             }

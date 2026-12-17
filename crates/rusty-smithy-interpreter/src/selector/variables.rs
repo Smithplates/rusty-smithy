@@ -303,14 +303,12 @@ impl Capture {
     }
 
     fn is_established(&self, choices: &Conditions) -> bool {
-        // Different inputs may still capture the same output on every path.
-        !self.definite.is_empty()
-            || self.introduced_under.as_ref().is_none_or(|inputs| {
-                inputs
-                    .values()
-                    .chain(self.possible.iter().flat_map(|values| values.values()))
-                    .any(|guard| choices.without(guard).0.is_empty())
-            })
+        self.introduced_under.as_ref().is_none_or(|inputs| {
+            inputs
+                .values()
+                .chain(self.possible.iter().flat_map(|values| values.values()))
+                .any(|guard| choices.without(guard).0.is_empty())
+        })
     }
 
     fn from_candidates(values: Candidates) -> Self {
@@ -941,7 +939,13 @@ impl<'a> Context<'a> {
 
     fn store(&mut self, i: usize, name: &'a str, mut values: Capture) {
         let previous = self.bindings.captures.get(name);
-        values.introduced_under = Capture::introduction(i, previous, &self.bindings.choices);
+        // A common output proves introduction across different inputs. Keep
+        // that proof even if a later guarded assignment removes the output.
+        values.introduced_under = if values.definite.is_empty() {
+            Capture::introduction(i, previous, &self.bindings.choices)
+        } else {
+            None
+        };
         if previous != Some(&values) {
             drop(
                 Rc::make_mut(&mut self.bindings)
@@ -1340,21 +1344,30 @@ impl<'a> Context<'a> {
         }
     }
 
-    // A nonempty ordinary read always executes its leading stores. Ignore
-    // their dead inputs only in the key; replay still restores every write.
+    // The first emission must execute each overwrite unconditionally.
+    // Only the key drops old values; replay restores the complete result.
     fn read_key(&self, name: &'a str, tail: &'a [Step<'a>]) -> Rc<Bindings<'a>> {
         let mut key = Rc::clone(&self.bindings);
-        if self.probe.is_some()
-            || !matches!(tail.first(), Some(Step::Store(..)))
-            || key
-                .captures
-                .get(name)
-                .is_none_or(|capture| capture.definite.is_empty())
-        {
+        let Some(source) = key.captures.get(name) else {
+            return key;
+        };
+        let Some(&first) = source.definite.first() else {
+            return key;
+        };
+        if !key.choices.unconditional() || (self.probe.is_some() && source.possible.is_some()) {
             return key;
         }
         let mut reads = BTreeSet::from([name]);
         for step in tail {
+            if step.is_simple_filter()
+                && !step.uses_variables()
+                && !step.reads_error_value()
+                && alternatives(None, |scope| {
+                    step.local_match(&self.graph.nodes[first], scope)
+                }) == Some(true)
+            {
+                continue;
+            }
             let Step::Store(target, arg) = step else {
                 break;
             };

@@ -732,6 +732,10 @@ const RETURNED_OPERATION: &str = "operation $e(-[error]-> [trait|error=client] <
 #[test_case(":root(operation -[error]-> :is([trait|error=client], [trait|error=server] < operation)) :is(< operation, operation) $x(*) [var|x]", false; "coverage pure root converges before presence")]
 #[test_case(":root(operation -[error]-> :is([trait|error=client], [trait|error=server] < operation)) :is(< operation, operation) $x(*) ${x}", false; "coverage pure root converges before replay")]
 #[test_case(":root(operation -[error]-> :is([trait|error=client], [trait|error=server] < operation)) operation $x(*) [var|x]", true; "coverage pure root server alone misses client")]
+#[test_case("operation $a(-[error]->) :not(:is(${a} [trait|error=client] $x(< operation), [var|a|trait|error=server] $x(*), ${a} [trait|error=client] $x(*)) integer) [var|x ?= false]", true; "established output survives conditional replacement")]
+#[test_case("operation $a(-[error]->) :not(:is(${a} [trait|error=client] $x(< operation), [var|a|trait|error=server] $x(*), ${a} [trait|error=client] $x(*)) integer) :not(${x} operation [var|a|trait|error=client]) :not(${x} structure [trait|error=server])", false; "established output keeps replacement guards")]
+#[test_case("operation $a(-[error]->) :not(:is(${a} [trait|error=client] $x(< operation), [var|a|trait|error=server] $x(*), ${a} [trait|error=client] $x(integer)) integer) :not(${x} operation)", true; "established output survives guarded empty assignment")]
+#[test_case("operation $a(-[error]->) $x(*) :not(:is([var|a|trait|error=client] ${a} structure $x(*), [var|a|trait|error=server] ${a} member $x(*)) integer) :not(${x} operation)", true; "filtered read preserves unmodified server assignment")]
 #[test_case("operation $a(-[error]->) :not(:is(${a} [trait|error=client] $x(< operation), [var|a|trait|error=server] $x(*)) integer) [var|x]", false; "shared output establishes capture across inputs")]
 #[test_case("operation $a(-[error]->) :not(:is(${a} [trait|error=client] $x(< operation), [var|a|trait|error=server] $x(*)) integer) [var|x ?= false]", true; "shared output disproves absence across inputs")]
 #[test_case("operation $a(-[error]->) :not(:is([var|a|trait|error=server] $x(*), ${a} [trait|error=client] $x(< operation)) integer) ${x}", false; "shared output replays after reversed stores")]
@@ -2017,6 +2021,9 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("structure $x(> member) :test(${x} :test($s(*)) ${x} [var|s|id|member=b])", "@mark structure A { a: String, b: String }", None; "nested write invalidates read continuation")]
 #[test_case("structure $x(> member) :test(${x} ${x} :is([var|s] [id|member=a], $s(*) integer))", "@mark structure A { a: String, b: String }", None; "failed suffix writes require replay")]
 #[test_case("structure $x(> member) :not(${x} ${x} $s(*) integer) [var|s|id|member=b]", "@mark structure A { a: String, b: String }", None; "failed reads leave the last member bound")]
+#[test_case("structure $x(*) :not(> member $s(*) ${x} member $s(*) integer) [var|s|id|member=b]", "@mark structure A { a: String, b: String }", None; "read cache keeps writes when type filter fails")]
+#[test_case("structure $x(integer) :not(> member $s(*) ${x} member $s(*) integer) [var|s|id|member=b]", "@mark structure A { a: String, b: String }", None; "read cache keeps writes on empty filtered read")]
+#[test_case("structure $x(*) :not(> member $s(*) ${x} structure [var|s|id|member=a] $s(*) integer) [var|s|id|member=b]", "@mark structure A { a: String, b: String }", None; "read cache stops at observable variable filter")]
 #[test_case("structure $x(*) :not(:is(*, *) ${x} $s(:not(${s})) integer) [var|s ?= false]", "@mark structure A {}", None; "read cache keeps nested self read before overwrite")]
 #[test_case("structure $x(*) :not(:is(*, *) ${x} $s(:not([var|s])) integer) [var|s ?= false]", "@mark structure A {}", None; "read cache keeps projection before overwrite")]
 #[test_case("structure $x(*) :not(:is(*, *) ${x} $s(${y}) $y(*) integer) [var|s]", "@mark structure A {}", None; "read cache keeps earlier use of later store")]
@@ -2712,21 +2719,30 @@ fn check_nested_reads(tail: &str, missing: bool, rejected: bool) {
     }
 }
 
-#[test_case(2; "two large overwrites")]
-#[test_case(3; "three large overwrites")]
-fn repeated_capture_fanout(depth: usize) {
+#[test_case(2, "", false; "two large overwrites")]
+#[test_case(3, "", false; "three large overwrites")]
+#[test_case(2, "", true; "two probed overwrites")]
+#[test_case(3, "", true; "three probed overwrites")]
+#[test_case(2, "member", false; "two filtered overwrites")]
+#[test_case(3, "member", false; "three filtered overwrites")]
+#[test_case(3, "member", true; "three combined overwrites")]
+fn repeated_capture_fanout(depth: usize, filter: &str, missing: bool) {
     let mut body = String::from("@mark structure A {\n");
     for i in 0..48 {
         writeln!(body, "m{i:03}: String").unwrap();
     }
     body.push('}');
-    let reads = "${x} $s(*) $y(< structure > member :not(:in(${s}))) ".repeat(depth);
-    check_marked_selector(
+    if missing {
+        body.push_str("\noperation Other { errors: [Missing] }");
+    }
+    let reads =
+        format!("${{x}} {filter} $s(*) $y(< structure > member :not(:in(${{s}}))) ").repeat(depth);
+    check_unknown_targets(
         &format!(
             "structure $x(> member) :not({reads}integer) [var|s|id|member=m047] [var|y|id|member=m000] :not([var|y|id|member=m047])"
         ),
         &body,
-        None,
+        usize::from(missing),
     );
 }
 

@@ -674,6 +674,11 @@ for both resolutions. If the client arm captures the error instead, Java
 still rejects absence. Rust keeps the speculative name private when neither
 the input nor the captured shape is common to both paths.
 
+After both arms capture the operation, a third arm
+`${a} [trait|error=client] $x(*)` replaces it only for clients. Java
+`4a9450b` rejects `[var|x ?= false]` for both resolutions. Rust retains the
+established name even when the two resolutions no longer share a member.
+
 Java rejects `operation :not(:root(operation $e(-[error]-> [trait|error=client]) ${e}) [trait|error=client])`
 only for client. The root keeps `e` private, but the emitted error retains
 its client condition even after traversing back through the operation.
@@ -734,6 +739,20 @@ nonempty and `s` outside `y` in Java and Rust. Rust visits `m047` last;
 Java rejected `[var|s|id|member=m047]` after two repetitions.
 The three-repeat Rust debug test timed out at 8 s before excluding unread
 overwrites from cache keys and took 107–182 ms afterward (three runs).
+
+With `member` after each `${x}` or an unrelated operation referencing a
+missing error, three repetitions again exceeded 8 s. After checking that
+the first emission reaches the stores unconditionally, debug timings
+over three runs were:
+
+| 48 members | Two repetitions | Three repetitions |
+| --- | ---: | ---: |
+| Unrelated missing error | 417–477 ms | 726–1,408 ms |
+| `member` filter | 102–169 ms | 110–215 ms |
+
+With both changes, three repetitions took 1,241–1,917 ms. Pinned Java
+with the unrelated error resolved also kept both captures nonempty and
+`s` outside `y`.
 
 For `service :topdown(resource) operation`, binding `Get` directly to
 `Api` and through resource `R` leaves `Get` unqualified on its first visit.
