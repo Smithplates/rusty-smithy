@@ -1017,9 +1017,7 @@ impl Model {
         for id in ordered {
             let edges = &parents[id];
             // Composition deduplicates errors and would hide local duplicates.
-            if !edges.is_empty()
-                && let Some(ResolvedShape::Operation(operation)) = self.shapes.get(id)
-            {
+            if let Some(ResolvedShape::Operation(operation)) = self.shapes.get(id) {
                 operation.validate_unique_errors(id)?;
             }
             let inheritance = self.inherit(
@@ -1040,7 +1038,7 @@ impl Model {
 
     fn restore_introduced_bindings(&mut self, parents: &Parents<'_>) -> Result<(), Kind> {
         for (id, local) in std::mem::take(&mut self.introduced_bindings) {
-            if parents.get(id.as_str()).is_none_or(Vec::is_empty) {
+            if !parents.contains_key(id.as_str()) {
                 continue;
             }
             let Some(shape) = self.shapes.get_mut(&id).filter(|shape| {
