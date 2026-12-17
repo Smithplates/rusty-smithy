@@ -16,3 +16,6 @@ structure Record {
     @tags(["local"])
     field: String
 }
+
+@marker
+string A

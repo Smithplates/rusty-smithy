@@ -1,5 +1,3 @@
-use std::cell::OnceCell;
-
 use rusty_smithy_ast::lexical::{identifier_prefix, is_valid_identifier, number_prefix};
 use rusty_smithy_ast::{Lifecycle, SimpleType};
 
@@ -111,6 +109,12 @@ impl<'a> Parser<'a> {
             }
             self.skip_space();
         }
+        if steps.len() > 1 {
+            steps.retain(|step| !matches!(step, Step::Type("*")));
+            if steps.is_empty() {
+                steps.push(Step::Type("*"));
+            }
+        }
         (!steps.is_empty()).then(|| Selector {
             stream_len: steps.iter().rposition(Step::uses_variables).map_or(0, |i| {
                 // Keep adjacent filters together so recursive seeds can be
@@ -166,7 +170,11 @@ impl<'a> Parser<'a> {
             "not" => Some(Step::Not(Predicate::new(arguments.pop()?))),
             "in" => Some(Step::In(Predicate::new(arguments.pop()?))),
             "recursive" => Some(Step::Recursive(arguments.pop()?, RecursiveCache::default())),
-            "root" => Some(Step::Root(self.0.len(), arguments.pop()?, OnceCell::new())),
+            "root" => Some(Step::Root(
+                self.0.len(),
+                arguments.pop()?,
+                super::RootCache::default(),
+            )),
             // Smithy requires unknown functions to yield the empty set.
             _ => Some(Step::Union(Vec::new())),
         }

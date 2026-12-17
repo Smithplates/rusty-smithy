@@ -1,4 +1,5 @@
 import java.nio.file.Path;
+import java.util.List;
 import software.amazon.smithy.model.Model;
 import software.amazon.smithy.model.node.Node;
 import software.amazon.smithy.model.shapes.ShapeId;
@@ -12,14 +13,17 @@ class CheckPrelude {
         }
         var member = model.expectShape(ShapeId.from("example#Record$value")).asMemberShape().get();
         System.out.println(member.getTarget());
-        check("TraitDiffRule", "PrivateAccess");
-        check("required", "Target");
+        check("smithy.api", "TraitDiffRule");
+        check("smithy.api", "smithy.api#TraitDiffRule");
+        check("example", "TraitDiffRule", "PrivateAccess");
+        check("example", "required", "Target");
     }
 
-    private static void check(String target, String event) {
-        var source = "$version: \"2.0\"\nnamespace example\nstructure Record { value: " + target + " }";
+    private static void check(String namespace, String target, String... events) {
+        var source = "$version: \"2.0\"\nnamespace " + namespace + "\nstructure Record { value: " + target + " }";
         var result = Model.assembler().addUnparsedModel("restricted.smithy", source).assemble();
-        if (!result.isBroken() || result.getValidationEvents().stream().noneMatch(e -> e.getId().equals(event))) {
+        var actual = result.getValidationEvents().stream().map(event -> event.getId()).toList();
+        if (!actual.equals(List.of(events))) {
             throw new AssertionError(result.getValidationEvents());
         }
     }

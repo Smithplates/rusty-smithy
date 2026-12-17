@@ -112,6 +112,10 @@ For `:is([trait|error=client], [trait|error=server] < operation)`, the
 suffix `:is(< operation, operation)` reaches the operation for either value.
 Java `4a9450b` accepts both resolved values with and without `:in`. Replacing
 the suffix with `:is(structure, operation)` rejects the client in both forms.
+The same holds when `:is(-[error]-> :is(...), blob)` encloses the choice
+and the suffix follows the outer union. Java also accepts `member:in(> < *)`
+on a string member and `operation -[error]-> :is(:root(operation), blob)`
+on an operation with a resolved client error.
 The required trait rules out counts `< 1`, `<= 0` and `= 0`
 without fixing the count. Java accepts all three negations on errors with
 one or two traits. `[trait|error|(length)|(length)=1]` matches both values:
@@ -222,6 +226,12 @@ spelling. Rust preserves the original number lexemes during interchange.
 captured set. `[var|s|id|name=A]` tests the captured shapes' names. An
 unset variable yields an empty projection. Bindings reset for each starting
 shape. Nested predicates share writes, but `:root` evaluates in isolation.
+
+For a missing error, Rust follows nested union arms through their shared
+suffix to the next binding access. A capture there sees only common
+outputs. Pinned Java `4a9450b` accepts the `streamed_error_effects` cases
+for nested convergence, wildcard continuation and root/traversal agreement
+with either a resolved client or server error.
 
 The [named probes](../../tests/integration/selectors.rs) use this body
 under `$version: "2.0"` and `namespace example`:

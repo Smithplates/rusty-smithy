@@ -24,8 +24,10 @@ The [IDL grammar](https://smithy.io/2.0/spec/idl.html) and
    after selection, without falling back from a missing import. Keep the
    resolved model separate. Check metadata member suffixes on all aggregates.
 
-Both parser and interpreter depend on the AST. `integration-tests` exercises
-the pipeline through public APIs.
+Both parser and interpreter depend on the AST. The interpreter uses the
+parser's number grammar to validate numeric defaults and enum values
+supplied through the public AST. `integration-tests` exercises the
+pipeline through public APIs.
 
 `rusty-smithy-serialization` transforms an assembled model into Smithy JSON
 AST or IDL with `Model::visit`. The visitor dispatches metadata, simple shapes
@@ -39,10 +41,13 @@ the supported subset before accepting a model. Keep wire-specific dependencies
 out of the AST, parser and interpreter.
 
 The offline [prelude catalog](crates/rusty-smithy-interpreter/prelude/README.md)
-includes public data shapes, trait schemas and private dependencies. Only
-public data shapes can be member targets. Assembly merges traits from
-equivalent declarations across files and keeps the first declaration's
-member order. It rejects same-file duplicates and incompatible definitions.
+includes public data shapes, trait schemas and private dependencies. Private
+data shapes can be member targets only from `smithy.api`; trait definitions
+cannot be member targets. Assembly indexes the first declaration for lookup
+and resolves cross-file repeats in their own scopes. Compare effective
+definitions after mixin expansion, preserving the first member order.
+For incompatible declarations, [bounded document witnesses](crates/integration-tests/fixtures/reconcile#graph-diagnostics)
+keep conflicting edges out of the same graph.
 
 ## Mixins
 
@@ -52,6 +57,12 @@ before consumers. The first occurrence fixes member order; overlapping
 members must agree on their absolute target. Later parents override earlier
 traits and local traits override both. Never inherit `mixin` or the listed
 `localTraits` on the consuming shape.
+
+Recheck marker dependencies when inherited names or trait eligibility change.
+Losing inherited privacy can restore a name. Allow removals only after a
+state repeats or changes outlast every possible acyclic dependency path.
+Mixins need only relationship markers and listed local traits early;
+lower unrelated applications in file order.
 
 Resolve shape traits before checking operation relationships. Check enum
 values and defaults against expanded members. A redeclaration without an
@@ -66,19 +77,25 @@ targets. For `$name`, compare identifier and property targets by absolute ID.
 If neither matches, an inherited name uses its mixin slot directly. Otherwise
 the resource target participates in the same conflict check as explicit
 members. Keep local traits and defaults on the consuming member ID.
-Expand inheritance in `with` order. Parent-selection previews also follow
-resource and member target dependencies to resolve effective marker traits.
+Expand inheritance in `with` order. If an elision conflict changes inherited
+relationship markers, resolve targets again before publishing diagnostics.
+Use the resource and member dependencies to locate unstable marker cycles.
 `for` is not a containment edge.
 
 ## Assembly diagnostics
 
-Both entry points use the [same diagnostic passes](crates/rusty-smithy-interpreter/src/lib.rs).
-`assemble` stops at the first finding, including warnings, and preserves
-`AssemblyError` formatting. Resource identifier and property targets are
-checked before indexes; remaining entity checks follow trait values.
-Mixin expansion follows dependency order. First declarations and imports
-remain bound on collisions. Invalid metadata values do not participate in
-merges. Related ranges identify the original binding or value.
+Both entry points run the same passes. `assemble` stops at the first
+finding, including warnings, and preserves `AssemblyError` formatting.
+`assemble_with_diagnostics` reports declarations and mixin dependency cycles
+globally, then each file's imports and source-ordered syntax findings.
+Expand mixins in dependency order before checking enum values, aggregate
+constraints and defaults. Check the entity graph, protocol indexes, trait
+values, resource bindings and declared trait conflicts before metadata.
+Check directed conflicts on effective traits. A rejected member override
+does not discard independent shape or sibling traits. Validate merged trait values
+in first-application order. First declarations and
+imports remain bound on collisions. Invalid metadata values do not
+participate in merges. Related ranges identify the original binding or value.
 
 As in pinned Java, missing imports warn even when used. An unresolved
 member target also produces an error. Java locates the member name; Rust
@@ -95,7 +112,8 @@ indexes and tagged literals. See the [delivery plan](PLAN.md).
 
 For 2.0 metadata, resolve IDs before comparing values. Check missing
 members as well as roots; Java can check only the root.
-Private prelude definitions are not visible as metadata targets.
+Metadata lookup uses the catalog for reserved roots, even during recovery from
+a redeclaration. Private prelude definitions are not visible as metadata targets.
 Ignore object key order but preserve array order. Compare integers and
 decimal/exponent literals as separate numeric categories (`1` differs from
 `1.0`), without Java floating-point rounding. Preserve the first spelling
@@ -137,13 +155,30 @@ See the [Java comparison](crates/integration-tests/fixtures/traits).
 Keep `apply` in statement order, including its unresolved member suffix
 and block form. `@t` and `@t()` both omit the value; their spans preserve
 the spelling. `@t(null)` supplies a null node. Shorthand uses the object
-parser and counts as one container. Assembly resolves arguments in the applying
-file. Omission gives `{}` for structure/map traits, `[]` for list traits and
-`null` otherwise. Merge arrays in input order like Java, coalesce equal values,
-and link conflicts to the first application. Check user trait definitions
-after all applications, since `apply` can supply `@trait`. Trait selectors
-and value constraints are deferred to #38. Both serializers emit effective
-traits, not their source syntax.
+parser and counts as one container. Shorthand pairs may touch; a colon
+after a valid key suffix separates it from a keyword or number
+(`@t(x:truey:false)`, `@t(x:1E2:true)`). Pinned Java rejects both.
+An unterminated text block in a shorthand value can split into `""` and a
+multiline quoted key followed by a colon. A closed text block takes precedence.
+Pinned Java rejects the adjacent form and accepts it with a space before the key.
+
+Assembly resolves arguments using the applying file's imports and namespace.
+Omission gives `{}` for structure/map traits, `[]` for list traits and
+`null` otherwise. [Trait conflict resolution](https://smithy.io/2.0/spec/model.html#trait-conflict-resolution)
+concatenates list/set values in input order, coalesces equal values for other
+trait kinds, and links conflicts to the first application. Pinned Java
+concatenates arrays regardless of trait kind, including `document` arrays.
+Check user trait definitions after all applications, since `apply` can supply
+`@trait`. Each indexed occurrence contributes its inline traits once.
+Rust reports non-trait uses at each application without merging their values;
+Java can also report a value conflict for such uses.
+Assembly and interchange validate merged trait values against effective schemas.
+Assembly points to the contributing application. Trait selectors are deferred.
+
+[JSON AST `apply`](https://smithy.io/2.0/spec/json-ast.html#ast-apply-type)
+entries use the same conflict rules. Rust and pinned Java merge inline and
+external applications in JSON entry order; the specification
+leaves concatenation order unspecified. Both serializers emit effective traits.
 
 - [IdlModelLoader](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlModelLoader.java#L121-L140)
   parses a file into deferred operations. An owned AST gives Rust callers
