@@ -12,7 +12,7 @@ use crate::{
     enums::LocalWires,
     metadata, mixins, prelude, traits,
 };
-use mixins::{DefaultGroup, DefaultOwner};
+use mixins::{DefaultGroup, DefaultSelection};
 
 pub(super) const ID: &str = "smithy.api#default";
 
@@ -50,8 +50,15 @@ struct LocalDefault {
 struct LocalApplications {
     files: BTreeMap<usize, Vec<LocalDefault>>,
     by_owner: HashMap<usize, Vec<usize>>,
-    shared: HashMap<DefaultGroup, (usize, usize)>,
+    shared: HashMap<DefaultGroup, Option<(usize, usize)>>,
     ambiguous: HashSet<usize>,
+    ambiguous_groups: HashMap<DefaultGroup, Vec<usize>>,
+}
+
+enum GroupApplication<'a> {
+    Absent,
+    Unavailable,
+    Known(&'a LocalDefault),
 }
 
 impl Sources {
@@ -74,23 +81,34 @@ impl Sources {
             };
             for (&file, values) in &applications.files {
                 let owner = if declaration.in_file(file).is_some() {
-                    DefaultOwner::Selected(file)
+                    DefaultSelection::Anchored(file)
                 } else {
                     self.occurrences
                         .external_default_owner(id, file, declaration.file_index)
                 };
                 match owner {
-                    DefaultOwner::Selected(owner) => {
+                    DefaultSelection::Anchored(owner) | DefaultSelection::Unique(owner) => {
                         applications.by_owner.entry(owner).or_default().push(file);
-                        if let Some(index) = values.iter().position(|local| local.complete) {
-                            let group = self.occurrences.default_group(id, owner, Some(file));
-                            let _ = applications.shared.entry(group).or_insert((file, index));
+                        if let Some(group) = self.occurrences.default_group(id, owner, Some(file)) {
+                            let direct = applications.shared.entry(group).or_default();
+                            if direct.is_none() {
+                                *direct = values
+                                    .iter()
+                                    .position(|local| local.complete)
+                                    .map(|index| (file, index));
+                            }
                         }
                     }
-                    DefaultOwner::Ambiguous => {
+                    DefaultSelection::Ambiguous => {
                         let _ = applications.ambiguous.insert(file);
+                        for group in self.occurrences.possible_default_groups(id, file) {
+                            let files = applications.ambiguous_groups.entry(group).or_default();
+                            if files.last() != Some(&file) {
+                                files.push(file);
+                            }
+                        }
                     }
-                    DefaultOwner::Missing => {}
+                    DefaultSelection::Missing => {}
                 }
             }
         }
@@ -139,24 +157,41 @@ impl Sources {
         })
     }
 
-    fn direct_default(&self, id: &str, occurrence: usize) -> Option<&LocalDefault> {
-        let applications = self.locals(id)?;
+    fn group_application(&self, id: &str, occurrence: usize) -> GroupApplication<'_> {
+        let Some(applications) = self.locals(id) else {
+            return GroupApplication::Absent;
+        };
         let group = self.occurrences.default_group(id, occurrence, None);
-        let &(file, index) = applications.shared.get(&group)?;
-        applications.files.get(&file)?.get(index)
+        match group.and_then(|group| applications.shared.get(&group)) {
+            Some(Some((file, index))) => GroupApplication::Known(&applications.files[file][*index]),
+            Some(None) => GroupApplication::Unavailable,
+            None => GroupApplication::Absent,
+        }
     }
 
     fn locals(&self, id: &str) -> Option<&LocalApplications> {
         self.local.as_ref()?.get(id)
     }
 
-    fn has_ambiguous_application(&self, id: &str) -> bool {
-        self.locals(id)
-            .is_some_and(|applications| !applications.ambiguous.is_empty())
+    fn ambiguous_applications(
+        &self,
+        id: &str,
+        owner: usize,
+    ) -> Option<impl Iterator<Item = &LocalDefault>> {
+        let applications = self.locals(id)?;
+        let group = self.occurrences.default_group(id, owner, None)?;
+        let files = applications.ambiguous_groups.get(&group)?;
+        Some(files.iter().flat_map(|file| &applications.files[file]))
     }
 
     fn inherited_at(&self, id: &str, file: usize) -> Option<&InheritedDefault> {
-        self.inherited.get(id)?.get(&file)
+        self.inherited
+            .get(id)
+            .and_then(|owners| owners.get(&file))
+            .or_else(|| {
+                self.ambiguous_applications(id, file)
+                    .map(|_| &InheritedDefault::Unavailable)
+            })
     }
 
     pub(super) fn inherit_occurrence_default(
@@ -168,36 +203,49 @@ impl Sources {
         if self.local.is_none() {
             return;
         }
-        let inherited = if incomplete
-            || self.has_ambiguous_application(id)
-            || self
-                .applications(id, owner)
-                .any(|(_, local)| !local.complete)
-        {
+        let mut inherited = if incomplete
+            || matches!(
+                self.group_application(id, owner),
+                GroupApplication::Unavailable
+            ) {
             InheritedDefault::Unavailable
         } else {
             parents
                 .iter()
                 .rev()
                 .find_map(|(parent, file)| {
-                    if let Some(value) = self
-                        .direct_default(parent, *file)
-                        .and_then(|local| local.value.as_ref())
-                    {
-                        return Some(InheritedDefault::Known(value.clone()));
-                    }
-                    if self.has_ambiguous_application(parent)
-                        || self.applications(parent, *file).next().is_some()
-                    {
+                    let root = parent
+                        .split_once('$')
+                        .map_or(parent.as_str(), |(root, _)| root);
+                    let selected = self.occurrences.select_root(root, [owner], Some(*file));
+                    let Some(file) = selected.file() else {
                         return Some(InheritedDefault::Unavailable);
+                    };
+                    match self.group_application(parent, file) {
+                        GroupApplication::Known(local) => {
+                            return local.value.clone().map(InheritedDefault::Known);
+                        }
+                        GroupApplication::Unavailable => {
+                            return Some(InheritedDefault::Unavailable);
+                        }
+                        GroupApplication::Absent => {}
                     }
-                    match self.inherited_at(parent, *file) {
+                    match self.inherited_at(parent, file) {
                         None | Some(InheritedDefault::Absent) => None,
                         Some(inherited) => Some(inherited.clone()),
                     }
                 })
                 .unwrap_or(InheritedDefault::Absent)
         };
+        // An unresolved application only matters to its eligible groups. An
+        // inherited value still holds if every possible application repeats it.
+        if let Some(mut applications) = self.ambiguous_applications(id, owner)
+            && !matches!(&inherited, InheritedDefault::Known(value) if applications.all(|local| {
+                local.complete && local.value.as_ref().is_some_and(|other| metadata::are_equal(value, other))
+            }))
+        {
+            inherited = InheritedDefault::Unavailable;
+        }
         drop(
             self.inherited
                 .entry(id.into())
@@ -244,11 +292,16 @@ impl Sources {
             && self.incomplete_mixins.contains(id)
     }
 
-    fn is_default_known(&self, root: &str, id: &str) -> bool {
+    fn is_merged_default_known(&self, root: &str, id: &str) -> bool {
+        self.locals(id)
+            .is_none_or(|applications| applications.ambiguous.is_empty())
+            && self.is_inheritance_known(root, id)
+    }
+
+    fn is_inheritance_known(&self, root: &str, id: &str) -> bool {
         // A successful local application takes precedence over provisional inheritance.
-        !self.has_ambiguous_application(id)
-            && (self.locations.contains_key(id)
-                || (!self.incomplete_mixins.contains(root) && !self.unresolved.contains(id)))
+        self.locations.contains_key(id)
+            || (!self.incomplete_mixins.contains(root) && !self.unresolved.contains(id))
     }
 }
 
@@ -380,7 +433,7 @@ impl Model {
         let namespace = mixins::namespace(root);
         if !self.forbids_aggregate_default(shape, namespace, None)
             && let Some(value) = self.default_value(root)
-            && sources.is_default_known(root, root)
+            && sources.is_merged_default_known(root, root)
             && !sources.checked_defaults.borrow().contains(root)
             && let Some(kind) = self.default_finding(
                 root,
@@ -404,7 +457,7 @@ impl Model {
             }
             let id = format!("{root}${}", member.name);
             if sources.checked_defaults.borrow().contains(&id)
-                || !sources.is_default_known(root, &id)
+                || !sources.is_merged_default_known(root, &id)
             {
                 continue;
             }
@@ -426,7 +479,7 @@ impl Model {
                     continue;
                 }
             }
-            if sources.is_default_known(&member.target, &member.target)
+            if sources.is_merged_default_known(&member.target, &member.target)
                 && let Some(kind) =
                     member_default_mismatch(&id, self.default_value(&member.target), value)
             {
@@ -533,7 +586,7 @@ pub(super) fn check_occurrence<E>(
             is_resolved,
             (
                 index.is_some(),
-                complete && checks.0.is_default_known(root, id),
+                complete && checks.0.is_inheritance_known(root, id),
             ),
             || origin.default_range(source, definition, index),
             emit,
@@ -567,16 +620,16 @@ struct DefaultTarget<'a> {
 impl Occurrence<'_, '_, '_> {
     fn select_target(&self, target: &str, application_file: usize) -> Option<DefaultTarget<'_>> {
         let (defaults, _) = self.checks;
-        let selected = self
-            .scope
-            .local_declaration(target)
-            .map(|(_, declaration)| {
-                let file = [application_file, self.owner.0]
-                    .into_iter()
-                    .find(|&file| declaration.in_file(file).is_some())
-                    .unwrap_or(declaration.file_index);
-                (file, declaration)
-            });
+        let selected = if let Some((_, declaration)) = self.scope.local_declaration(target) {
+            let selected = defaults.occurrences.select_root(
+                target,
+                [application_file, self.owner.0],
+                Some(declaration.file_index),
+            );
+            Some((selected.file()?, declaration))
+        } else {
+            None
+        };
         let keyword = selected
             .and_then(|(file, declaration)| declaration.in_file(file))
             .map(|shape| shape.kind.keyword())
@@ -597,7 +650,7 @@ impl Occurrence<'_, '_, '_> {
     ) -> Option<(&Value, Option<&SourceRange>)> {
         let (defaults, _) = self.checks;
         if let Some(site) = selected {
-            if let Some(local) = defaults.direct_default(target, site.0) {
+            if let GroupApplication::Known(local) = defaults.group_application(target, site.0) {
                 return Some((local.value.as_ref()?, Some(&local.location)));
             }
             if let Some(inherited) = defaults.inherited_at(target, site.0) {
@@ -611,7 +664,7 @@ impl Occurrence<'_, '_, '_> {
             }
         }
         defaults
-            .is_default_known(target, target)
+            .is_merged_default_known(target, target)
             .then(|| self.inherited_default(target).map(|value| (value, None)))
             .flatten()
     }
@@ -693,21 +746,23 @@ impl Occurrence<'_, '_, '_> {
             }
             Ok(())
         };
-        let mut applications = defaults.applications(id, self.owner.0).peekable();
-        if applications.peek().is_none() && is_complete {
-            if defaults.direct_default(id, self.owner.0).is_some() {
-                // The compatible occurrence carrying the shared default checks it.
-                return Ok(());
-            }
+        if is_complete
+            && matches!(
+                defaults.group_application(id, self.owner.0),
+                GroupApplication::Absent
+            )
+        {
             let inherited = match defaults.inherited_at(id, self.owner.0) {
-                Some(InheritedDefault::Unavailable) => return Ok(()),
-                Some(InheritedDefault::Known(value)) => Some(value),
-                None if is_canonical => self.inherited_default(id),
-                Some(InheritedDefault::Absent) | None => None,
+                Some(InheritedDefault::Unavailable) => None,
+                Some(InheritedDefault::Known(value)) => Some(Some(value)),
+                None if is_canonical => Some(self.inherited_default(id)),
+                Some(InheritedDefault::Absent) | None => Some(None),
             };
-            report(self.owner.0, inherited, None, true)?;
+            if let Some(value) = inherited {
+                report(self.owner.0, value, None, true)?;
+            }
         }
-        for (file, local) in applications {
+        for (file, local) in defaults.applications(id, self.owner.0) {
             local.checked.set(true);
             report(
                 file,

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use rusty_smithy_interpreter::{
     Diagnostic, DiagnosticKind as Kind, MetadataValue, ResolvedShape, SourceRange, assemble,
     assemble_with_diagnostics,
@@ -7,6 +9,369 @@ use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
 use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
+const INHERITING_K: &str = "@mixin @default(1) integer Base\n\
+    @mixin integer M with [Base]\n\
+    integer K with [M]\n\
+    structure S {x: K}";
+const PLAIN_M: &str = "@mixin integer M";
+
+#[test_case([0, 1], false; "inheriting provider first")]
+#[test_case([1, 0], false; "plain provider first")]
+#[test_case([0, 1], true; "transitive inheriting provider first")]
+#[test_case([1, 0], true; "transitive plain provider first")]
+fn unique_target_inherits_defaults_from_its_selected_mixin(order: [usize; 2], transitive: bool) {
+    let inheriting = if transitive {
+        INHERITING_K.replace(
+            "integer K with [M]",
+            "@mixin integer Bridge with [M]\ninteger K with [Bridge]",
+        )
+    } else {
+        INHERITING_K.to_owned()
+    };
+    compare_default_with_conflict(
+        &[("inheriting", &inheriting), ("plain", PLAIN_M)],
+        &order,
+        1,
+        "example#M",
+        Some(&Kind::DefaultMismatch("example#S$x".into())),
+    );
+}
+
+#[test_case([0, 1, 2], "1"; "matching ABC")]
+#[test_case([0, 2, 1], "1"; "matching ACB")]
+#[test_case([1, 0, 2], "1"; "matching BAC")]
+#[test_case([1, 2, 0], "1"; "matching BCA")]
+#[test_case([2, 0, 1], "1"; "matching CAB")]
+#[test_case([2, 1, 0], "1"; "matching CBA")]
+#[test_case([0, 1, 2], "2"; "differing ABC")]
+#[test_case([0, 2, 1], "2"; "differing ACB")]
+#[test_case([1, 0, 2], "2"; "differing BAC")]
+#[test_case([1, 2, 0], "2"; "differing BCA")]
+#[test_case([2, 0, 1], "2"; "differing CAB")]
+#[test_case([2, 1, 0], "2"; "differing CBA")]
+#[test_case([0, 1, 2], "null"; "null ABC")]
+#[test_case([0, 2, 1], "null"; "null ACB")]
+#[test_case([1, 0, 2], "null"; "null BAC")]
+#[test_case([1, 2, 0], "null"; "null BCA")]
+#[test_case([2, 0, 1], "null"; "null CAB")]
+#[test_case([2, 1, 0], "null"; "null CBA")]
+fn ambiguous_mixin_application_only_defers_defaults_it_can_change(order: [usize; 3], value: &str) {
+    let inheriting_text = format!("{HEADER}{INHERITING_K}");
+    let inheriting = parse_document(&inheriting_text).unwrap();
+    let plain = parse_document(&format!("{HEADER}{PLAIN_M}")).unwrap();
+    let application = format!("@default({value})");
+    let apply_text = format!("{HEADER}apply M {application}");
+    let applied = parse_document(&apply_text).unwrap();
+    let files = [
+        ("inheriting", &inheriting),
+        ("plain", &plain),
+        ("applied", &applied),
+    ];
+    let control = assemble_with_diagnostics(&files[..1]);
+    let [missing] = control.diagnostics.as_slice() else {
+        panic!("{control:?}");
+    };
+    assert_eq!(missing.kind, Kind::DefaultMismatch("example#S$x".into()));
+    assert_eq!(&inheriting_text[missing.primary.span.clone()], "x");
+
+    if value == "null" {
+        let plain_control = assemble_with_diagnostics(&files[1..]);
+        let [invalid] = plain_control.diagnostics.as_slice() else {
+            panic!("{plain_control:?}");
+        };
+        assert_eq!(invalid.kind, Kind::InvalidDefaultValue("example#M".into()));
+        assert_eq!(&apply_text[invalid.primary.span.clone()], application);
+    } else {
+        assert!(assemble(&files[1..]).is_ok());
+    }
+    let report = assemble_with_diagnostics(&order.map(|i| files[i]));
+    let (conflicts, defaults): (Vec<_>, Vec<_>) = report
+        .diagnostics
+        .into_iter()
+        .partition(|d| d.kind == Kind::IncompatibleShape("example#M".into()));
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    let expected = if value == "1" {
+        control.diagnostics
+    } else {
+        Vec::new()
+    };
+    assert_eq!(defaults, expected);
+}
+
+#[test_case([0, 1, 2, 3]; "ABCD")]
+#[test_case([0, 1, 3, 2]; "ABDC")]
+#[test_case([0, 2, 1, 3]; "ACBD")]
+#[test_case([0, 2, 3, 1]; "ACDB")]
+#[test_case([0, 3, 1, 2]; "ADBC")]
+#[test_case([0, 3, 2, 1]; "ADCB")]
+#[test_case([1, 0, 2, 3]; "BACD")]
+#[test_case([1, 0, 3, 2]; "BADC")]
+#[test_case([1, 2, 0, 3]; "BCAD")]
+#[test_case([1, 2, 3, 0]; "BCDA")]
+#[test_case([1, 3, 0, 2]; "BDAC")]
+#[test_case([1, 3, 2, 0]; "BDCA")]
+#[test_case([2, 0, 1, 3]; "CABD")]
+#[test_case([2, 0, 3, 1]; "CADB")]
+#[test_case([2, 1, 0, 3]; "CBAD")]
+#[test_case([2, 1, 3, 0]; "CBDA")]
+#[test_case([2, 3, 0, 1]; "CDAB")]
+#[test_case([2, 3, 1, 0]; "CDBA")]
+#[test_case([3, 0, 1, 2]; "DABC")]
+#[test_case([3, 0, 2, 1]; "DACB")]
+#[test_case([3, 1, 0, 2]; "DBAC")]
+#[test_case([3, 1, 2, 0]; "DBCA")]
+#[test_case([3, 2, 0, 1]; "DCAB")]
+#[test_case([3, 2, 1, 0]; "DCBA")]
+fn ambiguous_application_only_affects_eligible_member_groups(order: [usize; 4]) {
+    let integer_text = format!("{HEADER}@default(1) integer K\nstructure S {{x: K}}");
+    let integer = parse_document(&integer_text).unwrap();
+    let string = parse_document(&format!("{HEADER}string K\nstructure S {{x: K}}")).unwrap();
+    let larger = parse_document(&format!(
+        "{HEADER}string K\nstructure S {{x: K, y: String}}"
+    ))
+    .unwrap();
+    let applied = parse_document(&format!("{HEADER}string K\napply S$x @default(\"s\")")).unwrap();
+    let files = [
+        ("integer", &integer),
+        ("string", &string),
+        ("larger", &larger),
+        ("applied", &applied),
+    ];
+    let isolated = assemble_with_diagnostics(&files[..1]);
+    let [required] = isolated.diagnostics.as_slice() else {
+        panic!("{isolated:?}");
+    };
+    assert_eq!(required.kind, Kind::DefaultMismatch("example#S$x".into()));
+    assert_eq!(&integer_text[required.primary.span.clone()], "x");
+    assert_eq!(
+        &integer_text[required.related.as_ref().unwrap().span.clone()],
+        "@default(1)"
+    );
+    assert!(assemble(&[files[1], files[3]]).is_ok());
+    assert!(assemble(&[files[2], files[3]]).is_ok());
+
+    let report = assemble_with_diagnostics(&order.map(|i| files[i]));
+    let mut conflicts = HashMap::new();
+    let mut defaults = Vec::new();
+    for diagnostic in report.diagnostics {
+        if let Kind::IncompatibleShape(id) = diagnostic.kind {
+            *conflicts.entry(id).or_insert(0) += 1;
+        } else {
+            defaults.push(diagnostic);
+        }
+    }
+    assert_eq!(conflicts.len(), 2, "{conflicts:?}");
+    assert_eq!(conflicts["example#K"], if order[0] == 0 { 3 } else { 1 });
+    assert_eq!(
+        conflicts["example#S"],
+        if order.into_iter().find(|&i| i != 3) == Some(2) {
+            2
+        } else {
+            1
+        }
+    );
+    assert_eq!(defaults, isolated.diagnostics);
+}
+
+#[test_case([0, 1, 2], "1"; "equal default ABC")]
+#[test_case([0, 2, 1], "1"; "equal default ACB")]
+#[test_case([1, 0, 2], "1"; "equal default BAC")]
+#[test_case([1, 2, 0], "1"; "equal default BCA")]
+#[test_case([2, 0, 1], "1"; "equal default CAB")]
+#[test_case([2, 1, 0], "1"; "equal default CBA")]
+#[test_case([0, 1, 2], "2"; "different default ABC")]
+#[test_case([0, 2, 1], "2"; "different default ACB")]
+#[test_case([1, 0, 2], "2"; "different default BAC")]
+#[test_case([1, 2, 0], "2"; "different default BCA")]
+#[test_case([2, 0, 1], "2"; "different default CAB")]
+#[test_case([2, 1, 0], "2"; "different default CBA")]
+#[test_case([0, 1, 2], "null"; "null default ABC")]
+#[test_case([2, 1, 0], "null"; "null default CBA")]
+fn ambiguous_root_application_only_masks_inheritance_it_can_change(order: [usize; 3], value: &str) {
+    let integer_text = format!(
+        "{HEADER}@mixin @default(1) integer Base\ninteger K with [Base]\nstructure S {{x: K}}"
+    );
+    let integer = parse_document(&integer_text).unwrap();
+    let string = parse_document(&format!("{HEADER}string K")).unwrap();
+    let apply_text = format!("{HEADER}apply K @default({value})");
+    let applied = parse_document(&apply_text).unwrap();
+    let files = [
+        ("integer", &integer),
+        ("string", &string),
+        ("applied", &applied),
+    ];
+    let isolated = assemble_with_diagnostics(&files[..1]);
+    let [required] = isolated.diagnostics.as_slice() else {
+        panic!("{isolated:?}");
+    };
+    assert_eq!(required.kind, Kind::DefaultMismatch("example#S$x".into()));
+    assert_eq!(&integer_text[required.primary.span.clone()], "x");
+    let invalid_control = assemble_with_diagnostics(&files[1..]);
+    let [invalid] = invalid_control.diagnostics.as_slice() else {
+        panic!("{invalid_control:?}");
+    };
+    assert_eq!(invalid.kind, Kind::InvalidDefaultValue("example#K".into()));
+    assert_eq!(
+        &apply_text[invalid.primary.span.clone()],
+        format!("@default({value})")
+    );
+
+    let report = assemble_with_diagnostics(&order.map(|i| files[i]));
+    let (conflicts, defaults): (Vec<_>, Vec<_>) = report
+        .diagnostics
+        .into_iter()
+        .partition(|diagnostic| diagnostic.kind == Kind::IncompatibleShape("example#K".into()));
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    let expected = if value == "1" {
+        isolated.diagnostics
+    } else {
+        Vec::new()
+    };
+    assert_eq!(defaults, expected);
+}
+
+#[test_case([0, 1, 2]; "integer string application")]
+#[test_case([0, 2, 1]; "integer application string")]
+#[test_case([1, 0, 2]; "string integer application")]
+#[test_case([1, 2, 0]; "string application integer")]
+#[test_case([2, 0, 1]; "application integer string")]
+#[test_case([2, 1, 0]; "application string integer")]
+fn application_local_target_only_supplies_its_matching_member_group(order: [usize; 3]) {
+    let integer_text = format!("{HEADER}@default(1) integer K\nstructure S {{x: K}}");
+    let integer = parse_document(&integer_text).unwrap();
+    let string = parse_document(&format!("{HEADER}string K\nstructure S {{x: K}}")).unwrap();
+    let applied = parse_document(&format!("{HEADER}string K\napply S$x @default(\"s\")")).unwrap();
+    let files = [
+        ("integer", &integer),
+        ("string", &string),
+        ("applied", &applied),
+    ];
+    let control = assemble_with_diagnostics(&files[..1]);
+    let [missing] = control.diagnostics.as_slice() else {
+        panic!("{control:?}");
+    };
+    assert_eq!(missing.kind, Kind::DefaultMismatch("example#S$x".into()));
+    assert_eq!(&integer_text[missing.primary.span.clone()], "x");
+    assert_eq!(
+        &integer_text[missing.related.as_ref().unwrap().span.clone()],
+        "@default(1)"
+    );
+    assert!(assemble(&files[1..]).is_ok());
+
+    let report = assemble_with_diagnostics(&order.map(|i| files[i]));
+    let (conflicts, defaults): (Vec<_>, Vec<_>) = report
+        .diagnostics
+        .into_iter()
+        .partition(|d| d.kind == Kind::IncompatibleShape("example#K".into()));
+    assert_eq!(
+        conflicts.len(),
+        1 + usize::from(order[0] == 0),
+        "{conflicts:?}"
+    );
+    assert_eq!(defaults, control.diagnostics);
+}
+
+#[test_case([0, 1]; "owner first")]
+#[test_case([1, 0]; "application first")]
+fn application_using_an_incompatible_target_does_not_supply_the_owners_default(order: [usize; 2]) {
+    compare_default_with_conflict(
+        &[
+            ("owner", "@default(1) integer K\nstructure S {x: K}"),
+            ("applied", "string K\napply S$x @default(\"s\")"),
+        ],
+        &order,
+        1,
+        "example#K",
+        Some(&Kind::DefaultMismatch("example#S$x".into())),
+    );
+}
+
+#[test_case([0, 1, 2]; "integer string application")]
+#[test_case([0, 2, 1]; "integer application string")]
+#[test_case([1, 0, 2]; "string integer application")]
+#[test_case([1, 2, 0]; "string application integer")]
+#[test_case([2, 0, 1]; "application integer string")]
+#[test_case([2, 1, 0]; "application string integer")]
+fn ambiguous_external_root_default_is_unavailable_to_its_consumers(order: [usize; 3]) {
+    let integer = format!("{HEADER}integer K\nstructure S {{x: K}}");
+    let applied = format!("{HEADER}apply K @default(1)");
+    let (int_control, str_control) = unanchored_default_controls(order, &integer, &applied);
+    let [missing] = int_control.as_slice() else {
+        panic!("{int_control:?}");
+    };
+    assert_eq!(missing.kind, Kind::DefaultMismatch("example#S$x".into()));
+    assert_eq!(&integer[missing.primary.span.clone()], "x");
+    let root_default = missing.related.as_ref().unwrap();
+    assert_eq!(root_default.source, "applied");
+    assert_eq!(&applied[root_default.span.clone()], "@default(1)");
+    let [invalid] = str_control.as_slice() else {
+        panic!("{str_control:?}");
+    };
+    assert_eq!(invalid.kind, Kind::InvalidDefaultValue("example#K".into()));
+    assert_eq!(&applied[invalid.primary.span.clone()], "@default(1)");
+}
+
+#[test_case([0, 1, 2]; "anchored root first")]
+#[test_case([1, 0, 2]; "incompatible root first")]
+fn ambiguous_root_application_does_not_mask_an_independent_root_default(order: [usize; 3]) {
+    compare_default_with_conflict(
+        &[
+            ("owner", "@default(1) integer K\nstructure S {x: K}"),
+            ("other", "string K"),
+            ("applied", "apply K @default(1)"),
+        ],
+        &order,
+        1,
+        "example#K",
+        Some(&Kind::DefaultMismatch("example#S$x".into())),
+    );
+}
+
+#[test_case([0, 1, 2]; "integer string owner")]
+#[test_case([0, 2, 1]; "integer owner string")]
+#[test_case([1, 0, 2]; "string integer owner")]
+#[test_case([1, 2, 0]; "string owner integer")]
+#[test_case([2, 0, 1]; "owner integer string")]
+#[test_case([2, 1, 0]; "owner string integer")]
+fn member_default_without_a_target_anchor_does_not_use_the_canonical_kind(order: [usize; 3]) {
+    let owner = format!("{HEADER}structure S {{x: K = 1\n}}");
+    let (int_control, str_control) =
+        unanchored_default_controls(order, &format!("{HEADER}integer K"), &owner);
+    assert!(int_control.is_empty(), "{int_control:?}");
+    let [invalid] = str_control.as_slice() else {
+        panic!("{str_control:?}");
+    };
+    assert_eq!(
+        invalid.kind,
+        Kind::InvalidDefaultValue("example#S$x".into())
+    );
+    assert_eq!(invalid.primary.source, "applied");
+    assert_eq!(&owner[invalid.primary.span.clone()], "1");
+}
+
+fn unanchored_default_controls(
+    order: [usize; 3],
+    integer: &str,
+    applied: &str,
+) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
+    let integer = parse_document(integer).unwrap();
+    let string = parse_document(&format!("{HEADER}string K")).unwrap();
+    let applied = parse_document(applied).unwrap();
+    let files = [
+        ("integer", &integer),
+        ("string", &string),
+        ("applied", &applied),
+    ];
+    let report = assemble_with_diagnostics(&order.map(|i| files[i]));
+    let [conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(conflict.kind, Kind::IncompatibleShape("example#K".into()));
+    (
+        assemble_with_diagnostics(&[files[0], files[2]]).diagnostics,
+        assemble_with_diagnostics(&files[1..]).diagnostics,
+    )
+}
 
 #[test_case("String", "Missing", "other", false; "missing alternative cannot reject primary")]
 #[test_case("Integer", "Missing", "other", true; "missing alternative cannot rescue primary")]
