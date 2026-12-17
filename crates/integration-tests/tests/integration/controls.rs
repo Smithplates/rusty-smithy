@@ -128,6 +128,20 @@ fn late_version_preserves_the_following_syntax_error(controls: &str) {
     assert_eq!(error.message, "expected node value");
 }
 
+#[test_case("2", 7..10, "raw text block must start with a newline"; "bare major")]
+#[test_case("2.1", 7..10, "raw text block must start with a newline"; "explicit minor")]
+#[test_case("2.0", 4..5, "tagged string literals require Smithy 2.1"; "legacy")]
+fn malformed_array_block_before_version(
+    version: &str,
+    span: std::ops::Range<usize>,
+    message: &str,
+) {
+    let source = format!("$x:[#re\"\"\"abc\"\"\"]\n$version:\"{version}\"");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, message);
+    assert_eq!(error.span, span);
+}
+
 #[test_case("$version:\"2.1\"", "\"\"\"", "raw text block must start with a newline"; "explicit minor")]
 #[test_case("$version:\"2\"", "\"\"\"", "raw text block must start with a newline"; "bare major")]
 #[test_case("$version:\"2.0\"", "#", "tagged string literals require Smithy 2.1"; "legacy")]
@@ -161,6 +175,15 @@ fn late_version_preserves_suffix_type_error(version: &str, prefix: &str, value: 
     let error = parse_document(&source).unwrap_err();
     assert_eq!(error.message, "expected string for operation suffix");
     assert_eq!(&source[error.span], value);
+}
+
+#[test_case("$operationOutputSuffix: 42\n$version:\"2.1\""; "late version")]
+#[test_case("$version:\"2.1\"\n$operationOutputSuffix: 42"; "version first")]
+fn suffix_error_precedes_invalid_control(controls: &str) {
+    let source = format!("{controls}\n$x:]");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, "expected string for operation suffix");
+    assert_eq!(&source[error.span], "42");
 }
 
 #[test]

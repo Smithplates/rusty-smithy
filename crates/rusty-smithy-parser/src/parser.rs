@@ -716,6 +716,9 @@ impl<'a> Parser<'a> {
                         message: "earlier controls require a different Smithy version",
                     });
                 }
+                if let Some(error) = self.control_error.take() {
+                    return Err(error);
+                }
                 StatementKind::Version(version)
             } else {
                 let context = if matches!(
@@ -739,9 +742,6 @@ impl<'a> Parser<'a> {
         });
         if decision.version != Some(self.effective_version) {
             return Err(self.error("expected a Smithy 2.1 version declaration"));
-        }
-        if let Some(error) = self.control_error.take() {
-            return Err(error);
         }
         Ok(())
     }

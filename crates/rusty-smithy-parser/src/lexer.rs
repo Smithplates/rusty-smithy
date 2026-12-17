@@ -72,7 +72,11 @@ pub(super) fn tagged_literal_name(rest: &str) -> Option<&str> {
     .then_some(name)
 }
 
-pub(super) fn adjacent_tag(rest: &str, after_keyword: bool) -> bool {
+pub(super) fn adjacent_tag(
+    rest: &str,
+    after_keyword: bool,
+    split_block: impl FnOnce(&str) -> bool,
+) -> bool {
     let Some(name) = tagged_literal_name(rest) else {
         return false;
     };
@@ -90,7 +94,8 @@ pub(super) fn adjacent_tag(rest: &str, after_keyword: bool) -> bool {
     let text = &quoted[token.span];
     match token.kind {
         Kind::Quoted | Kind::TextBlock => {
-            text.contains('\\') && crate::literal::decode_string(text).is_none()
+            (text.contains('\\') && crate::literal::decode_string(text).is_none())
+                || (token.kind == Kind::TextBlock && split_block(quoted))
         }
         Kind::UnterminatedTextBlock => true,
         Kind::Invalid => has_text_block_opening(text),
@@ -173,8 +178,9 @@ fn is_disallowed_control(ch: char) -> bool {
 }
 
 fn scan_number(rest: &str, allow_tags: bool) -> (Kind, usize) {
-    let (len, valid) =
-        number_prefix_with_tags(rest, |after| allow_tags && adjacent_tag(after, false));
+    let (len, valid) = number_prefix_with_tags(rest, |after| {
+        allow_tags && adjacent_tag(after, false, |_| false)
+    });
     (if valid { Kind::Number } else { Kind::Invalid }, len)
 }
 

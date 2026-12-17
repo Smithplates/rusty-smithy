@@ -221,7 +221,10 @@ impl Parser<'_> {
                                 && tail.starts_with("\"\"")
                                 && !tail.starts_with("\"\"\"")
                             {
-                                return Err(super::tagged::invalid_block_opening(start));
+                                self.defer_control_error(super::tagged::invalid_block_opening(
+                                    start,
+                                ))?;
+                                opener = None;
                             }
                         } else if token == Kind::Hash
                             && body == "\""
@@ -248,28 +251,13 @@ impl Parser<'_> {
             Kind::Quoted | Kind::TextBlock => {
                 NodeKind::String(self.decode_current_string("invalid string literal")?)
             }
-            Kind::Number => NodeKind::Number(self.text().to_owned()),
-            Kind::Identifier
-                if context == NodeContext::ArrayElement
-                    && self.supports_2_1_syntax()
-                    && adjacent_tag(
-                        &self.source[self.current.span.end..],
-                        matches!(self.text(), "true" | "false" | "null"),
-                    ) =>
-            {
-                identifier_kind(self.text())
-            }
-            Kind::Identifier => {
-                let mut id = self.parse_root_or_member_id("expected node value")?;
-                if context == NodeContext::TraitShorthand
-                    && self.is_followed_by_colon(id.end)
-                    && let Some(boundary) = shorthand_id_boundary(&self.source[id.clone()])
-                {
-                    id.end = id.start + boundary;
-                    self.current.span.end = id.end;
+            Kind::Number => {
+                if context == NodeContext::ArrayElement && self.supports_2_1_syntax() {
+                    self.restore_split_exponent(choices);
                 }
-                identifier_kind(&self.source[id])
+                NodeKind::Number(self.text().to_owned())
             }
+            Kind::Identifier => self.parse_node_identifier(context, choices)?,
             Kind::Hash if self.supports_2_1_syntax() => {
                 self.parse_tagged_literal(context, choices)?
             }
@@ -357,6 +345,60 @@ impl Parser<'_> {
         after_trivia(&self.source[end..]).starts_with(':')
     }
 
+    fn parse_node_identifier(
+        &mut self,
+        context: NodeContext,
+        choices: &mut BlockChoices,
+    ) -> Result<NodeKind, ParseError> {
+        if context == NodeContext::ArrayElement
+            && self.supports_2_1_syntax()
+            && self.starts_array_tag(
+                &self.source[self.current.span.end..],
+                matches!(self.text(), "true" | "false" | "null"),
+                choices,
+            )
+        {
+            return Ok(identifier_kind(self.text()));
+        }
+        let mut id = self.parse_root_or_member_id("expected node value")?;
+        if context == NodeContext::TraitShorthand
+            && self.is_followed_by_colon(id.end)
+            && let Some(boundary) = shorthand_id_boundary(&self.source[id.clone()])
+        {
+            id.end = id.start + boundary;
+            self.current.span.end = id.end;
+        }
+        Ok(identifier_kind(&self.source[id]))
+    }
+
+    // Retrying e2#re as a tag also restores the exponent of 1e2.
+    fn restore_split_exponent(&mut self, choices: &mut BlockChoices) {
+        if !choices.splits.is_empty()
+            && self.source[self.current.span.end..].starts_with(['e', 'E'])
+        {
+            let start = self.current.span.start;
+            let (len, _) = rusty_smithy_ast::lexical::number_prefix_with_tags(
+                &self.source[start..],
+                |after| self.starts_array_tag(after, false, choices),
+            );
+            self.current.span.end = start + len;
+        }
+    }
+
+    fn starts_array_tag(&self, rest: &str, keyword: bool, choices: &mut BlockChoices) -> bool {
+        adjacent_tag(rest, keyword, |quoted| {
+            // Use the same choice for the ID boundary and the empty tag.
+            let start = self.source.len() - quoted.len();
+            self.can_split_array_string(start + 2) && choices.should_split(start)
+        })
+    }
+
+    fn can_split_array_string(&self, end: usize) -> bool {
+        let next = next_token(self.source, end, self.supports_2_1_syntax());
+        matches!(next.kind, Kind::Quoted | Kind::TextBlock)
+            && !self.is_followed_by_colon(next.span.end)
+    }
+
     fn split_shorthand_token(&mut self, choices: &mut BlockChoices) {
         if matches!(self.current.kind, Kind::Number | Kind::Invalid) {
             self.split_shorthand_exponent();
@@ -381,16 +423,15 @@ impl Parser<'_> {
             return false;
         }
         let end = self.current.span.start + 2;
-        let next = next_token(self.source, end, self.supports_2_1_syntax());
         if context == NodeContext::ArrayElement {
-            // A colon cannot follow an array element.
-            if !matches!(next.kind, Kind::Quoted | Kind::TextBlock)
-                || self.is_followed_by_colon(next.span.end)
-            {
+            if !self.can_split_array_string(end) {
                 return false;
             }
-        } else if next.kind != Kind::Quoted || !self.is_followed_by_colon(next.span.end) {
-            return false;
+        } else {
+            let next = next_token(self.source, end, self.supports_2_1_syntax());
+            if next.kind != Kind::Quoted || !self.is_followed_by_colon(next.span.end) {
+                return false;
+            }
         }
         if self.current.kind == Kind::TextBlock && !choices.should_split(self.current.span.start) {
             return false;

@@ -72,10 +72,12 @@ fn spaced_tag_after_identifier_decodes_raw_only_escapes(tagged: &str, expected: 
     assert_eq!(items[1].kind, NodeKind::String(expected.into()));
 }
 
-#[test_case("String", &NodeKind::ShapeId("String".into()); "after identifier")]
-#[test_case("1e2", &NodeKind::Number("1e2".into()); "after exponent")]
-fn spaced_tag_splits_unterminated_block(prefix: &str, first: &NodeKind) {
-    let source = format!("$version:\"2.1\"\nmetadata x=[{prefix}#re \"\"\"\nnext\"]");
+#[test_case("String", &NodeKind::ShapeId("String".into()), ""; "after identifier")]
+#[test_case("1e2", &NodeKind::Number("1e2".into()), ""; "after exponent")]
+#[test_case("String", &NodeKind::ShapeId("String".into()), NEXT_BLOCK; "retry after identifier")]
+#[test_case("1e2", &NodeKind::Number("1e2".into()), NEXT_BLOCK; "retry after exponent")]
+fn spaced_tag_splits_apparent_block(prefix: &str, first: &NodeKind, tail: &str) {
+    let source = format!("$version:\"2.1\"\nmetadata x=[{prefix}#re \"\"\"\nnext\"{tail}]");
     let doc = parse_document(&source).unwrap();
     let StatementKind::Metadata { value, .. } = &doc.statements[1].kind else {
         panic!("expected metadata");
@@ -83,11 +85,25 @@ fn spaced_tag_splits_unterminated_block(prefix: &str, first: &NodeKind) {
     let NodeKind::Array(items) = &value.kind else {
         panic!("expected array");
     };
-    assert_eq!(items.len(), 3);
+    assert_eq!(items.len(), 3 + usize::from(!tail.is_empty()));
     assert_eq!(&items[0].kind, first);
     assert_eq!(&source[items[1].span.clone()], "#re \"\"");
     assert_eq!(items[1].kind, NodeKind::String(String::new()));
     assert_eq!(items[2].kind, NodeKind::String("\nnext".into()));
+    if !tail.is_empty() {
+        assert_eq!(items[3].kind, NodeKind::String("x: \"y\n".into()));
+    }
+}
+
+const NEXT_BLOCK: &str = " \"\"\"\nx: \"y\n\"\"\"";
+
+#[test_case("String"; "identifier")]
+#[test_case("1e2"; "exponent namespace")]
+fn spaced_tag_prefers_complete_ordinary_block(prefix: &str) {
+    let source = format!("metadata x=[{prefix}#re \"\"\"\nnext\" \"\"\" \"last\"]");
+    let legacy = parse_document(&format!("$version:\"2.0\"\n{source}")).unwrap();
+    let latest = parse_document(&format!("$version:\"2.1\"\n{source}")).unwrap();
+    assert_eq!(latest.statements[1], legacy.statements[1]);
 }
 
 #[test_case("2.1", "e2#hex", " ", "61"; "spaced valid hex")]

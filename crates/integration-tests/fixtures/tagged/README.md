@@ -32,9 +32,17 @@ Differences under the [2.1 grammar](https://smithy.io/2.0/spec/idl.html#tagged-s
 - In `[String#re """\nnext"]` (`\n` denotes LF), Rust reads `String`, an
   empty tag and a quoted string. The same split works after `1e2`. Java
   scans a raw block to EOF and throws in both cases.
+  For `[String#re """\nnext" """\nx: "y\n"""]`, Rust retries the same
+  split when the apparent closer opens the next block. Java throws on
+  `String#` and reports an error at `:` with `1e2` instead of `String`.
+  A complete ordinary block still takes precedence in Rust.
 - Both reject paired triple quotes without a newline, such as `[#re"""a"""]`.
   For `$extra: #re"""abc"""` before `$version:"2.1"`, Rust points to the
   opening quotes; Java reports the `#` at 1:9.
+  For `$x:[#re"""abc"""]` before `$version:"2"`, Rust likewise reports
+  the opening quotes; Java reports `#` at 1:5. Both report `42` for
+  `$operationOutputSuffix: 42` before an invalid `$x:]`, even when
+  `$version:"2.1"` comes between the controls.
   Write `[#re"", "a", ""]` for three strings instead.
 - Java combines `#hex "a b"` into `"qw=="` and rejects `#hex "ff,00"`.
   Rust requires adjacent `HexPair` digits and accepts commas as `WS` between pairs.
