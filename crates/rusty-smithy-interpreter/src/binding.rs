@@ -30,8 +30,8 @@ pub(super) fn update_markers<'a>(
     let mut changed = BTreeSet::new();
     for (&id, edges) in parents {
         for edge in edges {
-            let blocked = expansion.conflicts.contains(&(id, edge.id));
-            if edge.blocked != blocked {
+            let blocks_markers = expansion.conflicts.contains(&(id, edge.id));
+            if edge.blocks_markers != blocks_markers {
                 if model.traits.get(edge.id).is_some_and(|values| {
                     values
                         .keys()
@@ -39,7 +39,7 @@ pub(super) fn update_markers<'a>(
                 }) {
                     let _ = changed.insert(id);
                 }
-                edge.blocked = blocked;
+                edge.blocks_markers = blocks_markers;
             }
         }
     }
