@@ -112,9 +112,12 @@ one model error on the definition. Rust reports the invalid `$.min` at the
 constraint annotation and skips the dependent comparison.
 
 Both enforce legacy [`@enum`](https://smithy.io/2.0/spec/constraint-traits.html#enum-trait)
-membership by wire value. Rust uses the effective member definition in the
-schema pass; Java rejects a member annotation with `TraitTarget` and checks
-the target's wire values. Both enforce range on `intEnum` trait nodes. For
+membership by wire value and reject repeated wire values in the merged
+definition, even with distinct names. Rust points at the application
+contributing the repeated value; Java reports `EnumTrait` on the shape.
+Rust uses the effective member definition in the schema pass; Java rejects
+a member annotation with `TraitTarget` and checks the target's wire values.
+Both enforce range on `intEnum` trait nodes. For
 `@range(min:1)` on a member targeting an `intEnum` with `@range(min:2)`,
 Rust accepts the member value `1` when declared by the enum; Java rejects it.
 

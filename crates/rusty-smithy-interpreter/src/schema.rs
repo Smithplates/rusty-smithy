@@ -12,7 +12,11 @@ mod equality;
 
 use crate::{
     Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Model, ResolvedMember,
-    ShapeId, Traits, defaults, enums::EnumMembership, metadata, prelude, traits::Origins,
+    ShapeId, Traits, defaults,
+    enums::EnumMembership,
+    metadata::{self, NumberParts},
+    prelude,
+    traits::Origins,
 };
 
 const ENUM: &str = "smithy.api#enum";
@@ -29,33 +33,59 @@ struct ValidationCache<'a> {
     patterns: Patterns<'a>,
     enums: EnumMembership<'a>,
     // Effective trait nodes are immutable during a pass.
-    legacy_enum_values: HashMap<*const Value, HashSet<&'a str>>,
-    member_names: HashMap<&'a str, HashSet<&'a str>>,
+    legacy_enums: HashMap<*const Value, LegacyEnum<'a>>,
+    bounds: HashMap<(&'static str, *const Value), Option<Bounds<'a>>>,
+    members: HashMap<&'a str, HashMap<&'a str, &'a ResolvedMember>>,
+}
+
+#[derive(Default)]
+struct LegacyEnum<'a> {
+    wires: HashSet<&'a str>,
+    duplicates: Vec<(usize, &'a str)>,
 }
 
 impl<'a> ValidationCache<'a> {
-    fn enum_wire_values(&mut self, definition: &'a Value) -> Option<&HashSet<&'a str>> {
+    fn legacy_enum(&mut self, definition: &'a Value) -> Option<&LegacyEnum<'a>> {
         let Value::Array(items) = definition else {
             return None;
         };
         Some(
-            self.legacy_enum_values
+            self.legacy_enums
                 .entry(std::ptr::from_ref(definition))
                 .or_insert_with(|| {
-                    items
-                        .iter()
-                        .filter_map(|item| {
-                            let Value::Object(fields) = item else {
-                                return None;
-                            };
-                            let Value::String(value) = fields.get("value")? else {
-                                return None;
-                            };
-                            Some(value.as_str())
-                        })
-                        .collect()
+                    let mut index = LegacyEnum::default();
+                    for (position, item) in items.iter().enumerate() {
+                        if let Value::Object(fields) = item
+                            && let Some(Value::String(wire)) = fields.get("value")
+                            && !index.wires.insert(wire)
+                        {
+                            index.duplicates.push((position, wire));
+                        }
+                    }
+                    index
                 }),
         )
+    }
+
+    fn member(&mut self, shape: &Schema<'a>, name: &str) -> Option<&'a ResolvedMember> {
+        self.members
+            .entry(shape.id)
+            .or_insert_with(|| {
+                let mut members = HashMap::with_capacity(shape.members.len());
+                for member in shape.members {
+                    let _ = members.entry(member.name.as_str()).or_insert(member);
+                }
+                members
+            })
+            .get(name)
+            .copied()
+    }
+
+    fn bounds(&mut self, constraint: &'static str, definition: &'a Value) -> Option<&Bounds<'a>> {
+        self.bounds
+            .entry((constraint, std::ptr::from_ref(definition)))
+            .or_insert_with(|| Bounds::read(constraint, definition))
+            .as_ref()
     }
 
     fn id_ref_error(
@@ -69,7 +99,10 @@ impl<'a> ValidationCache<'a> {
             return Some(format!("expected absolute shape ID, found {text:?}"));
         }
         if config.get("failWhenMissing") == Some(&Value::Boolean(true))
-            && !id.exists_in_model(model, &mut self.member_names)
+            && !model.schema(id.root).is_some_and(|shape| {
+                id.member
+                    .is_none_or(|name| self.member(&shape, name).is_some())
+            })
         {
             return Some(match config.get("errorMessage") {
                 Some(Value::String(message)) => message.clone(),
@@ -170,16 +203,15 @@ impl Model {
         })
     }
 
-    fn constraint_target_kind(&self, id: &str) -> Option<&'static str> {
-        let target = if let Some((root, name)) = id.split_once('$') {
-            self.schema(root)?
-                .members
-                .iter()
-                .find(|member| member.name == name)?
-                .target
-                .as_str()
-        } else {
-            id
+    fn constraint_target_kind<'a>(
+        &'a self,
+        id: &str,
+        cache: &mut ValidationCache<'a>,
+    ) -> Option<&'static str> {
+        let id = ShapeId::split(id);
+        let target = match id.member {
+            Some(name) => cache.member(&self.schema(id.root)?, name)?.target.as_str(),
+            None => id.root,
         };
         Some(self.schema(target)?.kind)
     }
@@ -260,12 +292,19 @@ impl Model {
             report: &mut report,
             cache,
         };
-        if matches!(id, LENGTH | RANGE)
-            && let Value::Object(bounds) = value
-            && let Some(reason) =
-                bound_definition_error(id, bounds, || self.constraint_target_kind(target))
-        {
-            visitor.invalid(format!("$: {reason}"))?;
+        if let Some(constraint) = match id {
+            LENGTH => Some(LENGTH),
+            RANGE => Some(RANGE),
+            _ => None,
+        } {
+            let kind = (constraint == RANGE)
+                .then(|| self.constraint_target_kind(target, visitor.cache))
+                .flatten();
+            if let Some(bounds) = visitor.cache.bounds(constraint, value)
+                && let Some(reason) = bounds.definition_error(constraint, kind)
+            {
+                visitor.invalid(format!("$: {reason}"))?;
+            }
         }
         if id == PATTERN
             && let Value::String(pattern) = value
@@ -274,7 +313,22 @@ impl Model {
             let reason = format!("$: invalid pattern {pattern:?}: {error}");
             visitor.invalid(reason)?;
         }
-        visitor.visit(id, value, "$", 0, None)
+        visitor.visit(id, value, "$", 0, None)?;
+        if id == ENUM
+            && let Some(index) = visitor.cache.legacy_enum(value)
+        {
+            for &(position, wire) in &index.duplicates {
+                (visitor.report)(
+                    Some(position),
+                    Kind::InvalidTraitValue {
+                        target: target.into(),
+                        trait_id: id.into(),
+                        reason: format!("$[{position}].value: duplicate wire value {wire:?}"),
+                    },
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -361,7 +415,7 @@ impl<'model, E> Visitor<'model, '_, E> {
                     self.collection(&shape, "member", item, &format!("{path}[{i}]"), depth)?;
                 }
                 if effective(UNIQUE_ITEMS).is_some()
-                    && let Some(index) = self.model.duplicate_item(&shape, items)
+                    && let Some(index) = self.model.duplicate_item(self.cache, &shape, items)
                 {
                     if depth == 0 {
                         self.index = Some(index);
@@ -390,7 +444,7 @@ impl<'model, E> Visitor<'model, '_, E> {
 
     fn collection(
         &mut self,
-        shape: &Schema<'_>,
+        shape: &Schema<'model>,
         name: &str,
         value: &Value,
         path: &str,
@@ -403,23 +457,43 @@ impl<'model, E> Visitor<'model, '_, E> {
                 self.invalid(format!("{path}: null in non-sparse {}", shape.kind))
             };
         }
-        if let Some(member) = shape.members.iter().find(|m| m.name == name) {
-            let traits = self.model.schema_traits(&format!("{}${name}", shape.id));
-            self.visit(&member.target, value, path, depth + 1, Some(traits))?;
+        if let Some(member) = self.cache.member(shape, name) {
+            self.visit_member(shape, member, value, path, depth)?;
         }
         Ok(())
     }
 
+    fn visit_member(
+        &mut self,
+        shape: &Schema<'model>,
+        member: &ResolvedMember,
+        value: &Value,
+        path: &str,
+        depth: usize,
+    ) -> Result<(), E> {
+        let traits = self
+            .model
+            .schema_traits(&format!("{}${}", shape.id, member.name));
+        self.visit(&member.target, value, path, depth + 1, Some(traits))
+    }
+
     fn object(
         &mut self,
-        shape: &Schema<'_>,
+        shape: &Schema<'model>,
         entries: &BTreeMap<String, Value>,
         path: &str,
         depth: usize,
     ) -> Result<(), E> {
-        let union = shape.kind == "union";
-        if union && entries.len() != 1 {
-            return self.invalid(format!("{path}: union requires exactly one member"));
+        if shape.kind == "union" {
+            let Some((name, value)) = entries.first_key_value().filter(|_| entries.len() == 1)
+            else {
+                return self.invalid(format!("{path}: union requires exactly one member"));
+            };
+            let path = format!("{path}.{name}");
+            let Some(member) = self.cache.member(shape, name) else {
+                return self.invalid(format!("{path}: unknown union member"));
+            };
+            return self.visit_member(shape, member, value, &path, depth);
         }
         let mut recognized = 0;
         for member in shape.members {
@@ -432,7 +506,7 @@ impl<'model, E> Visitor<'model, '_, E> {
                 None if required => {
                     self.invalid(format!("{path}: missing required member {name}"))?;
                 }
-                Some(Value::Null) if required && !union => {
+                Some(Value::Null) if required => {
                     self.invalid(format!("{path}.{name}: unexpected null"))?;
                 }
                 Some(value) => self.visit(
@@ -448,21 +522,16 @@ impl<'model, E> Visitor<'model, '_, E> {
         if recognized == entries.len() {
             return Ok(());
         }
-        let names: BTreeSet<_> = shape.members.iter().map(|member| &member.name).collect();
         for name in entries.keys() {
-            if !names.contains(name) {
-                if union {
-                    self.invalid(format!("{path}.{name}: unknown union member"))?;
-                } else {
-                    (self.report)(
-                        self.index,
-                        Kind::UnknownTraitField(
-                            self.target.into(),
-                            self.id.into(),
-                            format!("{path}.{name}"),
-                        ),
-                    )?;
-                }
+            if self.cache.member(shape, name).is_none() {
+                (self.report)(
+                    self.index,
+                    Kind::UnknownTraitField(
+                        self.target.into(),
+                        self.id.into(),
+                        format!("{path}.{name}"),
+                    ),
+                )?;
             }
         }
         Ok(())
@@ -496,8 +565,8 @@ fn constraint_error<'a>(
             }
             if kind == "string"
                 && let Some(definition) = effective(ENUM)
-                && let Some(values) = cache.enum_wire_values(definition)
-                && !values.contains(text.as_str())
+                && let Some(index) = cache.legacy_enum(definition)
+                && !index.wires.contains(text.as_str())
             {
                 return Some(format!("{text:?} is not a member of {ENUM}"));
             }
@@ -517,7 +586,9 @@ fn constraint_error<'a>(
         _ => None,
     };
     if let Some(length) = length {
-        return bound_error(LENGTH, effective(LENGTH)?, &length.to_string());
+        return cache
+            .bounds(LENGTH, effective(LENGTH)?)?
+            .value_error(LENGTH, &length.to_string());
     }
     let bounds = effective(RANGE)?;
     if !matches!(
@@ -534,7 +605,9 @@ fn constraint_error<'a>(
     ) {
         return None;
     }
-    bound_error(RANGE, bounds, node_text(value)?)
+    cache
+        .bounds(RANGE, bounds)?
+        .value_error(RANGE, node_text(value)?)
 }
 
 fn compile_pattern<'cache, 'a>(
@@ -553,97 +626,126 @@ fn node_text(value: &Value) -> Option<&str> {
     }
 }
 
-fn numeric_bound<'a>(constraint: &str, value: &'a Value) -> Option<&'a str> {
-    if constraint == LENGTH && !defaults::is_scalar_value("long", value) {
-        return None;
-    }
-    node_text(value).filter(|s| is_valid_number(s))
+struct Bound<'a> {
+    text: &'a str,
+    number: NumberParts<'a>,
 }
 
-fn bound_definition_error(
-    constraint: &str,
-    bounds: &BTreeMap<String, Value>,
-    target_kind: impl FnOnce() -> Option<&'static str>,
-) -> Option<String> {
-    if !bounds.contains_key("min") && !bounds.contains_key("max") {
-        return Some(format!("{constraint} requires min or max"));
-    }
-    // Malformed bound nodes are diagnosed by the prelude schema.
-    let [min, max] = ["min", "max"].map(|name| {
-        bounds
-            .get(name)
-            .and_then(|value| numeric_bound(constraint, value))
-    });
-    let kind = (constraint == RANGE).then(target_kind).flatten();
-    for (name, limit) in [("min", min), ("max", max)] {
-        let Some(limit) = limit else { continue };
-        if constraint == LENGTH && metadata::compare_numbers(limit, "0") == Ordering::Less {
-            return Some(format!(
-                "{constraint} {name} must be nonnegative, found {limit}"
-            ));
+impl<'a> Bound<'a> {
+    fn read(constraint: &str, value: &'a Value) -> Option<Self> {
+        if constraint == LENGTH && !defaults::is_scalar_value("long", value) {
+            return None;
         }
-        if let Some(kind) = kind
-            && !fits_range_target(kind, limit)
-        {
-            return Some(format!("{constraint} {name} {limit} does not fit {kind}"));
-        }
+        let text = node_text(value).filter(|s| is_valid_number(s))?;
+        Some(Self {
+            text,
+            number: NumberParts::split(text),
+        })
     }
-    if let (Some(min), Some(max)) = (min, max)
-        && metadata::compare_numbers(min, max) == Ordering::Greater
-    {
-        return Some(format!("{constraint} min {min} exceeds max {max}"));
-    }
-    None
-}
 
-fn fits_range_target(kind: &str, limit: &str) -> bool {
-    match kind {
-        "byte" | "short" | "integer" | "long" | "bigInteger" => {
-            defaults::is_integer_value(kind, limit)
+    fn fits_range_target(&self, kind: &str) -> bool {
+        match kind {
+            "byte" | "short" | "integer" | "long" | "bigInteger" => {
+                defaults::is_integer_value(kind, self.text)
+            }
+            "intEnum" => defaults::is_integer_value("integer", self.text),
+            "float" | "double" => {
+                let max = if kind == "float" {
+                    f64::from(f32::MAX)
+                } else {
+                    f64::MAX
+                };
+                // Compare before rounding the bound to the target floating-point type.
+                self.number
+                    .compare_magnitude(&NumberParts::split(&format!("{max:.0}")))
+                    != Ordering::Greater
+            }
+            _ => true,
         }
-        "intEnum" => defaults::is_integer_value("integer", limit),
-        "float" | "double" => {
-            let max = if kind == "float" {
-                f64::from(f32::MAX)
-            } else {
-                f64::MAX
-            };
-            // Compare before rounding the bound to the target floating-point type.
-            let magnitude = limit.strip_prefix('-').unwrap_or(limit);
-            metadata::compare_numbers(magnitude, &format!("{max:.0}")) != Ordering::Greater
-        }
-        _ => true,
     }
 }
 
-fn bound_error(constraint: &str, bounds: &Value, actual: &str) -> Option<String> {
-    let Value::Object(bounds) = bounds else {
-        return None;
-    };
-    // A malformed bound belongs to definition validation, even with a usable peer.
-    let read_bound = |name| match bounds.get(name) {
-        Some(value) => numeric_bound(constraint, value).map(Some),
-        None => Some(None),
-    };
-    let min = read_bound("min")?;
-    let max = read_bound("max")?;
-    for (name, invalid, limit) in [
-        ("min", Ordering::Less, min),
-        ("max", Ordering::Greater, max),
-    ] {
-        let Some(limit) = limit else { continue };
-        if match actual {
-            "NaN" => {
+struct Bounds<'a> {
+    min: Option<Bound<'a>>,
+    max: Option<Bound<'a>>,
+    has_malformed_limit: bool,
+}
+
+impl<'a> Bounds<'a> {
+    fn read(constraint: &str, definition: &'a Value) -> Option<Self> {
+        let Value::Object(bounds) = definition else {
+            return None;
+        };
+        let [min, max] =
+            ["min", "max"].map(|name| bounds.get(name).map(|value| Bound::read(constraint, value)));
+        Some(Self {
+            has_malformed_limit: matches!(min, Some(None)) || matches!(max, Some(None)),
+            min: min.flatten(),
+            max: max.flatten(),
+        })
+    }
+
+    fn definition_error(&self, constraint: &str, kind: Option<&str>) -> Option<String> {
+        if !self.has_malformed_limit && self.min.is_none() && self.max.is_none() {
+            return Some(format!("{constraint} requires min or max"));
+        }
+        // The prelude diagnoses malformed nodes. Still check the usable peer.
+        for (name, limit) in [("min", &self.min), ("max", &self.max)] {
+            let Some(limit) = limit else { continue };
+            let text = limit.text;
+            if constraint == LENGTH && limit.number.compare(&NumberParts::split("0")).is_lt() {
                 return Some(format!(
-                    "{constraint} requires an ordered number, found NaN"
+                    "{constraint} {name} must be nonnegative, found {text}"
                 ));
             }
-            "Infinity" => invalid == Ordering::Greater,
-            "-Infinity" => invalid == Ordering::Less,
-            _ => metadata::compare_numbers(actual, limit) == invalid,
-        } {
-            return Some(format!("{constraint} {name} {limit}, found {actual}"));
+            if let Some(kind) = kind
+                && !limit.fits_range_target(kind)
+            {
+                return Some(format!("{constraint} {name} {text} does not fit {kind}"));
+            }
         }
+        if let (Some(min), Some(max)) = (&self.min, &self.max)
+            && min.number.compare(&max.number).is_gt()
+        {
+            return Some(format!(
+                "{constraint} min {} exceeds max {}",
+                min.text, max.text
+            ));
+        }
+        None
     }
-    None
+
+    fn value_error(&self, constraint: &str, actual: &str) -> Option<String> {
+        if self.has_malformed_limit {
+            return None;
+        }
+        let mut number = None;
+        for (name, invalid, limit) in [
+            ("min", Ordering::Less, &self.min),
+            ("max", Ordering::Greater, &self.max),
+        ] {
+            let Some(limit) = limit else { continue };
+            if match actual {
+                "NaN" => {
+                    return Some(format!(
+                        "{constraint} requires an ordered number, found NaN"
+                    ));
+                }
+                "Infinity" => invalid == Ordering::Greater,
+                "-Infinity" => invalid == Ordering::Less,
+                _ => {
+                    number
+                        .get_or_insert_with(|| NumberParts::split(actual))
+                        .compare(&limit.number)
+                        == invalid
+                }
+            } {
+                return Some(format!(
+                    "{constraint} {name} {}, found {actual}",
+                    limit.text
+                ));
+            }
+        }
+        None
+    }
 }

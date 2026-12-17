@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use super::{Model, Schema, Value, is_valid_number, parse_timestamp};
+use super::{Model, Schema, ValidationCache, Value, is_valid_number, parse_timestamp};
 use crate::metadata::compare_values;
 
 struct ItemKey<'a>(Cow<'a, Value>);
@@ -28,8 +28,13 @@ impl PartialEq for ItemKey<'_> {
 impl Eq for ItemKey<'_> {}
 
 impl Model {
-    pub(super) fn duplicate_item(&self, shape: &Schema<'_>, items: &[Value]) -> Option<usize> {
-        let member = shape.members.first()?;
+    pub(super) fn duplicate_item<'a>(
+        &'a self,
+        cache: &mut ValidationCache<'a>,
+        shape: &Schema<'a>,
+        items: &[Value],
+    ) -> Option<usize> {
+        let member = cache.member(shape, "member")?;
         let target = self.schema(&member.target)?;
         let mut seen = BTreeSet::new();
         items.iter().position(|item| {
@@ -45,7 +50,7 @@ impl Model {
                     | "union"
             ) {
                 let mut key = item.clone();
-                self.normalize_item(&target, &mut key);
+                self.normalize_item(cache, &target, &mut key);
                 Cow::Owned(key)
             } else {
                 Cow::Borrowed(item)
@@ -55,36 +60,50 @@ impl Model {
     }
 
     // Normalize alternate representations only for equality, leaving the model untouched.
-    fn normalize_item(&self, shape: &Schema<'_>, item: &mut Value) {
+    fn normalize_item<'a>(
+        &'a self,
+        cache: &mut ValidationCache<'a>,
+        shape: &Schema<'a>,
+        item: &mut Value,
+    ) {
         match (shape.kind, item) {
             ("bigInteger" | "bigDecimal" | "timestamp", value) => {
                 normalize_number(shape.kind, value);
             }
             ("blob", Value::String(text)) => normalize_blob(text),
             ("list", Value::Array(items)) => {
-                if let Some(member) = shape.members.first()
+                if let Some(member) = cache.member(shape, "member")
                     && let Some(schema) = self.schema(&member.target)
                 {
                     for item in items {
-                        self.normalize_item(&schema, item);
+                        self.normalize_item(cache, &schema, item);
                     }
                 }
             }
             ("map", Value::Object(entries)) => {
-                if let Some(member) = shape.members.iter().find(|m| m.name == "value")
+                if let Some(member) = cache.member(shape, "value")
                     && let Some(schema) = self.schema(&member.target)
                 {
                     for item in entries.values_mut() {
-                        self.normalize_item(&schema, item);
+                        self.normalize_item(cache, &schema, item);
                     }
                 }
             }
-            ("structure" | "union", Value::Object(entries)) => {
+            ("structure", Value::Object(entries)) => {
                 for member in shape.members {
                     if let Some(item) = entries.get_mut(&member.name)
                         && let Some(schema) = self.schema(&member.target)
                     {
-                        self.normalize_item(&schema, item);
+                        self.normalize_item(cache, &schema, item);
+                    }
+                }
+            }
+            ("union", Value::Object(entries)) => {
+                for (name, item) in entries {
+                    if let Some(member) = cache.member(shape, name)
+                        && let Some(schema) = self.schema(&member.target)
+                    {
+                        self.normalize_item(cache, &schema, item);
                     }
                 }
             }

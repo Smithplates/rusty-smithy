@@ -1,10 +1,10 @@
 //! Resolve a parsed spelling before checking eligibility in its use site.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 
 use rusty_smithy_ast::{is_valid_absolute_root_id, is_valid_identifier};
 
-use crate::{Declarations, ImportBinding, Model, prelude};
+use crate::{Declarations, ImportBinding, prelude};
 
 #[derive(Clone, Copy)]
 pub(super) enum Scope<'a> {
@@ -16,8 +16,8 @@ pub(super) enum Scope<'a> {
 }
 
 pub(super) struct ShapeId<'a> {
-    root: &'a str,
-    member: Option<&'a str>,
+    pub(super) root: &'a str,
+    pub(super) member: Option<&'a str>,
 }
 
 impl<'a> ShapeId<'a> {
@@ -74,22 +74,6 @@ impl<'a> ShapeId<'a> {
 
     pub(super) fn is_absolute(&self) -> bool {
         is_valid_absolute_root_id(self.root) && self.member.is_none_or(is_valid_identifier)
-    }
-
-    pub(super) fn exists_in_model<'m>(
-        &self,
-        model: &'m Model,
-        member_names: &mut HashMap<&'m str, HashSet<&'m str>>,
-    ) -> bool {
-        if let Some((root, shape)) = model.shapes.get_key_value(self.root) {
-            return self.member.is_none_or(|name| {
-                member_names
-                    .entry(root)
-                    .or_insert_with(|| shape.members().iter().map(|m| m.name.as_str()).collect())
-                    .contains(name)
-            });
-        }
-        self.prelude_root().is_some()
     }
 
     fn prelude_root(&self) -> Option<&'static prelude::Shape> {

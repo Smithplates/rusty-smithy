@@ -24,6 +24,83 @@ fn validates_length_after_concatenating_applications() {
     assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
 }
 
+#[test_case(
+    r#"@enum([{value:"one",name:"FIRST"},{value:"one",name:"SECOND"}]) string E"#,
+    "",
+    "definition",
+    r#"@enum([{value:"one",name:"FIRST"},{value:"one",name:"SECOND"}])"#;
+    "duplicate in one application"
+)]
+#[test_case(
+    r#"@enum([{value:"one",name:"FIRST"}]) string E"#,
+    r#"apply E @enum([{value:"one",name:"SECOND"}])"#,
+    "apply",
+    r#"@enum([{value:"one",name:"SECOND"}])"#;
+    "duplicate in another file"
+)]
+fn rejects_duplicate_legacy_enum_wire_at_contributing_application(
+    definition: &str,
+    application: &str,
+    source: &str,
+    annotation: &str,
+) {
+    let definition = format!("{HEADER}{definition}");
+    let application = format!("{HEADER}{application}");
+    let doc = parse_document(&definition).unwrap();
+    let apply = parse_document(&application).unwrap();
+    let files = [("definition", &doc), ("apply", &apply)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    let expected = DiagnosticKind::InvalidTraitValue {
+        target: "example.schema#E".into(),
+        trait_id: "smithy.api#enum".into(),
+        reason: r#"$[1].value: duplicate wire value "one""#.into(),
+    };
+    assert_eq!(finding.kind, expected);
+    assert_eq!(finding.primary.source, source);
+    let input = if source == "apply" {
+        &application
+    } else {
+        &definition
+    };
+    assert_eq!(&input[finding.primary.span.clone()], annotation);
+    let first = assemble(&files).unwrap_err();
+    assert_eq!(first.span, finding.primary.span);
+    assert_eq!(first.message, expected.to_string());
+}
+
+#[test]
+fn rejects_duplicate_legacy_enum_wire_across_interchange() {
+    const TRAIT: &str = "smithy.api#enum";
+    let source = format!(
+        r#"{HEADER}@enum([{{value:"one",name:"FIRST"}},{{value:"two",name:"SECOND"}}]) string E"#
+    );
+    let doc = parse_document(&source).unwrap();
+    let mut model = assemble(&[("input", &doc)]).unwrap();
+    let valid = to_json_ast(&model).unwrap();
+    assert_eq!(from_json_ast(&valid).unwrap(), model);
+    assert!(to_idl(&model).is_ok());
+
+    let values = model.traits.get_mut("example.schema#E").unwrap();
+    let Some(MetadataValue::Array(entries)) = values.get_mut(TRAIT) else {
+        panic!("expected legacy enum array");
+    };
+    let MetadataValue::Object(second) = &mut entries[1] else {
+        panic!("expected legacy enum definition");
+    };
+    *second.get_mut("value").unwrap() = MetadataValue::String("one".into());
+    let expected = model.validate_trait_values().unwrap_err().to_string();
+    assert!(expected.contains(r#"$[1].value: duplicate wire value "one""#));
+    assert_eq!(to_idl(&model).unwrap_err(), expected);
+    assert_eq!(to_json_ast(&model).unwrap_err(), expected);
+    let invalid = valid.replace(r#""value":"two""#, r#""value":"one""#);
+    assert_ne!(invalid, valid);
+    assert_eq!(from_json_ast(&invalid).unwrap_err(), expected);
+}
+
 #[test_case("@mixin structure Fields { @required label: String }\n@trait structure note with [Fields] {}"; "inherited member")]
 #[test_case("@trait @mixin structure Fields { @required label: String }\nstructure note with [Fields] {}"; "inherited trait marker")]
 fn checks_expanded_trait_on_service(definition: &str) {
@@ -407,6 +484,10 @@ fn validates_bound_definition(
 #[test_case("@mixin enum Base { INFERRED\n INHERITED = \"wire\"\n}\nenum E with [Base] { APPLIED }\napply E$APPLIED @enumValue(\"explicit\")\n@trait list t { member: E }", r#"["INFERRED","wire","explicit","wire"]"#, r#"["INFERRED","wire","explicit","INHERITED"]"#, MetadataValue::Array(["INFERRED","wire","explicit","INHERITED"].map(|s| MetadataValue::String(s.into())).into()), "$[3]: expected enum value"; "indexed effective string enum values")]
 #[test_case("intEnum E { ZERO = -0\n HI = 2147483647\n LO = -2147483648\n}\n@trait list t { member: E }", "[0,2147483647,-2147483648,0]", "[0,2147483647,-2147483648,0.0]", MetadataValue::Array(["0","2147483647","-2147483648","0.0"].map(|s| MetadataValue::Number(s.into())).into()), "$[3]: expected intEnum value"; "indexed intEnum values preserve integer node kind")]
 #[test_case("@trait union t { v: String }", r#"{"v":"ok"}"#, r#"{"v":null}"#, MetadataValue::Object(BTreeMap::from([("v".into(), MetadataValue::Null)])), "$.v: expected string"; "union string rejects null")]
+#[test_case("@mixin union Base { @range(max:5) selected: Num }\n@range(max:2) integer Num\n@trait union t with [Base] { other: Num }", r#"{"selected":5}"#, r#"{"selected":6}"#, MetadataValue::Object(BTreeMap::from([("selected".into(), MetadataValue::Number("6".into()))])), "$.selected: smithy.api#range max 5"; "inherited union member range replaces target range")]
+#[test_case("union U { text: String\n decimal: BigDecimal }\n@trait @uniqueItems list t { member: U }", r#"[{"decimal":1},{"text":"1e0"}]"#, r#"[{"decimal":1},{"decimal":"1e0"}]"#, MetadataValue::Array([MetadataValue::Number("1".into()), MetadataValue::String("1e0".into())].map(|node| MetadataValue::Object(BTreeMap::from([("decimal".into(), node)]))).into()), "$[1]: duplicate item"; "union unique items normalize selected target")]
+#[test_case("@range(min:-1e+0001,max:1e-0001) bigDecimal D\n@trait list t { member: D }", "[-10,0.1,0,-10,0.1]", "[-10,0.1,0,-10,0.100000000000000001]", MetadataValue::Array(["-10","0.1","0","-10","0.100000000000000001"].map(|s| MetadataValue::Number(s.into())).into()), "$[4]: smithy.api#range max 1e-0001"; "cached decimal bounds with signed padded exponents")]
+#[test_case("@range(min:-0e-0000,max:0e+0000) bigDecimal D\n@trait list t { member: D }", "[0,0.0,-0.0]", "[0,0.0,-0.0001]", MetadataValue::Array(["0","0.0","-0.0001"].map(|s| MetadataValue::Number(s.into())).into()), "$[2]: smithy.api#range min -0e-0000"; "cached bounds with signed zero exponents")]
 #[test_case("@trait structure t { @required v: Document }", r#"{"v":true}"#, r#"{"v":null}"#, MetadataValue::Object(BTreeMap::from([("v".into(), MetadataValue::Null)])), "$.v: unexpected null"; "required structure document rejects null")]
 #[test_case("@enum([{value:\"root\"}]) string Text\n@trait structure t { a: Text\n @enum([{value:\"member\"}]) b: Text\n c: Text }", r#"{"a":"root","b":"member","c":"root"}"#, r#"{"a":"root","b":"root","c":"root"}"#, MetadataValue::Object(BTreeMap::from([("a".into(), MetadataValue::String("root".into())), ("b".into(), MetadataValue::String("root".into())), ("c".into(), MetadataValue::String("root".into()))])), "$.b: \"root\" is not a member"; "legacy enum indexes effective member definitions separately")]
 #[test_case("@mixin structure Base { last: String }\nstructure Root with [Base] {}\nstructure Other { Last: String }\n@trait list t { @idRef(failWhenMissing:true,errorMessage:\"missing member\") member: String }", r#"["example.schema#Root$last","example.schema#Other$Last","example.schema#Root$last"]"#, r#"["example.schema#Root$last","example.schema#Other$Last","example.schema#Root$Last"]"#, MetadataValue::Array(["example.schema#Root$last","example.schema#Other$Last","example.schema#Root$Last"].map(|s| MetadataValue::String(s.into())).into()), "$[2]: missing member"; "idRef member index is root local and case sensitive")]

@@ -731,6 +731,8 @@ fn ineligible_index_reports_selector_and_range(body: &str, id: &str, application
 #[test_case("1.0", true, true; "exact decimal still fails integer node validation")]
 #[test_case("214748364700e-2", true, true; "exponent at signed maximum")]
 #[test_case("214748364800e-2", false, true; "exponent above signed maximum")]
+#[test_case("100e-0002", true, true; "negative padded exponent at one")]
+#[test_case("1e-0000", true, true; "negative zero exponent at one")]
 fn root_mixin_index_inheritance(value: &str, constructible: bool, invalid_wire_index: bool) {
     let application = format!("@idx({value})");
     let source = format!(
