@@ -22,23 +22,30 @@ pub(super) struct Index<'a> {
 }
 
 type CaseIndex<T> = BTreeMap<String, (String, T)>;
-pub(super) type Spellings<'a> = CaseIndex<(&'a str, &'a Range<usize>)>;
+type Location<'a> = (&'a str, &'a Range<usize>);
+pub(super) type Spellings<'a> = CaseIndex<Location<'a>>;
 
-fn case_conflict<T: Copy>(
-    spellings: &mut CaseIndex<T>,
+fn case_conflict<'a, T: Copy>(
+    spellings: &'a mut CaseIndex<T>,
     spelling: &str,
     location: T,
-    absolute: impl Fn(&str) -> String,
-) -> Option<(Kind, T)> {
+) -> Option<(&'a str, T)> {
     let (first, original) = spellings
         .entry(spelling.to_ascii_lowercase())
         .or_insert_with(|| (spelling.into(), location));
-    (first != spelling).then(|| {
-        (
-            Kind::ShapeIdConflict(absolute(spelling), absolute(first)),
-            *original,
-        )
-    })
+    (first != spelling).then_some((first, *original))
+}
+
+fn case_diagnostic(
+    kind: Kind,
+    (file, span): Location<'_>,
+    (original, original_span): Location<'_>,
+) -> Diagnostic {
+    Diagnostic {
+        kind,
+        primary: SourceRange::new(file, span),
+        related: Some(SourceRange::new(original, original_span)),
+    }
 }
 
 fn check_case<'a, E>(
@@ -49,14 +56,13 @@ fn check_case<'a, E>(
     absolute: impl Fn(&str) -> String,
     emit: &mut Emit<'_, E>,
 ) -> Result<(), E> {
-    if let Some((kind, (file, original))) =
-        case_conflict(spellings, spelling, (source, span), absolute)
-    {
-        emit(Diagnostic {
-            kind,
-            primary: SourceRange::new(source, span),
-            related: Some(SourceRange::new(file, original)),
-        })?;
+    let location = (source, span);
+    if let Some((first, original)) = case_conflict(spellings, spelling, location) {
+        emit(case_diagnostic(
+            Kind::ShapeIdConflict(absolute(spelling), absolute(first)),
+            location,
+            original,
+        ))?;
     }
     Ok(())
 }
@@ -91,15 +97,16 @@ impl Model {
             {
                 return Err(kind);
             }
-            if let Some((kind, ())) = case_conflict(&mut roots, id, (), str::to_owned) {
-                return Err(kind);
+            if let Some((first, ())) = case_conflict(&mut roots, id, ()) {
+                return Err(Kind::ShapeIdConflict(id.clone(), first.into()));
             }
             let mut members = CaseIndex::new();
             for member in shape.members() {
-                if let Some((kind, ())) = case_conflict(&mut members, &member.name, (), |name| {
-                    format!("{id}${name}")
-                }) {
-                    return Err(kind);
+                if let Some((first, ())) = case_conflict(&mut members, &member.name, ()) {
+                    return Err(Kind::ShapeIdConflict(
+                        format!("{id}${}", member.name),
+                        format!("{id}${first}"),
+                    ));
                 }
             }
         }
@@ -192,53 +199,62 @@ pub(super) fn check_generated<'a, E>(
     Ok(())
 }
 
-pub(super) fn check_inherited_cases<'a, E>(
-    id: &str,
-    source: &'a str,
-    shape: &'a Shape,
-    definition: &ResolvedShape,
-    inherited: &MemberOrigins<'a>,
-    emit: &mut Emit<'_, E>,
-) -> Result<(), E> {
-    if inherited.is_empty() {
-        return Ok(());
-    }
-    let mut spellings = Spellings::new();
-    let absolute = |name: &str| format!("{id}${name}");
-    for &(file, member) in inherited.values() {
-        let name = &member.name;
-        check_case(
-            &mut spellings,
-            &name.value,
-            file,
-            &name.span,
-            absolute,
-            emit,
-        )?;
-    }
-    // An unresolved elision has no local target to collide with a parent.
-    let resolved: BTreeSet<_> = definition
-        .members()
-        .iter()
-        .filter(|m| !m.target.is_empty())
-        .map(|m| &m.name)
-        .collect();
-    for member in shape.kind.members() {
-        let name = &member.name;
-        if resolved.contains(&name.value)
-            && spellings.contains_key(&name.value.to_ascii_lowercase())
-        {
-            check_case(
-                &mut spellings,
-                &name.value,
-                source,
-                &name.span,
-                absolute,
-                emit,
-            )?;
+#[derive(Default)]
+pub(super) struct MemberCases<'a> {
+    spellings: CaseIndex<(Location<'a>, bool)>,
+    reported: BTreeSet<&'a str>,
+}
+
+impl<'a> MemberCases<'a> {
+    pub(super) fn check<E>(
+        &mut self,
+        id: &str,
+        source: &'a str,
+        shape: &'a Shape,
+        definition: &ResolvedShape,
+        inherited: &MemberOrigins<'a>,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<(), E> {
+        // An unresolved elision has no local target to collide with a parent.
+        let resolved: BTreeSet<_> = definition
+            .members()
+            .iter()
+            .filter(|m| !m.target.is_empty())
+            .map(|m| &m.name)
+            .collect();
+        let parents = inherited
+            .values()
+            .map(|&(file, member)| (file, &member.name, true));
+        let local = shape
+            .kind
+            .members()
+            .iter()
+            .filter(|member| resolved.contains(&member.name.value))
+            .map(|member| (source, &member.name, false));
+        for (file, name, is_inherited) in parents.chain(local) {
+            let location = (file, &name.span);
+            if let Some((first, (original, first_inherited))) =
+                case_conflict(&mut self.spellings, &name.value, (location, is_inherited))
+                // Explicit-only collisions were already checked during indexing.
+                && (is_inherited || first_inherited)
+                && self.reported.insert(&name.value)
+            {
+                let (mut later, mut earlier) = ((name.value.as_str(), location), (first, original));
+                if is_inherited && !first_inherited {
+                    std::mem::swap(&mut later, &mut earlier);
+                }
+                emit(case_diagnostic(
+                    Kind::ShapeIdConflict(
+                        format!("{id}${}", later.0),
+                        format!("{id}${}", earlier.0),
+                    ),
+                    later.1,
+                    earlier.1,
+                ))?;
+            }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 pub(super) fn parents(
@@ -259,6 +275,7 @@ pub(super) struct Candidate<'a> {
     pub shape: &'a Shape,
     pub definition: ResolvedShape,
     pub parents: Vec<String>,
+    pub entity_locations: crate::entity::Locations,
 }
 
 fn unique_parents(parents: &[String]) -> impl Iterator<Item = &String> {
@@ -266,25 +283,32 @@ fn unique_parents(parents: &[String]) -> impl Iterator<Item = &String> {
     parents.iter().filter(move |&id| seen.insert(id))
 }
 
-pub(super) fn check_definitions<E>(
-    repeated: Vec<Candidate<'_>>,
-    model: &Model,
+pub(super) fn check_definitions<'a, E>(
+    repeated: Vec<Candidate<'a>>,
+    model: &mut Model,
     mixins: &Parents,
-    declarations: &Declarations<'_>,
-    Expansion {
-        unavailable,
-        mut failures,
-    }: Expansion<'_>,
+    order: &[&str],
+    declarations: &mut Declarations<'a>,
     emit: &mut Emit<'_, E>,
 ) -> Result<(), E> {
-    for Candidate {
-        id,
-        source,
-        shape,
-        mut definition,
-        parents,
-    } in repeated
-    {
+    let mut member_cases = BTreeMap::new();
+    let Expansion {
+        unavailable,
+        mut failures,
+    } = mixins::expand(model, order, mixins, declarations, &mut member_cases, emit)?;
+    for candidate in repeated {
+        candidate
+            .entity_locations
+            .check_candidate(&candidate, model, declarations, emit)?;
+        let Candidate {
+            id,
+            source,
+            shape,
+            mut definition,
+            parents,
+            ..
+        } = candidate;
+        let original = &declarations[&id];
         // Parent order affects overrides. A repeated parent contributes only once.
         let first = mixins.get(&id).map_or(&[][..], Vec::as_slice);
         let same_parents = unique_parents(first).eq(unique_parents(&parents));
@@ -302,11 +326,7 @@ pub(super) fn check_definitions<E>(
             false
         } else {
             match model.compose(&mut definition, &parents, Some(shape), |_, _, _| {}) {
-                Ok(()) => {
-                    let inherited = inherited_members(&parents, declarations);
-                    check_inherited_cases(&id, source, shape, &definition, &inherited, emit)?;
-                    true
-                }
+                Ok(()) => true,
                 Err((position, cause)) => {
                     let parent = &parents[position];
                     let kind = cause.diagnostic_kind(&id, parent);
@@ -328,6 +348,25 @@ pub(super) fn check_definitions<E>(
                 }
             }
         };
+        if composed {
+            let cases = match member_cases.entry(id.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let cases = entry.insert(MemberCases::default());
+                    cases.check(
+                        &id,
+                        original.source,
+                        original.shape,
+                        &model.shapes[&id],
+                        &MemberOrigins::new(),
+                        emit,
+                    )?;
+                    cases
+                }
+            };
+            let inherited = inherited_members(&parents, declarations);
+            cases.check(&id, source, shape, &definition, &inherited, emit)?;
+        }
         // A failed canonical expansion leaves only the local definition in the model.
         if composed
             && same_parents
@@ -335,7 +374,6 @@ pub(super) fn check_definitions<E>(
         {
             continue;
         }
-        let original = &declarations[&id];
         emit(Diagnostic {
             kind: Kind::IncompatibleShape(id),
             primary: SourceRange::new(source, &shape.name.span),

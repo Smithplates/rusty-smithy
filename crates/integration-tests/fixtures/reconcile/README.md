@@ -74,10 +74,13 @@ Further probes on the same Java pin:
 | 2.0 | `structure S {}` / `structure S with [M] { $x }` with `@mixin structure M { x: String }` | `Model` conflict in both orders | `IncompatibleShape` in both orders; `$x` resolves using its own `with` clause |
 | 2.0 | `structure S {}` / `structure S with [M] {}` with unmarked `structure M { x: String }` | `Model` conflict in both orders | `NotAMixin` at the `with` target and `IncompatibleShape` in both orders |
 | 2.0 | Identical `structure S with [M] {}` with an unrelated mixin cycle | Cycle errors and an equivalent-duplicate note for `S` | `MixinCycle`; no `IncompatibleShape` for `S` |
+| 2.0 | `S with [M] { x: String }` / `S with [M] { x: Integer }`, with an unrelated mixin cycle | Cycle errors and a definition conflict for `S` | `MixinCycle` and `IncompatibleShape` in both orders |
+| 2.0 | `S with [M] {}` / `S { X: String }` when `M` has `x: String` | `Model` conflict in both orders | `ShapeIdConflict` links the explicit and inherited names, plus `IncompatibleShape` |
 | 2.0 | `S with [M] { x: Integer }` / `S with [N M] {}` where `M.x` is `String` and `N.x` is `Boolean` | Two member conflicts in both orders | Two `MixinConflict` diagnostics at the respective `with` targets, plus `IncompatibleShape` |
 | 2.0 | `x: Integer = 1` / `@default(1) x: Integer` | Merge | Merge |
 | 2.0 | `x: Integer = 1` / `x: Integer` | Conflict; annotation instead of assignment merges | Merge both spellings as `default` applications |
 | 2.0 | Reordered service operations / changed resource `read` to `list` | Merge / conflict | Same |
+| 2.0 | Empty service or resource / same shape with `operations: [Missing]` or `read: Missing` | `SyntacticShapeIdTarget` at `Missing` and a definition conflict in both orders | `UnknownTarget` at `Missing` and `IncompatibleShape` in both orders |
 | 2.0 | Omitted / empty service `version`; distinct nonempty versions | Merge without a version; conflict | Same |
 | 2.1 | `{String: [T]}` with `use b#T` / `{smithy.api#String: [b#T]}` | Shared synthetic map and list | Same graph |
 | 2.1 | `[T]` with imports from different namespaces | Conflict | Conflict |
