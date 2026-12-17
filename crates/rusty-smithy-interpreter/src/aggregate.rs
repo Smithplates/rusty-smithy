@@ -347,18 +347,20 @@ fn add_cycles<'a>(edges: &HashMap<&'a str, Vec<&'a str>>, invalid: &mut BTreeSet
         }
     }
     let mut component = Vec::new();
-    let mut pending = Vec::new();
     for root in finished.into_iter().rev() {
-        if !visited.contains(root) {
+        if !visited.remove(root) {
             continue;
         }
         component.clear();
-        pending.push(root);
-        while let Some(id) = pending.pop() {
-            if visited.remove(id) {
-                component.push(id);
-                if let Some(parents) = reverse.get(id) {
-                    pending.extend(parents);
+        component.push(root);
+        let mut cursor = 0;
+        while let Some(&id) = component.get(cursor) {
+            cursor += 1;
+            if let Some(parents) = reverse.get(id) {
+                for &parent in parents {
+                    if visited.remove(parent) {
+                        component.push(parent);
+                    }
                 }
             }
         }
