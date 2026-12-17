@@ -272,13 +272,15 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                     },
                     (name, span),
                     inherited || unknown,
-                    |target| {
+                    |target, decision| {
                         if parents.is_none()
                             && indexed
                             && !local_names.contains_key(name)
                             && let Some((&target, _)) = self.parents.get_key_value(target)
                         {
-                            let _ = self.candidates.insert((id.to_owned(), name, target));
+                            let _ = self
+                                .candidates
+                                .insert((id.to_owned(), name, target, decision));
                         }
                     },
                     diagnostics,
