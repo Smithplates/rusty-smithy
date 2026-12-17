@@ -159,6 +159,13 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> [trait|(length) != 1, 1])", "@mark operation S { errors: [Missing] }", true; "repeated inequality can miss the trait count")]
 #[test_case("operation:test(-[error]-> :not([trait|(length) != 1, 2]))", "@mark operation S { errors: [Missing] }", true; "cannot negate exhaustive trait count alternatives")]
 #[test_case("operation:test(-[error]-> [trait|error=server])", "@mark operation S { errors: [Missing] }", true; "missing error has no known server value")]
+#[test_case("operation:test(-[error]-> [trait|error != client, server])", "@mark operation S { errors: [Missing] }", false; "distinct inequalities cover every error value")]
+#[test_case("operation:not(-[error]-> [trait|error != client, server])", "@mark operation S { errors: [Missing] }", true; "cannot negate exhaustive error inequalities")]
+#[test_case("operation:test(-[error]-> :not([trait|error != client, server]))", "@mark operation S { errors: [Missing] }", true; "missing error cannot negate exhaustive alternatives")]
+#[test_case("operation:not(-[error]-> [trait|error != client, server])", "@mark operation S with [Missing] {}", false; "unknown mixin need not supply an error")]
+#[test_case("operation:test(-[error]-> [trait|error != client, CLIENT i])", "@mark operation S { errors: [Missing] }", true; "case folded error alternatives can coincide")]
+#[test_case("operation:test(-[error]-> [trait|(values) != client, CLIENT])", "@mark operation S { errors: [Missing] }", false; "case sensitive alternatives cover projected error text")]
+#[test_case("operation:test(-[error]-> [trait|error|(length) != 1, 2])", "@mark operation S { errors: [Missing] }", false; "distinct inequalities cover unknown text length")]
 #[test_case("operation:test(-[error]-> [trait|(length) <= 1])", "@mark operation S { errors: [Missing] }", true; "missing error has no trait upper bound")]
 #[test_case("operation:test(-[error]-> [trait|(length) > 1])", "@mark operation S { errors: [Missing] }", true; "missing error need not have extra traits")]
 #[test_case("operation:test(-[error]-> :not([trait|error]))", "@mark operation S { errors: [Missing] }", true; "missing error cannot lack error trait")]
@@ -205,6 +212,7 @@ fn incomplete_relationship_preserves_independent_errors(
 }
 
 #[test_case("operation -[input]-> structure < member", "operation Go { input: Missing }", false; "compatible input and member share the missing structure")]
+#[test_case("operation -[error]-> [trait|error] < member", "operation Go { errors: [Missing] }", false; "compatible member shares the required error vertex")]
 #[test_case("operation -[input]-> structure < member", "operation Go { input: Other }", true; "different missing IDs are disconnected")]
 #[test_case("operation -[input]-> structure < member", "operation Go { input: example#Missing }", false; "absolute and relative references share the missing ID")]
 #[test_case("service -[operation]-> operation < member", "service Api { operations: [Missing] }", true; "incompatible roles cannot share a missing vertex")]
@@ -434,10 +442,27 @@ fn unresolved_member_preserves_independent_errors(
     annotations: &str,
     rejected: bool,
 ) {
-    let text = marked_selector_source(
+    check_unresolved_member(
         selector,
         &format!("structure S {{ {annotations}@mark x: Missing }}"),
+        rejected,
     );
+}
+
+#[test_case("structure S with [Base] { @mark $x }", "Missing", false; "elided member retains missing supplier id")]
+#[test_case("structure S with [Base] {}\napply S$x @mark", "Missing", false; "apply retains missing supplier id")]
+#[test_case("@mixin structure Mid with [Base] { $x }\nstructure S with [Mid] { @mark $x }", "Missing", false; "transitive elision retains missing supplier id")]
+#[test_case("structure S with [Base] { @mark $x }", "Other", true; "missing supplier cannot match another id")]
+fn inherited_missing_target(body: &str, name: &str, rejected: bool) {
+    check_unresolved_member(
+        &format!("member:test(> [id=example#{name}])"),
+        &format!("@mixin structure Base {{ x: Missing }}\n{body}"),
+        rejected,
+    );
+}
+
+fn check_unresolved_member(selector: &str, body: &str, rejected: bool) {
+    let text = marked_selector_source(selector, body);
     let document = parse_document(&text).unwrap();
     let report = assemble_with_diagnostics(&[("test", &document)]);
     let (missing, rest) = report.diagnostics.split_first().unwrap();

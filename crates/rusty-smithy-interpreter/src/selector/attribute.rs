@@ -159,16 +159,14 @@ impl Attribute<'_> {
                 Part::Id(s) | Part::Text(s) => self.compare(s),
                 Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
                 Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
-                Part::Node(Value::Null)
-                | Part::PartialId(_)
-                | Part::UnknownText
-                | Part::UnknownLength => false,
-                Part::PositiveLength => match self.operator {
-                    ">" | ">=" => self.compare("1"),
-                    // Only a single shared positive count can falsify every inequality.
+                Part::Node(Value::Null) => false,
+                Part::PartialId(_) | Part::UnknownText | Part::UnknownLength | Part::PositiveLength => match self.operator {
+                    ">" | ">=" if matches!(part, Part::PositiveLength) => self.compare("1"),
+                    // All alternatives can fail only if they equal the same possible value.
                     "!=" => self.values.first().is_some_and(|first| {
-                        !matches!(first.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
-                            || self.compare(first)
+                        self.compare(first)
+                            || (matches!(part, Part::PositiveLength)
+                                && !matches!(first.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit)))
                     }),
                     _ => false,
                 },
