@@ -110,20 +110,32 @@ impl Model {
                     .io_uses
                     .covers_conflict(target, left, right, &sources.origins)
             });
-            let Some((left, right)) = pairs.first() else {
+            let origins = sources.origins.get(target);
+            let mut pair_sites = pairs.iter().map(|(left, right)| {
+                let mut sites =
+                    [left, right].map(|id| (id, origins.and_then(|traits| traits.get(id))));
+                sites.sort_unstable_by_key(|(_, site)| site.map(|origin| origin.order));
+                let [(id, earlier), (_, later)] = sites;
+                let primary = later.map_or_else(|| location(target), |site| site.first.clone());
+                // Inferred enum values have no application; use the member name.
+                let related = earlier
+                    .map(|site| site.first.clone())
+                    .or_else(|| (id == ENUM_VALUE).then(|| location(target)))
+                    .filter(|other| *other != primary);
+                (primary, related)
+            });
+            let Some(first) = pair_sites.next() else {
                 return Ok(());
             };
-            let origins = sources.origins.get(target);
-            let mut sites = [left, right].map(|id| (id, origins.and_then(|traits| traits.get(id))));
-            sites.sort_unstable_by_key(|(_, site)| site.map(|origin| origin.order));
-            let [(id, earlier), (_, later)] = sites;
-            let primary = later.map_or_else(|| location(target), |site| site.first.clone());
-            // Inferred enum values have no application; the member name supplies the value.
-            let related = earlier
-                .map(|site| site.first.clone())
-                .or_else(|| (id == ENUM_VALUE).then(|| location(target)));
+            let (primary, related) = if first.1.is_some() {
+                first
+            } else {
+                pair_sites
+                    .find(|(_, related)| related.is_some())
+                    .unwrap_or(first)
+            };
             emit(Diagnostic {
-                related: related.filter(|other| *other != primary),
+                related,
                 primary,
                 kind: DiagnosticKind::ConflictingTraits {
                     target: target.into(),

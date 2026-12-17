@@ -261,7 +261,12 @@ pub(super) fn reconcile_members(
             let local = declarations[id].shape.kind.keyword();
             let base = declarations[parent].shape.kind.keyword();
             match exclusions.get(parent) {
-                Some(MixinMarker::Unresolved) if local == base => ParentStatus::Unresolved,
+                Some(MixinMarker::Unresolved)
+                    if local == base
+                        && !is_private_from(traits.get(parent), parent, namespace(id)) =>
+                {
+                    ParentStatus::Unresolved
+                }
                 Some(MixinMarker::Valid(_))
                     if check_parent(id, local, parent, base, traits.get(parent)).is_ok() =>
                 {
@@ -312,29 +317,20 @@ fn member_origin<'a>(
 }
 
 impl<'a> Expansion<'a> {
-    // A resource-only mixin can change an elision several accepted edges away.
-    // Trace the affected names back from children to parents in one pass.
-    pub(super) fn elision_providers(
+    pub(super) fn record_contributions(
         &self,
-        varying: &HashSet<(&'a str, &'a str)>,
-    ) -> HashMap<&'a str, HashSet<&'a str>> {
-        let mut providers = HashMap::<_, HashSet<_>>::new();
-        for &(id, name) in varying {
-            let _ = providers.entry(id).or_default().insert(name);
-        }
-        for &(id, ref inheritance) in self.members.iter().rev() {
-            if let Some(mut names) = providers.remove(id) {
-                // A persistent disagreement never exports a target.
-                names.retain(|&name| {
-                    !inheritance.ambiguous.contains(name) || varying.contains(&(id, name))
-                });
-                for &parent in &inheritance.parents {
-                    providers.entry(parent).or_default().extend(&names);
+        model: &Model,
+        declarations: &Declarations<'a>,
+        contributions: &mut HashMap<(&'a str, &'a str), HashSet<&'a str>>,
+    ) {
+        for &(id, ref inheritance) in &self.members {
+            let names = &declarations[id].inherited;
+            for (parent, field) in inheritance.supplied_targets(model) {
+                if let Some(&name) = names.get(field.name.as_str()) {
+                    let _ = contributions.entry((id, name)).or_default().insert(parent);
                 }
-                drop(providers.insert(id, names));
             }
         }
-        providers
     }
 
     pub(super) fn inheritance_consumers(&self) -> HashMap<&'a str, Vec<&'a str>> {
@@ -489,22 +485,17 @@ pub(super) fn expand<'a>(
             let _ = incomplete.remove(id);
         }
         let mut inherited_origins = HashMap::new();
-        for &parent in &inheritance.parents {
-            for field in model.shapes[parent].members() {
-                if !inheritance.supplies_target(parent, field) {
-                    continue;
+        for (parent, field) in inheritance.supplied_targets(model) {
+            // Every provider participates, including those that agreed before the conflict.
+            if inheritance.ambiguous.contains(&field.name) {
+                if let Some((&name, _)) = elisions.get_key_value(field.name.as_str()) {
+                    let _ = conflicts.insert((id, parent));
+                    let _ = conflicting_elisions.insert((id, name));
                 }
-                // Every provider participates, including those that agreed before the conflict.
-                if inheritance.ambiguous.contains(&field.name) {
-                    if let Some((&name, _)) = elisions.get_key_value(field.name.as_str()) {
-                        let _ = conflicts.insert((id, parent));
-                        let _ = conflicting_elisions.insert((id, name));
-                    }
-                } else if let Some((name, origin)) =
-                    member_origin(parent, &field.name, declarations, &origins, rejected)
-                {
-                    let _ = inherited_origins.insert(name, origin);
-                }
+            } else if let Some((name, origin)) =
+                member_origin(parent, &field.name, declarations, &origins, rejected)
+            {
+                let _ = inherited_origins.insert(name, origin);
             }
         }
         if !inherited_origins.is_empty() {
@@ -694,7 +685,10 @@ pub(super) fn inherit_shape_traits(
                 continue;
             };
             let marker = exclusions.get(parent);
-            if matches!(marker, Some(MixinMarker::Unresolved)) && parent_kind == local_kind {
+            if matches!(marker, Some(MixinMarker::Unresolved))
+                && parent_kind == local_kind
+                && !is_private_from(traits.get(parent), parent, namespace(id))
+            {
                 constraints.missing(&include);
             }
             if let Some(MixinMarker::Valid(local)) = marker
@@ -707,7 +701,7 @@ pub(super) fn inherit_shape_traits(
                         && (!blocks_markers || !operation::is_relationship_trait(id))
                 };
                 merge_candidates(&mut inherited, Some(values), parent, sources, exports);
-                constraints.inherit(parent, Some(values), sources, exports);
+                constraints.inherit(parent, sources, exports, |id| values.contains_key(id));
                 if let Some(uncertain) = sources.uncertain_exports.get(parent) {
                     constraints.missing(|id| {
                         include(id)
@@ -909,6 +903,9 @@ impl Model {
             Some(MixinMarker::Invalid) => return Ok(None),
             Some(MixinMarker::Unresolved) => {
                 if base.keyword() == local.keyword() {
+                    if self.is_target_private_from(parent, namespace(id)) {
+                        return Err(Kind::PrivateMixin(parent.into()));
+                    }
                     inheritance.last_missing_parent = Some(inheritance.parents.len());
                 }
                 return Ok(None);
@@ -1041,8 +1038,15 @@ impl Model {
         inheritance: &Inheritance<'_>,
         sources: &mut ValidationSources,
     ) {
-        if sources.defaults.incomplete_mixins.contains(id) {
+        // Only eligible edges can pass on uncertainty about additional members.
+        if inheritance.last_missing_parent.is_some()
+            || inheritance
+                .parents
+                .iter()
+                .any(|&parent| sources.uncertain_member_suppliers.contains(parent))
+        {
             inheritance.record_provisional_member_constraints(self, id, sources);
+            let _ = sources.uncertain_member_suppliers.insert(id.into());
         }
         let mut member_traits = BTreeMap::<String, InheritedTraits<'_>>::new();
         for parent in &inheritance.parents {
@@ -1149,7 +1153,22 @@ impl InheritedApplications {
     }
 }
 
-impl Inheritance<'_> {
+impl<'a> Inheritance<'a> {
+    fn supplied_targets<'m>(
+        &self,
+        model: &'m Model,
+    ) -> impl Iterator<Item = (&'a str, &'m ResolvedMember)> {
+        self.parents.iter().flat_map(move |&parent| {
+            model.shapes[parent]
+                .members()
+                .iter()
+                .filter_map(move |field| {
+                    self.supplies_target(parent, field)
+                        .then_some((parent, field))
+                })
+        })
+    }
+
     fn supplies_target(&self, parent: &str, field: &ResolvedMember) -> bool {
         !field.target.is_empty()
             && !self
@@ -1166,6 +1185,7 @@ impl Inheritance<'_> {
         let Some(shape) = model.shapes.get(id) else {
             return;
         };
+        let is_string_enum = matches!(shape, ResolvedShape::Enum(EnumKind::String, _));
         let parents: Vec<_> = self
             .parents
             .iter()
@@ -1189,13 +1209,18 @@ impl Inheritance<'_> {
                 }
                 if fields.contains(member.name.as_str()) {
                     let parent_member = format!("{parent}${}", member.name);
+                    let values = model.traits.get(&parent_member);
                     constraints.inherit(
                         &parent_member,
-                        model.traits.get(&parent_member),
                         sources,
                         |_| true,
+                        // String enum members supply a value even before inference.
+                        |id| {
+                            (id == ENUM_VALUE && is_string_enum)
+                                || values.is_some_and(|values| values.contains_key(id))
+                        },
                     );
-                } else if sources.defaults.incomplete_mixins.contains(*parent) {
+                } else if sources.uncertain_member_suppliers.contains(*parent) {
                     constraints.missing(|_| true);
                 }
             }
@@ -1220,17 +1245,16 @@ impl ProvisionalConstraints {
     fn inherit(
         &mut self,
         parent: &str,
-        values: Option<&Traits>,
         sources: &ValidationSources,
         include: impl Fn(&str) -> bool,
+        is_applied: impl Fn(&str) -> bool,
     ) {
         let status = sources.constraint_status(parent);
         let provisional = sources.provisional_constraints.get(parent);
         for id in CONSTRAINTS.into_iter().filter(|id| include(id)) {
             if provisional.is_some_and(|traits| traits.contains(id)) {
                 let _ = self.0.insert(id);
-            } else if status.has_failed(id) || values.is_some_and(|values| values.contains_key(id))
-            {
+            } else if status.has_failed(id) || is_applied(id) {
                 let _ = self.0.remove(id);
             }
         }
