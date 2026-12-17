@@ -304,6 +304,7 @@ fn prefers_complete_shorthand_text_block() {
 #[test_case("@t(x:true1", ":", "false)"; "invalid keyword suffix")]
 #[test_case("@t({x:truey", ":", "false})"; "explicit object does not split keyword")]
 #[test_case("@t({x:Ab", ":", "false})"; "explicit object does not split ID")]
+#[test_case("@t(x:{a:p#A$mb", ":", "false})"; "object nested in shorthand does not split member ID")]
 #[test_case("@t(x:Abc", ":", "false)"; "ambiguous ID split")]
 #[test_case("@t(x:A__1", ":", "false)"; "ambiguous underscore key splits")]
 #[test_case("@t(x:p#A$trueb", ":", "false)"; "member name has no keyword precedence")]
