@@ -11,8 +11,8 @@ use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, FileState,
     MetadataValue as Value, Scope, SourceRange, TRAIT_ID, Traits, ValidationSources, defaults,
     enums,
-    indexes::{IDX, INDEXED, TRACKED, classify_application},
-    metadata::{self, IdContext},
+    indexes::{IDX, INDEXED, classify_application},
+    metadata::{self, GapStep, IdContext, LoweredNode},
     mixins::{MIXIN, Parents},
     operation, prelude, shape_id,
 };
@@ -51,17 +51,60 @@ fn forbidden_trait_definition_kind(target: &str, declarations: &Declarations<'_>
 pub(super) struct Applications {
     values: BTreeMap<String, BTreeMap<String, (Value, Origin)>>,
     arrays: HashMap<String, HashMap<String, ArrayEvidence>>,
+    incomplete: IncompleteTraits,
     mixin_locations: MixinLocations,
 }
 
 pub(super) type Origins = BTreeMap<String, BTreeMap<String, Origin>>;
-// Inherited incomplete arrays participate in precedence without local sites.
-pub(super) type IncompleteArrays = HashMap<String, HashMap<String, Option<ArrayEvidence>>>;
+// Inherited failures and malformed values mask fallback without supplying local evidence.
+pub(super) type IncompleteTraits = HashMap<String, HashMap<String, Option<TraitEvidence>>>;
 
-pub(super) struct ArrayEvidence {
-    pub length: usize,
+pub(super) struct TraitEvidence {
+    pub node: LoweredNode,
     pub origin: Origin,
-    incomplete: bool,
+}
+
+struct ArrayEvidence {
+    length: usize,
+    origin: Origin,
+    partial: Vec<(usize, LoweredNode)>,
+}
+
+impl ArrayEvidence {
+    fn finish(self, complete: Option<&Value>) -> Option<TraitEvidence> {
+        if self.partial.is_empty() {
+            return None;
+        }
+        let mut complete = match complete {
+            Some(Value::Array(items)) => items.clone().into_iter(),
+            None => Vec::new().into_iter(),
+            Some(_) => return None,
+        };
+        let mut items = Vec::with_capacity(self.length);
+        let mut gaps = Vec::new();
+        for (start, node) in self.partial {
+            items.extend(complete.by_ref().take(start - items.len()));
+            let Value::Array(children) = node.value else {
+                unreachable!("array contribution");
+            };
+            items.extend(children);
+            gaps.extend(node.gaps.into_iter().map(|mut path| {
+                if let Some(GapStep::Index(index)) = path.first_mut() {
+                    *index += start;
+                }
+                path
+            }));
+        }
+        items.extend(complete);
+        Some(TraitEvidence {
+            node: LoweredNode {
+                value: Value::Array(items),
+                gaps,
+                malformed: false,
+            },
+            origin: self.origin,
+        })
+    }
 }
 
 pub(super) struct Origin {
@@ -102,8 +145,12 @@ impl Origin {
         location: SourceRange,
         kind: &str,
     ) -> Result<(), SourceRange> {
-        let start = match previous {
-            Value::Array(items) if matches!(kind, "list" | "set") => Some(items.len()),
+        let start = match (&*previous, &value) {
+            (Value::Array(items), Value::Array(new))
+                if matches!(kind, "list" | "set") && !new.is_empty() =>
+            {
+                Some(items.len())
+            }
             _ => None,
         };
         if !previous.merge_trait(value, Some(kind)) {
@@ -128,46 +175,17 @@ impl Origin {
 pub(super) struct Application {
     pub(super) target: String,
     pub(super) id: String,
-    value: Option<Value>,
-    failed_array_len: Option<usize>,
+    value: ApplicationValue,
     pub(super) is_apply: bool,
     location: SourceRange,
     kind: &'static str,
     is_user_trait_reference: bool,
 }
 
-impl Application {
-    fn record_array(&self, applications: &mut Applications, file_index: usize) {
-        let len = match &self.value {
-            Some(Value::Array(items)) if matches!(self.kind, "list" | "set") => Some(items.len()),
-            _ => self.failed_array_len,
-        };
-        let Some(len) = len else {
-            return;
-        };
-        let array = applications
-            .arrays
-            .entry(self.target.clone())
-            .or_default()
-            .entry(self.id.clone())
-            .or_insert_with(|| ArrayEvidence {
-                length: 0,
-                origin: Origin::new(self.location.clone(), file_index, false),
-                incomplete: false,
-            });
-        if len > 0 {
-            if array.length == 0 {
-                array.origin.first = self.location.clone();
-            } else {
-                array
-                    .origin
-                    .appended
-                    .push((array.length, self.location.clone()));
-            }
-        }
-        array.length += len;
-        array.incomplete |= self.failed_array_len.is_some();
-    }
+enum ApplicationValue {
+    Complete(Value),
+    Partial(LoweredNode),
+    Failed,
 }
 
 struct File<'a> {
@@ -354,19 +372,6 @@ fn index_trait(index: &SpannedText) -> Option<Trait> {
     })
 }
 
-fn should_keep_failure(id: &str) -> bool {
-    matches!(id, defaults::ID | ENUM_VALUE | MIXIN) || TRACKED.contains(&id)
-}
-
-fn failed_array_len(value: Option<&Value>, kind: &str, node: Option<&Node>) -> Option<usize> {
-    match node.map(|node| &node.kind) {
-        Some(NodeKind::Array(items)) if value.is_none() && matches!(kind, "list" | "set") => {
-            Some(items.len())
-        }
-        _ => None,
-    }
-}
-
 // Numeric trait equality can discard the original spelling.
 fn check_before_merge(
     id: &str,
@@ -401,6 +406,73 @@ fn check_before_merge(
 }
 
 impl Applications {
+    fn record_evidence(&mut self, application: &mut Application, file_index: usize) {
+        let Application {
+            target,
+            id,
+            value,
+            location,
+            kind,
+            ..
+        } = application;
+        if id == MIXIN || operation::is_relationship_trait(id) {
+            return;
+        }
+        let partial = match std::mem::replace(value, ApplicationValue::Failed) {
+            ApplicationValue::Partial(node) => Some(node),
+            other => {
+                *value = other;
+                None
+            }
+        };
+        let items = match (&*value, &partial) {
+            (ApplicationValue::Complete(Value::Array(items)), _)
+            | (
+                _,
+                Some(LoweredNode {
+                    value: Value::Array(items),
+                    ..
+                }),
+            ) if matches!(*kind, "list" | "set") => Some(items),
+            _ => None,
+        };
+        if let Some(items) = items {
+            let len = items.len();
+            let array = self
+                .arrays
+                .entry(target.clone())
+                .or_default()
+                .entry(id.clone())
+                .or_insert_with(|| ArrayEvidence {
+                    length: 0,
+                    origin: Origin::new(location.clone(), file_index, false),
+                    partial: Vec::new(),
+                });
+            if len != 0 {
+                array.origin.appended.push((array.length, location.clone()));
+            }
+            if let Some(mut node) = partial {
+                if node.malformed {
+                    node.value = Value::Array(vec![Value::Null; len]);
+                    node.gaps = (0..len).map(|i| vec![GapStep::Index(i)]).collect();
+                }
+                array.partial.push((array.length, node));
+            }
+            array.length += len;
+        } else if let Some(node) = partial {
+            let evidence = (!node.malformed).then(|| TraitEvidence {
+                node,
+                origin: Origin::new(location.clone(), file_index, false),
+            });
+            let _ = self
+                .incomplete
+                .entry(target.clone())
+                .or_default()
+                .entry(id.clone())
+                .or_insert(evidence);
+        }
+    }
+
     pub(super) fn seed_io_markers(
         &mut self,
         declarations: &Declarations<'_>,
@@ -496,11 +568,11 @@ impl Applications {
         sources: &mut ValidationSources,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        for application in applications {
+        for mut application in applications {
             if application.is_user_trait_reference && !is_trait(&application.id) {
                 continue;
             }
-            application.record_array(self, file_index);
+            self.record_evidence(&mut application, file_index);
             let Application {
                 target,
                 id,
@@ -509,7 +581,7 @@ impl Applications {
                 kind,
                 ..
             } = application;
-            let Some(value) = value else {
+            let ApplicationValue::Complete(value) = value else {
                 if id == MIXIN {
                     let _ = self
                         .mixin_locations
@@ -592,14 +664,32 @@ impl Applications {
         self,
         sources: &mut ValidationSources,
     ) -> (BTreeMap<String, Traits>, MixinLocations) {
-        for (target, mut arrays) in self.arrays {
-            arrays.retain(|_, evidence| evidence.incomplete);
-            if !arrays.is_empty() {
-                sources.incomplete_arrays.entry(target).or_default().extend(
-                    arrays
-                        .into_iter()
-                        .map(|(id, evidence)| (id, Some(evidence))),
-                );
+        for (target, mut ids) in self.incomplete {
+            if let Some(values) = self.values.get(&target) {
+                ids.retain(|id, _| !values.contains_key(id));
+            }
+            if !ids.is_empty() {
+                sources
+                    .incomplete_traits
+                    .entry(target)
+                    .or_default()
+                    .extend(ids);
+            }
+        }
+        for (target, arrays) in self.arrays {
+            let values = self.values.get(&target);
+            for (id, array) in arrays {
+                if let Some(evidence) =
+                    array.finish(values.and_then(|ids| ids.get(&id)).map(|(value, _)| value))
+                {
+                    drop(
+                        sources
+                            .incomplete_traits
+                            .entry(target.clone())
+                            .or_default()
+                            .insert(id, Some(evidence)),
+                    );
+                }
             }
         }
         let ValidationSources {
@@ -715,15 +805,15 @@ impl File<'_> {
         id: &str,
         kind: &str,
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> Option<Value> {
+    ) -> ApplicationValue {
         let Some(node) = node else {
-            return Some(match kind {
+            return ApplicationValue::Complete(match kind {
                 "structure" | "map" => Value::Object(BTreeMap::new()),
                 "list" => Value::Array(Vec::new()),
                 _ => Value::Null,
             });
         };
-        let Ok(value) = metadata::resolve_node(
+        let Ok(value) = metadata::lower_node(
             self.source,
             node,
             self.scope,
@@ -734,7 +824,11 @@ impl File<'_> {
                 Ok::<_, Infallible>(())
             },
         );
-        value
+        if value.gaps.is_empty() && !value.malformed {
+            ApplicationValue::Complete(value.value)
+        } else {
+            ApplicationValue::Partial(value)
+        }
     }
 
     fn attach(
@@ -758,8 +852,7 @@ impl File<'_> {
             applications.push(Application {
                 target: target.to_owned(),
                 id: "smithy.api#documentation".into(),
-                value: Some(Value::String(doc.value.clone())),
-                failed_array_len: None,
+                value: ApplicationValue::Complete(Value::String(doc.value.clone())),
                 is_apply: false,
                 location: SourceRange::new(source, &doc.span),
                 kind: "string",
@@ -809,17 +902,11 @@ impl File<'_> {
                 continue;
             }
             let value = self.trait_value(annotation.value.as_ref(), &id, kind, diagnostics);
-            let failed_array_len =
-                failed_array_len(value.as_ref(), kind, annotation.value.as_ref());
-            if value.is_none() && failed_array_len.is_none() && !should_keep_failure(&id) {
-                continue;
-            }
             applications.push(Application {
                 is_apply: false,
                 target: target.to_owned(),
                 id,
                 value,
-                failed_array_len,
                 location: SourceRange::new(source, &annotation.span),
                 kind,
                 is_user_trait_reference,
@@ -836,8 +923,7 @@ impl File<'_> {
             applications.push(Application {
                 target: target.to_owned(),
                 id: IDX.into(),
-                value: None,
-                failed_array_len: None,
+                value: ApplicationValue::Failed,
                 is_apply: false,
                 location,
                 kind: "integer",
@@ -861,7 +947,6 @@ impl File<'_> {
             target: target.to_owned(),
             id: id.into(),
             value,
-            failed_array_len: None,
             location: SourceRange::new(self.source, &node.span),
             kind,
             is_user_trait_reference: false,

@@ -183,6 +183,18 @@ Rust points at the application contributing the first excess item.
 The same applies when some or all list applications fail to resolve: both count
 `[Missing]`, `["a"]`, and `["b"]` as three items. Rust points at the `["a"]`
 application when `[Missing]` comes first.
+Both still check resolved siblings: `[Missing, 42]` fails both the maximum
+and the string type check at index 1, including when the list is nested in
+a structure. Rust leaves unresolved elements unvalidated and uses the first
+application to order findings, even when the first excess is in a later apply.
+Both skip the target's length check when a member has `@length(max:Missing)`.
+Java also reports an error constructing the member constraint from a string;
+Rust reports the unresolved ID without treating it as a string.
+
+With `@mixin @range(min:1) integer M`, `@trait integer t with [M, Missing]`,
+and `@t(-1) string S`, both report the missing mixin and skip the range
+check. Java still reports only the missing mixin if `M` follows `Missing`
+or `t` declares its own range. Rust checks the settled constraint in those cases.
 
 Both enforce range on `intEnum` trait nodes. For
 `@range(min:1)` on a member targeting an `intEnum` with `@range(min:2)`,
