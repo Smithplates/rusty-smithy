@@ -58,7 +58,7 @@ pub struct Diagnostic {
     pub kind: DiagnosticKind,
     /// Offending syntax.
     pub primary: SourceRange,
-    /// Earlier declaration, import or metadata value when applicable.
+    /// Earlier declaration, import, trait application or metadata value when applicable.
     pub related: Option<SourceRange>,
 }
 
@@ -157,7 +157,10 @@ impl fmt::Display for DiagnosticKind {
 impl From<Diagnostic> for AssemblyError {
     fn from(diagnostic: Diagnostic) -> Self {
         let message = match (&diagnostic.kind, diagnostic.related) {
-            (DiagnosticKind::MetadataConflict(_), Some(first)) => format!(
+            (
+                DiagnosticKind::MetadataConflict(_) | DiagnosticKind::TraitConflict { .. },
+                Some(first),
+            ) => format!(
                 "{}; first defined in {} at bytes {}..{}",
                 diagnostic.kind, first.source, first.span.start, first.span.end
             ),

@@ -265,22 +265,23 @@ mod tests {
         assert_eq!(&second.kind, expected);
     }
 
-    #[test_case("#re", "\n", "foo"; "empty regex before block")]
-    #[test_case("#hex", "\r\n", "foo"; "empty hex before CRLF block")]
-    #[test_case("", "\n", "foo"; "ordinary empty string before block")]
-    #[test_case("#re", "\n", "foo: bar"; "key-like block after empty regex")]
-    #[test_case("", "\n", "foo: bar"; "key-like block after empty string")]
-    #[test_case("#re", "\n", ")"; "closing parenthesis inside block")]
+    #[test_case("#re", "\n", "foo\n"; "empty regex before block")]
+    #[test_case("#hex", "\r\n", "foo\r\n"; "empty hex before CRLF block")]
+    #[test_case("", "\n", "foo\n"; "ordinary empty string before block")]
+    #[test_case("#re", "\n", "foo: bar\n"; "key-like block after empty regex")]
+    #[test_case("", "\n", "foo: bar\n"; "key-like block after empty string")]
+    #[test_case("#re", "\n", ")\n"; "closing parenthesis inside block")]
+    #[test_case("", "\n", "foo: // text"; "comment text before closing quotes")]
     fn adjacent_multiline_key_with_block_value(tag: &str, newline: &str, body: &str) {
         let empty = format!("{tag}\"\"");
-        let block = format!("\"\"\"{newline}{body}{newline}\"\"\"");
+        let block = format!("\"\"\"{newline}{body}\"\"\"");
         check_adjacent_pair(
             &empty,
             &format!("\"{newline}next\""),
             "\nnext",
             "",
             &block,
-            &NodeKind::String(format!("{body}\n")),
+            &NodeKind::String(body.replace("\r\n", "\n")),
         );
     }
 
@@ -315,11 +316,12 @@ mod tests {
         assert_eq!(strings, ["", "a", "", "b"]);
     }
 
-    #[test_case("!", ""; "punctuation")]
-    #[test_case("]", ""; "closing bracket")]
-    #[test_case("!", "0"; "intervening number")]
+    #[test_case("!\n", ""; "punctuation")]
+    #[test_case("]\n", ""; "closing bracket")]
+    #[test_case("!\n", "0"; "intervening number")]
+    #[test_case("// text", ""; "comment text before closing quotes")]
     fn multiline_array_string_before_block(body: &str, between: &str) {
-        let source = format!("metadata x=[#re\"\"\"\nnext\" {between} \"\"\"\n{body}\n\"\"\"]");
+        let source = format!("metadata x=[#re\"\"\"\nnext\" {between} \"\"\"\n{body}\"\"\"]");
         let NodeKind::Array(values) = preview_metadata(&source).unwrap().kind else {
             panic!("expected array");
         };
@@ -332,7 +334,7 @@ mod tests {
         }
         assert_eq!(empty.kind, NodeKind::String(String::new()));
         assert_eq!(next.kind, NodeKind::String("\nnext".into()));
-        assert_eq!(block.kind, NodeKind::String(format!("{body}\n")));
+        assert_eq!(block.kind, NodeKind::String(body.into()));
     }
 
     #[test_case(r#"#re"""next""#, "\"\"\"", "raw text block must start with a newline"; "no colon after adjacent string")]
