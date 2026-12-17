@@ -26,10 +26,11 @@ pub(super) struct Sources {
 }
 
 impl Sources {
-    fn is_default_known(&self, root: &str, id: &str) -> bool {
-        // A successful local application takes precedence over provisional inheritance.
-        self.locations.contains_key(id)
-            || (!self.incomplete_mixins.contains(root) && !self.unresolved.contains(id))
+    fn is_default_known(&self, root: &str, id: &str, cache: &schema::ValidationCache<'_>) -> bool {
+        // A local application settles provisional inheritance, but not a conflict.
+        !cache.constraint_status(id).has_failed(ID)
+            && (self.locations.contains_key(id)
+                || (!self.incomplete_mixins.contains(root) && !self.unresolved.contains(id)))
     }
 }
 
@@ -116,7 +117,7 @@ impl Model {
         // Aggregate validation owns forbidden aggregate and member locations.
         if !matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
             && let Some(value) = self.default_value(root)
-            && sources.is_default_known(root, root)
+            && sources.is_default_known(root, root, cache)
             && let Some(kind) = self.default_finding(root, root, value, enum_values, cache)
         {
             report(None, root, kind)?;
@@ -134,7 +135,7 @@ impl Model {
                 continue;
             }
             let id = format!("{root}${}", member.name);
-            if !sources.is_default_known(root, &id) {
+            if !sources.is_default_known(root, &id, cache) {
                 continue;
             }
             let value = self.default_value(&id);
@@ -156,7 +157,7 @@ impl Model {
                 }
             };
             let mismatch = sources
-                .is_default_known(&member.target, &member.target)
+                .is_default_known(&member.target, &member.target, cache)
                 .then(|| self.member_default_mismatch(&id, &member.target, value))
                 .flatten();
             if let Some(kind) = mismatch.map(DefaultFinding::Error).or(deferred) {

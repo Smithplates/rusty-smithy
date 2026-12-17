@@ -1825,7 +1825,7 @@ fn conflicting_range_skips_shape_and_member_defaults(inline: u8, applied: u8) {
         "@range(min: {inline}) @default(1) integer N\n\
          structure S {{ n: N = 1\n}}\napply N @range(min: {applied})"
     );
-    assert_only_range_conflict(&body, "a#N");
+    assert_only_conflict(&body, "a#N", "smithy.api#range");
 }
 
 #[test_case(2, 1; "member rejects first")]
@@ -1835,10 +1835,42 @@ fn conflicting_range_on_member_masks_target_range(inline: u8, applied: u8) {
         "@range(min: 3) integer N\n\
          structure S {{ @range(min: {inline}) n: N = 1\n}}\napply S$n @range(min: {applied})"
     );
-    assert_only_range_conflict(&body, "a#S$n");
+    assert_only_conflict(&body, "a#S$n", "smithy.api#range");
 }
 
-fn assert_only_range_conflict(body: &str, expected_target: &str) {
+#[test_case(1, 2; "invalid first")]
+#[test_case(2, 1; "invalid last")]
+#[test_case(0, 2; "zero first")]
+#[test_case(2, 0; "zero last")]
+fn disputed_root_default_skips_range_and_inheritance(inline: u8, applied: u8) {
+    let body = format!(
+        "@range(min: 2) @default({inline}) integer N\n\
+         structure S {{ missing: N\n explicit: N = 3\n}}\napply N @default({applied})"
+    );
+    assert_only_conflict(&body, "a#N", "smithy.api#default");
+}
+
+#[test_case(1, 2, ""; "invalid first")]
+#[test_case(2, 1, ""; "invalid last")]
+#[test_case(0, 2, ""; "zero first")]
+#[test_case(2, 0, ""; "zero last")]
+#[test_case(3, 2, "@default(2)"; "mismatch first")]
+#[test_case(2, 3, "@default(2)"; "mismatch last")]
+fn disputed_member_default_skips_range_and_inheritance(inline: u8, applied: u8, root: &str) {
+    let body = format!(
+        "@range(min: 2) {root} integer N\n\
+         structure S {{ n: N = {inline}\n}}\napply S$n @default({applied})"
+    );
+    assert_only_conflict(&body, "a#S$n", "smithy.api#default");
+}
+
+#[test_case("@mixin @default(\"!\") blob M\napply M @default(\"YQ==\")\nblob B with [M]\nstructure S { b: B }", "a#M"; "inherited root blob warning")]
+#[test_case("@mixin structure M { b: Blob = \"!\"\n}\napply M$b @default(\"YQ==\")\nstructure S with [M] {}", "a#M$b"; "inherited member blob warning")]
+fn disputed_mixin_default_skips_dependent_checks(body: &str, target: &str) {
+    assert_only_conflict(body, target, "smithy.api#default");
+}
+
+fn assert_only_conflict(body: &str, expected_target: &str, expected_trait: &str) {
     let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("conflict", &doc)]);
@@ -1846,7 +1878,24 @@ fn assert_only_range_conflict(body: &str, expected_target: &str) {
     assert!(
         matches!(report.diagnostics.as_slice(), [d]
             if matches!(&d.kind, Kind::TraitConflict { target, trait_id }
-                if target == expected_target && trait_id == "smithy.api#range")),
+                if target == expected_target && trait_id == expected_trait)),
+        "{report:?}"
+    );
+}
+
+#[test_case(2, 3; "smaller first")]
+#[test_case(3, 2; "larger first")]
+fn disputed_root_default_preserves_member_range_check(inline: u8, applied: u8) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\n@range(min: 2) @default({inline}) integer N\n\
+         structure S {{ n: N = 1\n}}\napply N @default({applied})"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("conflict", &doc)]);
+    assert!(
+        matches!(report.diagnostics.as_slice(), [conflict, error]
+            if matches!(conflict.kind, Kind::TraitConflict { .. })
+                && matches!(&error.kind, Kind::DefaultConstraint(id, _) if id == "a#S$n")),
         "{report:?}"
     );
 }
