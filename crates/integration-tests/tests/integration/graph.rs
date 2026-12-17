@@ -1409,6 +1409,89 @@ apply {target} @mark
     check_errors(&source, &errors);
 }
 
+#[test_case(":test(<-[resource]- service[id|name=B])", "", false; "predicate and continuation can choose different services")]
+#[test_case(":not(:not(<-[resource]- service[id|name=B]))", "", false; "double negation can choose its own eligible service")]
+#[test_case(":test(<-[resource]- service[id|name=A])", "", true; "predicate cannot use an excluded reverse prefix")]
+#[test_case(":not(:not(<-[resource]- service[id|name=A]))", "", true; "double negation still checks the reverse prefix")]
+#[test_case(":not(<-[resource]- service[id|name=A])", "", true; "single negation still sees the possible reverse path")]
+#[test_case(":test(<-[resource]- service[id|name=B])", ", Read", true; "a valid predicate cannot authorize an excluded continuation")]
+fn reverse_predicate_and_continuation_check_their_own_services(
+    predicate: &str,
+    direct_read: &str,
+    rejected: bool,
+) {
+    let selector = format!(
+        "operation[id|name=Read] <-[operation]- resource{predicate} <-[resource]- service{MISSING_OPERATION_TEST}"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service A {{ operations: [Read], resources: [R] }}
+service B {{ operations: [Write], resources: [R] }}
+@mark service C {{ operations: [Missing{direct_read}], resources: [R] }}
+resource R {{ operations: [Read, Write] }}
+operation Read {{}}
+operation Write {{}}
+"#
+    );
+    let mut errors = vec![
+        missing_operation(),
+        (Kind::MultipleBindings("example#Read".into()), "Read"),
+        (Kind::MultipleBindings("example#Write".into()), "Write"),
+    ];
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#C".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
+#[test_case("", true; "independent reverse prefixes cannot supply the two checks")]
+#[test_case(", ItemShared", false; "one reverse prefix can supply both checks")]
+fn reverse_checks_keep_the_predicate_and_continuation_on_the_same_prefix(
+    shared: &str,
+    rejected: bool,
+) {
+    let selector = format!(
+        "operation[id|name^=Item] <-[operation]- resource:test(<-[resource]- service[id|name=B]) <-[resource]- service{MISSING_OPERATION_TEST}"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service B {{ operations: [ItemB], resources: [R] }}
+@mark service C {{ operations: [Missing, ItemC], resources: [R] }}
+resource R {{ operations: [ItemB, ItemC{shared}] }}
+operation ItemB {{}}
+operation ItemC {{}}
+operation ItemShared {{}}
+"#
+    );
+    let mut errors = vec![
+        missing_operation(),
+        (Kind::MultipleBindings("example#ItemB".into()), "ItemB"),
+        (Kind::MultipleBindings("example#ItemC".into()), "ItemC"),
+    ];
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#C".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
 #[test_case("resource", false; "either reverse path can support the destination")]
 #[test_case("resource[id|name=Kept]", false; "accepted binding still supports the destination")]
 #[test_case("resource[id|name=Rejected]", true; "binding accepted elsewhere cannot support the destination")]
