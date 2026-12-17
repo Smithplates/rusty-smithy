@@ -5,6 +5,7 @@ use rusty_smithy_interpreter::{
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
+use serde_json as _;
 use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example.schema\n";

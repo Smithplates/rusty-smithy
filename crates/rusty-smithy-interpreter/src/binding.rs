@@ -80,15 +80,27 @@ impl<'a> Binding<'a> {
         };
         let identifier = resource.and_then(|r| r.identifiers.get(name));
         let property = resource.and_then(|r| r.properties.get(name));
-        let exists = |target: &&String| ShapeId::split(target).exists(resolver.declarations);
-        let kind = match (identifier.filter(exists), property.filter(exists)) {
+        let is_eligible = |role, target: &str| {
+            let kind = resolver
+                .declarations
+                .get(target)
+                .map(|d| d.shape.kind.keyword());
+            resolver
+                .model
+                .check_relationship(role, target, kind)
+                .is_ok()
+        };
+        let kind = match (
+            identifier.filter(|target| is_eligible("identifiers", target)),
+            property.filter(|target| is_eligible("properties", target)),
+        ) {
             (Some(a), Some(b)) if a != b => Kind::ConflictingElision {
                 member: name.into(),
                 first: a.clone(),
                 second: b.clone(),
             },
             (Some(target), _) | (_, Some(target)) => return Ok(Some(target.clone())),
-            // Entity validation reports unresolved fields at the resource declaration.
+            // Entity validation reports invalid fields at the resource declaration.
             (None, None) if inherited || identifier.is_some() || property.is_some() => {
                 return Ok(None);
             }
