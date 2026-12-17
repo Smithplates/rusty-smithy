@@ -1001,6 +1001,7 @@ fn assemble_pass<'d, E>(
     ));
     let selected = graph.as_ref().and_then(|checks| checks.selected);
     let private_bindings = std::mem::take(&mut expansion.private_bindings);
+    let local_mixins = std::mem::take(&mut expansion.local_mixins);
     let comparisons = reconcile::compare(
         candidates,
         &mut model,
@@ -1012,6 +1013,7 @@ fn assemble_pass<'d, E>(
             exclusions: &exclusions,
             rejections: &rejections,
             private_bindings: &private_bindings,
+            local_mixins: &local_mixins,
         },
         &rejected,
         (&sources.defaults, selected),
@@ -1157,15 +1159,23 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             // Settle targets before merging local annotations and independent applies.
             let mut rejected = std::mem::take(&mut resolver.rejected_overrides);
             roots.sources.missing_members = std::mem::take(&mut resolver.missing_members);
-            let participating = std::mem::take(&mut resolver.candidates);
+            let contributions = std::mem::take(&mut resolver.contributions);
             let mut resolution = resolver.finish();
             let (model, _, _, candidates, rejections) = &mut resolution;
             model.traits.append(&mut roots.traits);
+            let local_mixins = mixins::LocalMixins::build(
+                model,
+                parents,
+                if self.use_local { candidates } else { &[] },
+                declarations,
+                (&roots.exclusions, self.relationships),
+                rejections,
+            );
             let mut expansion = mixins::expand(
                 model,
                 self.order,
                 parents,
-                (&roots.exclusions, &roots.syntax),
+                (&roots.exclusions, &roots.syntax, local_mixins),
                 declarations,
                 self.relationships,
                 (&mut rejected, rejections, !candidates.is_empty()),
@@ -1178,7 +1188,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                     &expansion,
                     model,
                     declarations,
-                    participating,
+                    contributions,
                     marker_edges,
                 )
             {

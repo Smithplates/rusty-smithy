@@ -121,7 +121,7 @@ type RejectedTargets = BTreeSet<Vec<String>>;
 type RejectedMembers = BTreeMap<String, RejectedTargets>;
 type ComparisonTarget<'a> = (&'a str, Option<&'a RejectedTargets>);
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Rejections {
     // Consumed during composition, before comparing rejected target identities.
     pub ambiguous: HashSet<String>,
@@ -467,19 +467,6 @@ pub(super) struct Candidate<'a> {
     pub rejections: Rejections,
 }
 
-fn same_parent_order(
-    parents: &mixins::Parents<'_>,
-    id: &str,
-    edges: &[mixins::Parent<'_>],
-) -> bool {
-    parents
-        .get(id)
-        .into_iter()
-        .flatten()
-        .map(|p| p.id)
-        .eq(edges.iter().map(|p| p.id))
-}
-
 pub(super) fn compare(
     candidates: Vec<Candidate<'_>>,
     model: &mut Model,
@@ -514,6 +501,8 @@ pub(super) fn compare(
             .introduced_bindings
             .contains_key(&id)
             .then(|| definition.clone());
+        let same_parents =
+            mixins::has_same_parents(parents.get(id.as_str()).map(Vec::as_slice), &edges);
         let mut origins = HashMap::new();
         let mut complete = true;
         if !edges.is_empty() {
@@ -538,7 +527,13 @@ pub(super) fn compare(
             complete = start == findings.len()
                 && inheritance.is_complete(&edges, |p| expansion.incomplete.contains(p));
             swap_candidate(model);
-            origins = inheritance.member_origins(model, declarations, &expansion.origins, rejected);
+            origins = inheritance.member_origins(
+                model,
+                declarations,
+                &expansion.origins,
+                rejected,
+                |parent| composition.local_mixins.definition(parent, file_index),
+            );
         }
         let occurrence = (source, shape);
         let keys = MapKeys::for_file((declarations, selected), file_index);
@@ -552,7 +547,7 @@ pub(super) fn compare(
         );
         let canonical = &model.shapes[&id];
         let rejections = composition.rejections.get(&id).unwrap_or(&empty);
-        if !same_parent_order(parents, &id, &edges)
+        if !same_parents
             || !canonical.is_equivalent(&definition, (rejections, &candidate_rejections))
         {
             let names = cases.entry(id.clone()).or_insert_with(|| {
@@ -575,18 +570,32 @@ pub(super) fn compare(
             drop(model.introduced_bindings.insert(id.clone(), local));
         }
         let local_file = selected.is_none().then_some(file_index);
-        let scope = (declarations, local_file);
-        let Ok(()) = locations.check(
-            declarations,
-            |_| local_file,
-            |report| model.check_candidate(&id, &definition, scope, report),
-            &mut |d| {
-                findings.push(d);
-                Ok::<_, Infallible>(())
-            },
+        check_candidate_entities(
+            model,
+            (&id, &definition, &locations),
+            (declarations, local_file),
+            &mut findings,
         );
     }
     findings
+}
+
+fn check_candidate_entities(
+    model: &Model,
+    (id, definition, locations): (&str, &ResolvedShape, &entity::Locations),
+    scope: (&Declarations<'_>, Option<usize>),
+    findings: &mut Vec<Diagnostic>,
+) {
+    let (declarations, local_file) = scope;
+    let Ok(()) = locations.check(
+        declarations,
+        |_| local_file,
+        |report| model.check_candidate(id, definition, scope, report),
+        &mut |d| {
+            findings.push(d);
+            Ok::<_, Infallible>(())
+        },
+    );
 }
 
 fn canonical_spellings(
