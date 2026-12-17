@@ -21,7 +21,25 @@ pub(super) struct Index<'a> {
     pub roots: Spellings<'a>,
 }
 
-pub(super) type Spellings<'a> = BTreeMap<String, (String, &'a str, &'a Range<usize>)>;
+type CaseIndex<T> = BTreeMap<String, (String, T)>;
+pub(super) type Spellings<'a> = CaseIndex<(&'a str, &'a Range<usize>)>;
+
+fn case_conflict<T: Copy>(
+    spellings: &mut CaseIndex<T>,
+    spelling: &str,
+    location: T,
+    absolute: impl Fn(&str) -> String,
+) -> Option<(Kind, T)> {
+    let (first, original) = spellings
+        .entry(spelling.to_ascii_lowercase())
+        .or_insert_with(|| (spelling.into(), location));
+    (first != spelling).then(|| {
+        (
+            Kind::ShapeIdConflict(absolute(spelling), absolute(first)),
+            *original,
+        )
+    })
+}
 
 fn check_case<'a, E>(
     spellings: &mut Spellings<'a>,
@@ -31,12 +49,11 @@ fn check_case<'a, E>(
     absolute: impl Fn(&str) -> String,
     emit: &mut Emit<'_, E>,
 ) -> Result<(), E> {
-    let (first, file, original) = spellings
-        .entry(spelling.to_ascii_lowercase())
-        .or_insert_with(|| (spelling.into(), source, span));
-    if first != spelling {
+    if let Some((kind, (file, original))) =
+        case_conflict(spellings, spelling, (source, span), absolute)
+    {
         emit(Diagnostic {
-            kind: Kind::ShapeIdConflict(absolute(spelling), absolute(first)),
+            kind,
             primary: SourceRange::new(source, span),
             related: Some(SourceRange::new(file, original)),
         })?;
@@ -58,6 +75,36 @@ fn reserved(id: &str, namespace: &str, name: &str) -> Option<Kind> {
         ));
     }
     (namespace == "smithy.api").then(|| Kind::ReservedNamespace(id.into()))
+}
+
+impl Model {
+    /// Check resolved declarations for case collisions and reserved prelude IDs.
+    ///
+    /// # Errors
+    /// Returns the first identity conflict. Callers check ID syntax separately.
+    pub fn validate_shape_identities(&self) -> Result<(), Kind> {
+        let mut roots = CaseIndex::new();
+        for (id, shape) in &self.shapes {
+            if let Some(kind) = id
+                .split_once('#')
+                .and_then(|(namespace, name)| reserved(id, namespace, name))
+            {
+                return Err(kind);
+            }
+            if let Some((kind, ())) = case_conflict(&mut roots, id, (), str::to_owned) {
+                return Err(kind);
+            }
+            let mut members = CaseIndex::new();
+            for member in shape.members() {
+                if let Some((kind, ())) = case_conflict(&mut members, &member.name, (), |name| {
+                    format!("{id}${name}")
+                }) {
+                    return Err(kind);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn index<'a, E>(
@@ -264,10 +311,9 @@ pub(super) fn check_definitions<E>(
                 }
                 Err((position, kind)) => {
                     let parent = parents[position].as_str();
-                    if !matches!(kind, Kind::MixinConflict(_))
-                        && !failures
-                            .get(id.as_str())
-                            .is_some_and(|(first, cause)| *first == parent && *cause == kind)
+                    if !failures
+                        .get(id.as_str())
+                        .is_some_and(|(first, cause)| *first == parent && *cause == kind)
                     {
                         emit(mixins::failure_diagnostic(
                             source,
