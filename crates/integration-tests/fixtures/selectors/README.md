@@ -37,6 +37,13 @@ the outer expression (Java: 100). Traversal uses visited sets, not recursion
 over the model. The prelude catalog excludes documentation and synthetic
 traits, so they are unavailable on prelude shapes.
 
+## Function property syntax
+
+The [Smithy 2.0 grammar](https://smithy.io/2.0/spec/selectors.html#grammar)
+allows whitespace between tokens. `SelectorFunctionProperty` has three
+tokens: `(`, an identifier and `)`. Rust accepts `( first )` but rejects
+`(fir st)`. Pinned Java rejects both.
+
 ## Quoted property names
 
 The [selector grammar](https://smithy.io/2.0/spec/selectors.html#grammar)
@@ -57,6 +64,14 @@ with selector `[trait|example#info|x|(values)|(first) = z]` and reject it
 for `= a` (Java: `TraitTarget`). Both implementations flatten nested
 projections before selecting. An empty projection or a leading null gives
 an absent value. Applying `(first)` directly to an array also yields absence.
+
+An [ID name](https://smithy.io/2.0/spec/selectors.html#id-attribute) or
+[service version](https://smithy.io/2.0/spec/selectors.html#service-attribute)
+is text, not a projection. Both implementations match `[id|name|(first) ?= false]`
+and `[service|version|(first) ?= false]`. Further access on the
+[empty value](https://smithy.io/2.0/spec/selectors.html#empty-attributes)
+still yields absence. The `id` and `service` objects themselves do not list
+`(first)` as a valid property.
 
 Object order differs: for `{z: 0, a: 1}`, Java selects `z` from `(keys)`;
 Rust selects `a` because resolved object keys are sorted.

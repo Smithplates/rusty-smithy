@@ -158,7 +158,9 @@ impl<'a> Parser<'a> {
         while self.take("|") {
             self.skip_space();
             let segment = if self.take("(") {
+                self.skip_space();
                 let property = self.identifier()?;
+                self.skip_space();
                 self.take(")").then_some(())?;
                 match property {
                     "first" => Segment::First,
@@ -173,18 +175,27 @@ impl<'a> Parser<'a> {
             path.push(segment);
             self.skip_space();
         }
-        match path.as_slice() {
-            [Key("service")]
-            | [Key("service"), Key("version")]
-            | [Key("service"), Key("version"), Segment::Length]
-            | [Key("trait"), ..] => {}
-            [Key("id"), tail @ ..] | [Key("service"), Key("id"), tail @ ..]
-                if matches!(
-                    tail,
-                    [] | [Segment::Length | Key("name" | "member" | "namespace")]
-                        | [Key("name" | "member" | "namespace"), Segment::Length]
-                ) => {}
-            _ => return None,
+        // On a scalar, (first) and every subsequent lookup yield absence.
+        let is_scalar_path = |tail: &[Segment<'_>]| {
+            matches!(
+                tail,
+                [] | [Segment::Length]
+                    | [Segment::First, ..]
+                    | [Segment::Length, Segment::First, ..]
+            )
+        };
+        let is_valid = match path.as_slice() {
+            [Key("service")] | [Key("trait"), ..] => true,
+            [Key("service"), Key("version"), tail @ ..] => is_scalar_path(tail),
+            [Key("id"), tail @ ..] | [Key("service"), Key("id"), tail @ ..] => match tail {
+                [Key("name" | "member" | "namespace"), rest @ ..] => is_scalar_path(rest),
+                [] | [Segment::Length, ..] => is_scalar_path(tail),
+                _ => false,
+            },
+            _ => false,
+        };
+        if !is_valid {
+            return None;
         }
         let mut attr = Attribute {
             path,
