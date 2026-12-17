@@ -122,19 +122,20 @@ impl<'a> Rejections<'a> {
         name: &'a str,
         target: &Target,
         file: &crate::FileResolver<'_, '_>,
+        mut identity: Vec<String>,
     ) {
         // Prefix order preserves inline collection structure. Qualified IDs
         // always contain '#', so they cannot alias the collection markers.
-        let identity = targets(target)
-            .map(|t| match t {
+        if !matches!(target, Target::Elided(_)) {
+            identity.extend(targets(target).map(|t| match t {
                 Target::Relative(text) | Target::Absolute(text) => {
                     shape_id::resolve(&text.value, file.state.scope(), file.declarations).0
                 }
                 Target::List { .. } => "list".into(),
                 Target::Map { .. } => "map".into(),
                 Target::Elided(_) | Target::EnumValue(_) => String::new(),
-            })
-            .collect();
+            }));
+        }
         let _ = self.members.insert((name, identity));
     }
 }

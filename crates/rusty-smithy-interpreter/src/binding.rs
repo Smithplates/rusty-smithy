@@ -17,7 +17,7 @@ pub(super) enum Binding<'a> {
 pub(super) enum Elision {
     Resolved(String),
     Inherited,
-    Failed,
+    Failed(Vec<String>),
 }
 
 // Only an elision conflict can change the marker inputs after expansion.
@@ -180,10 +180,9 @@ impl FileResolver<'_, '_> {
                 primary: SourceRange::new(self.source, span),
                 related,
             });
-            Elision::Failed
         };
         match binding {
-            Binding::Invalid => return Elision::Failed,
+            Binding::Invalid => return Elision::Failed(Vec::new()),
             Binding::Unbound => {}
             Binding::Resource(id, reference) => {
                 let ResolvedShape::Resource(ResolvedResource {
@@ -192,7 +191,7 @@ impl FileResolver<'_, '_> {
                     ..
                 }) = &model.shapes[id]
                 else {
-                    return Elision::Failed;
+                    return Elision::Failed(Vec::new());
                 };
                 related = Some(SourceRange::new(self.source, reference));
                 let identifier = identifiers.get(name);
@@ -202,7 +201,7 @@ impl FileResolver<'_, '_> {
                     property.filter(|t| self.eligible_field(id, t, false)),
                 ) {
                     (Some(a), Some(b)) if a != b => {
-                        return report(
+                        report(
                             Kind::ConflictingElision {
                                 member: name.into(),
                                 first: a.clone(),
@@ -210,16 +209,20 @@ impl FileResolver<'_, '_> {
                             },
                             related,
                         );
+                        return Elision::Failed(vec![a.clone(), b.clone()]);
                     }
                     (Some(target), _) | (_, Some(target)) => {
                         if self.is_private_from(target, self.state.namespace) {
-                            return report(Kind::PrivateTarget(target.clone()), related);
+                            report(Kind::PrivateTarget(target.clone()), related);
+                            return Elision::Failed(vec![target.clone()]);
                         }
                         return Elision::Resolved(target.clone());
                     }
                     // Invalid fields are diagnosed at the resource declaration.
                     (None, None) if identifier.is_some() || property.is_some() => {
-                        return Elision::Failed;
+                        return Elision::Failed(
+                            identifier.into_iter().chain(property).cloned().collect(),
+                        );
                     }
                     (None, None) => {}
                 }
@@ -228,7 +231,8 @@ impl FileResolver<'_, '_> {
         if inherited {
             Elision::Inherited
         } else {
-            report(Kind::MissingElision(name.into()), related)
+            report(Kind::MissingElision(name.into()), related);
+            Elision::Failed(Vec::new())
         }
     }
 }

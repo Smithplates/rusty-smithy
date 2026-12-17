@@ -14,11 +14,10 @@ mod equality;
 
 use crate::{
     Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues, MetadataValue as Value,
-    Model, ResolvedMember, Traits, defaults,
+    Model, ResolvedMember, Traits, ValidationSources, defaults,
     metadata::{self, NodeStep, NumberParts},
     prelude,
     shape_id::ShapeId,
-    traits::Origins,
 };
 
 const ENUM: &str = "smithy.api#enum";
@@ -39,6 +38,8 @@ pub(super) struct ValidationCache<'a> {
     patterns: HashMap<&'a str, Rc<CompiledPattern>>,
     enums: BTreeMap<&'a str, EnumValues<usize>>,
     // Effective trait nodes are immutable during a pass.
+    incomplete_arrays: HashSet<*const Value>,
+    incomplete_mixins: Option<&'a HashSet<String>>,
     pattern_nodes: HashMap<*const Value, Rc<CompiledPattern>>,
     legacy_enums: HashMap<*const Value, LegacyEnum<'a>>,
     bounds: HashMap<BoundsKey, Option<Bounds<'a>>>,
@@ -228,6 +229,10 @@ impl<'a> ValidationCache<'a> {
         valid
     }
 
+    fn has_incomplete_members(&self, id: &str) -> bool {
+        self.incomplete_mixins.is_some_and(|ids| ids.contains(id))
+    }
+
     fn id_ref_error(
         &mut self,
         model: &'a Model,
@@ -240,8 +245,10 @@ impl<'a> ValidationCache<'a> {
         };
         if config.get("failWhenMissing") == Some(&Value::Boolean(true))
             && !model.schema(id.root).is_some_and(|shape| {
-                id.member
-                    .is_none_or(|name| self.member(model, &shape, name).is_some())
+                self.has_incomplete_members(shape.id)
+                    || id
+                        .member
+                        .is_none_or(|name| self.member(model, &shape, name).is_some())
             })
         {
             return Some(match config.get("errorMessage") {
@@ -377,12 +384,12 @@ impl Model {
 
     pub(super) fn check_trait_values<E>(
         &self,
-        origins: &Origins,
+        sources: &ValidationSources,
         enums: BTreeMap<&str, EnumValues<usize>>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let mut ordered = Vec::new();
-        for (target, traits) in origins {
+        for (target, traits) in &sources.origins {
             for (id, origin) in traits {
                 // Resolution and mixin expansion report their own findings.
                 if !origin.is_inherited && self.is_applicable_trait(id) {
@@ -393,6 +400,17 @@ impl Model {
         ordered.sort_unstable_by_key(|(_, _, origin)| origin.order);
         let mut cache = ValidationCache {
             enums,
+            incomplete_mixins: Some(&sources.defaults.incomplete_mixins),
+            // Mark retained nodes before visiting any consumers of their constraints.
+            incomplete_arrays: sources
+                .incomplete_arrays
+                .iter()
+                .flat_map(|(target, ids)| {
+                    ids.iter()
+                        .filter_map(move |id| self.traits.get(target)?.get(id))
+                })
+                .map(std::ptr::from_ref)
+                .collect(),
             ..ValidationCache::default()
         };
         for (target, id, origin) in ordered {
@@ -579,6 +597,9 @@ impl<'model, E> Visitor<'model, '_, E> {
         }
         match value {
             Value::Array(items) => {
+                if let Some(node) = effective(LENGTH) {
+                    self.check_list_length(node, value, items.len(), path, depth)?;
+                }
                 let depth_issues = self.depth_issues;
                 for (i, item) in items.iter().enumerate() {
                     if depth == 0 {
@@ -612,6 +633,36 @@ impl<'model, E> Visitor<'model, '_, E> {
             }
             Value::Object(entries) => self.object(&shape, entries, path, depth)?,
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn check_list_length(
+        &mut self,
+        node: &'model Value,
+        value: &Value,
+        length: usize,
+        path: &str,
+        depth: usize,
+    ) -> Result<(), E> {
+        // A partial array establishes only a lower bound on the merged length.
+        let exact = !self
+            .cache
+            .incomplete_arrays
+            .contains(&std::ptr::from_ref(value));
+        if let Some(bounds) = self.cache.bounds(LENGTH, None, node)
+            && let Some(reason) = bounds.value_error(LENGTH, &length.to_string(), exact)
+        {
+            // In a merged list, the first excess item has zero-based index max.
+            if depth == 0 {
+                self.index = bounds
+                    .max
+                    .as_ref()
+                    .and_then(|limit| limit.text.parse::<i64>().ok())
+                    .and_then(|max| usize::try_from(max).ok())
+                    .filter(|&max| max < length);
+            }
+            self.invalid(format!("{path}: {reason}"))?;
         }
         Ok(())
     }
@@ -675,6 +726,7 @@ impl<'model, E> Visitor<'model, '_, E> {
         path: &str,
         depth: usize,
     ) -> Result<(), E> {
+        let incomplete = self.cache.has_incomplete_members(shape.id);
         if shape.kind == "union" {
             let Some((name, value)) = entries.first_key_value().filter(|_| entries.len() == 1)
             else {
@@ -682,6 +734,9 @@ impl<'model, E> Visitor<'model, '_, E> {
             };
             let path = node_path(path, &[NodeStep::Field(name)]);
             let Some(member) = self.cache.member(self.model, shape, name) else {
+                if incomplete {
+                    return self.visit_open_node(value, &path, depth + 1);
+                }
                 return self.invalid(format!("{path}: unknown union member"));
             };
             return self.visit_member(member, value, &path, depth);
@@ -721,6 +776,9 @@ impl<'model, E> Visitor<'model, '_, E> {
         for (name, value) in unknown {
             let path = node_path(path, &[NodeStep::Field(name)]);
             self.visit_open_node(value, &path, depth + 1)?;
+            if incomplete {
+                continue;
+            }
             (self.report)(
                 self.index,
                 Kind::UnknownTraitField(self.target.into(), self.id.into(), path),
@@ -806,6 +864,9 @@ fn constraint_error<'a>(
             }
             if kind == "string"
                 && let Some(definition) = effective(ENUM)
+                && !cache
+                    .incomplete_arrays
+                    .contains(&std::ptr::from_ref(definition))
                 && let Some(index) = cache.legacy_enum(definition)
                 && !index.wires.contains(text.as_str())
                 && cache.is_valid_prelude_trait(ENUM, definition)
@@ -823,14 +884,15 @@ fn constraint_error<'a>(
             }
             effective(LENGTH).map(|_| text.chars().count())
         }
-        ("list", Value::Array(items)) => Some(items.len()),
         ("map", Value::Object(entries)) => Some(entries.len()),
         _ => None,
     };
     if let Some(length) = length {
-        return cache
-            .bounds(LENGTH, None, effective(LENGTH)?)?
-            .value_error(LENGTH, &length.to_string());
+        return cache.bounds(LENGTH, None, effective(LENGTH)?)?.value_error(
+            LENGTH,
+            &length.to_string(),
+            true,
+        );
     }
     let bounds = effective(RANGE)?;
     if !matches!(
@@ -849,7 +911,7 @@ fn constraint_error<'a>(
     }
     cache
         .bounds(RANGE, Some(kind), bounds)?
-        .value_error(RANGE, node_text(value)?)
+        .value_error(RANGE, node_text(value)?, true)
 }
 
 fn node_text(value: &Value) -> Option<&str> {
@@ -953,14 +1015,14 @@ impl<'a> Bounds<'a> {
         None
     }
 
-    fn value_error(&self, constraint: &str, actual: &str) -> Option<String> {
+    fn value_error(&self, constraint: &str, actual: &str, exact: bool) -> Option<String> {
         if self.has_malformed_limit || self.error.is_some() {
             return None;
         }
         let mut number = None;
         for (name, invalid, limit) in [
-            ("min", Ordering::Less, &self.min),
-            ("max", Ordering::Greater, &self.max),
+            ("min", Ordering::Less, self.min.as_ref().filter(|_| exact)),
+            ("max", Ordering::Greater, self.max.as_ref()),
         ] {
             let Some(limit) = limit else { continue };
             if match actual {
