@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue as Value, Model, ShapeId,
-    SourceRange, mixins::TraitOrigins, operation::IoUses,
+    Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue as Value, Model,
+    operation::IoUses, shape_id::ShapeId, traits::Origins,
 };
 
 impl Model {
@@ -99,7 +99,7 @@ impl Model {
 
     pub(super) fn check_conflicts<E>(
         &self,
-        origins: &TraitOrigins<'_>,
+        origins: &Origins,
         declarations: &Declarations<'_>,
         io_uses: &IoUses,
         emit: &mut Emit<'_, E>,
@@ -111,13 +111,13 @@ impl Model {
             };
             let mut sites = [left, right]
                 .into_iter()
-                .filter_map(|id| origins.get(target, id))
+                .filter_map(|id| origins.get(target)?.get(id))
                 .collect::<Vec<_>>();
             sites.sort_unstable_by_key(|site| site.order);
             let primary = sites.pop().map(|site| site.first.clone()).or_else(|| {
                 declarations
                     .get(ShapeId::split(target).root)
-                    .map(|d| SourceRange::new(d.source, &d.shape.name.span))
+                    .map(crate::Declaration::name_range)
             });
             if let Some(primary) = primary {
                 emit(Diagnostic {

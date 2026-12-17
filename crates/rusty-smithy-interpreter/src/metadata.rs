@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 use rusty_smithy_ast::{Document, MAX_NODE_DEPTH, Node, NodeKind, SpannedText, StatementKind};
 use rusty_smithy_parser::is_valid_number;
 
-use crate::{Declarations, Diagnostic, DiagnosticKind, Emit, Scope, ShapeId, SourceRange};
+use crate::{Declarations, Diagnostic, DiagnosticKind, Emit, Scope, SourceRange, shape_id};
 
 /// A resolved node in metadata or a trait application.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,7 +45,14 @@ pub(super) fn assemble_metadata<E>(
             let StatementKind::Metadata { key, value } = &statement.kind else {
                 continue;
             };
-            let Some(resolved) = resolve_node(source, value, Scope::Metadata, shapes, None, emit)?
+            let Some(resolved) = resolve_node(
+                source,
+                value,
+                Scope::Metadata,
+                shapes,
+                IdContext::Required,
+                emit,
+            )?
             else {
                 // An invalid value cannot establish a definition or cause a conflict.
                 continue;
@@ -56,7 +63,7 @@ pub(super) fn assemble_metadata<E>(
                 }
                 Entry::Occupied(mut entry) => {
                     let (previous, first_source, first_span) = entry.get_mut();
-                    if !previous.merge(resolved) {
+                    if !previous.merge(resolved, true) {
                         emit(Diagnostic {
                             kind: DiagnosticKind::MetadataConflict(key.value.clone()),
                             primary: SourceRange::new(source, &value.span),
@@ -126,15 +133,59 @@ impl MetadataValue {
         Ok(())
     }
 
-    /// Concatenate arrays or retain equal values. Return `false` on conflict
-    /// and leave the original value unchanged.
-    pub fn merge(&mut self, other: Self) -> bool {
+    /// Merge applications of the same trait using its Smithy type keyword.
+    ///
+    /// Concatenate list and set arrays. For other values, retain the original
+    /// if both are equal. Return `false` on conflict without changing it.
+    #[must_use]
+    pub fn merge_trait(&mut self, other: Self, kind: Option<&str>) -> bool {
+        self.merge(other, matches!(kind, Some("list" | "set")))
+    }
+
+    /// Concatenate arrays when allowed, otherwise retain equal values. Leave conflicts unchanged.
+    pub(super) fn merge(&mut self, other: Self, concatenate_arrays: bool) -> bool {
         match (self, other) {
-            (Self::Array(previous), Self::Array(values)) => {
+            (Self::Array(previous), Self::Array(values)) if concatenate_arrays => {
                 previous.extend(values);
                 true
             }
             (previous, value) => are_equal(previous, &value),
+        }
+    }
+}
+
+// Lazy relationship lookup and full lowering must agree on whether a missing
+// reference invalidates its application. Only direct conflict IDs are optional.
+#[derive(Clone, Copy)]
+pub(super) enum IdContext {
+    Required,
+    TraitDefinition,
+    Conflicts,
+    ConflictId,
+}
+
+impl IdContext {
+    pub(super) fn for_trait(id: &str) -> Self {
+        if id == crate::TRAIT_ID {
+            Self::TraitDefinition
+        } else {
+            Self::Required
+        }
+    }
+
+    fn field(self, name: &str) -> Self {
+        if matches!(self, Self::TraitDefinition) && name == "conflicts" {
+            Self::Conflicts
+        } else {
+            Self::Required
+        }
+    }
+
+    fn item(self) -> Self {
+        if matches!(self, Self::Conflicts) {
+            Self::ConflictId
+        } else {
+            Self::Required
         }
     }
 }
@@ -144,7 +195,7 @@ pub(super) fn resolve_node<E>(
     node: &Node,
     scope: Scope<'_>,
     shapes: &Declarations<'_>,
-    retain_missing_in: Option<&str>,
+    context: IdContext,
     emit: &mut Emit<'_, E>,
 ) -> Result<Option<MetadataValue>, E> {
     let mut resolver = NodeResolver {
@@ -154,7 +205,7 @@ pub(super) fn resolve_node<E>(
         emit,
         valid: true,
     };
-    let value = resolver.lower_node(node, 0, retain_missing_in)?;
+    let value = resolver.lower_node(node, 0, context)?;
     Ok(resolver.valid.then_some(value))
 }
 
@@ -171,7 +222,7 @@ impl<E> NodeResolver<'_, '_, E> {
         &mut self,
         node: &Node,
         depth: usize,
-        retain_missing_in: Option<&str>,
+        context: IdContext,
     ) -> Result<MetadataValue, E> {
         Ok(match &node.kind {
             NodeKind::Array(_) | NodeKind::Object(_) if depth >= MAX_NODE_DEPTH => {
@@ -182,36 +233,33 @@ impl<E> NodeResolver<'_, '_, E> {
             NodeKind::Number(value) => MetadataValue::Number(value.clone()),
             NodeKind::Boolean(value) => MetadataValue::Boolean(*value),
             NodeKind::Null => MetadataValue::Null,
-            NodeKind::ShapeId(value) => MetadataValue::String(self.resolve_id(value, node, false)?),
+            NodeKind::ShapeId(value) => {
+                MetadataValue::String(self.resolve_id(value, node, context)?)
+            }
             NodeKind::Array(values) => MetadataValue::Array(
                 values
                     .iter()
-                    .map(|value| match &value.kind {
-                        NodeKind::ShapeId(id) if depth == 1 && retain_missing_in.is_some() => {
-                            self.resolve_id(id, value, true).map(MetadataValue::String)
-                        }
-                        _ => self.lower_node(value, depth + 1, None),
-                    })
+                    .map(|value| self.lower_node(value, depth + 1, context.item()))
                     .collect::<Result<_, _>>()?,
             ),
             NodeKind::Object(entries) => {
-                MetadataValue::Object(self.lower_object(entries, depth, retain_missing_in)?)
+                MetadataValue::Object(self.lower_object(entries, depth, context)?)
             }
         })
     }
 
-    fn resolve_id(&mut self, value: &str, node: &Node, retain_missing: bool) -> Result<String, E> {
-        let (id, _) = ShapeId::split(value).resolve(self.scope, self.shapes);
-        if !ShapeId::split(&id).exists(self.shapes) {
+    fn resolve_id(&mut self, value: &str, node: &Node, context: IdContext) -> Result<String, E> {
+        let (id, exists, import) = shape_id::resolve(value, self.scope, self.shapes);
+        if !exists {
             let kind = match self.scope {
                 Scope::Metadata => DiagnosticKind::UnknownMetadataTarget(id.clone()),
                 Scope::File { .. } => DiagnosticKind::UnknownTraitValueTarget(id.clone()),
             };
-            self.valid &= retain_missing;
+            self.valid &= matches!(context, IdContext::ConflictId);
             (self.emit)(Diagnostic {
                 kind,
                 primary: SourceRange::new(self.source, &node.span),
-                related: None,
+                related: import.map(|target| SourceRange::new(self.source, &target.span)),
             })?;
         }
         Ok(id)
@@ -221,7 +269,7 @@ impl<E> NodeResolver<'_, '_, E> {
         &mut self,
         entries: &[(SpannedText, Node)],
         depth: usize,
-        retain_missing_in: Option<&str>,
+        context: IdContext,
     ) -> Result<BTreeMap<String, MetadataValue>, E> {
         let mut first_keys = BTreeMap::new();
         let mut fields = BTreeMap::new();
@@ -241,10 +289,9 @@ impl<E> NodeResolver<'_, '_, E> {
                     }
                 }
             }
-            let retain = retain_missing_in.filter(|&field| depth == 0 && field == key.value);
             drop(fields.insert(
                 key.value.clone(),
-                self.lower_node(value, depth + 1, retain)?,
+                self.lower_node(value, depth + 1, context.field(&key.value))?,
             ));
         }
         Ok(fields)
@@ -262,6 +309,26 @@ impl<E> NodeResolver<'_, '_, E> {
             primary: SourceRange::new(self.source, span),
             related: first.map(|span| SourceRange::new(self.source, span)),
         })
+    }
+}
+
+pub(super) fn has_resolved_ids(
+    node: &Node,
+    scope: Scope<'_>,
+    shapes: &Declarations<'_>,
+    context: IdContext,
+) -> bool {
+    match &node.kind {
+        NodeKind::ShapeId(value) => {
+            matches!(context, IdContext::ConflictId) || shape_id::resolve(value, scope, shapes).1
+        }
+        NodeKind::Array(values) => values
+            .iter()
+            .all(|value| has_resolved_ids(value, scope, shapes, context.item())),
+        NodeKind::Object(entries) => entries
+            .iter()
+            .all(|(key, value)| has_resolved_ids(value, scope, shapes, context.field(&key.value))),
+        _ => true,
     }
 }
 

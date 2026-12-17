@@ -1,21 +1,27 @@
 use std::cell::OnceCell;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use rusty_smithy_ast::{EnumKind, Member, Shape, SimpleType, Target};
+use rusty_smithy_ast::{Member, Shape, SimpleType, Target};
 
+use crate::shape_id::root_case_collision;
 use crate::{
-    Diagnostic, DiagnosticKind, Emit, Model, ResolvedMember, ResolvedShape, RootKind, SourceRange,
-    Traits, UNIT, lookup_prelude_root, prelude,
+    Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, Traits, UNIT, prelude,
 };
 
 use crate::defaults::ID as DEFAULT;
+const REQUIRED: &str = "smithy.api#required";
+
+fn is_string_kind(kind: &str) -> bool {
+    matches!(kind, "string" | "enum")
+}
 
 pub(super) enum Origin<'a> {
     Named(NamedOrigin<'a>),
     Inline {
         target: &'a Target,
         span: &'a std::ops::Range<usize>,
-        incomplete: Option<ResolvedShape>,
+        rejected: Option<ResolvedShape>,
     },
 }
 
@@ -72,8 +78,8 @@ impl Aggregate<'_> {
         }
     }
 
-    pub(super) fn align_inline(&mut self, shapes: &BTreeMap<String, ResolvedShape>) {
-        let Some((id, Origin::Named(origin))) = &self.definition else {
+    pub(super) fn align_members(&mut self, shapes: &BTreeMap<String, ResolvedShape>) {
+        let Some((id, Origin::Named(origin))) = &mut self.definition else {
             return;
         };
         if self.inline.is_empty() || origin.shape.mixins.is_empty() {
@@ -100,10 +106,44 @@ enum Position {
     End,
 }
 
-// Rejected effective member positions by shape ID.
 pub(super) type MemberCaseConflicts<'a> = BTreeMap<&'a str, BTreeSet<usize>>;
 
+impl ResolvedShape {
+    const fn collection_member_names(&self) -> &'static [&'static str] {
+        match self {
+            Self::List(_) => &["member"],
+            Self::Map(_) => &["key", "value"],
+            _ => &[],
+        }
+    }
+
+    fn is_unexpected_collection_member(&self, name: &str) -> bool {
+        let names = self.collection_member_names();
+        !names.is_empty() && !names.contains(&name)
+    }
+
+    fn is_invalid_unit_target(&self, target: &str) -> bool {
+        target == UNIT && !matches!(self, Self::Union(_) | Self::Enum(..))
+    }
+
+    fn is_map_key(&self, name: &str) -> bool {
+        matches!(self, Self::Map(_)) && name == "key"
+    }
+}
+
 impl Origin<'_> {
+    fn member_target(&self, resolved: &ResolvedShape, index: usize) -> Option<&Target> {
+        match self {
+            Self::Named(origin) => origin.local_member(resolved, index).map(|m| &m.target),
+            Self::Inline { target, .. } => match (target, index) {
+                (Target::List { member, .. }, 0) => Some(member),
+                (Target::Map { key, .. }, 0) => Some(key),
+                (Target::Map { value, .. }, 1) => Some(value),
+                _ => None,
+            },
+        }
+    }
+
     fn span(
         &self,
         resolved: &ResolvedShape,
@@ -130,52 +170,36 @@ impl Origin<'_> {
                     }
                 },
             ),
-            Self::Inline { target, span, .. } => match (target, index) {
-                (Target::List { member, .. }, Some(0)) => member.span(),
-                (Target::Map { key, .. }, Some(0)) => key.span(),
-                (Target::Map { value, .. }, Some(1)) => value.span(),
-                _ => None,
-            }
-            .unwrap_or(span),
+            Self::Inline { span, .. } => index
+                .and_then(|i| self.member_target(resolved, i))
+                .and_then(Target::span)
+                .unwrap_or(span),
         }
-    }
-}
-
-impl ResolvedShape {
-    const fn collection_member_names(&self) -> &'static [&'static str] {
-        match self {
-            Self::List(_) => &["member"],
-            Self::Map(_) => &["key", "value"],
-            _ => &[],
-        }
-    }
-
-    fn is_unexpected_collection_member(&self, name: &str) -> bool {
-        let required = self.collection_member_names();
-        !required.is_empty() && !required.contains(&name)
-    }
-
-    fn is_invalid_unit_target(&self, target: &str) -> bool {
-        target == UNIT && !matches!(self, Self::Union(_) | Self::Enum(..))
     }
 }
 
 impl Model {
-    /// Check aggregate constraints after checking unique names and resolving targets.
+    /// Check aggregate constraints after checking exact name uniqueness, resolving
+    /// targets and rejecting reserved declarations with [`prelude::is_reserved_declaration`].
     ///
     /// # Errors
-    /// Returns the first invalid member set, target type, default target or recursive definition.
+    /// Returns the first case-only user ID collision, invalid member set, target
+    /// type, default target or recursive definition.
     pub fn validate_aggregates(&self) -> Result<(), DiagnosticKind> {
+        let mut folded_ids = HashMap::new();
         for id in self.shapes.keys() {
+            if let Some(previous) = root_case_collision(id, &mut folded_ids) {
+                return Err(DiagnosticKind::ShapeCaseCollision(id.clone(), previous));
+            }
             if let Some((_, kind)) = self
-                .aggregate_errors(id, &self.shapes[id])
+                .aggregate_errors(id, &self.shapes[id], None, true)
                 .into_iter()
                 .next()
             {
                 return Err(kind);
             }
         }
-        if let Some(id) = self.invalid_recursions().first() {
+        if let Some(id) = self.invalid_recursions(&HashSet::new()).first() {
             return Err(DiagnosticKind::InvalidRecursion((*id).to_owned()));
         }
         Ok(())
@@ -184,12 +208,20 @@ impl Model {
     pub(super) fn check_aggregates<'a, E>(
         &self,
         aggregates: &'a [(&str, Aggregate<'_>)],
+        defaults: &crate::defaults::Sources,
         emit: &mut Emit<'_, E>,
     ) -> Result<MemberCaseConflicts<'a>, E> {
-        let recursive = self.invalid_recursions();
+        let recursive = self.invalid_recursions(&defaults.incomplete_mixins);
         let mut case_conflicts = MemberCaseConflicts::new();
         for (source, aggregate) in aggregates {
-            self.check_aggregate(source, aggregate, &recursive, &mut case_conflicts, emit)?;
+            self.check_aggregate(
+                source,
+                aggregate,
+                &recursive,
+                defaults,
+                &mut case_conflicts,
+                emit,
+            )?;
         }
         Ok(case_conflicts)
     }
@@ -199,18 +231,24 @@ impl Model {
         source: &str,
         aggregate: &'a Aggregate<'_>,
         recursive: &BTreeSet<&str>,
+        defaults: &crate::defaults::Sources,
         case_conflicts: &mut MemberCaseConflicts<'a>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let mut inline = aggregate.inline.iter().peekable();
         if let Some((id, origin)) = &aggregate.definition {
-            let incomplete = match origin {
-                Origin::Inline { incomplete, .. } => incomplete.as_ref(),
-                Origin::Named(_) => None,
+            let rejected = match origin {
+                Origin::Inline { rejected, .. } => rejected.as_ref(),
+                Origin::Named(..) => None,
             };
-            let shape = incomplete.unwrap_or_else(|| &self.shapes[id]);
-            let mut errors = self.aggregate_errors(id, shape);
-            if incomplete.is_none() && recursive.contains(id.as_str()) {
+            let shape = rejected.unwrap_or_else(|| &self.shapes[id]);
+            let mut errors = self.aggregate_errors(
+                id,
+                shape,
+                Some(origin),
+                !defaults.incomplete_mixins.contains(id),
+            );
+            if rejected.is_none() && recursive.contains(id.as_str()) {
                 errors.push((Position::End, DiagnosticKind::InvalidRecursion(id.clone())));
             }
             for (position, kind) in errors {
@@ -218,27 +256,40 @@ impl Model {
                 while let Some((_, child)) =
                     inline.next_if(|(member, _)| Position::Member(*member) < position)
                 {
-                    self.check_aggregate(source, child, recursive, case_conflicts, emit)?;
+                    self.check_aggregate(source, child, recursive, defaults, case_conflicts, emit)?;
                 }
-                if let (Position::Member(index), DiagnosticKind::MemberCaseConflict(..)) =
-                    (position, &kind)
+                if rejected.is_none()
+                    && let (Position::Member(index), DiagnosticKind::MemberCaseConflict(..)) =
+                        (position, &kind)
                 {
                     let _ = case_conflicts.entry(id).or_default().insert(index);
                 }
                 emit(Diagnostic {
                     primary: SourceRange::new(source, origin.span(shape, position, &kind)),
+                    related: match &kind {
+                        DiagnosticKind::InvalidDefaultTarget(target) => {
+                            defaults.locations.get(target).cloned()
+                        }
+                        _ => None,
+                    },
                     kind,
-                    related: None,
                 })?;
             }
         }
         for (_, child) in inline {
-            self.check_aggregate(source, child, recursive, case_conflicts, emit)?;
+            self.check_aggregate(source, child, recursive, defaults, case_conflicts, emit)?;
         }
         Ok(())
     }
 
-    fn aggregate_errors(&self, id: &str, shape: &ResolvedShape) -> Vec<(Position, DiagnosticKind)> {
+    fn aggregate_errors(
+        &self,
+        id: &str,
+        shape: &ResolvedShape,
+        origin: Option<&Origin<'_>>,
+        has_complete_members: bool,
+    ) -> Vec<(Position, DiagnosticKind)> {
+        let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
         let mut errors = Vec::new();
         if matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
             && self
@@ -251,30 +302,59 @@ impl Model {
                 DiagnosticKind::InvalidDefaultTarget(id.to_owned()),
             ));
         }
-        if matches!(shape, ResolvedShape::Union(members) if members.is_empty()) {
-            errors.push((Position::Start, DiagnosticKind::EmptyUnion(id.to_owned())));
-            return errors;
+        match shape {
+            ResolvedShape::Union(members) if has_complete_members && members.is_empty() => {
+                errors.push((Position::Start, DiagnosticKind::EmptyUnion(id.to_owned())));
+                return errors;
+            }
+            ResolvedShape::Enum(_, members) if has_complete_members && members.is_empty() => {
+                errors.push((Position::Start, DiagnosticKind::EmptyEnum(id.to_owned())));
+                return errors;
+            }
+            _ => {}
         }
-        let required = shape.collection_member_names();
+        let is_enum = matches!(shape, ResolvedShape::Enum(..));
         let mut names = HashMap::new();
+        let mut reported_enum_defaults = HashSet::new();
         for (i, (member, traits)) in self.members_with_traits(id, shape).enumerate() {
             let target = &member.target;
             let name = member.name.as_str();
-            let earlier = *names.entry(name.to_ascii_lowercase()).or_insert(name);
+            let earlier = earlier_member_name(&mut names, name);
+            if is_enum && target != UNIT {
+                errors.push((
+                    Position::Member(i),
+                    DiagnosticKind::InvalidEnumTarget(format!("{id}${name}")),
+                ));
+            }
+            if let Some(earlier) = earlier {
+                errors.push((
+                    Position::Member(i),
+                    DiagnosticKind::MemberCaseConflict(
+                        format!("{id}${name}"),
+                        format!("{id}${earlier}"),
+                    ),
+                ));
+                if !is_enum {
+                    continue;
+                }
+            }
             let kind = if shape.is_unexpected_collection_member(name) {
                 DiagnosticKind::UnexpectedMember(format!("{id}${name}"))
-            } else if earlier != name {
-                DiagnosticKind::MemberCaseConflict(
-                    format!("{id}${name}"),
-                    format!("{id}${earlier}"),
-                )
             } else if shape.is_invalid_unit_target(target) {
                 DiagnosticKind::UnitTarget(format!("{id}${name}"))
-            } else if self.is_invalid_map_key(id, shape, member) {
-                DiagnosticKind::InvalidMapKey(target.clone())
-            } else if traits.is_some_and(|traits| traits.contains_key(DEFAULT))
+            } else if shape.is_map_key(name)
+                && let Some(non_string) = self.non_string_target(
+                    namespace,
+                    target,
+                    origin.and_then(|o| o.member_target(shape, i)),
+                )
+            {
+                DiagnosticKind::InvalidMapKey(non_string.to_owned())
+            } else if !matches!(origin, Some(Origin::Inline { .. }))
+                && traits.is_some_and(|traits| traits.contains_key(DEFAULT))
                 && (!matches!(shape, ResolvedShape::Structure(_))
-                    || self.is_invalid_structure_default_target(target))
+                    || self.is_invalid_structure_default_target(namespace, target))
+                && (!is_enum || reported_enum_defaults.insert(name))
             {
                 DiagnosticKind::InvalidDefaultTarget(format!("{id}${name}"))
             } else {
@@ -282,90 +362,91 @@ impl Model {
             };
             errors.push((Position::Member(i), kind));
         }
-        for name in required {
-            if !shape.has_member(name) {
-                errors.push((
-                    Position::End,
-                    DiagnosticKind::MissingMember(format!("{id}${name}")),
-                ));
+        if has_complete_members {
+            for name in shape.collection_member_names() {
+                if !shape.members().iter().any(|member| member.name == *name) {
+                    errors.push((
+                        Position::End,
+                        DiagnosticKind::MissingMember(format!("{id}${name}")),
+                    ));
+                }
             }
         }
         errors
     }
 
-    // Rejected edges do not create index requirements on either end.
-    pub(super) fn eligible_member_target_kind(
-        &self,
-        id: &str,
-        container: &ResolvedShape,
-        member: &ResolvedMember,
-    ) -> Option<&'static str> {
-        let target = member.target.as_str();
-        if container.is_unexpected_collection_member(&member.name)
-            || container.is_invalid_unit_target(target)
-            || self.is_invalid_map_key(id, container, member)
-        {
-            return None;
-        }
-        let (root, kind) = self
-            .shapes
-            .get(target)
-            .map(|shape| (RootKind::Data, shape.keyword()))
-            .or_else(|| {
-                let namespace = id.split_once('#').map_or("", |(ns, _)| ns);
-                lookup_prelude_root(target, namespace)
-            })?;
-        self.check_member_target(target, Some(root), Some(kind))
-            .ok()?;
-        Some(kind)
-    }
-
-    fn is_invalid_map_key(
-        &self,
-        id: &str,
-        container: &ResolvedShape,
-        member: &ResolvedMember,
-    ) -> bool {
-        matches!(container, ResolvedShape::Map(_))
-            && member.name == "key"
-            && self.is_non_string_target(id, &member.target)
-    }
-
-    // Unknown targets are already diagnosed during resolution.
-    pub(super) fn is_invalid_structure_default_target(&self, target: &str) -> bool {
-        self.shapes.get(target).map_or_else(
-            || {
-                prelude::lookup(target).is_some_and(|shape| {
-                    !matches!(shape.kind, "list" | "map")
-                        && SimpleType::from_keyword(shape.kind).is_none()
-                })
-            },
-            |shape| matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_)),
-        )
+    fn user_data_target(&self, target: &str) -> Option<&ResolvedShape> {
+        self.shapes.get(target).filter(|_| {
+            !self.is_trait(target) && !self.is_mixin(target) && !self.is_operation_or_io(target)
+        })
     }
 
     // Leave unresolved and forbidden targets to the resolution diagnostic.
-    pub(super) fn is_non_string_target(&self, container: &str, target: &str) -> bool {
-        match self.shapes.get(target) {
-            Some(shape) => {
-                !self.is_trait(target)
-                    && !self.is_mixin(target)
-                    && !matches!(
-                        shape,
-                        ResolvedShape::Simple(SimpleType::String)
-                            | ResolvedShape::Enum(EnumKind::String, _)
-                    )
-            }
-            None => prelude::lookup(target).is_some_and(|shape| {
-                let namespace = container.split_once('#').map_or("", |(ns, _)| ns);
-                shape.is_visible_from(namespace)
-                    && !shape.is_trait
-                    && !matches!(shape.kind, "string" | "enum")
-            }),
-        }
+    fn member_target_kind(&self, namespace: &str, target: &str) -> Option<&'static str> {
+        self.user_data_target(target)
+            .map(ResolvedShape::keyword)
+            .or_else(|| prelude::member_target_from(target, namespace).map(|shape| shape.kind))
     }
 
-    fn invalid_recursions(&self) -> BTreeSet<&str> {
+    // Rejected member edges create no index requirements on either end.
+    pub(super) fn eligible_member_target_kind(
+        &self,
+        owner: &str,
+        shape: &ResolvedShape,
+        member: &crate::ResolvedMember,
+    ) -> Option<&'static str> {
+        let name = &member.name;
+        let target = &member.target;
+        let namespace = crate::mixins::namespace(owner);
+        if shape.is_unexpected_collection_member(name)
+            || shape.is_invalid_unit_target(target)
+            || self.is_target_private_from(target, namespace)
+        {
+            return None;
+        }
+        let kind = self.member_target_kind(namespace, target)?;
+        (!matches!(kind, "service" | "resource")
+            && (!shape.is_map_key(name) || is_string_kind(kind)))
+        .then_some(kind)
+    }
+
+    pub(super) fn is_invalid_structure_default_target(
+        &self,
+        namespace: &str,
+        target: &str,
+    ) -> bool {
+        self.member_target_kind(namespace, target)
+            .is_some_and(|kind| {
+                !matches!(kind, "list" | "map" | "enum" | "intEnum")
+                    && SimpleType::from_keyword(kind).is_none()
+            })
+    }
+
+    pub(super) fn is_string_target(&self, namespace: &str, target: &str) -> bool {
+        self.member_target_kind(namespace, target)
+            .is_some_and(is_string_kind)
+    }
+
+    fn non_string_target<'target>(
+        &self,
+        namespace: &str,
+        target: &'target str,
+        syntax: Option<&Target>,
+    ) -> Option<&'target str> {
+        if target.is_empty() {
+            // A failed collection still has a known type even without a graph edge.
+            return match syntax {
+                Some(Target::List { .. }) => Some("list"),
+                Some(Target::Map { .. }) => Some("map"),
+                _ => None,
+            };
+        }
+        self.member_target_kind(namespace, target)
+            .filter(|kind| !is_string_kind(kind))
+            .map(|_| target)
+    }
+
+    fn invalid_recursions(&self, incomplete_mixins: &HashSet<String>) -> BTreeSet<&str> {
         let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut remaining = HashMap::new();
         let mut pending_unions = BTreeSet::new();
@@ -373,16 +454,21 @@ impl Model {
         let mut terminating = Vec::new();
         'shapes: for (id, shape) in &self.shapes {
             let id = id.as_str();
+            let mut names = HashMap::new();
+            let mut accepted_fields = shape
+                .members()
+                .iter()
+                .filter(|field| earlier_member_name(&mut names, &field.name).is_none());
             match shape {
-                ResolvedShape::List(fields) | ResolvedShape::Map(fields) => {
+                ResolvedShape::List(_) | ResolvedShape::Map(_) => {
                     let name = if matches!(shape, ResolvedShape::List(_)) {
                         "member"
                     } else {
                         "value"
                     };
-                    if let Some(field) = fields.iter().find(|m| m.name == name)
+                    if let Some(field) = accepted_fields.find(|m| m.name == name)
                         && matches!(
-                            self.shapes.get(&field.target),
+                            self.user_data_target(&field.target),
                             Some(ResolvedShape::List(_) | ResolvedShape::Map(_))
                         )
                     {
@@ -391,11 +477,11 @@ impl Model {
                 }
                 ResolvedShape::Structure(_) => {
                     let mut count = 0;
-                    for (field, traits) in self.members_with_traits(id, shape) {
-                        if !is_required(traits) {
+                    for field in accepted_fields {
+                        if !is_required(self.traits.get(&format!("{id}${}", field.name))) {
                             continue;
                         }
-                        match self.shapes.get(&field.target) {
+                        match self.user_data_target(&field.target) {
                             Some(ResolvedShape::Structure(_)) => {
                                 edges.entry(id).or_default().push(&field.target);
                             }
@@ -411,17 +497,22 @@ impl Model {
                         let _ = remaining.insert(id, count);
                     }
                 }
-                ResolvedShape::Union(fields) if !fields.is_empty() => {
-                    for field in fields {
-                        if matches!(
-                            self.shapes.get(&field.target),
+                ResolvedShape::Union(fields)
+                    if fields.is_empty() || incomplete_mixins.contains(id) =>
+                {
+                    // Empty unions are checked separately; incomplete ones may inherit an exit.
+                    terminating.push(id);
+                }
+                ResolvedShape::Union(_) => {
+                    for field in accepted_fields {
+                        if !matches!(
+                            self.user_data_target(&field.target),
                             Some(ResolvedShape::Union(_) | ResolvedShape::Structure(_))
                         ) {
-                            parents.entry(&field.target).or_default().push(id);
-                        } else {
                             terminating.push(id);
                             continue 'shapes;
                         }
+                        parents.entry(&field.target).or_default().push(id);
                     }
                     let _ = pending_unions.insert(id);
                 }
@@ -431,53 +522,88 @@ impl Model {
         while !pending_unions.is_empty()
             && let Some(id) = terminating.pop()
         {
-            if let Some(containers) = parents.remove(id) {
-                for parent in containers {
-                    // A union needs one terminating alternative, a structure
-                    // needs every required member (including repeated targets).
-                    let is_terminating = if let Some(count) = remaining.get_mut(parent) {
-                        *count -= 1;
-                        *count == 0
-                    } else {
-                        pending_unions.remove(parent)
-                    };
-                    if is_terminating {
-                        terminating.push(parent);
-                    }
+            for parent in parents.remove(id).into_iter().flatten() {
+                // A union needs one terminating alternative, a structure
+                // needs every required member (including repeated targets).
+                let is_terminating = if let Some(count) = remaining.get_mut(parent) {
+                    *count -= 1;
+                    *count == 0
+                } else {
+                    pending_unions.remove(parent)
+                };
+                if is_terminating {
+                    terminating.push(parent);
                 }
             }
         }
-        add_cycles(&edges, &mut pending_unions);
-        pending_unions
+        let mut invalid = BTreeSet::new();
+        if !pending_unions.is_empty() {
+            // Report only unions in a cycle, excluding incoming paths.
+            // Prune edges to terminating parents before copying the transpose.
+            let is_blocked = |id: &str| {
+                pending_unions.contains(id) || remaining.get(id).is_some_and(|&count| count > 0)
+            };
+            parents.retain(|_, dependents| {
+                dependents.retain(|parent| is_blocked(parent));
+                !dependents.is_empty()
+            });
+            add_cycles(&parents, &mut invalid, |id| pending_unions.contains(id));
+        }
+        add_cycles(&edges, &mut invalid, |_| true);
+        invalid
+    }
+}
+
+fn earlier_member_name<'a>(names: &mut HashMap<String, &'a str>, name: &'a str) -> Option<&'a str> {
+    match names.entry(name.to_ascii_lowercase()) {
+        Entry::Occupied(entry) => Some(*entry.get()),
+        Entry::Vacant(entry) => {
+            let _ = entry.insert(name);
+            None
+        }
     }
 }
 
 // Iterative Kosaraju traversal. Only cyclic components are errors; a
 // required path leading into one does not make the prefix a cycle.
-fn add_cycles<'a>(edges: &HashMap<&'a str, Vec<&'a str>>, invalid: &mut BTreeSet<&'a str>) {
+fn add_cycles<'a>(
+    edges: &HashMap<&'a str, Vec<&'a str>>,
+    invalid: &mut BTreeSet<&'a str>,
+    should_report: impl Fn(&str) -> bool,
+) {
     let mut reverse: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut visited = HashSet::new();
     let mut finished = Vec::new();
     let mut stack = Vec::new();
+    let children = |id| {
+        edges
+            .get(id)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .rev()
+            .copied()
+    };
     for &root in edges.keys() {
-        stack.push((root, false));
-        while let Some((id, leaving)) = stack.pop() {
-            if leaving {
-                finished.push(id);
-            } else if visited.insert(id) {
-                stack.push((id, true));
-                if let Some(children) = edges.get(id) {
-                    for &child in children {
-                        reverse.entry(child).or_default().push(id);
-                        stack.push((child, false));
-                    }
+        if !visited.insert(root) {
+            continue;
+        }
+        stack.push((root, children(root)));
+        // Suspend each vertex at its next edge until its descendants finish.
+        while let Some((id, next)) = stack.last_mut() {
+            if let Some(child) = next.next() {
+                reverse.entry(child).or_default().push(*id);
+                if visited.insert(child) {
+                    stack.push((child, children(child)));
                 }
+            } else {
+                finished.push(*id);
+                let _ = stack.pop();
             }
         }
     }
-    crate::graph::add_cyclic_nodes(&finished, &reverse, visited, invalid);
+    crate::graph::add_cyclic_nodes(&finished, &reverse, visited, invalid, should_report);
 }
 
 fn is_required(traits: Option<&Traits>) -> bool {
-    traits.is_some_and(|traits| traits.contains_key("smithy.api#required"))
+    traits.is_some_and(|traits| traits.contains_key(REQUIRED))
 }

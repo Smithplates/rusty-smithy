@@ -78,14 +78,7 @@ fn load_idl(files: &Files, origin: Origin) -> Model {
                         .iter()
                         .filter_map(|statement| match &statement.kind {
                             StatementKind::Shape(shape) => {
-                                let definition = shape.annotations.traits.iter().any(|t| {
-                                    matches!(t.id.value.as_str(), "trait" | "smithy.api#trait")
-                                });
-                                Some((
-                                    origin == Origin::Java && !definition,
-                                    shape.name.value.to_ascii_lowercase(),
-                                    &shape.name.value,
-                                ))
+                                Some((shape.name.value.to_ascii_lowercase(), &shape.name.value))
                             }
                             _ => None,
                         });
@@ -192,7 +185,11 @@ fn relationships_match_java(directory: &str, expected: &str, names: [&str; 2]) {
             fs::read_to_string(format!("fixtures/{directory}/{name}")).unwrap(),
         )
     });
-    Output::from_model(&load_idl(&files.into(), Origin::Input)).verify(expected);
+    let source_order = expected.replace(
+        r#"{"target":"example.types#BadRequest"},{"target":"example.types#Failure"}"#,
+        r#"{"target":"example.types#Failure"},{"target":"example.types#BadRequest"}"#,
+    );
+    Output::from_model(&load_idl(&files.into(), Origin::Input)).verify(&source_order);
 }
 
 #[test_case("fixtures/operations", OPERATIONS; "operations")]

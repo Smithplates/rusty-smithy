@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusty_smithy_ast::SimpleType;
 
-use super::{Report, ResolvedService};
+use super::{Relationship, Report, ResolvedService};
 use crate::{
-    DiagnosticKind, Model, ResolvedShape, UNIT, aggregate::MemberCaseConflicts, metadata, prelude,
-    schema,
+    DiagnosticKind, Model, ResolvedShape, UNIT, aggregate::MemberCaseConflicts, defaults, metadata,
+    prelude,
 };
 
 impl Model {
@@ -43,8 +43,7 @@ impl Model {
                     if active.contains(child) {
                         report(
                             id,
-                            "resources",
-                            child,
+                            Relationship::new("resources", child),
                             DiagnosticKind::ResourceCycle(child.clone()),
                         )?;
                     } else {
@@ -67,8 +66,7 @@ impl Model {
                             } else {
                                 report(
                                     id,
-                                    "resources",
-                                    child,
+                                    Relationship::new("resources", child),
                                     DiagnosticKind::MultipleBindings(child.clone()),
                                 )?;
                             }
@@ -97,19 +95,23 @@ impl Model {
                 continue;
             };
             if let Some(entity) = shape.entity() {
-                pending.extend(
-                    entity
-                        .relationships()
-                        .into_iter()
-                        .filter_map(|(role, target)| {
-                            (!check_targets || self.check_relationship(id, role, target).is_ok())
-                                .then_some(target)
-                        }),
-                );
+                pending.extend(entity.relationships().into_iter().filter_map(|edge| {
+                    (!check_targets || self.check_relationship(id, edge.role, edge.target).is_ok())
+                        .then_some(edge.target)
+                }));
             } else if let ResolvedShape::Operation(op) = shape {
+                let is_mixin = check_targets && self.is_mixin(id);
                 pending.extend(op.relationships().filter_map(|(role, target)| {
                     ((target != UNIT || role == "errors")
-                        && (!check_targets || self.check_operation_target(role, target).is_ok()))
+                        && (!check_targets
+                            || self
+                                .check_operation_target(
+                                    crate::mixins::namespace(id),
+                                    role,
+                                    target,
+                                    is_mixin,
+                                )
+                                .is_ok()))
                     .then_some(target)
                 }));
             } else if !matches!(shape, ResolvedShape::Enum(..)) {
@@ -160,8 +162,7 @@ impl Model {
                 };
                 report(
                     root,
-                    "rename",
-                    subject,
+                    Relationship::new("rename", subject),
                     DiagnosticKind::ClosureCollision(id.into(), other.into()),
                 )?;
             }
@@ -169,7 +170,8 @@ impl Model {
                 continue;
             };
             if let Some(entity) = shape.entity() {
-                for (role, target) in entity.relationships() {
+                for edge in entity.relationships() {
+                    let target = edge.target;
                     if matches!(
                         self.shapes.get(target),
                         Some(ResolvedShape::Operation(_) | ResolvedShape::Resource(_))
@@ -177,12 +179,7 @@ impl Model {
                         .insert(target, id)
                         .is_some_and(|previous| previous != id)
                     {
-                        report(
-                            id,
-                            role,
-                            target,
-                            DiagnosticKind::MultipleBindings(target.into()),
-                        )?;
+                        report(id, edge, DiagnosticKind::MultipleBindings(target.into()))?;
                     }
                 }
             }
@@ -197,8 +194,7 @@ impl Model {
             {
                 report(
                     root,
-                    "rename",
-                    id,
+                    Relationship::new("rename", id),
                     DiagnosticKind::InvalidRename(id.clone()),
                 )?;
             }
@@ -246,25 +242,23 @@ impl Model {
     }
 
     fn matches_prelude_simple(&self, local: &str, builtin: &str, kind: &str) -> bool {
-        if !prelude::lookup(builtin)
-            .is_some_and(|shape| shape.is_public && !shape.is_trait && shape.kind == kind)
-        {
-            return false;
-        }
-        let Some(expected) = schema::prelude_traits(builtin) else {
+        let Some(shape) = prelude::lookup(builtin)
+            .filter(|shape| shape.is_public && !shape.is_trait && shape.kind == kind)
+        else {
             return false;
         };
-        self.traits.get(local).map_or_else(
-            || expected.is_empty(),
-            |actual| {
-                actual.len() == expected.len()
-                    && expected.iter().all(|(id, value)| {
-                        actual
-                            .get(id)
-                            .is_some_and(|other| metadata::are_equal(other, value))
-                    })
-            },
-        )
+        let traits = self.traits.get(local);
+        if shape.traits == "{}" {
+            return traits.is_none_or(BTreeMap::is_empty);
+        }
+        traits.is_some_and(|traits| {
+            traits.len() == 1
+                && traits.get(defaults::ID).is_some_and(|actual| {
+                    shape
+                        .primitive_default()
+                        .is_some_and(|expected| metadata::are_equal(actual, &expected))
+                })
+        })
     }
 }
 
