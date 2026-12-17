@@ -824,14 +824,18 @@ impl<'a> Parser<'a> {
         let mut recovery_start = start;
         let mut recoverable = duplicate;
         let value = self.parse_control_delimiter().and_then(|()| {
-            match self.current.kind {
-                Kind::LeftBracket | Kind::LeftBrace => recoverable = true,
-                // A closed string has a lexical boundary even if decoding fails.
-                Kind::Quoted | Kind::TextBlock => {
-                    recovery_start = self.current.span.end;
-                    recoverable = true;
-                }
-                _ => {}
+            // Invalid quoted tokens can contain raw controls. An unterminated
+            // quote consumes the rest of the source, leaving no boundary.
+            let end = self.current.span.end;
+            if matches!(self.current.kind, Kind::Quoted | Kind::TextBlock)
+                || (self.current.kind == Kind::Invalid
+                    && end < self.source.len()
+                    && self.text().starts_with('"'))
+            {
+                recovery_start = end;
+                recoverable = true;
+            } else if matches!(self.current.kind, Kind::LeftBracket | Kind::LeftBrace) {
+                recoverable = true;
             }
             let value = self.parse_node(context)?;
             if let Err(error) = self.require_statement_end() {

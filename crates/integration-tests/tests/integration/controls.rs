@@ -262,6 +262,8 @@ fn ordinary_control_syntax_error_matches_early_version(
 #[test_case(HIDDEN_VERSION_IN_COMPLETE_TAG, ""; "complete tagged block hides latest version")]
 #[test_case(HIDDEN_VERSION_IN_COMPLETE_TAG, "$version:\"2.0\"\n"; "complete tagged block before real legacy version")]
 #[test_case("$x:[#re\"ok\" \"\"\"\nabc\" !]", "$version:\"2.1\"\n"; "unterminated plain block does not split")]
+#[test_case("$x:#re\"ok\"\n$y:\"\"\"\na\x01b", "$version:\"2.1\"\n"; "unterminated raw control block hides version")]
+#[test_case("$x:#re\"ok\"\n$y:\"a\x01b", "$version:\"2.1\"\n"; "unclosed raw control quote hides version")]
 #[test_case("$x:[#re\"ok\" example.ns#re \"\"\"\nabc\" !]", "$version:\"2.1\"\n"; "qualified shape ID does not expose a tagged block")]
 #[test_case("$x:[#re\"ok\" String#other \"\"\"\nabc\" !]", "$version:\"2.1\"\n"; "unregistered tag name remains a qualified shape ID")]
 #[test_case("$x:[#re\"ok\" a.b.c}", "$version:\"2.1\"\n"; "mismatched delimiter after malformed dotted namespace")]
@@ -358,6 +360,10 @@ fn ordinary_control_recovery_bounds_container_depth(depth: usize, message: &str,
 #[test_case("$x:#re\"ok\"\n$y:\"\\q\"\n", "2", 14..18, "invalid string literal"; "closed invalid escape before bare major")]
 #[test_case("$x:#re\"ok\"\n$y:\"\"\"\n\\q\n\"\"\"\n", "2.1", 14..24, "invalid string literal"; "closed invalid block before explicit minor")]
 #[test_case("$x:#re\"ok\"\n$y:\"\"\"\n\\q\n\"\"\"\n", "2", 14..24, "invalid string literal"; "closed invalid block before bare major")]
+#[test_case("$x:#re\"ok\"\n$y:\"a\x01b\"\n", "2.1", 14..19, "expected node value"; "raw control quote before explicit minor")]
+#[test_case("$x:#re\"ok\"\n$y:\"a\x01b\"\n", "2", 14..19, "expected node value"; "raw control quote before bare major")]
+#[test_case("$x:#re\"ok\"\n$y:\"\"\"\na\x01b\n\"\"\"\n", "2.1", 14..25, "expected node value"; "raw control block before explicit minor")]
+#[test_case("$x:#re\"ok\"\n$y:\"\"\"\na\x01b\n\"\"\"\n", "2", 14..25, "expected node value"; "raw control block before bare major")]
 fn diagnostic_survives_control_value_recovery(
     controls: &str,
     version: &str,
