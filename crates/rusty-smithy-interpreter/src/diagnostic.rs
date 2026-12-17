@@ -74,6 +74,8 @@ pub enum DiagnosticKind {
     ConflictingImports(String, String),
     /// Declaration and import with the same local name.
     ImportCollision(String, String),
+    /// Import naming a member instead of a root shape.
+    MemberImport(String),
     /// Import naming an undefined shape.
     UnknownImport(String),
     /// Member targeting an undefined shape.
@@ -129,6 +131,7 @@ impl fmt::Display for DiagnosticKind {
             Self::ImportCollision(id, import) => {
                 write!(f, "declaration {id} conflicts with import {import}")
             }
+            Self::MemberImport(id) => write!(f, "cannot import member {id}"),
             Self::UnknownImport(id) => write!(f, "unknown import {id}"),
             Self::UnknownTarget(id) => write!(f, "unknown target {id}"),
             Self::TraitTarget(id) => write!(f, "trait definition {id} cannot be a member target"),
