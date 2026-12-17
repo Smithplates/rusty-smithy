@@ -9,6 +9,115 @@ use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
 use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
+
+#[test_case([0, 1, 2], "integer", false; "integer ABC")]
+#[test_case([0, 2, 1], "integer", false; "integer ACB")]
+#[test_case([1, 0, 2], "integer", false; "integer BAC")]
+#[test_case([1, 2, 0], "integer", false; "integer BCA")]
+#[test_case([2, 0, 1], "integer", false; "integer CAB")]
+#[test_case([2, 1, 0], "integer", false; "integer CBA")]
+#[test_case([0, 1, 2], "string", false; "inverse ABC")]
+#[test_case([0, 2, 1], "string", false; "inverse ACB")]
+#[test_case([1, 0, 2], "string", false; "inverse BAC")]
+#[test_case([1, 2, 0], "string", false; "inverse BCA")]
+#[test_case([2, 0, 1], "string", false; "inverse CAB")]
+#[test_case([2, 1, 0], "string", false; "inverse CBA")]
+#[test_case([0, 1, 2], "integer", true; "transitive ABC")]
+#[test_case([0, 2, 1], "integer", true; "transitive ACB")]
+#[test_case([1, 0, 2], "integer", true; "transitive BAC")]
+#[test_case([1, 2, 0], "integer", true; "transitive BCA")]
+#[test_case([2, 0, 1], "integer", true; "transitive CAB")]
+#[test_case([2, 1, 0], "integer", true; "transitive CBA")]
+fn inherited_member_default_uses_the_consumers_target_group(
+    order: [usize; 3],
+    target: &str,
+    transitive: bool,
+) {
+    const BRIDGE: &str = "\n@mixin structure Bridge with [M] {}";
+    let integer = parse_document(&format!(
+        "{HEADER}@default(1) integer K\n@mixin structure M {{x: K = 1\n}}"
+    ))
+    .unwrap();
+    let bridge = if transitive { BRIDGE } else { "" };
+    let string = parse_document(&format!(
+        "{HEADER}string K\n@mixin structure M {{x: K}}{bridge}"
+    ))
+    .unwrap();
+    let parent = if transitive { "Bridge" } else { "M" };
+    let consumer = parse_document(&format!(
+        "{HEADER}{target} K\nstructure S with [{parent}] {{}}"
+    ))
+    .unwrap();
+    let files = [
+        ("integer", &integer),
+        ("string", &string),
+        ("consumer", &consumer),
+    ];
+    if transitive {
+        let isolated = parse_document(&format!(
+            "{HEADER}{target} K{BRIDGE}\nstructure S with [Bridge] {{}}"
+        ))
+        .unwrap();
+        assert!(assemble(&[files[0], ("consumer", &isolated)]).is_ok());
+    } else {
+        let provider = usize::from(target == "string");
+        assert!(assemble(&[files[provider], files[2]]).is_ok());
+    }
+    let report = assemble_with_diagnostics(&order.map(|i| files[i]));
+    let minority = usize::from(target == "integer");
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .map(|d| &d.kind)
+            .collect::<Vec<_>>(),
+        vec![&Kind::IncompatibleShape("example#K".into()); 1 + usize::from(order[0] == minority)],
+        "{report:?}"
+    );
+}
+
+#[test_case([0, 1, 2]; "integer provider first")]
+#[test_case([1, 0, 2]; "string provider first")]
+fn inherited_integer_default_still_validates_in_the_matching_consumer(order: [usize; 3]) {
+    let integer_text = format!("{HEADER}integer K\n@mixin structure M {{x: K = \"bad\"\n}}");
+    let consumer_text = format!("{HEADER}integer K\nstructure S with [M] {{}}");
+    let integer = parse_document(&integer_text).unwrap();
+    let string = parse_document(&format!("{HEADER}string K\n@mixin structure M {{x: K}}")).unwrap();
+    let consumer = parse_document(&consumer_text).unwrap();
+    let files = [
+        ("integer", &integer),
+        ("string", &string),
+        ("consumer", &consumer),
+    ];
+    let expected = [
+        ("integer", "example#M$x", &integer_text, "\"bad\""),
+        ("consumer", "example#S$x", &consumer_text, "S"),
+    ];
+    let control = assemble_with_diagnostics(&[files[0], files[2]]);
+    assert_eq!(control.diagnostics.len(), expected.len(), "{control:?}");
+    let report = assemble_with_diagnostics(&order.map(|i| files[i]));
+    let (conflicts, defaults): (Vec<_>, Vec<_>) = report
+        .diagnostics
+        .into_iter()
+        .partition(|d| d.kind == Kind::IncompatibleShape("example#K".into()));
+    assert_eq!(
+        conflicts.len(),
+        1 + usize::from(order[0] == 1),
+        "{conflicts:?}"
+    );
+    assert_eq!(defaults.len(), expected.len(), "{defaults:?}");
+    for (source, id, text, token) in expected {
+        let kind = Kind::InvalidDefaultValue(id.into());
+        let diagnostic = defaults
+            .iter()
+            .find(|d| d.kind == kind)
+            .unwrap_or_else(|| panic!("{defaults:?}"));
+        assert!(control.diagnostics.contains(diagnostic));
+        assert_eq!(diagnostic.primary.source, source);
+        assert_eq!(&text[diagnostic.primary.span.clone()], token);
+    }
+}
+
 const INHERITING_K: &str = "@mixin @default(1) integer Base\n\
     @mixin integer M with [Base]\n\
     integer K with [M]\n\

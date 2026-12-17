@@ -27,6 +27,7 @@ pub(in crate::mixins) struct Provider<'d> {
 }
 
 type Occurrence = (String, usize);
+type MemberDefaultContexts<'a> = HashMap<(&'a str, usize), HashMap<DefaultGroup, usize>>;
 
 #[derive(Default)]
 pub(crate) struct Occurrences {
@@ -121,6 +122,16 @@ impl Occurrences {
         } else {
             fallback.map_or(DefaultSelection::Missing, DefaultSelection::Unique)
         }
+    }
+
+    pub(crate) fn default_parent_file(
+        &self,
+        parent: &str,
+        owner: usize,
+        fallback: usize,
+    ) -> Option<usize> {
+        let root = parent.split_once('$').map_or(parent, |(root, _)| root);
+        self.select_root(root, [owner], Some(fallback)).file()
     }
 
     pub(crate) fn is_rejected(&self, member: &str, file: usize) -> Option<bool> {
@@ -519,13 +530,59 @@ impl<'d> LocalMixins<'d> {
     }
 
     pub(crate) fn settle_defaults(&self, defaults: &mut defaults::Sources) {
+        let contexts = self.member_default_contexts();
         for scope in &self.default_parents {
             let (id, file) = &scope.owner;
-            defaults.inherit_occurrence_default(id, *file, (&scope.parents, scope.incomplete));
+            defaults.inherit_occurrence_default(
+                id,
+                (*file, None),
+                (&scope.parents, scope.incomplete),
+            );
             for (member, parents) in &scope.members {
-                defaults.inherit_occurrence_default(member, *file, (parents, scope.incomplete));
+                if let Some(targets) = contexts.get(&(member.as_str(), *file)) {
+                    for &target_file in targets.values() {
+                        defaults.inherit_occurrence_default(
+                            member,
+                            (*file, Some(target_file)),
+                            (parents, scope.incomplete),
+                        );
+                    }
+                }
             }
         }
+    }
+
+    fn member_default_contexts(&self) -> MemberDefaultContexts<'_> {
+        let mut contexts = MemberDefaultContexts::new();
+        // Pass each distinct consumer target group to its suppliers before
+        // settling defaults in provider order.
+        for scope in self.default_parents.iter().rev() {
+            let owner = scope.owner.1;
+            for (member, parents) in &scope.members {
+                let key = (member.as_str(), owner);
+                let mut targets = contexts.remove(&key).unwrap_or_default();
+                if let Some(group) = self.occurrences.default_group(member, owner, None) {
+                    let _ = targets.entry(group).or_insert(owner);
+                }
+                for (parent, file) in parents {
+                    let Some(provider) = self.occurrences.default_parent_file(parent, owner, *file)
+                    else {
+                        continue;
+                    };
+                    let supplied = contexts.entry((parent.as_str(), provider)).or_default();
+                    for &target_file in targets.values() {
+                        if let Some(group) =
+                            self.occurrences
+                                .default_group(parent, provider, Some(target_file))
+                        {
+                            let _ = supplied.entry(group).or_insert(target_file);
+                        }
+                    }
+                }
+                drop(contexts.insert(key, targets));
+            }
+        }
+        contexts
     }
 
     fn index_occurrences<'a>(

@@ -27,7 +27,7 @@ pub(super) struct Sources {
     pub(super) enum_wires: LocalWires,
     pub(super) occurrences: Rc<mixins::Occurrences>,
     checked_defaults: RefCell<HashSet<String>>,
-    inherited: HashMap<String, HashMap<usize, InheritedDefault>>,
+    inherited: HashMap<String, HashMap<(usize, DefaultGroup), InheritedDefault>>,
 }
 
 #[derive(Clone)]
@@ -157,11 +157,16 @@ impl Sources {
         })
     }
 
-    fn group_application(&self, id: &str, occurrence: usize) -> GroupApplication<'_> {
+    fn group_application(
+        &self,
+        id: &str,
+        occurrence: usize,
+        target_file: Option<usize>,
+    ) -> GroupApplication<'_> {
         let Some(applications) = self.locals(id) else {
             return GroupApplication::Absent;
         };
-        let group = self.occurrences.default_group(id, occurrence, None);
+        let group = self.occurrences.default_group(id, occurrence, target_file);
         match group.and_then(|group| applications.shared.get(&group)) {
             Some(Some((file, index))) => GroupApplication::Known(&applications.files[file][*index]),
             Some(None) => GroupApplication::Unavailable,
@@ -177,19 +182,26 @@ impl Sources {
         &self,
         id: &str,
         owner: usize,
+        target_file: Option<usize>,
     ) -> Option<impl Iterator<Item = &LocalDefault>> {
         let applications = self.locals(id)?;
-        let group = self.occurrences.default_group(id, owner, None)?;
+        let group = self.occurrences.default_group(id, owner, target_file)?;
         let files = applications.ambiguous_groups.get(&group)?;
         Some(files.iter().flat_map(|file| &applications.files[file]))
     }
 
-    fn inherited_at(&self, id: &str, file: usize) -> Option<&InheritedDefault> {
+    fn inherited_at(
+        &self,
+        id: &str,
+        file: usize,
+        target_file: Option<usize>,
+    ) -> Option<&InheritedDefault> {
+        let group = self.occurrences.default_group(id, file, target_file)?;
         self.inherited
             .get(id)
-            .and_then(|owners| owners.get(&file))
+            .and_then(|owners| owners.get(&(file, group)))
             .or_else(|| {
-                self.ambiguous_applications(id, file)
+                self.ambiguous_applications(id, file, target_file)
                     .map(|_| &InheritedDefault::Unavailable)
             })
     }
@@ -197,15 +209,18 @@ impl Sources {
     pub(super) fn inherit_occurrence_default(
         &mut self,
         id: &str,
-        owner: usize,
+        (owner, target_file): (usize, Option<usize>),
         (parents, incomplete): (&[(String, usize)], bool),
     ) {
         if self.local.is_none() {
             return;
         }
+        let Some(group) = self.occurrences.default_group(id, owner, target_file) else {
+            return;
+        };
         let mut inherited = if incomplete
             || matches!(
-                self.group_application(id, owner),
+                self.group_application(id, owner, target_file),
                 GroupApplication::Unavailable
             ) {
             InheritedDefault::Unavailable
@@ -214,14 +229,11 @@ impl Sources {
                 .iter()
                 .rev()
                 .find_map(|(parent, file)| {
-                    let root = parent
-                        .split_once('$')
-                        .map_or(parent.as_str(), |(root, _)| root);
-                    let selected = self.occurrences.select_root(root, [owner], Some(*file));
-                    let Some(file) = selected.file() else {
+                    let Some(file) = self.occurrences.default_parent_file(parent, owner, *file)
+                    else {
                         return Some(InheritedDefault::Unavailable);
                     };
-                    match self.group_application(parent, file) {
+                    match self.group_application(parent, file, target_file) {
                         GroupApplication::Known(local) => {
                             return local.value.clone().map(InheritedDefault::Known);
                         }
@@ -230,7 +242,7 @@ impl Sources {
                         }
                         GroupApplication::Absent => {}
                     }
-                    match self.inherited_at(parent, file) {
+                    match self.inherited_at(parent, file, target_file) {
                         None | Some(InheritedDefault::Absent) => None,
                         Some(inherited) => Some(inherited.clone()),
                     }
@@ -239,7 +251,7 @@ impl Sources {
         };
         // An unresolved application only matters to its eligible groups. An
         // inherited value still holds if every possible application repeats it.
-        if let Some(mut applications) = self.ambiguous_applications(id, owner)
+        if let Some(mut applications) = self.ambiguous_applications(id, owner, target_file)
             && !matches!(&inherited, InheritedDefault::Known(value) if applications.all(|local| {
                 local.complete && local.value.as_ref().is_some_and(|other| metadata::are_equal(value, other))
             }))
@@ -250,7 +262,7 @@ impl Sources {
             self.inherited
                 .entry(id.into())
                 .or_default()
-                .insert(owner, inherited),
+                .insert((owner, group), inherited),
         );
     }
 
@@ -650,10 +662,11 @@ impl Occurrence<'_, '_, '_> {
     ) -> Option<(&Value, Option<&SourceRange>)> {
         let (defaults, _) = self.checks;
         if let Some(site) = selected {
-            if let GroupApplication::Known(local) = defaults.group_application(target, site.0) {
+            if let GroupApplication::Known(local) = defaults.group_application(target, site.0, None)
+            {
                 return Some((local.value.as_ref()?, Some(&local.location)));
             }
-            if let Some(inherited) = defaults.inherited_at(target, site.0) {
+            if let Some(inherited) = defaults.inherited_at(target, site.0, None) {
                 return match inherited {
                     InheritedDefault::Known(value) => Some((value, None)),
                     InheritedDefault::Absent | InheritedDefault::Unavailable => None,
@@ -748,11 +761,11 @@ impl Occurrence<'_, '_, '_> {
         };
         if is_complete
             && matches!(
-                defaults.group_application(id, self.owner.0),
+                defaults.group_application(id, self.owner.0, None),
                 GroupApplication::Absent
             )
         {
-            let inherited = match defaults.inherited_at(id, self.owner.0) {
+            let inherited = match defaults.inherited_at(id, self.owner.0, None) {
                 Some(InheritedDefault::Unavailable) => None,
                 Some(InheritedDefault::Known(value)) => Some(Some(value)),
                 None if is_canonical => Some(self.inherited_default(id)),
