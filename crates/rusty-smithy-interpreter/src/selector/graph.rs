@@ -133,7 +133,7 @@ pub(super) struct Graph<'a> {
     pub root_count: usize,
     pub has_missing_errors: bool,
     pub string_targets: Vec<usize>,
-    blocked_operations: BTreeSet<usize>,
+    check_relationship_evidence: bool,
     missing: Vec<MissingEdge<'a>>,
 }
 
@@ -199,34 +199,38 @@ impl<'a> Graph<'a> {
             }
         }
         graph.link_declared(recovery.map(|r| r.missing_members));
-        if recovery.is_some_and(|r| r.service.is_none()) {
-            // Shared endpoints must retain every owner for reverse predicates.
-            for dest in graph.root_count..graph.nodes.len() {
-                if let [("operation", owner)] = graph.nodes[dest].reverse.as_slice()
-                    && graph.nodes[*owner].kind == "service"
-                {
-                    let _ = graph.blocked_operations.insert(dest);
+        graph.check_relationship_evidence = recovery.is_some_and(|r| r.service.is_none())
+            && graph.nodes[graph.root_count..].iter().any(|node| {
+                node.reverse.iter().any(|&(label, owner)| {
+                    label == "operation" && graph.nodes[owner].kind == "service"
+                })
+            });
+        graph
+    }
+
+    pub(super) fn without_invalid_relationships(&self, model: &Model) -> Option<Self> {
+        if !self.check_relationship_evidence {
+            return None;
+        }
+        let mut graph = None;
+        for (id, shape) in &model.shapes {
+            if let Some(entity) = shape.entity() {
+                for edge in entity.relationships() {
+                    if let Some(&dest) = self.ids.get(edge.target)
+                        && model
+                            .check_relationship(id, edge.role, edge.target)
+                            .is_err()
+                    {
+                        graph.get_or_insert_with(|| self.clone()).unlink(
+                            self.ids[id],
+                            relationship_label(edge.role),
+                            dest,
+                        );
+                    }
                 }
             }
         }
         graph
-    }
-
-    pub(super) fn without_blocked_operations(&self) -> Option<Self> {
-        if self.blocked_operations.is_empty() {
-            return None;
-        }
-        let mut graph = self.clone();
-        for dest in std::mem::take(&mut graph.blocked_operations) {
-            graph.nodes[dest].reverse.clear();
-        }
-        for node in &mut graph.nodes {
-            if node.kind == "service" {
-                node.forward
-                    .retain(|(_, dest)| !self.blocked_operations.contains(dest));
-            }
-        }
-        Some(graph)
     }
 
     fn add(&mut self, id: &str, kind: &'static str, model: &'a Model) {
@@ -262,6 +266,15 @@ impl<'a> Graph<'a> {
     fn link(&mut self, source: usize, label: &'static str, dest: usize) {
         self.nodes[source].forward.push((label, dest));
         self.nodes[dest].reverse.push((label, source));
+    }
+
+    fn unlink(&mut self, source: usize, label: &'static str, dest: usize) {
+        self.nodes[source]
+            .forward
+            .retain(|&edge| edge != (label, dest));
+        self.nodes[dest]
+            .reverse
+            .retain(|&edge| edge != (label, source));
     }
 
     fn relationship(
@@ -410,15 +423,7 @@ impl<'a> Graph<'a> {
                 self.nodes[source].version = Some(service.version.as_deref().unwrap_or_default());
             }
             for edge in entity.relationships() {
-                let label = match edge.role {
-                    "errors" => "error",
-                    "operations" => "operation",
-                    "resources" => "resource",
-                    "identifiers" => "identifier",
-                    "properties" => "property",
-                    "collectionOperations" => "collectionOperation",
-                    lifecycle => lifecycle,
-                };
+                let label = relationship_label(edge.role);
                 self.relationship(source, label, edge.target, target_kind(label));
             }
             return;
@@ -438,5 +443,17 @@ impl<'a> Graph<'a> {
                 }
             }
         }
+    }
+}
+
+fn relationship_label(role: &'static str) -> &'static str {
+    match role {
+        "errors" => "error",
+        "operations" => "operation",
+        "resources" => "resource",
+        "identifiers" => "identifier",
+        "properties" => "property",
+        "collectionOperations" => "collectionOperation",
+        lifecycle => lifecycle,
     }
 }

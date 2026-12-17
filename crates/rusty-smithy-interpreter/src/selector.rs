@@ -761,16 +761,16 @@ impl Graph<'_> {
 
     fn possible_targets(
         &self,
-        stripped: &OnceCell<Option<Self>>,
+        (model, stripped): (&Model, &OnceCell<Option<Self>>),
         selector: &str,
         steps: &Selector<'_>,
         applications: &[(&str, &str)],
     ) -> Rc<Matches> {
         let mut matches = self.typed_targets(selector, steps, applications);
-        // A declared operation defeats negation, but cannot alone justify
-        // a positive match when another error blocks recovery.
+        // Keep declared operation edges. A match that also uses a concrete
+        // entity relationship needs evidence independent of invalid edges.
         if !matches.is_empty()
-            && let Some(graph) = stripped.get_or_init(|| self.without_blocked_operations())
+            && let Some(graph) = stripped.get_or_init(|| self.without_invalid_relationships(model))
             && let Ok(steps) = parser::parse(selector)
         {
             let independent = graph.typed_targets(selector, &steps, applications);
@@ -1599,7 +1599,8 @@ impl Model {
                 continue;
             }
             let graph = graph.get_or_init(|| Graph::new(self, recovery));
-            let matches = graph.possible_targets(&stripped, selector, &steps, &applications);
+            let matches =
+                graph.possible_targets((self, &stripped), selector, &steps, &applications);
             let incomplete = || {
                 incomplete
                     .get_or_init(|| {
@@ -1620,7 +1621,7 @@ impl Model {
                         let graph = incomplete()?;
                         let steps = parser::parse(selector).ok()?;
                         Some(graph.possible_targets(
-                            &stripped_incomplete,
+                            (self, &stripped_incomplete),
                             selector,
                             &steps,
                             &applications,

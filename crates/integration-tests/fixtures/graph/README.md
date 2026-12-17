@@ -46,15 +46,15 @@ events as `[Read, Missing]`, with the `DANGER` at 10:18. Rust reports only
 `InvalidRelationship`. Both edits previously caused a second Rust error on
 `@rank(5)` because the service could no longer reach `Branch`.
 
-A selector that only requires the operation role can use a placeholder
-when the unresolved service binding is the sole blocking error. This
-does not require a declared operation or bind any real operation.
-The declared role defeats `service:not(-[operation]-> operation)` even
-when another error blocks repair. In that case a match must also hold
-without the isolated placeholder, so it cannot justify traversal through
-another invalid relationship.
-With `Api.operations: [Missing]` and `Other.operations: [Absent]`, pinned
-Java reports only the two unresolved references and syntactic ID events.
+A declared unresolved operation satisfies
+`service:test(-[operation]-> operation)` and defeats its negation even
+when other errors block concrete repair. The placeholder cannot supply
+an operation's input or output. Additional traversal must be supported
+without relying on invalid concrete entity relationships.
+Pinned Java reports only the unresolved references and syntactic ID
+events with `Api.operations: [Missing]`, whether `Other` is absent,
+references `Absent`, or shares `Missing`. Java accepts the positive
+selector with a valid binding and reports `TraitTarget` with `operations: []`.
 After both operations are defined, Java reports `TraitTarget` on `Api`
 for the negated selector.
 When multiple operation references share a missing ID, their placeholder

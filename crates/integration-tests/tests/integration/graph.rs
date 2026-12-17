@@ -148,6 +148,11 @@ fn selector_retry_requires_valid_assembly(extra: &str, kind: Kind) {
     [missing_operation(), (Kind::InvalidRelationship { property: "resources", target: "example#Text".into() }, "Text")];
     "invalid service resource"
 )]
+#[test_case(
+    "resources: [Text]", "", "string:test(<-[resource]- service:test(-[operation]-> operation))",
+    [missing_operation(), (Kind::InvalidRelationship { property: "resources", target: "example#Text".into() }, "Text")];
+    "invalid service resource in reverse"
+)]
 fn selector_retry_requires_valid_relationships(
     resources: &str,
     input: &str,
@@ -300,17 +305,48 @@ service Api {{ operations: [Missing] }}
     check_errors(&source, &expected);
 }
 
-#[test_case(""; "no declared operations")]
-#[test_case("operation Read {}\noperation Write {}"; "multiple declared operations")]
-fn missing_operation_still_has_a_known_role(operations: &str) {
+#[test_case("", None; "no declared operations")]
+#[test_case("operation Read {}\noperation Write {}", None; "multiple declared operations")]
+#[test_case("service Other { operations: [Absent] }", Some("Absent"); "distinct unresolved operations")]
+#[test_case("service Other { operations: [Missing] }", Some("Missing"); "shared unresolved operation")]
+fn missing_operation_still_has_a_known_role(extra: &str, other: Option<&str>) {
     let source = format!(
         r#"$version: "2.0"
 namespace example
 @trait(selector: "service:test(-[operation]-> operation)") structure mark {{}}
 @mark service Api {{ operations: [Missing] }}
-{operations}"#
+{extra}"#
     );
-    check_errors(&source, &[missing_operation()]);
+    let mut expected = vec![missing_operation()];
+    if let Some(target) = other {
+        expected.push((Kind::UnknownTarget(format!("example#{target}")), target));
+    }
+    check_errors(&source, &expected);
+}
+
+#[test]
+fn declared_operation_role_with_valid_resource() {
+    check_errors(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "service:test(-[operation]-> operation) -[resource]-> resource")
+structure mark {}
+service Api { operations: [Missing], resources: [R] }
+service Other { operations: [Absent], resources: [Text] }
+@mark resource R {}
+string Text"#,
+        &[
+            missing_operation(),
+            (Kind::UnknownTarget("example#Absent".into()), "Absent"),
+            (
+                Kind::InvalidRelationship {
+                    property: "resources",
+                    target: "example#Text".into(),
+                },
+                "Text",
+            ),
+        ],
+    );
 }
 
 #[test_case("", "service:not(-[operation]-> operation)"; "typed operation defeats negation")]
