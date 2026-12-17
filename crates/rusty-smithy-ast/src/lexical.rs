@@ -60,7 +60,10 @@ pub fn number_prefix_with_tags(rest: &str, starts_tag: impl FnOnce(&str) -> bool
         let digits = signed_digits.unwrap_or(exponent);
         let after = digits.trim_start_matches(is_digit);
         let has_digits = digits.len() != after.len();
-        if signed_digits.is_some() || starts_tag(after) || !starts_adjacent_id(after, has_digits) {
+        if signed_digits.is_some()
+            || (has_digits && starts_tag(after))
+            || !starts_adjacent_id(after, has_digits)
+        {
             tail = after;
             valid &= has_digits;
         }

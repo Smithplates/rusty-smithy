@@ -26,6 +26,9 @@ Differences under the [2.1 grammar](https://smithy.io/2.0/spec/idl.html#tagged-s
   namespaces: `[1e2#hex "61"]` contains `1`, `e2#hex`, and `"61"`.
   Java reads `100.0` and `"YQ=="`, and rejects `"hello"` in place of `"61"`.
   Write `[1e2 #hex "61"]` to unambiguously separate the number and tag.
+  Without exponent digits, Rust reads `[1e#re"x"]` as three adjacent
+  values: `1`, the ID `e`, and `"x"`. Java rejects `1e` as an invalid number.
+  Both require digits after an exponent sign.
 - Both reject paired triple quotes without a newline, such as `[#re"""a"""]`.
   Write `[#re"", "a", ""]` for three strings instead.
 - Java combines `#hex "a b"` into `"qw=="` and rejects `#hex "ff,00"`.

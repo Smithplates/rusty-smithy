@@ -71,10 +71,12 @@ fn spaced_tag_after_identifier_decodes_raw_only_escapes(tagged: &str, expected: 
     assert_eq!(items[1].kind, NodeKind::String(expected.into()));
 }
 
-#[test_case("61"; "valid hex")]
-#[test_case("hello"; "ordinary string")]
-fn spaced_string_keeps_exponent_like_namespace(body: &str) {
-    let source = format!("$version:\"2.1\"\nmetadata x=[1e2#hex \"{body}\"]");
+#[test_case("2.1", "e2#hex", " ", "61"; "spaced valid hex")]
+#[test_case("2.1", "e2#hex", " ", "hello"; "spaced ordinary string")]
+#[test_case("2", "e", "#re", "x"; "lowercase id before adjacent tag")]
+#[test_case("2.1", "E", "#re", "x"; "uppercase id before adjacent tag")]
+fn preserves_exponent_like_id_before_string(version: &str, id: &str, separator: &str, body: &str) {
+    let source = format!("$version:\"{version}\"\nmetadata x=[1{id}{separator}\"{body}\"]");
     let doc = parse_document(&source).unwrap();
     let StatementKind::Metadata { value, .. } = &doc.statements[1].kind else {
         panic!("expected metadata");
@@ -84,7 +86,8 @@ fn spaced_string_keeps_exponent_like_namespace(body: &str) {
     };
     assert_eq!(items.len(), 3);
     assert_eq!(items[0].kind, NodeKind::Number("1".into()));
-    assert_eq!(items[1].kind, NodeKind::ShapeId("e2#hex".into()));
+    assert_eq!(items[1].kind, NodeKind::ShapeId(id.into()));
+    assert_eq!(&source[items[1].span.clone()], id);
     assert_eq!(items[2].kind, NodeKind::String(body.into()));
 }
 
