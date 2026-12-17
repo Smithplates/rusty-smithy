@@ -54,6 +54,10 @@ fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
 }
 
 impl Part<'_> {
+    fn is_anonymous(&self) -> bool {
+        matches!(self, Self::Shape(vertex, _) if vertex.id.is_empty())
+    }
+
     fn descend(self, segment: Segment<'_>, out: &mut Vec<Self>) {
         match (self, segment) {
             // Bindings belong to the traversal, even on an anonymous recovery vertex.
@@ -192,9 +196,7 @@ impl<'a> Resolved<'a> {
             );
             let mut next = Vec::new();
             for value in parts {
-                if matches!(value, Part::Shape(vertex, _) if vertex.id.is_empty())
-                    && !matches!(segment, Key("var"))
-                {
+                if value.is_anonymous() && !matches!(segment, Key("var")) {
                     unavailable = true;
                 } else {
                     value.descend(segment, &mut next);
@@ -202,6 +204,8 @@ impl<'a> Resolved<'a> {
             }
             parts = next;
         }
+        // A direct capture can establish presence without a comparable identity.
+        unavailable |= parts.iter().any(Part::is_anonymous);
         Self {
             parts,
             projected,

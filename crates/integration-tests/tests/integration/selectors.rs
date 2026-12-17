@@ -155,6 +155,7 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure $fields(> member) [var|fields='']", "@mark structure S with [Missing] {}", true; "anonymous member projection has no text")]
 #[test_case("structure $fields(> member) [var|fields|(first)='']", "@mark structure S with [Missing] {}", true; "first anonymous member has no text")]
 #[test_case("structure $fields(> member) [var|fields]", "@mark structure S with [Missing] {}", false; "anonymous member still satisfies capture presence")]
+#[test_case("structure $f(> member) [@: @{var|f} {!=} @{var|f}]", "@mark structure S with [Missing] {}", true; "anonymous capture cannot prove self inequality")]
 #[test_case("structure $s(*) :test(> member [var|s])", "@mark structure S with [Missing] {}", false; "anonymous member reads outer capture")]
 #[test_case("structure $s(*) :test(> member [@var|s: @{id|name}=S])", "@mark structure S with [Missing] {}", false; "anonymous member scopes over captured owner")]
 #[test_case("structure $s(*) :test(> member [@: S = @{var|s|id|name}])", "@mark structure S with [Missing] {}", false; "anonymous member reads scoped capture operand")]
@@ -401,6 +402,7 @@ fn unused_definition_with_invalid_trait_key() {
 #[test_case("[@var|s|trait: @{'example#Foo$bar$baz'} = x]", 17; "invalid member ID in captured trait scope")]
 #[test_case("[@var|s|trait: @{'Foo$1'} = x]", 17; "invalid relative member ID in captured trait scope")]
 #[test_case("[id = @{id}]", 6; "relative operand outside scope")]
+#[test_case("$s(*) [var|s|trait|(length)|bogus ?= false]", 28; "unknown property on captured trait length")]
 fn invalid_attribute_offset(selector: &str, expected: usize) {
     assert_eq!(check_malformed_selector(selector, "string S"), expected);
 }

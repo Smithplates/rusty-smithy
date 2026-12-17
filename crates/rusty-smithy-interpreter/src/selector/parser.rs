@@ -350,12 +350,12 @@ impl PathKind {
                 Self::Id
             }
             (Self::Traits, Key(name)) => Parser(name).is_trait_id().then_some(Self::Dynamic)?,
-            (Self::Traits, Segment::Values | Segment::Length) => Self::Dynamic,
+            (Self::Traits, Segment::Values) => Self::Dynamic,
             (Self::Shape | Self::Service, Key("id")) => Self::Id,
             (Self::Service, Key("version")) | (Self::Id, Key("name" | "member" | "namespace")) => {
                 Self::Text
             }
-            (Self::Id | Self::Text, Segment::Length) => Self::Length,
+            (Self::Id | Self::Text | Self::Traits, Segment::Length) => Self::Length,
             (Self::Text | Self::Length, Segment::First) => Self::Absent,
             (Self::Dynamic | Self::Absent, _) => self,
             _ => return None,
