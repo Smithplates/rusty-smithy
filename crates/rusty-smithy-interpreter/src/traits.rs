@@ -108,10 +108,7 @@ impl File<'_> {
             });
         }
         for annotation in traits {
-            let (id, exists, import) =
-                shape_id::resolve(&annotation.id.value, scope, declarations, |shape| {
-                    shape.is_public
-                });
+            let (id, exists, import) = shape_id::resolve(&annotation.id.value, scope, declarations);
             let related = import.map(|target| SourceRange::new(source, &target.span));
             let (kind, is_user_trait_reference) = if let Some((_, shape)) = declarations.get(&id) {
                 // `apply` can provide `@trait` in any file. Verify after all applications.
@@ -126,7 +123,7 @@ impl File<'_> {
                 };
                 (kind, true)
             } else if let Some(shape) =
-                prelude::lookup(&id).filter(|shape| shape.is_public && shape.is_trait)
+                prelude::lookup(&id).filter(|shape| exists && shape.is_trait)
             {
                 (shape.kind, false)
             } else {
@@ -217,8 +214,7 @@ pub(super) fn collect(
                 }
             }
             StatementKind::Apply { target, traits, .. } => {
-                let (id, exists, import) =
-                    shape_id::resolve(&target.value, scope, declarations, |shape| shape.is_public);
+                let (id, exists, import) = shape_id::resolve(&target.value, scope, declarations);
                 let kind = if !exists {
                     Kind::UnknownApplyTarget(id)
                 } else if prelude::lookup(id.split('$').next().unwrap_or_default()).is_some() {

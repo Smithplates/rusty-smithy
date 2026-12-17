@@ -436,6 +436,8 @@ fn reports_unattached_member_and_shape_documentation() {
 #[test_case("structure S {}\napply S$name { @required }", "S$name", DiagnosticKind::UnknownApplyTarget("example.traits#S$name".into()); "block")]
 #[test_case("apply String @tags", "String", DiagnosticKind::ImmutablePrelude("smithy.api#String".into()); "immutable prelude")]
 #[test_case("@String string S", "String", DiagnosticKind::NotATrait("smithy.api#String".into()); "prelude data")]
+#[test_case("apply smithy.api#TraitDiffRule @tags", "smithy.api#TraitDiffRule", DiagnosticKind::UnknownApplyTarget("smithy.api#TraitDiffRule".into()); "private prelude apply outside defining namespace")]
+#[test_case("@smithy.api#TraitDiffRule string S", "smithy.api#TraitDiffRule", DiagnosticKind::UnknownTrait("smithy.api#TraitDiffRule".into()); "private prelude trait outside defining namespace")]
 #[test_case("@S string S", "S", DiagnosticKind::NotATrait("example.traits#S".into()); "user data")]
 #[test_case("@trait structure T {}\nstructure S { x: T }", "T", DiagnosticKind::TraitTarget("example.traits#T".into()); "trait as data")]
 #[test_case("@tags([Ghost]) string S", "Ghost", DiagnosticKind::UnknownTraitValueTarget("example.traits#Ghost".into()); "unknown trait argument")]
@@ -774,6 +776,34 @@ fn resolves_private_prelude_trait_arguments_in_defining_namespace(
         model.traits["smithy.api#S"]["smithy.api#note"],
         Value::String(expected.into())
     );
+}
+
+#[test_case("apply TraitDiffRule @documentation(\"extra\")", "TraitDiffRule", &DiagnosticKind::ImmutablePrelude("smithy.api#TraitDiffRule".into()); "apply to shape")]
+#[test_case("apply TraitDiffRule$change @documentation(\"extra\")", "TraitDiffRule$change", &DiagnosticKind::ImmutablePrelude("smithy.api#TraitDiffRule$change".into()); "apply to member")]
+#[test_case("@TraitDiffRule string S", "TraitDiffRule", &DiagnosticKind::NotATrait("smithy.api#TraitDiffRule".into()); "use as trait")]
+#[test_case("apply TraitDiffRule$missing @documentation(\"extra\")", "TraitDiffRule$missing", &DiagnosticKind::UnknownApplyTarget("smithy.api#TraitDiffRule$missing".into()); "apply to missing member")]
+fn diagnoses_imported_private_prelude_applications(
+    body: &str,
+    reference: &str,
+    expected: &DiagnosticKind,
+) {
+    let import = "smithy.api#TraitDiffRule";
+    let source = format!("namespace smithy.api\nuse {import}\n{body}");
+    let doc = parse_document(&source).unwrap();
+    let files = [("test", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected a single application diagnostic");
+    };
+    assert_eq!(&error.kind, expected);
+    assert_eq!(error.primary.source, "test");
+    assert_eq!(&source[error.primary.span.clone()], reference);
+    let related = error.related.as_ref().unwrap();
+    assert_eq!(related.source, "test");
+    assert_eq!(&source[related.span.clone()], import);
+    let first = assemble(&files).unwrap_err();
+    assert_eq!(first, error.clone().into());
 }
 
 #[test_case(

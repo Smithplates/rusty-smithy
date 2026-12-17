@@ -55,6 +55,11 @@ pinned Java 1.75.1 accepts the model without events. Rust emits
 retains the model. If a member uses the import, Rust also emits `UnknownTarget`
 and drops the model; Java emits `PrivateAccess`.
 
+Within `smithy.api`, Rust resolves `TraitDiffRule` and its `$change` member but
+rejects `apply` with `ImmutablePrelude`. Pinned Java 1.75.1 reports both
+targets as unknown. Java accepts `@TraitDiffRule` on a shape in that namespace;
+Rust reports `NotATrait` because the prelude shape lacks `@trait`.
+
 Java accepts `metadata ref = TraitDiffRule` and `metadata ref = http$missing`;
 Rust requires public prelude roots and checks that referenced members exist.
 For `metadata ref = Missing`, both report `DANGER`: Rust emits
