@@ -370,24 +370,35 @@ impl Model {
         while !pending_unions.is_empty()
             && let Some(id) = terminating.pop()
         {
-            if let Some(containers) = parents.remove(id) {
-                for parent in containers {
-                    // A union needs one terminating alternative, a structure
-                    // needs every required member (including repeated targets).
-                    let is_terminating = if let Some(count) = remaining.get_mut(parent) {
-                        *count -= 1;
-                        *count == 0
-                    } else {
-                        pending_unions.remove(parent)
-                    };
-                    if is_terminating {
-                        terminating.push(parent);
-                    }
+            for parent in parents.remove(id).into_iter().flatten() {
+                // A union needs one terminating alternative, a structure
+                // needs every required member (including repeated targets).
+                let is_terminating = if let Some(count) = remaining.get_mut(parent) {
+                    *count -= 1;
+                    *count == 0
+                } else {
+                    pending_unions.remove(parent)
+                };
+                if is_terminating {
+                    terminating.push(parent);
                 }
             }
         }
-        add_cycles(&edges, &mut pending_unions);
-        pending_unions
+        let mut invalid = BTreeSet::new();
+        if !pending_unions.is_empty() {
+            // Report only unions in a cycle, excluding incoming paths.
+            let is_blocked = |id: &str| {
+                pending_unions.contains(id) || remaining.get(id).is_some_and(|&count| count > 0)
+            };
+            parents.retain(|id, dependents| {
+                dependents.retain(|parent| is_blocked(parent));
+                is_blocked(id) && !dependents.is_empty()
+            });
+            add_cycles(&parents, &mut invalid);
+            invalid.retain(|id| pending_unions.contains(id));
+        }
+        add_cycles(&edges, &mut invalid);
+        invalid
     }
 }
 

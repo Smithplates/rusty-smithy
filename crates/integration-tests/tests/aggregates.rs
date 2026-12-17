@@ -155,11 +155,17 @@ fn rejects_invalid_aggregate(body: &str, token: &str, reason: &str) {
 )]
 #[test_case(
     "union U { @documentation(\"recursive\") next: S }\nstructure S { next: U }\napply S$next @required",
-    &["U", "S"]; "applied required closes cycle through traited union alternative"
+    &["U"]; "applied required closes cycle through traited union alternative"
 )]
 fn reports_only_recursive_shapes(body: &str, expected: &[&str]) {
-    let source = format!("namespace a\n{body}");
+    let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
     let doc = parse_document(&source).unwrap();
+    let first = assemble(&[("a", &doc)]).unwrap_err();
+    assert_eq!(
+        first.message,
+        format!("invalid shape recursion in a#{}", expected[0])
+    );
+    assert_eq!(&source[first.span], expected[0]);
     let report = assemble_with_diagnostics(&[("a", &doc)]);
     assert!(report.model.is_none());
     assert_eq!(report.diagnostics.len(), expected.len());
@@ -325,6 +331,11 @@ fn rejects_invalid_json(fields: &str, reason: &str) {
     r#""a#A":{"type":"structure","members":{"item":{"target":"a#Loop","traits":{"smithy.api#required":{}}}}},
        "a#Loop":{"type":"structure","members":{"item":{"target":"a#Loop","traits":{"smithy.api#required":{}}}}}"#,
     "invalid shape recursion in a#Loop"; "acyclic required wrapper"
+)]
+#[test_case(
+    r#""a#AWrapper":{"type":"union","members":{"only":{"target":"a#Loop"}}},
+       "a#Loop":{"type":"union","members":{"next":{"target":"a#Loop"}}}"#,
+    "invalid shape recursion in a#Loop"; "acyclic union wrapper"
 )]
 fn rejects_invalid_json_shape_sets(shapes: &str, reason: &str) {
     let json = format!(r#"{{"smithy":"2.0","shapes":{{{shapes}}}}}"#);
