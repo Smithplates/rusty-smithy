@@ -248,7 +248,13 @@ impl<'a> Relationships<'a> {
             .find_map(|(annotation, scope)| {
                 let node = annotation.value.as_ref();
                 if node.is_some_and(|node| {
-                    !metadata::has_resolved_ids(node, scope, declarations, IdContext::for_trait(id))
+                    !metadata::can_lower_trait_node(
+                        node,
+                        scope,
+                        declarations,
+                        IdContext::for_trait(id),
+                        0,
+                    )
                 }) {
                     return None;
                 }
