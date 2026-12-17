@@ -27,6 +27,29 @@ fn integer_value(id: &str, value: Option<&MetadataValue>) -> Result<i32, Diagnos
 }
 
 impl Model {
+    /// Whether a local string enum member still has its inferred wire value.
+    #[must_use]
+    pub fn is_inferred_enum_value(&self, target: &str) -> bool {
+        self.inferred_enum_values.contains(target)
+            && self
+                .traits
+                .get(target)
+                .is_some_and(|traits| has_inferred_value(target, traits.get(ENUM_VALUE)))
+    }
+
+    pub(super) fn clear_inferred_enum_values(&mut self) {
+        for target in std::mem::take(&mut self.inferred_enum_values) {
+            if let Entry::Occupied(mut entry) = self.traits.entry(target)
+                && has_inferred_value(entry.key(), entry.get().get(ENUM_VALUE))
+            {
+                drop(entry.get_mut().remove(ENUM_VALUE));
+                if entry.get().is_empty() {
+                    drop(entry.remove());
+                }
+            }
+        }
+    }
+
     pub(super) fn infer_enum_values(&mut self, sources: &ValidationSources) {
         for (root, shape) in &self.shapes {
             if let ResolvedShape::Enum(EnumKind::String, members) = shape
@@ -43,6 +66,8 @@ impl Model {
                             .or_insert_with(|| {
                                 if let Some(names) = self.inherited.get_mut(&id) {
                                     let _ = names.insert(ENUM_VALUE.into());
+                                } else {
+                                    let _ = self.inferred_enum_values.insert(id);
                                 }
                                 MetadataValue::String(member.name.clone())
                             });
@@ -108,6 +133,11 @@ impl Model {
         }
         Ok(checked)
     }
+}
+
+fn has_inferred_value(target: &str, value: Option<&MetadataValue>) -> bool {
+    matches!(value, Some(MetadataValue::String(value))
+        if target.split_once('$').is_some_and(|(_, name)| name == value))
 }
 
 /// Checks effective values within one enum, retaining the first occurrence.

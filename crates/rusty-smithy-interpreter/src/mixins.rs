@@ -846,6 +846,7 @@ impl Model {
         let mut replay = Self {
             shapes: self.shapes.clone(),
             traits: self.traits.clone(),
+            inferred_enum_values: self.inferred_enum_values.clone(),
             ..Self::default()
         };
         for (target, names) in &self.inherited {
@@ -901,6 +902,7 @@ impl Model {
             traits: self.traits.clone(),
             mixins: self.mixins.clone(),
             inherited: self.inherited.clone(),
+            inferred_enum_values: self.inferred_enum_values.clone(),
             ..Self::default()
         };
         staged.replay_mixins(parents)?;
@@ -908,6 +910,7 @@ impl Model {
         self.traits = staged.traits;
         self.mixins = staged.mixins;
         self.inherited = staged.inherited;
+        self.inferred_enum_values = staged.inferred_enum_values;
         Ok(())
     }
 
@@ -986,6 +989,9 @@ impl Model {
             |id| matches!(self.shapes.get(id), Some(ResolvedShape::Operation(_))),
             |_, kind| Err(kind),
         )?;
+        // Replay without materialized defaults, so they neither override a
+        // parent's assignment nor become explicit assignments on a mixin.
+        self.clear_inferred_enum_values();
         inherit_shape_traits(
             &mut self.traits,
             &ordered,

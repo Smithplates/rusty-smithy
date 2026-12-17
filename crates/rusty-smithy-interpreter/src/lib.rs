@@ -41,7 +41,10 @@ pub use schema::normalize_trait_value;
 pub type Traits = BTreeMap<String, MetadataValue>;
 
 /// A model assembled from one or more Smithy documents.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// Equality compares the effective model and retained mixin relationships.
+/// It ignores whether a local enum wire value was inferred or assigned.
+#[derive(Clone, Debug, Default)]
 pub struct Model {
     /// Assembled shapes keyed by absolute shape ID, including generated inline
     /// lists and maps marked with `smithy.api#synthetic`.
@@ -54,7 +57,22 @@ pub struct Model {
     pub mixins: BTreeMap<String, Vec<String>>,
     /// Inherited trait IDs by target. Inherited members have an entry even without traits.
     pub inherited: BTreeMap<String, BTreeSet<String>>,
+    /// Locally inferred string enum values, keyed by absolute member ID.
+    /// Remove an entry when explicitly assigning the member name as its wire value.
+    pub inferred_enum_values: BTreeSet<String>,
 }
+
+impl PartialEq for Model {
+    fn eq(&self, other: &Self) -> bool {
+        self.shapes == other.shapes
+            && self.metadata == other.metadata
+            && self.traits == other.traits
+            && self.mixins == other.mixins
+            && self.inherited == other.inherited
+    }
+}
+
+impl Eq for Model {}
 
 /// A fallible transformation over resolved definitions, without copying the model.
 pub trait ModelVisitor<'model> {

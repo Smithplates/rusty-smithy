@@ -1,6 +1,7 @@
-use rusty_smithy_ast::SimpleType;
+use rusty_smithy_ast::{EnumKind, SimpleType};
 use rusty_smithy_interpreter::{
-    EntityRef, MemberIter, MetadataValue, Model, ModelVisitor, ResolvedOperation, Traits,
+    ENUM_VALUE, EntityRef, MemberIter, MetadataValue, Model, ModelVisitor, ResolvedOperation,
+    ResolvedShape, Traits,
 };
 use serde::{Serialize, Serializer, ser, ser::SerializeMap};
 use serde_json::value::RawValue;
@@ -15,6 +16,9 @@ pub(super) fn prepare(model: &Model) -> Result<impl Serialize + '_, String> {
         metadata: Object(Vec::new()),
         shapes: Object(Vec::new()),
         model,
+        sparse_enums: model.shapes.iter().any(|(id, shape)| {
+            matches!(shape, ResolvedShape::Enum(EnumKind::String, _)) && model.is_mixin(id)
+        }),
     };
     model.visit(&mut output)?;
     if !model.mixins.is_empty() {
@@ -32,6 +36,8 @@ struct JsonModel<'a> {
     shapes: Object<&'a str, JsonShape<'a>>,
     #[serde(skip)]
     model: &'a Model,
+    #[serde(skip)]
+    sparse_enums: bool,
 }
 
 impl<'a> JsonModel<'a> {
@@ -58,7 +64,10 @@ impl<'a> JsonModel<'a> {
                 kind,
                 members: members.map(|iter| Members {
                     iter,
-                    consumer: parents.map(|_| (self.model, id)),
+                    model: self.model,
+                    id,
+                    has_mixins: parents.is_some(),
+                    sparse_enum: self.sparse_enums && kind == "enum",
                 }),
                 fields,
                 traits: JsonTraits::introduced(self.model, id),
@@ -143,7 +152,7 @@ impl Serialize for JsonShape<'_> {
 }
 
 enum JsonTraits<'a> {
-    Member(&'a Traits),
+    Member(&'a Traits, bool),
     Introduced(&'a Model, &'a str),
 }
 
@@ -160,7 +169,12 @@ impl Serialize for JsonTraits<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let entry = |(id, value)| (id, JsonNode::<true>(value));
         match self {
-            Self::Member(traits) => serializer.collect_map(traits.iter().map(entry)),
+            Self::Member(traits, inferred) => serializer.collect_map(
+                traits
+                    .iter()
+                    .filter(|(id, _)| !inferred || *id != ENUM_VALUE)
+                    .map(entry),
+            ),
             Self::Introduced(model, target) => {
                 serializer.collect_map(model.introduced_traits(target).map(entry))
             }
@@ -170,22 +184,30 @@ impl Serialize for JsonTraits<'_> {
 
 struct Members<'a> {
     iter: MemberIter<'a>,
-    consumer: Option<(&'a Model, &'a str)>,
+    model: &'a Model,
+    id: &'a str,
+    has_mixins: bool,
+    sparse_enum: bool,
 }
 
 impl Members<'_> {
     fn iter(&self) -> impl Iterator<Item = (&str, JsonMember<'_>)> {
         self.iter.clone().filter_map(|(member, traits)| {
-            if let Some((model, id)) = self.consumer
-                && model.is_inherited_member(id, &member.name)
-            {
+            if self.has_mixins && self.model.is_inherited_member(self.id, &member.name) {
                 return None;
             }
+            let traits = traits.and_then(|traits| {
+                let inferred = self.sparse_enum
+                    && self
+                        .model
+                        .is_inferred_enum_value(&format!("{}${}", self.id, member.name));
+                (!inferred || traits.len() > 1).then_some(JsonTraits::Member(traits, inferred))
+            });
             Some((
                 member.name.as_str(),
                 JsonMember {
                     target: &member.target,
-                    traits: traits.map(JsonTraits::Member),
+                    traits,
                 },
             ))
         })

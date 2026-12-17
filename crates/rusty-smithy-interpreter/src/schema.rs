@@ -1,7 +1,7 @@
 //! Validate effective trait nodes against user definitions and the private prelude graph.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
 use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -255,6 +255,7 @@ impl<'a> ValidationCache<'a> {
         static PRELUDE: Model = Model {
             mixins: BTreeMap::new(),
             inherited: BTreeMap::new(),
+            inferred_enum_values: BTreeSet::new(),
             shapes: BTreeMap::new(),
             metadata: BTreeMap::new(),
             traits: BTreeMap::new(),
