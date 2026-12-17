@@ -406,7 +406,10 @@ fn checks_shared_large_range(fraction: &str, accepted: bool) {
 #[test_case("1e+", "3", "1000", true; "padded positive exponent at maximum")]
 #[test_case("1e-", "", "1", true; "padded negative zero exponent")]
 #[test_case("10e+", "999999999999999999999999999999999999999", "1e1000000000000000000000000000000000000000", true; "padded huge exponent with carry")]
+#[test_case("1e-", "1000000000000000000000000000000000000000", "0.1e-999999999999999999999999999999999999999", true; "padded huge exponent with borrow")]
 #[test_case("1e-", "1000000000000000000000000000000000000000", "1e-999999999999999999999999999999999999999", false; "padded huge negative exponent preserves diagnostic")]
+#[test_case("1e+", "9", &format!("0.{}1e100", "0".repeat(90)), true; "offset cancels two digit width gap")]
+#[test_case("1e+", "3", "1e999999999999999999999999999999999999999", false; "wide default exponent exceeds short maximum")]
 fn checks_shared_range_with_padded_exponent(
     prefix: &str,
     exponent: &str,
@@ -431,6 +434,38 @@ fn checks_shared_range_with_padded_exponent(
             "{error:?}"
         );
         assert_eq!(source[error.span], *actual);
+    }
+}
+
+#[test_case("max", "1E+", true; "ordinary defaults below huge positive power")]
+#[test_case("min", "1E-", true; "ordinary defaults above huge negative power")]
+#[test_case("min", "1E+", false; "huge positive power reported verbatim")]
+#[test_case("max", "-1E+", false; "negative mantissa reverses huge power ordering")]
+fn checks_shared_range_with_wide_exponent(bound: &str, prefix: &str, accepted: bool) {
+    let limit = format!("{prefix}{}", "9".repeat(32_000));
+    let mut source = format!(
+        "$version: \"2.0\"\nnamespace a\n@range({bound}: {limit}) bigDecimal T\nstructure S {{\n"
+    );
+    let sign = if prefix.starts_with('-') { "-" } else { "" };
+    let count = if accepted { 2000 } else { 1 };
+    for index in 1..=count {
+        writeln!(source, "    v{index}: T = {sign}{index}").unwrap();
+    }
+    source.push('}');
+
+    if accepted {
+        let assembled = model(&source);
+        assert_eq!(
+            from_json_ast(&to_json_ast(&assembled).unwrap()).unwrap(),
+            assembled
+        );
+    } else {
+        let doc = parse_document(&source).unwrap();
+        let error = assemble(&[("range", &doc)]).unwrap_err();
+        let actual = format!("{sign}1");
+        let reason = format!("smithy.api#range {bound} {limit}, found {actual}");
+        assert!(error.message.contains(&reason), "{error:?}");
+        assert_eq!(source[error.span], actual);
     }
 }
 

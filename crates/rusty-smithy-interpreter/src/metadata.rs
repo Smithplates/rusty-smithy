@@ -254,8 +254,26 @@ impl NumberParts<'_> {
     }
 
     fn compare_powers(&self, other: &Self, offset: i128) -> Ordering {
+        let left_width = self.exponent.len();
+        let right_width = other.exponent.len();
+        let width = left_width.max(right_width);
+        if left_width.abs_diff(right_width) >= 2 {
+            let offset_width = offset
+                .unsigned_abs()
+                .checked_ilog10()
+                .map_or(0, |log| log as usize + 1);
+            // The shorter exponent and offset each have magnitude below 10^(width - 2).
+            // Their sum cannot cancel the wider exponent, at least 10^(width - 1).
+            if width >= offset_width + 2 {
+                return if left_width > right_width {
+                    self.exponent_sign.cmp(&0)
+                } else {
+                    0.cmp(&other.exponent_sign)
+                };
+            }
+        }
+
         // Compare powers digit by digit, without parsing or expanding the exponents.
-        let width = self.exponent.len().max(other.exponent.len());
         let mut carry = offset;
         let mut nonzero = false;
         for (left, right) in self
