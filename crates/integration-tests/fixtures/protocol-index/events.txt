@@ -22,6 +22,11 @@ mixin.smithy rejected
 range.smithy rejected
   ERROR TraitValue.Target.InvalidRange example#Record$name 7:5 Error validating trait `smithy.protocols#idx`: Value provided for `smithy.protocols#idx` must be greater than or equal to 1, but found 0
   ERROR TraitValue.Target.InvalidRange example#Record$value 9:5 Error validating trait `smithy.protocols#idx`: Value provided for `smithy.protocols#idx` must be less than or equal to 65535, but found 65536
+recovery-range.smithy rejected
+  ERROR TraitValue.Target.InvalidRange example#R$x 6:5 Error validating trait `smithy.protocols#idx`: Value provided for `smithy.protocols#idx` must be greater than or equal to 1, but found 0
+recovery.smithy rejected
+  DANGER SyntacticShapeIdTarget - 6:5 Syntactic shape ID `Missing` does not resolve to a valid shape ID: `example#Missing`. Did you mean to quote this string? Are you missing a model file?
+  ERROR Model example#R$x 6:5 Error creating trait `smithy.protocols#idx`: Expected number, but found string.
 service.smithy rejected
   ERROR IndexedTrait example#Value$text 28:5 Structure `example#Value` is in the closure of an indexed service, but its member `example#Value$text` is missing an idx trait
 success.smithy accepted

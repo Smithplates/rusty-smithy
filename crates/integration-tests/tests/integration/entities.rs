@@ -830,6 +830,134 @@ structure Out {{{output}}}
     assert_eq!(kinds, expected);
 }
 
+#[test_case(r#"@notProperty @property(name:"title") label: String"#, "", "", &["title"]; "excluded alias alone leaves property unused")]
+#[test_case("", r#"@notProperty @property(name:"title") label: String"#, "", &["title"]; "excluded output alias leaves property unused")]
+#[test_case("", r#"@notProperty @property(name:"title") label: String title: String"#, "", &[]; "excluded alias does not duplicate real property")]
+#[test_case("", r#"@notProperty @property(name:"bogus") label: String title: String"#, "", &["bogus"]; "excluded alias still requires a declared name")]
+#[test_case("", r#"@skip @property(name:"title") label: String"#, "@trait @notProperty structure skip {}", &["title"]; "custom exclusion prevents alias usage")]
+#[test_case(r#"@idempotencyToken @property(name:"title") label: String"#, "", "", &["title"]; "token alias is excluded")]
+#[test_case("", "@nestedProperties data: Data", r#"structure Data {@notProperty @property(name:"title") label: String}"#, &["title"]; "nested excluded alias")]
+#[test_case(r#"@required @resourceIdentifier("missing") alias: String title: Integer"#, "", "", &["missing","title"]; "bad input identifier and target")]
+#[test_case("", r#"@required @resourceIdentifier("missing") alias: String title: Integer"#, "", &["missing","title"]; "bad output identifier and target")]
+#[test_case(r#"@required @resourceIdentifier("a") x: String @required @resourceIdentifier("b") y: String"#, "@nestedProperties data: Data", "structure Data {title: Integer bad: String worse: String}", &["a","b","title","bad","worse"]; "all identifiers and nested properties")]
+#[test_case("", r#"title: Integer @property(name:"title") a: Integer @property(name:"title") b: String"#, "", &["title","title","title"]; "two target errors and one property conflict")]
+#[test_case("", "@property(name:42) bad: String @property(name:12) worse: String title: String", "", &["smithy.api#property on ns#Out$bad","smithy.api#property on ns#Out$worse","bad","worse"]; "each malformed property alias")]
+#[test_case(r#"@required @resourceIdentifier("") x: String @required @resourceIdentifier("missing") y: String title: Integer"#, "", "", &["smithy.api#resourceIdentifier on ns#In$x","x","missing","title"]; "malformed identifier cannot mask later errors")]
+#[test_case("title: Integer", "title: Integer", "", &["title","title"]; "distinct sides keep same named errors")]
+#[test_case("@nestedProperties data: Data", "@nestedProperties result: Data", "structure Data {title: Integer}", &["title"]; "shared nested property checked once")]
+#[test_case("", "@nestedProperties first: Data @nestedProperties second: Data @nestedProperties third: Data", "structure Data {}", &["second","third","title"]; "each additional marker conflicts")]
+fn resource_field_diagnostics(input: &str, output: &str, nested: &str, errors: &[&str]) {
+    let source = format!(
+        "{HEADER}resource R {{properties: {{title: String}} operations: [Op]}}
+operation Op {{input: In output: Out}}
+structure In {{{input}}}
+structure Out {{{output}}}
+{nested}"
+    );
+    assert_resource_fields(&source, errors);
+}
+
+#[test_case(r#"@required @resourceIdentifier("missing") alias: String title: Integer extra: String"#, &["missing","title","extra"]; "explicit element identifier and properties")]
+#[test_case(r#"@notProperty @property(name:"title") label: String"#, &[]; "element alias overrides exclusion")]
+#[test_case(r#"@notProperty @property(name:"bad") label: String title: Integer"#, &["bad","title"]; "excluded element alias and bad sibling")]
+fn repeated_collection_fields(members: &str, errors: &[&str]) {
+    let source = format!(
+        "{HEADER}resource R {{identifiers: {{id: String}} properties: {{title: String}} list: O collectionOperations: [O]}}
+@readonly operation O {{output := {{@nestedProperties items: Items}}}}
+list Items {{member: Item}}
+structure Item {{{members}}}"
+    );
+    assert_resource_fields(&source, errors);
+}
+
+#[test_case("input", true, ""; "collection input element")]
+#[test_case("output", true, ""; "collection output element")]
+#[test_case("input", true, "title: String"; "collection element and create input")]
+#[test_case("output", true, "title: String"; "collection element and create output")]
+#[test_case("input", false, "title: String"; "create input sibling")]
+#[test_case("output", false, "title: String"; "create output sibling")]
+#[test_case("input", false, ""; "create input cannot infer element properties")]
+#[test_case("output", false, ""; "create output cannot infer element properties")]
+fn create_with_marked_list(side: &str, collection: bool, sibling: &str) {
+    let binding = if collection {
+        "collectionOperations: [O]"
+    } else {
+        ""
+    };
+    let body = format!(
+        "resource R {{identifiers: {{id: String}} properties: {{title: String}} create: O {binding}}}
+operation O {{ {side} := {{ @nestedProperties items: Items {sibling} }} }}
+list Items {{member: Item}}
+structure Item {{title: String}}"
+    );
+    if collection || !sibling.is_empty() {
+        round_trips_entities(&body);
+    } else {
+        assert_resource_fields(&format!("{HEADER}{body}"), &["title"]);
+    }
+}
+
+#[test_case("read: O operations: [O]", "output: Data", "", &["missing","title"]; "repeated output checks")]
+#[test_case("read: O operations: [O]", "input: Data output: Data", "", &["missing","title"]; "shared input and output checks")]
+#[test_case("read: O operations: [O]", "output: Data", "resource Other {properties: {title: String} operations: [O]}", &["missing","title","missing","title"]; "separate resource owners")]
+#[test_case("operations: [O Other]", "output: Data", "operation Other {output: Data}", &["missing","title","missing","title"]; "separate operations")]
+fn shared_operation_fields(roles: &str, sides: &str, other: &str, errors: &[&str]) {
+    let source = format!(
+        r#"{HEADER}resource R {{properties: {{title: String}} {roles}}}
+@readonly operation O {{{sides}}}
+structure Data {{@required @resourceIdentifier("missing") alias: String title: Integer}}
+{other}"#
+    );
+    assert_resource_fields(&source, errors);
+}
+
+fn assert_resource_fields(source: &str, errors: &[&str]) {
+    let doc = parse_document(source).unwrap();
+    let report = assemble_with_diagnostics(&[("resource", &doc)]);
+    let mut actual: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|d| match &d.kind {
+            DiagnosticKind::InvalidResourceField(name) => name.clone(),
+            DiagnosticKind::InvalidTraitValue {
+                target, trait_id, ..
+            } => {
+                format!("{trait_id} on {target}")
+            }
+            _ => panic!("{d:?}"),
+        })
+        .collect();
+    let mut expected = errors.to_vec();
+    expected.sort_unstable();
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
+    assert_eq!(report.model.is_some(), errors.is_empty());
+}
+
+#[test_case("read: O operations: [O]", "@readonly", "", &["read"]; "one missing instance identifier")]
+#[test_case("list: O collectionOperations: [O]", "@readonly", "@required id: String", &["list"]; "one full collection binding")]
+#[test_case("read: O collectionOperations: [O]", "@readonly", "@required id: String", &["collectionOperations"]; "collection still rejects full binding")]
+#[test_case("list: O operations: [O]", "@readonly", "", &["operations"]; "instance still requires full binding")]
+#[test_case("read: O update: O operations: [O]", "@readonly", "@required id: String", &["update"]; "later lifecycle traits checked independently")]
+#[test_case("read: O operations: [O]", "@readonly", "@required id: String", &[]; "valid repeated binding")]
+fn repeated_resource_roles(roles: &str, traits: &str, input: &str, errors: &[&str]) {
+    let source = format!(
+        "{HEADER}resource R {{identifiers: {{id: String}} {roles}}}
+{traits} operation O {{input := {{{input}}}}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("roles", &doc)]);
+    let actual: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|d| match &d.kind {
+            DiagnosticKind::InvalidRelationship { property, .. } => *property,
+            _ => panic!("{d:?}"),
+        })
+        .collect();
+    assert_eq!(actual, errors);
+}
+
 #[test_case(1500, ""; "linear tail")]
 #[test_case(600, "resource Fork {resources: [Left Right]}\nresource Left {}\nresource Right {}\n"; "linear tail and disconnected fork")]
 fn independent_resource_roots_round_trip_a_shared_linear_tail(count: usize, fork: &str) {
