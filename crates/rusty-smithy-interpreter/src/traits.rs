@@ -6,7 +6,7 @@ use rusty_smithy_ast::{
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value,
-    Scope, ShapeId, SourceRange, Traits, metadata, namespace, prelude,
+    Model, Scope, ShapeId, SourceRange, Traits, metadata, namespace, prelude,
 };
 
 #[derive(Default)]
@@ -21,17 +21,19 @@ pub(super) type Origins = BTreeMap<String, BTreeMap<String, Origin>>;
 pub(super) struct Origin {
     pub first: SourceRange,
     pub order: usize,
+    pub is_synthetic: bool,
     // Starting element of each subsequent array application.
     appended: Vec<(usize, SourceRange)>,
 }
 
 impl Origin {
-    fn new(first: SourceRange, next_order: &mut usize) -> Self {
+    fn new(first: SourceRange, next_order: &mut usize, is_synthetic: bool) -> Self {
         let order = *next_order;
         *next_order += 1;
         Self {
             first,
             order,
+            is_synthetic,
             appended: Vec::new(),
         }
     }
@@ -85,6 +87,14 @@ fn index_trait(index: &SpannedText) -> Trait {
     }
 }
 
+fn omitted_value(kind: &str) -> Value {
+    match kind {
+        "structure" | "map" => Value::Object(BTreeMap::new()),
+        "list" => Value::Array(Vec::new()),
+        _ => Value::Null,
+    }
+}
+
 pub(super) fn location(origins: &Origins, target: &str, id: &str) -> Option<SourceRange> {
     Some(origins.get(target)?.get(id)?.first.clone())
 }
@@ -100,6 +110,40 @@ pub(super) fn declaration_location(
 }
 
 impl Applications {
+    fn insert<E>(
+        &mut self,
+        target: &str,
+        id: String,
+        value: Value,
+        location: SourceRange,
+        is_synthetic: bool,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<(), E> {
+        match self.values.entry(target.to_owned()).or_default().entry(id) {
+            Entry::Vacant(entry) => {
+                let origin = Origin::new(location, &mut self.next_order, is_synthetic);
+                let _ = entry.insert((value, origin));
+            }
+            Entry::Occupied(mut entry) => {
+                let (previous, origin) = entry.get_mut();
+                if origin.is_synthetic && !is_synthetic && *previous == value {
+                    // A coalesced marker takes its location from the source application.
+                    *origin = Origin::new(location, &mut self.next_order, false);
+                } else if let Err(location) = origin.merge(previous, value, location) {
+                    emit(Diagnostic {
+                        kind: Kind::TraitConflict {
+                            target: target.to_owned(),
+                            trait_id: entry.key().clone(),
+                        },
+                        primary: location,
+                        related: Some(entry.get().1.first.clone()),
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn attach<E>(
         &mut self,
         file: &File<'_>,
@@ -114,38 +158,13 @@ impl Applications {
             scope,
             declarations,
         } = *file;
-        if documentation.is_none() && traits.is_empty() && member.is_none() {
-            return Ok(());
-        }
-        let values = self.values.entry(target.to_owned()).or_default();
-        let mut insert =
-            |id: String, value: Value, location: SourceRange, emit: &mut Emit<'_, E>| {
-                match values.entry(id) {
-                    Entry::Vacant(entry) => {
-                        let origin = Origin::new(location, &mut self.next_order);
-                        let _ = entry.insert((value, origin));
-                    }
-                    Entry::Occupied(mut entry) => {
-                        let (previous, origin) = entry.get_mut();
-                        if let Err(location) = origin.merge(previous, value, location) {
-                            emit(Diagnostic {
-                                kind: Kind::TraitConflict {
-                                    target: target.to_owned(),
-                                    trait_id: entry.key().clone(),
-                                },
-                                primary: location,
-                                related: Some(entry.get().1.first.clone()),
-                            })?;
-                        }
-                    }
-                }
-                Ok::<_, E>(())
-            };
         if let Some(doc) = documentation {
-            insert(
+            self.insert(
+                target,
                 "smithy.api#documentation".into(),
                 Value::String(doc.value.clone()),
                 SourceRange::new(source, &doc.span),
+                false,
                 emit,
             )?;
         }
@@ -191,13 +210,17 @@ impl Applications {
                 };
                 value
             } else {
-                match kind {
-                    "structure" | "map" => Value::Object(BTreeMap::new()),
-                    "list" => Value::Array(Vec::new()),
-                    _ => Value::Null,
-                }
+                omitted_value(kind)
             };
-            insert(id, value, SourceRange::new(source, &annotation.span), emit)?;
+            let value = crate::normalize_trait_value(&id, value);
+            self.insert(
+                target,
+                id,
+                value,
+                SourceRange::new(source, &annotation.span),
+                false,
+                emit,
+            )?;
         }
         let assignment = member.and_then(|m| match &m.target {
             Target::EnumValue(value) => value.as_ref().map(|node| (ENUM_VALUE, node)),
@@ -206,7 +229,14 @@ impl Applications {
         if let Some((id, node)) = assignment
             && let Some(value) = metadata::resolve_node(source, node, scope, declarations, emit)?
         {
-            insert(id.into(), value, SourceRange::new(source, &node.span), emit)?;
+            self.insert(
+                target,
+                id.into(),
+                value,
+                SourceRange::new(source, &node.span),
+                false,
+                emit,
+            )?;
         }
         Ok(())
     }
@@ -248,17 +278,15 @@ impl Applications {
                             None,
                             emit,
                         )?;
-                        if let Some(io) = marker {
-                            let span = shape.name.span.clone();
-                            let annotation = Trait {
-                                id: SpannedText {
-                                    value: io.marker.into(),
-                                    span: span.clone(),
-                                },
-                                span,
-                                value: None,
-                            };
-                            self.attach(&file, &id, None, &[annotation], None, emit)?;
+                        if let Some(marker) = marker {
+                            self.insert(
+                                &id,
+                                marker.marker.into(),
+                                Value::Object(BTreeMap::new()),
+                                SourceRange::new(source, &shape.name.span),
+                                true,
+                                emit,
+                            )?;
                         }
                         for member in shape.kind.members() {
                             if member.annotations.first_span().is_some()
@@ -300,32 +328,9 @@ impl Applications {
         Ok(())
     }
 
-    // A trait definition can inherit the trait marker from a mixin.
-    pub(super) fn check_definitions<E>(
-        self,
-        model: &crate::Model,
-        emit: &mut Emit<'_, E>,
-    ) -> Result<(), E> {
-        for (id, primary) in self.pending {
-            if !model
-                .traits
-                .get(&id)
-                .is_some_and(|values| values.contains_key("smithy.api#trait"))
-            {
-                emit(Diagnostic {
-                    kind: Kind::NotATrait(id),
-                    primary,
-                    related: None,
-                })?;
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn take_values(&mut self, origins: &mut Origins) -> BTreeMap<String, Traits> {
         std::mem::take(&mut self.values)
             .into_iter()
-            .filter(|(_, values)| !values.is_empty())
             .map(|(target, values)| {
                 let locations = origins.entry(target.clone()).or_default();
                 (
@@ -340,5 +345,27 @@ impl Applications {
                 )
             })
             .collect()
+    }
+
+    pub(super) fn check_definitions<E>(
+        self,
+        model: &Model,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<(), E> {
+        for (id, primary) in self.pending {
+            let kind = if !model.has_trait_definition(&id) {
+                Kind::NotATrait(id)
+            } else if model.is_mixin(&id) {
+                Kind::MixinTrait(id)
+            } else {
+                continue;
+            };
+            emit(Diagnostic {
+                kind,
+                primary,
+                related: None,
+            })?;
+        }
+        Ok(())
     }
 }

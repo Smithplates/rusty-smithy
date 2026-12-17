@@ -55,6 +55,25 @@ fn public_gate(input: &str, version: &str, expected: &str) {
     assert_eq!(&source[error.span], expected);
 }
 
+#[test_case("[data#Key]"; "list leaf")]
+#[test_case("{String: [data#Key]}"; "nested map value leaf")]
+fn checks_private_inline_collection_leaf(target: &str) {
+    let source = format!("namespace api\nstructure S {{id: {target}}}");
+    let api = fixture(&source, &[target]);
+    let data = parse_document("namespace data\n@private string Key").unwrap();
+    let report = assemble_with_diagnostics(&[("api", &api), ("data", &data)]);
+    assert!(report.model.is_none());
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        finding.kind,
+        DiagnosticKind::PrivateTarget("data#Key".into())
+    );
+    assert_eq!(finding.primary.source, "api");
+    assert_eq!(&source[finding.primary.span.clone()], "data#Key");
+}
+
 // Like the index fixtures, mask only preview syntax, retaining byte positions.
 // Supply the corresponding public AST directly, without a public parser bypass.
 fn fixture(input: &str, targets: &[&str]) -> Document {

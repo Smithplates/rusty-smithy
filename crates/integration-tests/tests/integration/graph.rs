@@ -288,6 +288,40 @@ namespace example
     check_errors(&source, &[missing_operation()]);
 }
 
+#[test_case("@private", false; "foreign private operation is not a candidate")]
+#[test_case("", true; "foreign public operation makes the repair ambiguous")]
+fn service_repair_respects_visibility(marker: &str, rejected: bool) {
+    let service = parse_document(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "operation:test(<-[operation]- service)") structure bound {}
+service Api { operations: [Missing] }
+@bound operation Read {}"#,
+    )
+    .unwrap();
+    let other = parse_document(&format!(
+        "$version: \"2.0\"\nnamespace other\n{marker} operation Write {{}}"
+    ))
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("service", &service), ("other", &other)]);
+    let mut expected = vec![missing_operation().0];
+    if rejected {
+        expected.push(Kind::InvalidTraitTarget {
+            target: "example#Read".into(),
+            trait_id: "example#bound".into(),
+            selector: "operation:test(<-[operation]- service)".into(),
+        });
+    }
+    assert_eq!(
+        report
+            .diagnostics
+            .into_iter()
+            .map(|d| d.kind)
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
 #[test]
 fn selector_retry_cannot_break_a_matching_application() {
     let source = r#"$version: "2.0"
