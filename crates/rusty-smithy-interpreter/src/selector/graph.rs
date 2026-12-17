@@ -101,25 +101,28 @@ const RELATIONSHIPS: &[(&str, &[&str], TargetKind)] = {
 
 pub(super) fn kind_edges(kinds: &[Kind]) -> Vec<(usize, &'static str, usize)> {
     let mut edges = Vec::new();
-    for (i, &(source, owner)) in kinds.iter().enumerate() {
-        if owner.is_none() {
-            edges.push((i, "mixin", i));
-        }
-        for (j, &(target, container)) in kinds.iter().enumerate() {
-            if container.is_none() && crate::traits::can_define_trait(target) {
+    for (i, source) in kinds.iter().enumerate() {
+        for (j, target) in kinds.iter().enumerate() {
+            if source.owner.is_none() && source.name == target.name {
+                edges.push((i, "mixin", j));
+            }
+            if target.owner.is_none() && crate::traits::can_define_trait(target.name) {
                 edges.push((i, "trait", j));
             }
             for &(label, sources, dest) in RELATIONSHIPS {
-                if !sources.iter().any(|name| is_kind(source, name)) {
+                if !sources.iter().any(|name| is_kind(source.name, name)) {
                     continue;
                 }
                 let compatible = match dest {
-                    TargetKind::Shape("member") => container == Some(source),
-                    TargetKind::Shape(kind) => is_kind(target, kind),
-                    TargetKind::Error => target == "structure",
-                    TargetKind::StringFamily => is_kind(target, "string"),
+                    TargetKind::Shape("member") => {
+                        source.has_members && target.owner == Some(source.name)
+                    }
+                    TargetKind::Shape(kind) => is_kind(target.name, kind),
+                    TargetKind::Error => target.name == "structure",
+                    TargetKind::StringFamily => is_kind(target.name, "string"),
                 };
-                if compatible && (!label.is_empty() || owner.is_some_and(has_member_targets)) {
+                if compatible && (!label.is_empty() || source.owner.is_some_and(has_member_targets))
+                {
                     edges.push((i, label, j));
                 }
             }
@@ -408,7 +411,15 @@ impl<'a> Graph<'a> {
                 .edges(true)
                 .iter()
                 .find_map(|&(label, j)| (label == "member").then_some(self.nodes[j].kind));
-            groups.entry((node.kind, owner)).or_default().0.push(i);
+            let kind = Kind {
+                name: node.kind,
+                owner,
+                has_members: node
+                    .edges(false)
+                    .iter()
+                    .any(|&(label, _)| label == "member"),
+            };
+            groups.entry(kind).or_default().0.push(i);
         }
         for &i in &self.trait_definitions {
             let node = &self.nodes[i];
@@ -424,7 +435,7 @@ impl<'a> Graph<'a> {
             for (kind, (_, traits)) in &mut groups {
                 if outputs
                     .as_ref()
-                    .is_none_or(|outputs| outputs.contains(kind))
+                    .is_none_or(|outputs| kind.can_match(outputs))
                 {
                     let _ = traits.insert(id.clone(), node.kind == "document");
                 }
