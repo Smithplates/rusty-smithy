@@ -253,6 +253,10 @@ impl<'a> Resolved<'a> {
 struct ProjectionIndex<'a>(HashSet<Option<Cow<'a, str>>>);
 
 impl ProjectionIndex<'_> {
+    fn distinct_text_count(&self) -> usize {
+        self.0.len() - usize::from(self.0.contains(&None))
+    }
+
     fn is_subset(&self, other: &Self) -> bool {
         // A projected null has no match, even against another null.
         !self.0.contains(&None) && self.0.is_subset(&other.0)
@@ -319,15 +323,26 @@ impl Operand<'_> {
 impl Comparison<'_> {
     fn matches(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> bool {
         let mut values = self.values.iter().filter_map(|value| value.resolve(scope));
-        if self.operator == "="
+        if matches!(self.operator, "=" | "!=")
             && let Some(left) = lhs.index(self.insensitive)
         {
-            // Scalar equality asks for any matching pair, not set equality.
+            // With two distinct texts, at least one differs from any right text.
+            let count = left.distinct_text_count();
+            if count == 0 {
+                return false;
+            }
             return values.any(|value| {
-                value.parts.iter().any(|part| {
-                    let text = part.text(self.insensitive);
-                    text.is_some() && left.0.contains(&text)
-                })
+                value
+                    .parts
+                    .iter()
+                    .filter_map(|part| part.text(self.insensitive))
+                    .any(|text| {
+                        if self.operator == "=" {
+                            left.0.contains(&Some(text))
+                        } else {
+                            count > 1 || !left.0.contains(&Some(text))
+                        }
+                    })
             });
         }
         if matches!(self.operator, "{<}" | "{<<}" | "{=}" | "{!=}") {
