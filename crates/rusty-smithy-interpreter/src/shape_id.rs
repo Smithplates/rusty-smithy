@@ -6,6 +6,10 @@ use rusty_smithy_ast::{ShapeKind, SpannedText};
 
 use crate::{Declarations, ImportBinding, RootKind, prelude};
 
+pub(super) fn is_member_id(id: &str) -> bool {
+    id.contains('$')
+}
+
 struct ShapeId<'a> {
     root: &'a str,
     member: Option<&'a str>,
