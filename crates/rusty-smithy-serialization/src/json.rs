@@ -60,9 +60,7 @@ fn invalid_data(message: String) -> io::Error {
 /// Returns an error for invalid JSON, duplicate keys, unsupported model
 /// syntax, invalid shape IDs or targets, or the raw JSON codec's reserved key.
 pub fn from_json_ast(json: &str) -> Result<Model, String> {
-    let model = decode::read(json)?;
-    crate::validate_model(&model)?;
-    Ok(model)
+    decode::read(json)
 }
 
 /// Read a complete UTF-8 JSON AST into memory and decode it with [`from_json_ast`].
@@ -208,12 +206,8 @@ mod tests {
     }
 
     #[test_case(r#""ns#S":{"type":"apply","traits":{"smithy.api#required":{}}}"#, "member ID"; "shape apply")]
-    #[test_case(r#""ns#S$x":{"type":"apply"}"#, "nonempty traits"; "missing traits")]
-    #[test_case(r#""ns#S$x":{"type":"apply","traits":{}}"#, "nonempty traits"; "empty traits")]
     #[test_case(r#""ns#S$x":{"type":"apply","target":"ns#S"}"#, "unknown field"; "extra target")]
     #[test_case(r#""ns#S$x":{"type":"apply","traits":{"smithy.api#required":{}}}"#, "unknown trait target"; "missing member")]
-    #[test_case(r#""ns#S$x":{"type":"apply","traits":{"smithy.api#required":{}}},
-        "ns#S":{"type":"structure","members":{"x":{"target":"smithy.api#String","traits":{"smithy.api#required":{}}}}}"#, "duplicate trait"; "inline collision")]
     fn rejects_invalid_apply(entries: &str, reason: &str) {
         let json = format!(r#"{{"smithy":"2","shapes":{{{entries}}}}}"#);
         let error = from_json_ast(&json).unwrap_err();

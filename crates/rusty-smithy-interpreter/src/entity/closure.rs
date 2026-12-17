@@ -10,6 +10,7 @@ impl Model {
         let mut done = BTreeSet::new();
         let mut children = BTreeSet::new();
         let mut shared = false;
+        let mut branches = false;
         for (root, shape) in &self.shapes {
             if !matches!(shape, ResolvedShape::Resource(_)) || done.contains(root) {
                 continue;
@@ -29,6 +30,7 @@ impl Model {
                 }
                 let _ = active.insert(id);
                 stack.push((id, true));
+                branches |= resource.resources.len() > 1;
                 for child in &resource.resources {
                     shared |= !children.insert(child);
                     if active.contains(child) {
@@ -44,7 +46,8 @@ impl Model {
                 }
             }
         }
-        if shared {
+        // After checking cycles, two paths from one root require both a fork and a join.
+        if shared && branches {
             for root in done.difference(&children) {
                 let mut seen = BTreeSet::new();
                 let mut pending = vec![*root];

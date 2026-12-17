@@ -374,6 +374,47 @@ fn rejected_mixin_collisions_keep_only_eligible_traits(
     );
 }
 
+#[test_case("String"; "eligible edge carries privacy")]
+#[test_case("Integer"; "colliding edge carries no privacy")]
+fn only_eligible_edges_carry_privacy_to_downstream_mixins(target: &str) {
+    let mixins = format!(
+        "$version: \"2.0\"\nnamespace shared\n\
+         @private @mixin structure Base {{ x: {target} }}\n\
+         @mixin structure Middle with [Base] {{ @required x: String }}"
+    );
+    let child =
+        format!("{HEADER}structure Child with [shared#Middle] {{ @recommended x: String }}");
+    let bases = parse_document(&mixins).unwrap();
+    let consumer = parse_document(&child).unwrap();
+    let report = assemble_with_diagnostics(&[("mixins", &bases), ("child", &consumer)]);
+    if target == "String" {
+        let [edge] = report.diagnostics.as_slice() else {
+            panic!("{report:?}")
+        };
+        assert_eq!(
+            edge.kind,
+            DiagnosticKind::PrivateMixin("shared#Middle".into())
+        );
+    } else {
+        let [edge, conflict] = report.diagnostics.as_slice() else {
+            panic!("{report:?}")
+        };
+        assert_eq!(
+            edge.kind,
+            DiagnosticKind::MixinConflict("shared#Middle$x".into())
+        );
+        assert!(matches!(
+            &conflict.kind,
+            DiagnosticKind::ConflictingTraits { target, .. } if target == "example.traits#Child$x"
+        ));
+        assert_eq!(&child[conflict.primary.span.clone()], "@recommended");
+        assert_eq!(
+            &mixins[conflict.related.as_ref().unwrap().span.clone()],
+            "@required"
+        );
+    }
+}
+
 #[test_case("", ""; "rejected parent contributes no conflict")]
 #[test_case(" @a", ""; "local conflict survives rejected parent")]
 #[test_case("", " Good"; "eligible parent survives rejected parent")]
@@ -501,8 +542,7 @@ fn checks_wide_annotated_members_in_absolute_id_order() {
 #[test]
 fn attaches_documentation_before_explicit_traits() {
     let doc = parse_document(SOURCE).unwrap();
-    let empty: &[std::ops::Range<usize>] = &[];
-    assert_eq!(doc.dangling_documentation, empty);
+    assert_eq!(doc.dangling_documentation, []);
     let [_, _, _, _, _, declaration, _, _] = doc.statements.as_slice() else {
         panic!("expected three raw documentation lines");
     };
