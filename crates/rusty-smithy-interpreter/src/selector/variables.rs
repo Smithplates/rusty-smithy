@@ -757,9 +757,16 @@ pub(super) fn guaranteed_outputs(
     graph: &Graph<'_>,
     steps: &[Step<'_>],
     starts: &Matches,
+    goal: Goal,
 ) -> Rc<Matches> {
-    let values =
+    let mut values =
         Context::isolated_candidates(graph, starts.iter().copied(), steps, Evidence::POSSIBLE);
+    if matches!(goal, Goal::TargetSet) {
+        let scoped = std::mem::take(&mut values);
+        for (index, choices) in scoped {
+            let _ = record_candidate(&mut values, graph.origin(index), &choices);
+        }
+    }
     Capture::from_candidates(values).definite
 }
 

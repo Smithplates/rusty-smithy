@@ -389,9 +389,10 @@ impl Frontiers {
 #[derive(Clone, Copy)]
 enum Goal {
     Set,
+    TargetSet,
     Exists,
     Contains(usize),
-    ContainsShape(usize, usize, usize),
+    ContainsShape(usize, VertexLayout),
     // A recursive miss must still emit the next frontier.
     Reach(usize),
 }
@@ -399,20 +400,23 @@ enum Goal {
 impl Goal {
     fn accepts_index(self, index: usize) -> bool {
         match self {
-            Self::Set => false,
+            Self::Set | Self::TargetSet => false,
             Self::Exists => true,
             Self::Contains(i) | Self::Reach(i) => index == i,
-            Self::ContainsShape(i, start, end) => index == i || (start..end).contains(&index),
+            Self::ContainsShape(i, layout) => layout.origin(i) == layout.origin(index),
         }
     }
 
     fn accepts(self, set: &Matches) -> bool {
         match self {
-            Self::Set => false,
+            Self::Set | Self::TargetSet => false,
             Self::Exists => !set.is_empty(),
             Self::Contains(i) | Self::Reach(i) => set.contains(&i),
-            Self::ContainsShape(i, start, end) => {
-                set.contains(&i) || set.range(start..end).next().is_some()
+            Self::ContainsShape(i, layout) => {
+                let origin = layout.origin(i);
+                set.contains(&i)
+                    || set.contains(&origin)
+                    || set.iter().any(|&state| layout.origin(state) == origin)
             }
         }
     }
@@ -809,10 +813,13 @@ type ErrorState = (usize, Option<&'static str>);
 type States = BTreeSet<ErrorState>;
 type Results = BTreeMap<ErrorState, Output>;
 
-// Local recursive filters preserve the assumed value. Give each assumption
-// its own range above the ordinary vertices in the shared frontier algorithm.
-fn frontier_index(vertices: usize, (i, value): ErrorState) -> usize {
-    i + vertices
+// Local recursive filters preserve the assumed value. The tag does not
+// depend on the number of path contexts discovered during traversal.
+const FRONTIER_STRIDE: usize = 1 << (usize::BITS - 2);
+
+fn frontier_index((i, value): ErrorState) -> usize {
+    debug_assert!(i < FRONTIER_STRIDE);
+    i + FRONTIER_STRIDE
         * match value {
             Some("client") => 1,
             Some(_) => 2,
@@ -1136,7 +1143,7 @@ impl Layer {
                             // A local filter may split a fresh recursive exit.
                             // Release only this split so the suffix can test
                             // the endpoint under its enclosing assumption.
-                            let assumed = frontier_index(layout.span(), choice);
+                            let assumed = frontier_index(choice);
                             if output.local.contains(&assumed) {
                                 let local = Rc::make_mut(&mut output.local);
                                 let _ = local.remove(&assumed);
@@ -1272,16 +1279,15 @@ impl Witness {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Projection {
     Input(ErrorState),
-    Membership(ErrorState, usize, Option<(usize, usize)>),
+    Membership(ErrorState, usize),
     Gates(Vec<bool>),
 }
 
 impl Projection {
     fn input(state: ErrorState, goal: Goal) -> Self {
         match goal {
-            Goal::Contains(target) => Self::Membership(state, target, None),
-            Goal::ContainsShape(target, start, end) => {
-                Self::Membership(state, target, Some((start, end)))
+            Goal::Contains(target) | Goal::ContainsShape(target, _) => {
+                Self::Membership(state, target)
             }
             _ => Self::Input(state),
         }
@@ -1502,6 +1508,7 @@ impl Graph<'_> {
         &self,
         selector: &Selector<'_>,
         mut current: Rc<Matches>,
+        goal: Goal,
         evidence: Evidence,
     ) -> Rc<Matches> {
         let (stream, tail) = selector.steps.split_at(selector.stream_len);
@@ -1511,12 +1518,13 @@ impl Graph<'_> {
                 && self.has_missing_errors
                 && stream.iter().any(Step::is_conditional_producer)
             {
-                return variables::guaranteed_outputs(self, &selector.steps, &current);
+                return variables::guaranteed_outputs(self, &selector.steps, &current, goal);
             }
             let probe = (evidence != Evidence::ORDINARY).then_some(evidence);
             current = Rc::new(variables::evaluate(self, stream, &current, probe));
         }
-        self.apply_steps(tail, current, evidence)
+        self.evaluate_steps(tail, current, goal, None, evidence)
+            .collect()
     }
 
     fn predicate_goal(&self, index: usize, membership: bool) -> Goal {
@@ -1525,8 +1533,7 @@ impl Graph<'_> {
         }
         let origin = self.origin(index);
         if self.has_scopes() && self.vertex(origin).kind != "service" {
-            let views = self.scope_views(origin);
-            Goal::ContainsShape(origin, views.start, views.end)
+            Goal::ContainsShape(index, self.vertex_layout())
         } else {
             Goal::Contains(origin)
         }
@@ -1610,7 +1617,7 @@ impl Graph<'_> {
                 let result = cache.entry(root).or_insert_with(|| {
                     // Existence allows different witnesses. Membership needs
                     // the full set because the requested vertex can vary.
-                    if matches!(goal, Goal::Exists) {
+                    if matches!(goal, Goal::Exists | Goal::TargetSet) {
                         self.evaluate_steps(tail, seed, goal, None, evidence)
                             .collect()
                     } else {
@@ -1645,15 +1652,20 @@ impl Graph<'_> {
     fn targets(&self, selector: &Selector<'_>, applications: &[(&str, &str)]) -> Rc<Matches> {
         // Filters preserve their inputs. Traversals can select a target from
         // an unrelated starting shape and must start with the whole graph.
-        let targets = if selector.steps.iter().all(Step::is_filter) {
-            let candidates = applications
+        let starts = if selector.steps.iter().all(Step::is_filter) {
+            applications
                 .iter()
                 .filter_map(|&(target, _)| self.ids.get(target).copied())
-                .collect();
-            self.select(selector, Rc::new(candidates), Evidence::ORDINARY)
+                .collect()
         } else {
-            self.all(selector, Evidence::ORDINARY)
+            self.root_starts().collect()
         };
+        let goal = if self.has_scopes() {
+            Goal::TargetSet
+        } else {
+            Goal::Set
+        };
+        let targets = self.select(selector, Rc::new(starts), goal, Evidence::ORDINARY);
         if self.has_scopes() {
             Rc::new(targets.iter().map(|&i| self.origin(i)).collect())
         } else {
@@ -1873,7 +1885,15 @@ impl Graph<'_> {
         if !plans.is_empty() {
             drop(Layer::unconditional(&layers, &starts, Some(cache)));
         }
-        Self::union_states(states, &layers, goal, cache, |state| state.0)
+        // Layer keys are still scoped traversal states. Only the completed
+        // answers are canonicalized before intersecting error alternatives.
+        Self::union_states(states, &layers, goal, cache, |(i, _)| {
+            if matches!(goal, Goal::TargetSet) {
+                self.origin(i)
+            } else {
+                i
+            }
+        })
     }
 
     fn union_states(
@@ -2100,7 +2120,7 @@ impl Graph<'_> {
                 output
                     .local
                     .iter()
-                    .map(|&j| self.frontier_state(j))
+                    .map(|&j| Self::frontier_state(j))
                     .collect()
             };
             states.extend(path.iter().copied());
@@ -2113,7 +2133,7 @@ impl Graph<'_> {
         for (root, (sources, seed)) in roots {
             let mut seeds = States::new();
             if !fixed.contains_key(&root) {
-                seeds.extend(seed.iter().map(|&i| self.frontier_state(i)));
+                seeds.extend(seed.iter().map(|&i| Self::frontier_state(i)));
                 states.extend(seeds.iter().copied());
             }
             arms.push(vec![Layer::Root(root, sources, seeds)]);
@@ -2162,11 +2182,10 @@ impl Graph<'_> {
         }
     }
 
-    fn frontier_state(&self, index: usize) -> ErrorState {
-        let count = self.vertex_layout().span();
+    fn frontier_state(index: usize) -> ErrorState {
         (
-            index % count,
-            [None, Some("client"), Some("server")][index / count],
+            index % FRONTIER_STRIDE,
+            [None, Some("client"), Some("server")][index / FRONTIER_STRIDE],
         )
     }
 
@@ -2185,7 +2204,7 @@ impl Graph<'_> {
             ErrorEvidence::Possible => &cache.possible_steps[edge],
         };
         let advance = |current: Rc<Matches>, goal| {
-            let mut states = current.iter().map(|&i| self.frontier_state(i)).collect();
+            let mut states = current.iter().map(|&i| Self::frontier_state(i)).collect();
             let mut steps = steps.borrow_mut();
             let layers = self.error_layers(
                 &mut states,
@@ -2195,15 +2214,10 @@ impl Graph<'_> {
                 goal,
                 &mut Plans::new(),
             );
-            Self::union_states(states, &layers, goal, &mut steps, |state| {
-                frontier_index(self.vertex_layout().span(), state)
-            })
+            Self::union_states(states, &layers, goal, &mut steps, frontier_index)
         };
         cache.layered[evidence.index()].search(
-            Rc::new(Matches::from([frontier_index(
-                self.vertex_layout().span(),
-                start,
-            )])),
+            Rc::new(Matches::from([frontier_index(start)])),
             Goal::Set,
             self.nodes.len(),
             advance,
@@ -2359,6 +2373,9 @@ impl Graph<'_> {
                 }
                 current = union_outputs(local.into_iter());
             }
+            Step::Root(_, arg, _) if matches!(goal, Goal::TargetSet) => {
+                return self.evaluate(arg, Rc::new((0..self.root_count).collect()), goal, evidence);
+            }
             Step::Root(root, arg, cache) => {
                 let seed = self.root_seeds(arg, cache, evidence);
                 if !seed.is_empty() {
@@ -2367,6 +2384,11 @@ impl Graph<'_> {
                 current = Rc::default();
             }
             Step::Recursive(arg, cache) => {
+                let goal = if matches!(goal, Goal::TargetSet) {
+                    Goal::Set
+                } else {
+                    goal
+                };
                 return cache.ordinary[evidence.index()].search(
                     current,
                     goal,
@@ -2423,7 +2445,12 @@ impl Graph<'_> {
     }
 
     fn all(&self, selector: &Selector<'_>, evidence: Evidence) -> Rc<Matches> {
-        self.select(selector, Rc::new(self.root_starts().collect()), evidence)
+        self.select(
+            selector,
+            Rc::new(self.root_starts().collect()),
+            Goal::Set,
+            evidence,
+        )
     }
 
     fn closure(&self, starts: &Matches, evidence: Evidence) -> Matches {

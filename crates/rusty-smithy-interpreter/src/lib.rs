@@ -902,7 +902,7 @@ fn prepare_mixin_roots<'a>(
                             relationships.value(id, TRAIT_ID, declarations).is_some()
                         }
                     },
-                    declarations,
+                    (declarations, None),
                     &mut roots.sources,
                     &mut roots.syntax[file_index],
                 );
@@ -1165,7 +1165,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             file.merge_applications(
                 document,
                 self.early,
-                rejected,
+                (rejected, &expansion.local_mixins),
                 &mut remaining,
                 &mut sources,
                 &mut syntax,
@@ -1502,7 +1502,7 @@ impl<'d> FileResolver<'_, 'd> {
         &self,
         document: &Document,
         early: &traits::EarlyRoots<'_>,
-        rejected: &HashSet<String>,
+        (rejected, local_mixins): (&HashSet<String>, &mixins::LocalMixins<'_>),
         remaining: &mut traits::Applications,
         sources: &mut ValidationSources,
         diagnostics: &mut Vec<Diagnostic>,
@@ -1521,7 +1521,7 @@ impl<'d> FileResolver<'_, 'd> {
                 app.is_apply || app.id == mixins::MIXIN || !rejected.contains(&app.target)
             }),
             |id| self.has_trait(id, TRAIT_ID),
-            self.declarations,
+            (self.declarations, Some(local_mixins)),
             sources,
             diagnostics,
         );

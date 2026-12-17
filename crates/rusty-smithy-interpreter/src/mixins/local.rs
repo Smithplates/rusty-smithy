@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
+use std::rc::Rc;
 
 use crate::{
     Declaration, Declarations, DiagnosticKind, Emit, Model, ResolvedShape, ValidationSources,
     aggregate::NamedOrigin,
-    enums::{ENUM_VALUE, Wire, Wires, wire_key},
-    reconcile::{Candidate, MixinRejections, Rejections},
+    enums::{ENUM_VALUE, LocalWires, Wire, Wires, wire_key},
+    reconcile::{Candidate, ComparisonTarget, MixinRejections, Rejections, sorted_targets},
     traits::Relationships,
 };
 
@@ -26,9 +27,21 @@ type Occurrence = (String, usize);
 
 struct EnumInheritance {
     parents: Vec<Occurrence>,
+    declared_parents: Vec<String>,
     last_missing_parent: Option<usize>,
     ambiguous: HashSet<String>,
     inaccessible: HashSet<String>,
+    complete: bool,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct EnumGroupKey<'a> {
+    id: &'a str,
+    kind: &'static str,
+    members: Vec<(&'a str, ComparisonTarget<'a>)>,
+    declared_parents: &'a [String],
+    parent_groups: Vec<usize>,
+    last_missing_parent: Option<usize>,
     complete: bool,
 }
 
@@ -36,6 +49,8 @@ struct EnumInheritance {
 pub(crate) struct LocalMixins<'d> {
     providers: HashMap<String, HashMap<usize, Provider<'d>>>,
     enum_order: Vec<Occurrence>,
+    enum_groups: HashMap<String, HashMap<usize, usize>>,
+    enum_representatives: Vec<Occurrence>,
 }
 
 impl<'d> LocalMixins<'d> {
@@ -51,6 +66,10 @@ impl<'d> LocalMixins<'d> {
         Some(&self.provider(id, file)?.rejections)
     }
 
+    pub(crate) fn enum_group(&self, id: &str, file: usize) -> Option<usize> {
+        self.enum_groups.get(id)?.get(&file).copied()
+    }
+
     pub(crate) fn build(
         model: &mut Model,
         parents: &Parents<'_>,
@@ -60,7 +79,7 @@ impl<'d> LocalMixins<'d> {
         rejected: &HashMap<String, Rejections>,
     ) -> Self {
         let mut result = Self::default();
-        let mut pending = pending_occurrences(model, declarations, candidates, exclusions);
+        let mut pending = pending_occurrences(model, parents, declarations, candidates, exclusions);
         if pending.is_empty() {
             return result;
         }
@@ -158,7 +177,44 @@ impl<'d> LocalMixins<'d> {
                     .insert(file, provider),
             );
         }
+        result.index_enum_groups();
         result
+    }
+
+    fn index_enum_groups(&mut self) {
+        // Parent groups are settled in topological order. Hash each signature
+        // once instead of comparing a declaration with every other repeat.
+        let mut groups = HashMap::new();
+        for (id, file) in &self.enum_order {
+            let provider = &self.providers[id][file];
+            let scope = provider.enum_inheritance.as_ref().expect("scheduled enum");
+            let key = EnumGroupKey {
+                id,
+                kind: provider.definition.keyword(),
+                members: sorted_targets(&provider.definition, &provider.rejections),
+                declared_parents: &scope.declared_parents,
+                parent_groups: scope
+                    .parents
+                    .iter()
+                    .map(|(id, file)| self.enum_groups[id][file])
+                    .collect(),
+                last_missing_parent: scope.last_missing_parent,
+                complete: scope.complete,
+            };
+            let group = *groups.entry(key).or_insert_with(|| {
+                let group = self.enum_representatives.len();
+                self.enum_representatives.push((id.clone(), *file));
+                group
+            });
+            let _ = self
+                .enum_groups
+                .entry(id.clone())
+                .or_default()
+                .insert(*file, group);
+            if *file < self.enum_representatives[group].1 {
+                self.enum_representatives[group].1 = *file;
+            }
+        }
     }
 
     fn compose_provider(
@@ -180,6 +236,7 @@ impl<'d> LocalMixins<'d> {
                 enum_inheritance: matches!(definition, ResolvedShape::Enum(..)).then(|| {
                     EnumInheritance {
                         parents: Vec::new(),
+                        declared_parents: Vec::new(),
                         last_missing_parent: None,
                         ambiguous: HashSet::new(),
                         inaccessible: HashSet::new(),
@@ -256,6 +313,7 @@ impl<'d> LocalMixins<'d> {
                     .iter()
                     .filter_map(|&parent| Some((parent.to_owned(), parent_file(parent)?)))
                     .collect(),
+                declared_parents: edges.iter().map(|parent| parent.id.to_owned()).collect(),
                 last_missing_parent: inheritance.last_missing_parent,
                 ambiguous: inheritance.ambiguous,
                 inaccessible: inheritance.inaccessible,
@@ -278,68 +336,54 @@ impl<'d> LocalMixins<'d> {
         merged_sources: &mut ValidationSources,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        let roots: HashSet<_> = self.enum_order.iter().map(|(id, _)| id.as_str()).collect();
-        let (contested, compatible): (HashSet<_>, HashSet<_>) = roots
-            .into_iter()
-            .partition(|&id| self.is_contested_enum(id, &declarations[id]));
+        let contested: HashSet<_> = self
+            .enum_representatives
+            .iter()
+            .filter(|(id, file)| {
+                declarations[id].has_kind_conflict || *file != declarations[id].file_index
+            })
+            .map(|(id, _)| id.as_str())
+            .collect();
         if contested.is_empty() {
             return Ok(());
         }
-        let merged = self.merged_enum_wires(compatible, merged_model, merged_sources);
+        // Member inheritance has not run on the merged model yet. Use the
+        // direct applications merged by the production pass for its group.
+        let merged: HashMap<_, _> = self
+            .enum_representatives
+            .iter()
+            .enumerate()
+            .filter(|(_, (id, file))| *file == declarations[id].file_index)
+            .map(|(group, (id, _))| {
+                (
+                    group,
+                    effective_wires(id, &merged_model.shapes[id], merged_model, merged_sources),
+                )
+            })
+            .collect();
         let wires = &mut merged_sources.defaults.enum_wires;
-        let mut effective = HashMap::<&Occurrence, Wires>::new();
-        for occurrence @ (id, file) in &self.enum_order {
+        let mut effective = HashMap::<usize, Wires>::new();
+        let mut checked = HashMap::new();
+        for (id, file) in &self.enum_order {
+            let group = self.enum_groups[id][file];
+            if effective.contains_key(&group) {
+                continue;
+            }
+            let (id, file) = &self.enum_representatives[group];
             let provider = &self.providers[id][file];
             let scope = provider.enum_inheritance.as_ref().expect("scheduled enum");
-            // Resolve inheritance against the selected parent occurrences.
-            let mut model = Model::default();
-            let mut sources = ValidationSources::default();
-            for parent in &scope.parents {
-                let base = &self.providers[&parent.0][&parent.1];
-                drop(
-                    model
-                        .shapes
-                        .insert(parent.0.clone(), base.definition.clone()),
-                );
-                if base.enum_inheritance.as_ref().is_some_and(|p| !p.complete) {
-                    let _ = sources.uncertain_member_suppliers.insert(parent.0.clone());
-                }
-                for (id, wire) in &effective[parent] {
-                    load_wire(&mut model, &mut sources, id, wire);
-                }
-            }
-            drop(model.shapes.insert(id.clone(), provider.definition.clone()));
-            let ResolvedShape::Enum(kind, members) = &provider.definition else {
-                unreachable!("scheduled enum");
-            };
-            let applications = merged.get(id.as_str());
-            for member in members {
-                let id = format!("{id}${}", member.name);
-                let application = match applications {
-                    Some(wires) => wires.get(&id),
-                    None => wires.application(*file, &id),
-                };
-                if let Some(wire) = application {
-                    let wire = match wire {
-                        Wire::Known(value, _) if wire_key(*kind, &id, Some(value)).is_ok() => wire,
-                        _ => &Wire::Unavailable,
-                    };
-                    load_wire(&mut model, &mut sources, &id, wire);
-                }
-            }
-            let inheritance = Inheritance {
-                parents: scope.parents.iter().map(|(id, _)| id.as_str()).collect(),
-                declarations: Vec::new(),
-                last_missing_parent: scope.last_missing_parent,
-                ambiguous: scope.ambiguous.clone(),
-                inaccessible: scope.inaccessible.clone(),
-            };
-            model.inherit_member_traits(id, inheritance, &mut sources);
+            let affected = contested.contains(id.as_str())
+                || scope
+                    .parents
+                    .iter()
+                    .any(|(id, file)| checked.contains_key(&self.enum_groups[id][file]));
+            let (mut model, sources) =
+                self.enum_group_model(group, merged.get(&group), wires, &effective);
             drop(effective.insert(
-                occurrence,
+                group,
                 effective_wires(id, &provider.definition, &model, &sources),
             ));
-            if contested.contains(id.as_str()) {
+            if affected {
                 model.infer_enum_values(&sources);
                 let origin = NamedOrigin::new(declarations[id].shape_for(Some(*file)));
                 let values = model.check_enum(
@@ -349,68 +393,82 @@ impl<'d> LocalMixins<'d> {
                     scope.complete,
                     &mut |diagnostic| wires.emit_finding(diagnostic, emit),
                 )?;
+                drop(checked.insert(group, Rc::new(values)));
+            }
+        }
+        for (id, file) in &self.enum_order {
+            if let Some(values) = checked.get(&self.enum_groups[id][file]) {
                 drop(
                     wires
                         .checked
                         .entry(id.clone())
                         .or_default()
-                        .insert(*file, values),
+                        .insert(*file, Rc::clone(values)),
                 );
             }
         }
         Ok(())
     }
 
-    fn merged_enum_wires<'a>(
+    fn enum_group_model(
         &self,
-        compatible: HashSet<&'a str>,
-        model: &Model,
-        sources: &ValidationSources,
-    ) -> HashMap<&'a str, Wires> {
-        compatible
-            .into_iter()
-            .filter(|id| {
-                self.providers[*id].values().all(|provider| {
-                    provider
-                        .enum_inheritance
-                        .as_ref()
-                        .is_some_and(|p| p.complete)
-                })
-            })
-            // Member inheritance has not run on the merged model yet. Share
-            // only these direct applications and inherit inside each occurrence.
-            .map(|id| (id, effective_wires(id, &model.shapes[id], model, sources)))
-            .collect()
-    }
-
-    fn is_contested_enum(&self, id: &str, declaration: &Declaration<'_>) -> bool {
-        if declaration.has_kind_conflict {
-            return true;
+        group: usize,
+        merged: Option<&Wires>,
+        wires: &LocalWires,
+        effective: &HashMap<usize, Wires>,
+    ) -> (Model, ValidationSources) {
+        let (root, file) = &self.enum_representatives[group];
+        let provider = &self.providers[root][file];
+        let scope = provider.enum_inheritance.as_ref().expect("scheduled enum");
+        let mut model = Model::default();
+        let mut sources = ValidationSources::default();
+        for (id, file) in &scope.parents {
+            let base = &self.providers[id][file];
+            drop(model.shapes.insert(id.clone(), base.definition.clone()));
+            if base.enum_inheritance.as_ref().is_some_and(|p| !p.complete) {
+                let _ = sources.uncertain_member_suppliers.insert(id.clone());
+            }
+            for (id, wire) in &effective[&self.enum_groups[id][file]] {
+                load_wire(&mut model, &mut sources, id, wire);
+            }
         }
-        let providers = &self.providers[id];
-        let Some(first) = providers.get(&declaration.file_index) else {
-            return false;
+        drop(
+            model
+                .shapes
+                .insert(root.clone(), provider.definition.clone()),
+        );
+        let ResolvedShape::Enum(kind, members) = &provider.definition else {
+            unreachable!("scheduled enum");
         };
-        providers.values().any(|other| {
-            !first
-                .definition
-                .is_equivalent(&other.definition, (&first.rejections, &other.rejections))
-                || !first
-                    .enum_inheritance
-                    .iter()
-                    .flat_map(|p| &p.parents)
-                    .map(|(id, _)| id)
-                    .eq(other
-                        .enum_inheritance
-                        .iter()
-                        .flat_map(|p| &p.parents)
-                        .map(|(id, _)| id))
-        })
+        for member in members {
+            let id = format!("{root}${}", member.name);
+            let application = match merged {
+                Some(wires) => wires.get(&id),
+                None => wires.application(group, &id),
+            };
+            if let Some(wire) = application {
+                let wire = match wire {
+                    Wire::Known(value, _) if wire_key(*kind, &id, Some(value)).is_ok() => wire,
+                    _ => &Wire::Unavailable,
+                };
+                load_wire(&mut model, &mut sources, &id, wire);
+            }
+        }
+        let inheritance = Inheritance {
+            parents: scope.parents.iter().map(|(id, _)| id.as_str()).collect(),
+            declarations: Vec::new(),
+            last_missing_parent: scope.last_missing_parent,
+            ambiguous: scope.ambiguous.clone(),
+            inaccessible: scope.inaccessible.clone(),
+        };
+        model.inherit_member_traits(root, inheritance, &mut sources);
+        (model, sources)
     }
 }
 
 fn pending_occurrences<'a>(
     model: &Model,
+    parents: &'a Parents<'_>,
     declarations: &Declarations<'_>,
     candidates: &'a [Candidate<'_>],
     exclusions: &Exclusions,
@@ -426,7 +484,16 @@ fn pending_occurrences<'a>(
         .iter()
         .filter(|c| matches!(model.shapes[&c.id], ResolvedShape::Enum(..)))
         .map(|c| (c.id.as_str(), declarations[&c.id].file_index));
-    alternates.chain(first_enums).collect()
+    let mut pending: Vec<_> = alternates.chain(first_enums).collect();
+    if !pending.is_empty() {
+        // A unique enum can still select a noncanonical occurrence through a
+        // mixin. Include enum consumers so that their wires can follow it.
+        pending.extend(parents.keys().filter_map(|&id| {
+            matches!(model.shapes[id], ResolvedShape::Enum(..))
+                .then_some((id, declarations[id].file_index))
+        }));
+    }
+    pending
 }
 
 fn load_wire(model: &mut Model, sources: &mut ValidationSources, id: &str, wire: &Wire) {

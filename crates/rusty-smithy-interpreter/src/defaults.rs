@@ -408,7 +408,8 @@ pub(super) fn check_local_values<E>(
                 .enum_wires
                 .checked
                 .get(target)
-                .and_then(|occurrences| occurrences.get(&file));
+                .and_then(|occurrences| occurrences.get(&file))
+                .map(std::rc::Rc::as_ref);
             let is_enum = matches!(shape.kind, rusty_smithy_ast::ShapeKind::Enum { .. });
             if values.is_none() && (is_enum || scope.contested_kind(target).is_none()) {
                 return Ok(());
