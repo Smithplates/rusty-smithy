@@ -21,7 +21,7 @@ pub(super) struct SelectedParents<'a> {
     conflicting_elisions: Vec<String>,
 }
 
-fn distinct_parents(parents: &[String]) -> impl Iterator<Item = (usize, &String)> {
+pub(super) fn distinct_parents(parents: &[String]) -> impl Iterator<Item = (usize, &String)> {
     let mut seen = BTreeSet::new();
     parents
         .iter()
@@ -31,16 +31,16 @@ fn distinct_parents(parents: &[String]) -> impl Iterator<Item = (usize, &String)
 
 pub(super) type MemberOrigins<'a> = BTreeMap<&'a str, (&'a str, &'a Member)>;
 
-struct Cycle<'a> {
+struct Cycle<'a, 'stack> {
     from: &'a str,
     target: &'a str,
     position: usize,
-    start_position: usize,
+    path: &'stack [(&'a str, usize)],
 }
 
 fn order<'a, E>(
     parents: &'a Parents,
-    on_cycle: impl FnMut(Cycle<'a>) -> Result<(), E>,
+    on_cycle: impl FnMut(Cycle<'a, '_>) -> Result<(), E>,
 ) -> Result<Vec<&'a str>, E> {
     dependency_order(
         parents.keys().map(String::as_str),
@@ -52,10 +52,10 @@ fn order<'a, E>(
 fn dependency_order<'a, E>(
     starts: impl Iterator<Item = &'a str>,
     parents: impl Fn(&str) -> Option<&'a [String]>,
-    mut on_cycle: impl FnMut(Cycle<'a>) -> Result<(), E>,
+    mut on_cycle: impl FnMut(Cycle<'a, '_>) -> Result<(), E>,
 ) -> Result<Vec<&'a str>, E> {
     let mut complete = BTreeSet::new();
-    let mut visiting = BTreeSet::new();
+    let mut visiting = BTreeMap::new();
     let mut blocked = BTreeSet::new();
     let mut ordered = Vec::new();
     for start in starts {
@@ -63,23 +63,25 @@ fn dependency_order<'a, E>(
             continue;
         }
         let mut stack = vec![(start, 0)];
-        let _ = visiting.insert(start);
+        let _ = visiting.insert(start, 0);
         while let Some((id, next)) = stack.last_mut() {
             if let Some(parent) = parents(id).and_then(|edges| edges.get(*next)) {
                 *next += 1;
                 if blocked.contains(parent.as_str()) && complete.contains(parent.as_str()) {
                     let _ = blocked.insert(*id);
                 } else if parents(parent).is_some() && !complete.contains(parent.as_str()) {
-                    if visiting.insert(parent.as_str()) {
-                        stack.push((parent, 0));
-                    } else {
-                        let _ = blocked.insert(*id);
+                    if let Some(&begin) = visiting.get(parent.as_str()) {
+                        let from = *id;
+                        let _ = blocked.insert(from);
                         on_cycle(Cycle {
-                            from: id,
+                            from,
                             target: parent,
                             position: *next - 1,
-                            start_position: stack[0].1 - 1,
+                            path: &stack[begin..],
                         })?;
+                    } else {
+                        let _ = visiting.insert(parent.as_str(), stack.len());
+                        stack.push((parent, 0));
                     }
                 }
             } else {
@@ -99,27 +101,33 @@ fn dependency_order<'a, E>(
     Ok(ordered)
 }
 
-pub(super) fn repeated_cycle(id: &str, edges: &[String], parents: &Parents) -> Option<usize> {
-    dependency_order(
-        std::iter::once(id),
+pub(super) fn repeated_cycles(
+    replacements: &BTreeMap<&str, &[String]>,
+    parents: &Parents,
+) -> BTreeMap<String, BTreeSet<usize>> {
+    let mut cycles = BTreeMap::<_, BTreeSet<_>>::new();
+    let Ok(_) = dependency_order(
+        replacements.keys().copied(),
         |node| {
-            if node == id {
-                Some(edges)
-            } else {
-                parents.get(node).map(Vec::as_slice)
-            }
+            replacements
+                .get(node)
+                .copied()
+                .or_else(|| parents.get(node).map(Vec::as_slice))
         },
-        // Only a cycle through the replacement uses its outgoing edges.
         |cycle| {
-            if cycle.target == id {
-                Err(cycle)
-            } else {
-                Ok(())
+            // Attribute the cycle to a replacement even if an unchanged edge closes it.
+            if let Some(&(owner, next)) = cycle
+                .path
+                .iter()
+                .rev()
+                .find(|(id, _)| replacements.contains_key(id))
+            {
+                let _ = cycles.entry(owner.to_owned()).or_default().insert(next - 1);
             }
+            Ok::<_, std::convert::Infallible>(())
         },
-    )
-    .err()
-    .map(|cycle| cycle.start_position)
+    );
+    cycles
 }
 
 pub(super) fn cycle_diagnostic(
@@ -193,12 +201,31 @@ fn inherited_member_origins<'d, 'p>(
     names
 }
 
+struct MemberIndex<'a, 'd> {
+    declarations: &'a mut Declarations<'d>,
+    missing_members: &'a mut BTreeMap<String, String>,
+}
+
 fn index_effective_members(
     selection: &SelectedParents<'_>,
     local: &[ResolvedMember],
     suppliers: &HashMap<&str, &str>,
-    declarations: &mut Declarations<'_>,
+    index: &mut MemberIndex<'_, '_>,
 ) {
+    let MemberIndex {
+        declarations,
+        missing_members,
+    } = index;
+    // Expansion visits suppliers first. An elision has no target ID of its own.
+    if !missing_members.is_empty() {
+        for (name, parent) in suppliers {
+            if let Some(target) = missing_members.get(&format!("{parent}${name}")).cloned() {
+                let _ = missing_members
+                    .entry(format!("{}${name}", selection.id))
+                    .or_insert(target);
+            }
+        }
+    }
     let mut names = inherited_member_origins(
         selection.parents.iter().copied(),
         declarations,
@@ -514,14 +541,14 @@ impl Model {
         Ok(())
     }
 
-    pub(super) fn inherit_members(
+    fn inherit_members(
         &mut self,
         selected: &[SelectedParents<'_>],
         origins: &mut TraitOrigins<'_>,
-        mut declarations: Option<&mut Declarations<'_>>,
+        mut index: Option<MemberIndex<'_, '_>>,
     ) {
         for selection in selected {
-            self.inherit(selection, origins, declarations.as_deref_mut());
+            self.inherit(selection, origins, index.as_mut());
         }
         self.infer_enum_values();
     }
@@ -530,7 +557,7 @@ impl Model {
         &mut self,
         selection: &SelectedParents<'_>,
         origins: &mut TraitOrigins<'_>,
-        declarations: Option<&mut Declarations<'_>>,
+        index: Option<&mut MemberIndex<'_, '_>>,
     ) {
         let id = selection.id;
         let local = &self.shapes[id];
@@ -541,9 +568,7 @@ impl Model {
         for &parent in &selection.parents {
             let base = &self.shapes[parent];
             for field in base.members() {
-                if select_member(&mut slots, &mut fields, field, str::is_empty)
-                    && declarations.is_some()
-                {
+                if select_member(&mut slots, &mut fields, field, str::is_empty) && index.is_some() {
                     let _ = suppliers.insert(field.name.as_str(), parent);
                 }
                 let source = format!("{parent}${}", field.name);
@@ -568,8 +593,8 @@ impl Model {
                 }
             }
         }
-        if let Some(declarations) = declarations {
-            index_effective_members(selection, local.members(), &suppliers, declarations);
+        if let Some(index) = index {
+            index_effective_members(selection, local.members(), &suppliers, index);
         }
         for field in local.members() {
             let _ = select_member(&mut slots, &mut fields, field, str::is_empty);

@@ -363,12 +363,17 @@ impl Comparison<'_> {
     fn matches(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> bool {
         let mut values = self.values.iter().filter_map(|value| value.resolve(scope));
         if self.operator == "!=" {
-            let has_positive_length = lhs
-                .parts
-                .iter()
-                .any(|part| matches!(part, Part::PositiveLength));
-            if lhs.projected || has_positive_length {
-                return self.matches_inequality(lhs, values, has_positive_length);
+            let has_required_value = lhs.parts.iter().any(|part| {
+                matches!(
+                    part,
+                    Part::PartialId(_)
+                        | Part::UnknownText
+                        | Part::UnknownLength
+                        | Part::PositiveLength
+                )
+            });
+            if lhs.projected || has_required_value {
+                return self.matches_inequality(lhs, values, has_required_value);
             }
         }
         if self.operator == "="
@@ -423,15 +428,20 @@ impl Comparison<'_> {
         &self,
         lhs: &Resolved<'_>,
         mut values: impl Iterator<Item = Resolved<'a>>,
-        has_positive_length: bool,
+        has_required_value: bool,
     ) -> bool {
         let left = lhs.index(self.insensitive);
         let count = left
             .as_ref()
             .map_or(0, ProjectionIndex::distinct_text_count);
-        if count == 0 && !has_positive_length {
+        if count == 0 && !has_required_value {
             return false;
         }
+        let has_positive_length = has_required_value
+            && lhs
+                .parts
+                .iter()
+                .any(|part| matches!(part, Part::PositiveLength));
         let mut first = None;
         let mut differs_from_positive_length = None;
         values.any(|rhs| {
@@ -451,11 +461,11 @@ impl Comparison<'_> {
                 let Some(text) = part.text(self.insensitive) else {
                     return false;
                 };
-                // An exact value cannot equal two distinct texts.
+                // Even an unknown required value cannot equal two distinct texts.
                 count > 1
-                    || (has_positive_length
-                        && (!is_positive_length_text(&text)
-                            || first.get_or_insert_with(|| text.to_string()) != text.as_ref()))
+                    || (has_positive_length && !is_positive_length_text(&text))
+                    || (has_required_value
+                        && first.get_or_insert_with(|| text.to_string()) != text.as_ref())
                     || (count == 1
                         && left
                             .as_ref()
