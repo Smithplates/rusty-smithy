@@ -219,9 +219,7 @@ impl<'a> Parser<'a> {
             self.skip_space();
         }
         match path.as_slice() {
-            [Name("service")] | [Name("trait"), ..] => {}
-            [Name("service"), Name("version"), tail @ ..]
-                if tail.iter().all(|segment| *segment == Length) => {}
+            [Name("service")] | [Name("trait"), ..] | [Name("service"), Name("version"), ..] => {}
             [Name("id"), tail @ ..] | [Name("service"), Name("id"), tail @ ..] => {
                 let suffix = match tail {
                     [Name("name" | "member" | "namespace"), suffix @ ..] => suffix,
