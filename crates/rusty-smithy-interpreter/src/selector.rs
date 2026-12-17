@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use crate::aggregate::STRING_TARGET_KINDS;
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, Traits, defaults,
-    indexes, traits,
+    Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, Traits,
+    ValidationSources, defaults, indexes,
 };
 use graph::Graph;
 
@@ -45,6 +45,42 @@ struct Output {
 }
 
 impl Output {
+    fn union(outputs: impl Iterator<Item = Self>) -> Self {
+        let mut fixed = Fixed::new();
+        let local = union_outputs(outputs.map(|output| {
+            fixed.extend(output.fixed);
+            output.local
+        }));
+        Self { local, fixed }
+    }
+
+    // Factor out common roots before intersecting the remaining paths.
+    // A local witness in one arm can also belong to a root in the other.
+    fn common(mut self, mut other: Self, goal: Goal) -> Self {
+        if matches!(goal, Goal::Exists) {
+            return if goal.satisfied(&other) {
+                self
+            } else {
+                Self::default()
+            };
+        }
+        let mut fixed = Fixed::new();
+        self.fixed.retain(|root, set| {
+            if other.fixed.remove(root).is_some() {
+                drop(fixed.insert(*root, Rc::clone(set)));
+                false
+            } else {
+                true
+            }
+        });
+        if !self.fixed.is_empty() && other.fixed.is_empty() {
+            std::mem::swap(&mut self, &mut other);
+        }
+        let mut local = self.collect();
+        Rc::make_mut(&mut local).retain(|&i| Goal::Contains(i).satisfied(&other));
+        Self { local, fixed }
+    }
+
     fn collect(self) -> Rc<Matches> {
         union_outputs(std::iter::once(self.local).chain(self.fixed.into_values()))
     }
@@ -169,6 +205,76 @@ impl Choice {
 }
 
 type ErrorState = (usize, Option<&'static str>);
+type States = BTreeSet<ErrorState>;
+type Results = BTreeMap<ErrorState, Output>;
+
+// Build the reachable states forward, then feed final outputs back through
+// the same branches. Union arms share both their input and their suffix.
+enum Layer {
+    Paths(Vec<(ErrorState, Vec<ErrorState>)>),
+    Choices(States),
+    Union(Vec<Vec<Self>>),
+    Root(usize, States, States),
+}
+
+impl Layer {
+    fn resolve(layers: &[Self], suffix: &Results, goal: Goal) -> Results {
+        let mut resolved = None;
+        for layer in layers.iter().rev() {
+            let outputs = resolved.as_ref().unwrap_or(suffix);
+            resolved = Some(match layer {
+                Self::Paths(paths) => paths
+                    .iter()
+                    .map(|(state, path)| {
+                        (
+                            *state,
+                            Output::union(path.iter().map(|next| outputs[next].clone())),
+                        )
+                    })
+                    .collect(),
+                Self::Root(root, inputs, seeds) => {
+                    let shared =
+                        Output::union(seeds.iter().map(|state| outputs[state].clone())).collect();
+                    let fixed = Fixed::from([(*root, shared)]);
+                    inputs
+                        .iter()
+                        .map(|&state| {
+                            (
+                                state,
+                                Output {
+                                    local: Rc::default(),
+                                    fixed: fixed.clone(),
+                                },
+                            )
+                        })
+                        .collect()
+                }
+                Self::Union(arms) => {
+                    let mut combined = Results::new();
+                    for arm in arms {
+                        for (state, set) in Self::resolve(arm, outputs, goal) {
+                            let previous = combined.entry(state).or_default();
+                            *previous = Output::union([std::mem::take(previous), set].into_iter());
+                        }
+                    }
+                    combined
+                }
+                Self::Choices(states) => states
+                    .iter()
+                    .map(|&state| {
+                        if let Some(output) = outputs.get(&state) {
+                            return (state, output.clone());
+                        }
+                        let client = outputs[&(state.0, Some("client"))].clone();
+                        let server = outputs[&(state.0, Some("server"))].clone();
+                        (state, client.common(server, goal))
+                    })
+                    .collect(),
+            });
+        }
+        resolved.unwrap_or_default()
+    }
+}
 
 struct ErrorChoice<'a, 'm> {
     graph: &'a Graph<'m>,
@@ -336,12 +442,23 @@ impl Graph<'_> {
         cache: Option<&Cache>,
     ) -> Output {
         let mut fixed = Fixed::new();
-        let mut recovered = Matches::new();
+        let mut recovered = Output::default();
         for (index, step) in steps.iter().enumerate() {
             if current.is_empty() {
                 break;
             }
-            if matches!(step, Step::Union(_)) {
+            if self.has_missing_errors
+                && let Step::Union(args) = step
+            {
+                if args
+                    .iter()
+                    .any(|arg| arg.steps.iter().any(|s| matches!(s, Step::Union(_))))
+                {
+                    let output = self.error_suffix(current.iter().copied(), &steps[index..], goal);
+                    current = output.local;
+                    fixed.extend(output.fixed);
+                    break;
+                }
                 let errors: Vec<_> = current
                     .range(self.root_count..)
                     .filter(|&&i| self.nodes[i].required_trait.is_some())
@@ -351,18 +468,15 @@ impl Graph<'_> {
                     for i in &errors {
                         let _ = Rc::make_mut(&mut current).remove(i);
                     }
-                    recovered.extend(self.error_suffix(&errors, &steps[index..], goal));
-                    if goal.accepts(&recovered) || current.is_empty() {
+                    let output = self.error_suffix(errors.into_iter(), &steps[index..], goal);
+                    recovered = Output::union([recovered, output].into_iter());
+                    if goal.satisfied(&recovered) || current.is_empty() {
                         break;
                     }
                 }
             }
             let tail = &steps[index + 1..];
-            // A wildcard suffix needs only the existence of its input.
-            if tail.is_empty()
-                || (matches!(goal, Goal::Exists)
-                    && tail.iter().all(|step| matches!(step, Step::Type("*"))))
-            {
+            if tail.is_empty() {
                 let output = self.advance_graph(step, current, goal);
                 current = output.local;
                 fixed.extend(output.fixed);
@@ -390,10 +504,16 @@ impl Graph<'_> {
                 }
             }
         }
-        Output {
-            local: union_outputs([current, Rc::new(recovered)].into_iter()),
-            fixed,
-        }
+        Output::union(
+            [
+                Output {
+                    local: current,
+                    fixed,
+                },
+                recovered,
+            ]
+            .into_iter(),
+        )
     }
 
     fn targets(&self, selector: &Selector<'_>, applications: &[(&str, &str)]) -> Rc<Matches> {
@@ -548,70 +668,96 @@ impl Graph<'_> {
 
     // Build one layer per step, sharing paths that reach the same state.
     // A local path keeps its value; a traversal starts a fresh choice.
-    fn error_suffix(&self, errors: &[usize], steps: &[Step<'_>], goal: Goal) -> Matches {
-        let mut states: BTreeSet<_> = errors.iter().map(|&i| (i, None)).collect();
-        let mut layers = Vec::new();
-        for step in steps {
-            let mut next = BTreeSet::new();
-            let mut layer = Vec::new();
-            for state in states {
-                let paths = self.error_paths(state, step);
-                next.extend(paths.iter().flatten().copied());
-                layer.push((state, paths));
-            }
-            if next.is_empty() {
-                return Matches::new();
-            }
-            layers.push(layer);
-            states = next;
-        }
-        // Only final outputs must agree. Existence permits distinct witnesses.
-        let mut outputs: BTreeMap<_, _> = states
+    fn error_suffix(
+        &self,
+        errors: impl Iterator<Item = usize>,
+        steps: &[Step<'_>],
+        goal: Goal,
+    ) -> Output {
+        let mut states = errors.map(|i| (i, None)).collect();
+        let layers = self.error_layers(&mut states, steps);
+        let outputs = states
             .into_iter()
-            .map(|state| (state, Rc::new(Matches::from([state.0]))))
+            .map(|state| {
+                (
+                    state,
+                    Output {
+                        local: Rc::new(Matches::from([state.0])),
+                        fixed: Fixed::new(),
+                    },
+                )
+            })
             .collect();
-        for layer in layers.into_iter().rev() {
-            outputs = layer
-                .into_iter()
-                .map(|(state, paths)| {
-                    let mut alternatives = paths.into_iter().map(|path| {
-                        union_outputs(path.into_iter().map(|next| Rc::clone(&outputs[&next])))
-                    });
-                    let mut common = alternatives.next().unwrap_or_default();
-                    for other in alternatives {
-                        if !matches!(goal, Goal::Exists) || other.is_empty() {
-                            Rc::make_mut(&mut common).retain(|i| other.contains(i));
-                        }
-                    }
-                    (state, common)
-                })
-                .collect();
-        }
-        Rc::unwrap_or_clone(union_outputs(outputs.into_values()))
+        Output::union(Layer::resolve(&layers, &outputs, goal).into_values())
     }
 
-    fn error_paths(&self, (i, assumed): ErrorState, step: &Step<'_>) -> Vec<Vec<ErrorState>> {
-        if self.nodes[i].required_trait.is_none() {
-            let output = self.advance_graph(step, Rc::new(Matches::from([i])), Goal::Set);
-            return vec![output.collect().iter().map(|&j| (j, None)).collect()];
+    fn error_layers(&self, states: &mut States, steps: &[Step<'_>]) -> Vec<Layer> {
+        let mut layers = Vec::new();
+        for step in steps {
+            if states.is_empty() {
+                break;
+            }
+            if let Step::Root(root, arg, cache) = step {
+                let seeds = cache.get_or_init(|| self.all(arg));
+                let inputs = std::mem::take(states);
+                states.extend(seeds.iter().map(|&i| (i, None)));
+                layers.push(Layer::Root(*root, inputs, states.clone()));
+                continue;
+            }
+            if states
+                .iter()
+                .any(|&(i, value)| value.is_none() && self.nodes[i].required_trait.is_some())
+            {
+                let inputs = std::mem::take(states);
+                for &(i, value) in &inputs {
+                    if value.is_none() && self.nodes[i].required_trait.is_some() {
+                        states.extend([(i, Some("client")), (i, Some("server"))]);
+                    } else {
+                        let _ = states.insert((i, value));
+                    }
+                }
+                layers.push(Layer::Choices(inputs));
+            }
+            let inputs = std::mem::take(states);
+            if let Step::Union(args) = step
+                && !args.is_empty()
+            {
+                let mut arms = Vec::new();
+                for arg in args {
+                    let mut arm = inputs.clone();
+                    arms.push(self.error_layers(&mut arm, &arg.steps));
+                    states.append(&mut arm);
+                }
+                layers.push(Layer::Union(arms));
+            } else {
+                let mut paths = Vec::new();
+                for state in inputs {
+                    let path = self.error_path(state, step);
+                    states.extend(path.iter().copied());
+                    paths.push((state, path));
+                }
+                layers.push(Layer::Paths(paths));
+            }
         }
-        ["client", "server"]
+        layers
+    }
+
+    fn error_path(&self, (i, assumed): ErrorState, step: &Step<'_>) -> Vec<ErrorState> {
+        let Some(value) = assumed else {
+            let output = self.advance_graph(step, Rc::new(Matches::from([i])), Goal::Set);
+            return output.collect().iter().map(|&j| (j, None)).collect();
+        };
+        let mut reached = Matches::new();
+        let choice = ErrorChoice {
+            graph: self,
+            i,
+            value,
+        };
+        let local = choice.advance(step, &mut reached, &mut Matches::new());
+        reached
             .into_iter()
-            .filter(|&value| assumed.is_none_or(|v| v == value))
-            .map(|value| {
-                let mut reached = Matches::new();
-                let choice = ErrorChoice {
-                    graph: self,
-                    i,
-                    value,
-                };
-                let local = choice.advance(step, &mut reached, &mut Matches::new());
-                reached
-                    .into_iter()
-                    .map(|j| (j, None))
-                    .chain((local == Some(true)).then_some((i, Some(value))))
-                    .collect()
-            })
+            .map(|j| (j, None))
+            .chain((local == Some(true)).then_some((i, Some(value))))
             .collect()
     }
 
@@ -811,6 +957,7 @@ fn constraint(traits: &Traits) -> Option<&str> {
 
 pub(super) struct Recovery<'a> {
     pub unavailable_mixins: &'a BTreeSet<&'a str>,
+    pub missing_errors: &'a BTreeMap<String, BTreeSet<String>>,
     pub missing_members: &'a BTreeMap<String, String>,
 }
 
@@ -822,8 +969,13 @@ impl Rejected {
     pub(super) fn record(&mut self, kind: &DiagnosticKind) {
         let (target, id) = match kind {
             DiagnosticKind::InvalidDefaultTarget(target) => (target, defaults::ID),
-            DiagnosticKind::IndexTarget(target) => (target, indexes::IDX),
-            DiagnosticKind::IndexedTarget(target) => (target, indexes::INDEXED),
+            DiagnosticKind::InvalidMixinTrait { target, .. } => (target, crate::mixins::MIXIN),
+            DiagnosticKind::IndexTarget(target) | DiagnosticKind::IndexRange(target) => {
+                (target, indexes::IDX)
+            }
+            DiagnosticKind::IndexedTarget(target) | DiagnosticKind::InvalidIndexedValue(target) => {
+                (target, indexes::INDEXED)
+            }
             DiagnosticKind::InvalidTraitValue {
                 target, trait_id, ..
             } => (target, trait_id.as_str()),
@@ -844,30 +996,50 @@ impl Model {
 
     pub(super) fn check_selectors<E>(
         &self,
-        origins: &traits::Origins,
+        sources: &ValidationSources,
         declarations: &Declarations<'_>,
-        invalid_io: &BTreeSet<String>,
         rejected: &Rejected,
-        recovery: &Recovery<'_>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        self.visit_selectors(Some(recovery), |target, id, kind| {
+        let recovery = Recovery {
+            missing_errors: &sources.io_uses.missing_errors,
+            missing_members: &sources.missing_members,
+            unavailable_mixins: &sources
+                .defaults
+                .incomplete_mixins
+                .iter()
+                .map(String::as_str)
+                .collect(),
+        };
+        self.visit_selectors(Some(&recovery), |target, id, kind| {
             // Dedicated checks already report these invalid targets.
             if rejected.0.get(target).is_some_and(|ids| ids.contains(id))
                 || (matches!(
                     id,
                     "smithy.api#input" | "smithy.api#output" | "smithy.api#error"
-                ) && invalid_io.contains(target))
+                ) && sources.io_uses.invalid_targets.contains(target))
             {
                 return Ok(());
             }
-            let primary = traits::location(origins, target, id)
-                .or_else(|| traits::declaration_location(declarations, target));
+            let site = sources
+                .origins
+                .get(target)
+                .and_then(|values| values.get(id));
+            let primary = site
+                .filter(|site| !site.is_inherited)
+                .map(|site| site.first.clone())
+                .or_else(|| {
+                    declarations
+                        .get(crate::shape_id::ShapeId::split(target).root)
+                        .map(crate::Declaration::name_range)
+                });
             if let Some(primary) = primary {
                 emit(Diagnostic {
                     kind,
                     primary,
-                    related: None,
+                    related: site
+                        .filter(|site| site.is_inherited)
+                        .map(|site| site.first.clone()),
                 })?;
             }
             Ok(())
@@ -922,7 +1094,7 @@ impl Model {
             if selector == "*" || applications.is_empty() {
                 continue;
             }
-            let graph = graph.get_or_init(|| Graph::new(self, recovery.map(|r| r.missing_members)));
+            let graph = graph.get_or_init(|| Graph::new(self, recovery));
             let matches = graph.possible_targets(selector, &steps, &applications);
             let incomplete = || {
                 incomplete
