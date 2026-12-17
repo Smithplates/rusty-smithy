@@ -161,6 +161,24 @@ pub(super) fn index<'a, E>(
     Ok(ordered)
 }
 
+pub(super) fn inherited_names<'a>(
+    parents: &[Parent<'_>],
+    declarations: &Declarations<'a>,
+    accepted: impl Fn(&str, &str) -> bool,
+) -> HashSet<&'a str> {
+    let mut names = HashSet::new();
+    for parent in parents {
+        if !parent.cyclic
+            && let Some(base) = declarations.get(parent.id)
+            && accepted(parent.id, base.shape.kind.keyword())
+        {
+            names.extend(base.inherited.iter().copied());
+            names.extend(base.members.keys().copied());
+        }
+    }
+    names
+}
+
 fn index_members(
     ordered: &[&str],
     parents: &Parents<'_>,
@@ -170,16 +188,7 @@ fn index_members(
 ) -> bool {
     let mut changed = false;
     for &id in ordered {
-        let mut names = HashSet::new();
-        for parent in &parents[id] {
-            if !parent.cyclic
-                && accepted(id, parent.id)
-                && let Some(base) = declarations.get(parent.id)
-            {
-                names.extend(base.inherited.iter().copied());
-                names.extend(base.members.keys().copied());
-            }
-        }
+        let mut names = inherited_names(&parents[id], declarations, |p, _| accepted(id, p));
         if let Some(declaration) = declarations.get_mut(id) {
             if only_remove {
                 names.retain(|name| declaration.inherited.contains(name));
@@ -280,7 +289,6 @@ pub(super) fn reconcile_members(
 
 #[derive(Default)]
 pub(super) struct Inheritance<'a> {
-    pub(super) has_conflict: bool,
     parents: Vec<&'a str>,
     ambiguous: HashSet<String>,
     inaccessible: HashSet<String>,
@@ -296,11 +304,7 @@ pub(super) struct Expansion<'a> {
     pub(super) failures: Failures,
 }
 
-#[derive(Default)]
-pub(super) struct Failures {
-    pub(super) incompatible: HashSet<String>,
-    reported: HashSet<(String, Vec<String>, Kind, Option<String>)>,
-}
+pub(super) type Failures = HashSet<(String, Vec<String>, Kind, Option<String>)>;
 
 type MemberOrigin<'a> = (&'a str, &'a Range<usize>);
 type MemberOrigins<'a> = HashMap<&'a str, HashMap<&'a str, MemberOrigin<'a>>>;
@@ -433,9 +437,6 @@ pub(super) fn expand<'a>(
             ),
             (&mut diagnostics, &mut failures),
         );
-        if inheritance.has_conflict {
-            let _ = failures.incompatible.insert(id.to_owned());
-        }
         conflicts.extend(failed);
         if diagnostics.len() == start
             && inheritance.parents.len() == edges.len()
@@ -491,14 +492,11 @@ impl Composition<'_, '_> {
                     .is_some()
         };
         let elisions = elision_spans(shape);
-        let mut original = rejections.as_ref().map(|_| {
-            MixinRejections::new(model.shapes[id].members(), |name| {
-                elisions.contains_key(name)
-            })
-        });
+        let mut original = rejections
+            .as_ref()
+            .map(|_| MixinRejections::new(model.shapes[id].members()));
 
-        let mut has_conflict = false;
-        let Ok(mut inheritance) = model.inherit(
+        let Ok(inheritance) = model.inherit(
             id,
             edges,
             exclusions,
@@ -510,9 +508,6 @@ impl Composition<'_, '_> {
                 // Recovery can leave the same effective slot after different
                 // failed overrides. Compare the original resolved targets.
                 if !declarations[id].repeats.is_empty() {
-                    if matches!(kind, Kind::MixinConflict(_)) {
-                        has_conflict = true;
-                    }
                     if let Some(original) = &mut original {
                         original.capture(&kind);
                     }
@@ -522,7 +517,7 @@ impl Composition<'_, '_> {
                         kind.clone(),
                         local.map(str::to_owned),
                     );
-                    if !failures.reported.insert(key) {
+                    if !failures.insert(key) {
                         return Ok(());
                     }
                 }
@@ -560,7 +555,6 @@ impl Composition<'_, '_> {
         if let Some((original, rejections)) = original.zip(rejections) {
             original.merge(model.shapes[id].members(), rejections);
         }
-        inheritance.has_conflict = has_conflict;
         // Block every supplier, including parents that agreed before the conflict.
         if !inheritance.ambiguous.is_empty() && !elisions.is_empty() {
             for &parent in &inheritance.parents {

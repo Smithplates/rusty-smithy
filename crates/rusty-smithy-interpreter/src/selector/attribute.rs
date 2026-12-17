@@ -191,9 +191,14 @@ impl Attribute<'_> {
             }
             parts = next;
         }
-        // Incomplete trait maps cannot establish absence of an optional trait.
-        if vertex.traits.is_none()
+        // A length is scalar even when the map's size is unknown.
+        let incomplete = vertex.traits.is_none()
             && matches!(self.path.as_slice(), [Name("trait"), ..])
+            && !path
+                .windows(2)
+                .any(|pair| pair[0] == Segment::Length && pair[1] != Segment::Length);
+        // Incomplete trait maps cannot establish absence of an optional trait.
+        if incomplete
             && !(vertex.requires_error() && self.selects_error())
             && parts.is_empty()
             && self.operator == "?="
@@ -229,11 +234,7 @@ impl Attribute<'_> {
             }),
         };
         // Other traits can supply additional keys, values and fields.
-        if !matched
-            && vertex.traits.is_none()
-            && matches!(self.path.as_slice(), [Name("trait"), ..])
-            && !self.selects_error()
-        {
+        if !matched && incomplete && !self.selects_error() {
             return None;
         }
         Some(matched)

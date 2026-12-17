@@ -8,7 +8,7 @@ use crate::{
     ResolvedShape, SourceRange, UNIT,
     aggregate::{Aggregate, NamedOrigin, Origin},
     binding::Elision,
-    is_indexed_declaration, operation,
+    is_indexed_declaration, mixins, operation,
     reconcile::{Candidate, Rejections},
     root_case_collision,
 };
@@ -32,6 +32,7 @@ pub(super) struct Resolver<'a, 'd> {
     pub(super) rejected_overrides: HashSet<String>,
     entities: crate::entity::Locations,
     unknown_ancestors: HashSet<String>,
+    cyclic_parents: HashSet<&'d str>,
     repeats: Vec<Candidate<'a>>,
     rejections: HashMap<String, Rejections>,
 }
@@ -42,7 +43,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
         folded_ids: HashMap<String, String>,
         states: &[crate::FileState<'_>],
         order: &[&str],
-        parents: &crate::mixins::Parents<'_>,
+        parents: &mixins::Parents<'d>,
     ) -> Self {
         let mut entities = crate::entity::Locations::default();
         let mut shapes = BTreeMap::new();
@@ -81,6 +82,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
             rejected_overrides: HashSet::new(),
             entities,
             unknown_ancestors,
+            cyclic_parents: mixins::cyclic_parent_ids(parents),
             repeats: Vec::new(),
             rejections: HashMap::new(),
         }
@@ -199,29 +201,23 @@ impl<'a, 'd> Resolver<'a, 'd> {
         )
     }
 
-    fn inherits_member(
+    fn repeated_inherited_names(
         &self,
         file: &FileResolver<'_, 'a>,
         id: &str,
         shape: &Shape,
-        parents: Option<&[String]>,
-        name: &str,
-    ) -> bool {
-        let Some(parents) = parents else {
-            return self.declarations[id].inherited.contains(name);
-        };
-        parents.iter().any(|p| {
-            self.declarations.get(p).is_some_and(|d| {
-                (d.inherited.contains(name) || d.members.contains_key(name))
-                    && crate::mixins::check_parent(
-                        id,
-                        shape.kind.keyword(),
-                        p,
-                        d.shape.kind.keyword(),
-                        file.traits.get(p),
-                    )
-                    .is_ok()
-            })
+        parents: &[String],
+    ) -> HashSet<&'a str> {
+        let edges = mixins::distinct(parents, |p| self.cyclic_parents.contains(p));
+        mixins::inherited_names(&edges, self.declarations, |parent, kind| {
+            mixins::check_parent(
+                id,
+                shape.kind.keyword(),
+                parent,
+                kind,
+                file.traits.get(parent),
+            )
+            .is_ok()
         })
     }
 
@@ -240,12 +236,19 @@ impl<'a, 'd> Resolver<'a, 'd> {
         let is_mixed = !shape.mixins.is_empty()
             && is_indexed_declaration(self.declarations.get(id), file.file_index, shape);
         let unknown = self.has_unknown_ancestor(id, parents);
+        let repeat_names = parents
+            .filter(|_| is_mixed && !members.is_empty())
+            .map(|raw| self.repeated_inherited_names(file, id, shape, raw));
         let mut local_names = HashMap::new();
         let binding = file.binding(shape, &self.model, diagnostics);
         for (index, member) in members.iter().enumerate() {
             let name = member.name.value.as_str();
-            let inherited = is_mixed && self.inherits_member(file, id, shape, parents, name);
             let start = diagnostics.len();
+            let inherited = is_mixed
+                && repeat_names.as_ref().map_or_else(
+                    || self.declarations[id].inherited.contains(name),
+                    |names| names.contains(name),
+                );
             let mut rejected_fields = Vec::new();
             let (target, rejected, inline) = if let Target::Elided(span) = &member.target {
                 let result = file.elide(
