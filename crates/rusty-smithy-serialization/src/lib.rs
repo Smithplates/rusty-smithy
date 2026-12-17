@@ -121,7 +121,7 @@ fn validate_names(id: &str, shape: &ResolvedShape) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_model(model: &Model) -> Result<(), String> {
+fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String> {
     model
         .validate_operation_targets()
         .and_then(|()| model.validate_entities())
@@ -190,7 +190,29 @@ fn validate_model(model: &Model) -> Result<(), String> {
     model
         .validate_aggregates()
         .map_err(|error| error.to_string())?;
-    for (target, traits) in &model.traits {
+    validate_applications(model, &member_ids, empty_applies)?;
+    model
+        .validate_defaults()
+        .and_then(|()| model.validate_indexes())
+        .and_then(|()| model.validate_trait_values())
+        .map_err(|error| error.to_string())?;
+    model
+        .metadata
+        .values()
+        .try_for_each(|value| validate_value(value, 0))
+}
+
+fn validate_applications(
+    model: &Model,
+    member_ids: &HashSet<(&str, &str)>,
+    empty_applies: &[String],
+) -> Result<(), String> {
+    let applications = model
+        .traits
+        .iter()
+        .map(|(target, traits)| (target, Some(traits)))
+        .chain(empty_applies.iter().map(|target| (target, None)));
+    for (target, traits) in applications {
         let exists = match target.split_once('$') {
             Some(member) => member_ids.contains(&member),
             None => model.shapes.contains_key(target),
@@ -198,6 +220,9 @@ fn validate_model(model: &Model) -> Result<(), String> {
         if !exists {
             return Err(format!("unknown trait target {target}"));
         }
+        let Some(traits) = traits else {
+            continue;
+        };
         if traits.is_empty() {
             return Err(format!("empty trait set for {target}"));
         }
@@ -211,15 +236,7 @@ fn validate_model(model: &Model) -> Result<(), String> {
             validate_value(value, 0)?;
         }
     }
-    model
-        .validate_defaults()
-        .and_then(|()| model.validate_indexes())
-        .and_then(|()| model.validate_trait_values())
-        .map_err(|error| error.to_string())?;
-    model
-        .metadata
-        .values()
-        .try_for_each(|value| validate_value(value, 0))
+    Ok(())
 }
 
 fn validate_value(value: &MetadataValue, depth: usize) -> Result<(), String> {
