@@ -4,7 +4,7 @@ use rusty_smithy_ast::{EntityProperty, EntityPropertyKind as Property, Lifecycle
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, Scope, ShapeId,
-    SourceRange, UNIT, operation, prelude,
+    SourceRange, UNIT, operation, prelude, selector,
 };
 
 mod closure;
@@ -142,7 +142,9 @@ impl Locations {
         };
         for property in properties {
             match &property.kind {
-                Property::Version(text) => service.version = Some(text.value.clone()),
+                Property::Version(text) => {
+                    service.version = (!text.value.is_empty()).then(|| text.value.clone());
+                }
                 Property::Operations(ids) => {
                     operations.extend(ids.iter().map(|t| resolve("operations", t)));
                 }
@@ -186,6 +188,7 @@ impl Locations {
         &self,
         model: &Model,
         declarations: &Declarations<'_>,
+        rejected: &mut selector::Rejected,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         model.check_entities(&mut |id, role, target, kind| {
@@ -199,6 +202,7 @@ impl Locations {
             let related = declarations
                 .get(target)
                 .map(|d| SourceRange::new(d.source, &d.shape.name.span));
+            rejected.record_relationship(id, role, &kind);
             emit(Diagnostic {
                 kind,
                 primary,

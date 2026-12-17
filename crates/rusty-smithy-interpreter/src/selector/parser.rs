@@ -2,15 +2,58 @@ use rusty_smithy_ast::lexical::{identifier_prefix, is_valid_identifier, is_valid
 use rusty_smithy_ast::{Lifecycle, SimpleType};
 
 use super::{
-    Predicate, Selector, Step,
+    Predicate, Root, Selector, Step,
     attribute::{Attribute, Comparison, Operand, Segment, Segment::Key},
 };
 
 pub(super) fn parse(text: &str) -> Result<Selector<'_>, usize> {
     let mut parser = Parser(text);
     match parser.sequence(0) {
-        Some(steps) if parser.0.is_empty() => Ok(steps),
+        Some(mut steps) if parser.0.is_empty() => {
+            let streaming = steps.iter().any(Step::uses_variables);
+            cache_suffixes(&mut steps, streaming);
+            Ok(steps)
+        }
         _ => Err(text.len() - parser.0.len()),
+    }
+}
+
+fn cache_suffixes(steps: &mut Selector<'_>, streaming: bool) {
+    for step in &mut *steps {
+        match step {
+            Step::Root(root) => {
+                // Each root argument starts with fresh bindings.
+                let isolated = root.argument.iter().any(Step::uses_variables);
+                cache_suffixes(&mut root.argument, isolated);
+            }
+            Step::Store(_, arg) | Step::Recursive(arg) => cache_suffixes(arg, streaming),
+            Step::Union(args) => {
+                for arg in args {
+                    cache_suffixes(arg, streaming);
+                }
+            }
+            Step::Test(args) | Step::TopDown(args) => {
+                for arg in args {
+                    cache_suffixes(&mut arg.steps, streaming);
+                }
+            }
+            Step::Not(arg) | Step::In(arg) => cache_suffixes(&mut arg.steps, streaming),
+            _ => {}
+        }
+    }
+    if steps.iter().any(|step| matches!(step, Step::Root(_))) {
+        for step in std::mem::take(steps) {
+            // Streaming must preserve discovery order and binding effects.
+            // Type filters alone can always run on the cached set.
+            if !matches!(step, Step::Root(_))
+                && (!streaming || matches!(step, Step::Type(_)))
+                && let Some(Step::Root(root)) = steps.last_mut()
+            {
+                root.suffix.push(step);
+            } else {
+                steps.push(step);
+            }
+        }
     }
 }
 
@@ -46,7 +89,7 @@ impl<'a> Parser<'a> {
         let mut steps = Vec::new();
         self.skip_space();
         while !self.0.is_empty() && !self.0.starts_with([',', ')']) {
-            steps.push(if self.take("*") {
+            let step = if self.take("*") {
                 Step::Type("*")
             } else if self.take(":") {
                 self.function(depth + 1)?
@@ -90,7 +133,8 @@ impl<'a> Parser<'a> {
                     return None;
                 }
                 Step::Type(name)
-            });
+            };
+            steps.push(step);
             self.skip_space();
         }
         (!steps.is_empty()).then_some(steps)
@@ -133,7 +177,11 @@ impl<'a> Parser<'a> {
             "not" => Some(Step::Not(Predicate::new(arguments.pop()?))),
             "in" => Some(Step::In(Predicate::new(arguments.pop()?))),
             "recursive" => Some(Step::Recursive(arguments.pop()?)),
-            "root" => Some(Step::Root(arguments.pop()?, std::cell::OnceCell::new())),
+            "root" => Some(Step::Root(Root {
+                argument: arguments.pop()?,
+                suffix: Vec::new(),
+                results: std::cell::OnceCell::new(),
+            })),
             // Smithy requires unknown functions to yield the empty set.
             _ => Some(Step::Union(Vec::new())),
         }
@@ -278,6 +326,11 @@ impl<'a> Parser<'a> {
             let value = text.get(..text.len() - self.0.len())?;
             return is_valid_number(value).then_some(value);
         }
+        self.shape_id()
+    }
+
+    fn shape_id(&mut self) -> Option<&'a str> {
+        let text = self.0;
         let _ = self.identifier()?;
         let qualified = self.0.starts_with('.');
         while self.take(".") {
@@ -326,7 +379,15 @@ impl PathKind {
                     projected = true;
                     Self::Id
                 }
-                (Self::Traits, _) => Self::Dynamic,
+                (Self::Traits, Key(name)) => {
+                    let mut parser = Parser(name);
+                    let root = parser.shape_id()?;
+                    if root.contains('#') && parser.take("$") {
+                        let _ = parser.identifier()?;
+                    }
+                    parser.0.is_empty().then_some(Self::Dynamic)?
+                }
+                (Self::Traits, Segment::Values | Segment::Length) => Self::Dynamic,
                 (Self::Shape | Self::Service, Key("id")) => Self::Id,
                 (Self::Service, Key("version"))
                 | (Self::Id, Key("name" | "member" | "namespace")) => Self::Text,

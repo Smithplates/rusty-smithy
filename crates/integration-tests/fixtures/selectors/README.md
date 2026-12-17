@@ -52,12 +52,18 @@ distinguishes `SelectorValue` from `SelectorFunctionProperty`. Rust looks up
 For `x: [{"(first)":"z"}]`, `x|(values)|'(first)' = z` matches in Rust.
 Pinned Java's [parser](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/selector/SelectorParser.java#L615-L633)
 stores both forms as the same string, so Java selects the object instead.
+Conversely, for `x: {"(first)":"z"}`, Java resolves `x|(first)` to the
+literal field `z`. Rust returns absence because the object is not a projection.
 
 ## First projected value
 
 [Smithy projections](https://smithy.io/2.0/spec/selectors.html#projection-attribute)
 are unordered, even when derived from arrays. Use `(first)` only when the
 projection is known to contain exactly one value.
+
+The [trait attribute](https://smithy.io/2.0/spec/selectors.html#trait-attribute)
+accepts `(keys)`, `(values)`, `(length)` or a trait ID. Rust and pinned Java
+reject `[trait|(first)]`. Use `[trait|(keys)|(first)]` to select a projected ID.
 
 For `@info(x: ["z","a"]) @mark string S`, pinned Java and Rust accept `@mark`
 with selector `[trait|example#info|x|(values)|(first) = z]` and reject it

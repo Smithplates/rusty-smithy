@@ -150,8 +150,8 @@ impl<'a> Context<'a> {
     }
 
     fn capture(&mut self, i: usize, steps: &'a [Step<'a>]) -> Cow<'a, Matches> {
-        if let [Step::Root(arg, results)] = steps {
-            return Cow::Borrowed(self.graph.root(arg, results));
+        if let [Step::Root(root)] = steps {
+            return Cow::Borrowed(root.matches(self.graph));
         }
         let mut output = Matches::new();
         self.collect(i, steps, &mut output);
@@ -173,7 +173,7 @@ impl<'a> Context<'a> {
                 };
                 values
             }
-            [Step::Root(arg, results)] => self.graph.root(arg, results),
+            [Step::Root(root)] => root.matches(self.graph),
             _ => {
                 let generation = self.writes;
                 return arg.cached(i, generation, || {
@@ -269,9 +269,9 @@ impl<'a> Context<'a> {
             Step::Neighbor(reverse, labels) => {
                 Source::Shapes(Box::new(graph.nodes[i].neighbors(*reverse, labels)))
             }
-            Step::Closure => Source::Shapes(Box::new(graph.closure(i))),
-            Step::Root(arg, results) => {
-                let values = graph.root(arg, results);
+            Step::Closure => Source::Shapes(Box::new(graph.walk_closure(i))),
+            Step::Root(root) => {
+                let values = root.matches(graph);
                 Source::Shapes(Box::new(values.iter().copied()))
             }
             _ => unreachable!("filter evaluated inline"),
