@@ -28,6 +28,76 @@ pub(super) struct Mixed {
     terms: Vec<Pins>,
 }
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Guard {
+    positive: Witness,
+    exclusion: Option<Rc<Exclusion>>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Exclusion {
+    possible: Witness,
+    definite: Witness,
+}
+
+impl Guard {
+    pub(super) fn positive(positive: Witness) -> Self {
+        Self {
+            positive,
+            exclusion: None,
+        }
+    }
+
+    pub(super) fn exclusion(possible: Witness, definite: Witness) -> Self {
+        if possible == Witness::Fail || definite == Witness::Pass {
+            return Self::positive(possible);
+        }
+        Self {
+            positive: Witness::Pass,
+            exclusion: Some(Rc::new(Exclusion { possible, definite })),
+        }
+    }
+
+    pub(super) fn unrestricted(&self) -> Option<&Witness> {
+        self.exclusion.is_none().then_some(&self.positive)
+    }
+
+    pub(super) fn and(&self, other: &Self, mode: Evidence) -> Self {
+        let positive = self.positive.and(&other.positive, mode);
+        if positive == Witness::Fail {
+            return Self::positive(positive);
+        }
+        let exclusion = match (&self.exclusion, &other.exclusion) {
+            (Some(left), Some(right)) if left != right => {
+                let possible = left.possible.and(&right.possible, Evidence::Possible);
+                if possible == Witness::Fail {
+                    return Self::positive(Witness::Fail);
+                }
+                let definite = left.definite.and(&right.definite, Evidence::Definite);
+                Some(Rc::new(Exclusion { possible, definite }))
+            }
+            (left, right) => left.clone().or_else(|| right.clone()),
+        };
+        Self {
+            positive,
+            exclusion,
+        }
+    }
+
+    // Only project exclusions once all predicates on this path have met.
+    // Ordinary negation tolerates an uncertain exclusion on its own.
+    pub(super) fn coverage(&self) -> Witness {
+        let Some(exclusion) = &self.exclusion else {
+            return self.positive.clone();
+        };
+        if self.positive == Witness::Pass && exclusion.possible != Witness::Fail {
+            Witness::Pass
+        } else {
+            self.positive.and(&exclusion.definite, Evidence::Definite)
+        }
+    }
+}
+
 impl Witness {
     pub(super) fn check(resolve: impl Fn(Evidence) -> Self) -> Option<bool> {
         if resolve(Evidence::Definite) == Self::Pass {
