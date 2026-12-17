@@ -1,12 +1,12 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rusty_smithy_ast::timestamp;
 use rusty_smithy_parser::is_valid_number;
 
 use crate::{
-    CheckedEnums, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
-    MetadataValue as Value, Model, ResolvedShape, SourceRange, ValidationSources,
+    CheckedEnums, Declaration, Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit,
+    EnumValues, MetadataValue as Value, Model, ResolvedShape, SourceRange, ValidationSources,
     aggregate::{Aggregate, Origin, TargetKinds, is_invalid_structure_default_kind},
     enums::LocalWires,
     metadata, mixins, prelude, schema, traits,
@@ -30,22 +30,34 @@ impl DefaultFinding<'_> {
         }
     }
 }
+pub(super) type Checks<'a, 'id> = (&'a Sources, &'a BTreeMap<&'id str, EnumValues<usize>>);
 
 #[derive(Default)]
 pub(super) struct Sources {
     pub(super) locations: BTreeMap<String, SourceRange>,
     pub(super) unresolved: HashSet<String>,
     pub(super) incomplete_mixins: HashSet<String>,
-    local: Option<HashMap<usize, HashMap<String, Vec<LocalDefault>>>>,
+    local: Option<HashMap<String, BTreeMap<usize, Vec<LocalDefault>>>>,
     pub(super) enum_wires: LocalWires,
     pub(super) contested_members: HashSet<String>,
+    checked_defaults: RefCell<HashSet<String>>,
+    inherited: HashMap<String, HashMap<usize, InheritedDefault>>,
 }
 
-pub(super) struct LocalDefault {
-    value: Value,
-    pub(super) location: SourceRange,
-    // The occurrence check settles this value before the merged-default pass.
-    invalid: Cell<Option<bool>>,
+#[derive(Clone)]
+enum InheritedDefault {
+    Absent,
+    Unavailable,
+    Known(Value),
+}
+
+type DeclarationSite<'a, 'd> = (usize, &'a Declaration<'d>);
+
+struct LocalDefault {
+    value: Option<Value>,
+    complete: bool,
+    location: SourceRange,
+    checked: Cell<bool>,
 }
 
 impl Sources {
@@ -53,58 +65,136 @@ impl Sources {
         self.local = Some(HashMap::new());
     }
 
-    pub(super) fn tracks_locals(&self) -> bool {
-        self.local.is_some()
-    }
-
     pub(super) fn record_local(
         &mut self,
         file: usize,
         id: &str,
-        value: &Value,
+        value: Option<&Value>,
+        complete: bool,
         location: &SourceRange,
     ) {
         if let Some(local) = &mut self.local {
             local
-                .entry(file)
-                .or_default()
                 .entry(id.into())
                 .or_default()
+                .entry(file)
+                .or_default()
                 .push(LocalDefault {
-                    value: value.clone(),
+                    value: value.cloned(),
+                    complete,
                     location: location.clone(),
-                    invalid: Cell::new(None),
+                    checked: Cell::new(false),
                 });
         }
     }
 
-    pub(super) fn local(&self, file: usize, id: &str) -> &[LocalDefault] {
+    fn applications(
+        &self,
+        id: &str,
+        occurrence: DeclarationSite<'_, '_>,
+    ) -> impl Iterator<Item = (usize, &LocalDefault)> {
+        let (file, declaration) = occurrence;
         self.local
             .as_ref()
-            .and_then(|local| local.get(&file))
             .and_then(|members| members.get(id))
-            .map_or(&[], Vec::as_slice)
+            .into_iter()
+            .flatten()
+            .filter(move |&(&application, _)| {
+                application == file
+                    || (file == declaration.file_index
+                        && declaration.in_file(application).is_none())
+            })
+            .flat_map(|(&file, applications)| applications.iter().map(move |local| (file, local)))
     }
 
-    pub(super) fn checked_at(&self, id: &str, origin: &traits::Origin) -> Option<bool> {
-        self.local(origin.order.0, id)
-            .iter()
-            .filter(|local| local.location == origin.first)
-            .find_map(|local| local.invalid.get())
+    fn is_default_known(&self, root: &str, id: &str) -> bool {
+        self.locations.contains_key(id)
+            || (!self.incomplete_mixins.contains(root) && !self.unresolved.contains(id))
     }
 
-    fn is_default_known(&self, id: &str, cache: &schema::ValidationCache<'_>) -> bool {
+    fn is_effective_default_known(&self, id: &str, cache: &schema::ValidationCache<'_>) -> bool {
         !cache.constraint_status(id).is_unavailable(ID)
             && (self.locations.contains_key(id) || !self.unresolved.contains(id))
     }
 
     fn can_check_value(&self, id: &str, cache: &schema::ValidationCache<'_>) -> bool {
         // The retained local application can prove a root error even after a conflict.
-        self.locations.contains_key(id) || self.is_default_known(id, cache)
+        self.locations.contains_key(id) || self.is_effective_default_known(id, cache)
     }
 
-    fn checked_default(&self, id: &str, origins: Option<&traits::Origins>) -> Option<bool> {
-        self.checked_at(id, origins?.get(id)?.get(ID)?)
+    fn direct_default(
+        &self,
+        id: &str,
+        occurrence: DeclarationSite<'_, '_>,
+    ) -> Option<&LocalDefault> {
+        self.applications(id, occurrence)
+            .map(|(_, local)| local)
+            .find(|local| local.complete)
+    }
+
+    fn inherited_at(&self, id: &str, file: usize) -> Option<&InheritedDefault> {
+        self.inherited.get(id)?.get(&file)
+    }
+
+    pub(super) fn inherit_occurrence_default(
+        &mut self,
+        id: &str,
+        owner: DeclarationSite<'_, '_>,
+        (parents, incomplete): (&[(String, usize)], bool),
+        declarations: &Declarations<'_>,
+    ) {
+        if self.local.is_none() {
+            return;
+        }
+        let inherited = if incomplete
+            || self
+                .applications(id, owner)
+                .any(|(_, local)| !local.complete)
+        {
+            InheritedDefault::Unavailable
+        } else {
+            parents
+                .iter()
+                .rev()
+                .find_map(|(parent, file)| {
+                    let root = parent
+                        .split_once('$')
+                        .map_or(parent.as_str(), |(root, _)| root);
+                    let site = (*file, &declarations[root]);
+                    if let Some(value) = self
+                        .direct_default(parent, site)
+                        .and_then(|local| local.value.as_ref())
+                    {
+                        return Some(InheritedDefault::Known(value.clone()));
+                    }
+                    if self.applications(parent, site).next().is_some() {
+                        return Some(InheritedDefault::Unavailable);
+                    }
+                    match self.inherited_at(parent, *file) {
+                        None | Some(InheritedDefault::Absent) => None,
+                        Some(inherited) => Some(inherited.clone()),
+                    }
+                })
+                .unwrap_or(InheritedDefault::Absent)
+        };
+        drop(
+            self.inherited
+                .entry(id.into())
+                .or_default()
+                .insert(owner.0, inherited),
+        );
+    }
+
+    pub(super) fn was_checked(&self, id: &str, origin: &traits::Origin) -> bool {
+        self.local
+            .as_ref()
+            .and_then(|by_id| by_id.get(id))
+            .and_then(|by_file| by_file.get(&origin.order.0))
+            .is_some_and(|applications| {
+                applications
+                    .iter()
+                    .any(|local| local.location == origin.first && local.checked.get())
+            })
     }
 
     fn wires_at(&self, target: &str, file: usize) -> Option<&EnumValues<usize>> {
@@ -184,7 +274,7 @@ impl Model {
                     .collect();
                 values.sort_unstable_by_key(|(_, evidence)| evidence.origin.order);
                 for (id, evidence) in values {
-                    if defaults.checked_at(id, &evidence.origin).is_some() {
+                    if defaults.was_checked(id, &evidence.origin) {
                         continue;
                     }
                     let member = if let Some((_, name)) = id.split_once('$') {
@@ -270,7 +360,7 @@ impl Model {
         if !self.forbids_aggregate_default(shape, namespace, None)
             && let Some(value) = self.default_value(root)
             && sources.can_check_value(root, cache)
-            && sources.checked_default(root, origins).is_none()
+            && !sources.checked_defaults.borrow().contains(root)
             && let Some(kind) = self.default_finding(
                 root,
                 root,
@@ -293,13 +383,12 @@ impl Model {
                 continue;
             }
             let id = format!("{root}${}", member.name);
-            let value = self.default_value(&id);
-            let local = sources.checked_default(&id, origins);
-            if local == Some(true) {
+            if sources.checked_defaults.borrow().contains(&id) {
                 continue;
             }
+            let value = self.default_value(&id);
             let finding = value
-                .filter(|_| local.is_none() && sources.can_check_value(&id, cache))
+                .filter(|_| sources.can_check_value(&id, cache))
                 .and_then(|value| {
                     self.default_finding(
                         &id,
@@ -327,10 +416,10 @@ impl Model {
                 }
             };
             // An invalid parent can hide an inherited default, so absence is uncertain.
-            let mismatch = (sources.is_default_known(&id, cache)
+            let mismatch = (sources.is_effective_default_known(&id, cache)
                 && (value.is_some() || !sources.incomplete_mixins.contains(root))
-                && sources.is_default_known(&member.target, cache))
-            .then(|| self.member_default_mismatch(&id, &member.target, value))
+                && sources.is_effective_default_known(&member.target, cache))
+            .then(|| member_default_mismatch(&id, self.default_value(&member.target), value))
             .flatten();
             if let Some(kind) = mismatch.map(DefaultFinding::Error).or(deferred) {
                 report(Some(i), &id, kind)?;
@@ -341,23 +430,6 @@ impl Model {
 
     fn default_value(&self, id: &str) -> Option<&Value> {
         self.schema_traits(id).get(ID)
-    }
-
-    fn member_default_mismatch(
-        &self,
-        id: &str,
-        target: &str,
-        value: Option<&Value>,
-    ) -> Option<Kind> {
-        if matches!(value, Some(Value::Null)) {
-            return None;
-        }
-        if let Some(required) = self.default_value(target)
-            && !value.is_some_and(|v| metadata::are_equal(v, required))
-        {
-            return Some(Kind::DefaultMismatch(id.to_owned()));
-        }
-        None
     }
 
     fn default_finding<'a, T>(
@@ -424,6 +496,38 @@ impl Model {
         }
     }
 
+    fn find_default_value<T>(
+        &self,
+        id: &str,
+        target: &str,
+        keyword: &str,
+        value: Option<&Value>,
+        (enum_values, local_wires): (&BTreeMap<&str, EnumValues<T>>, Option<&EnumValues<usize>>),
+    ) -> Option<Kind> {
+        let value = value?;
+        if matches!(keyword, "operation" | "service" | "resource") {
+            return Some(Kind::InvalidDefaultTarget(id.to_owned()));
+        }
+        check_default_value(id, target, keyword, value, |value| {
+            if let Some(wires) = local_wires {
+                wires.allows_value(id, value)
+            } else if self.shapes.contains_key(target) {
+                enum_values
+                    .get(target)
+                    .is_some_and(|values| values.allows_value(id, value))
+            } else {
+                matches!(value, Value::String(_))
+                    && prelude::lookup(target).is_some_and(|shape| {
+                        shape.members.iter().any(|member| {
+                            self.schema_traits(&format!("{target}${}", member.name))
+                                .get(ENUM_VALUE)
+                                == Some(value)
+                        })
+                    })
+            }
+        })
+    }
+
     pub(super) fn default_target_kind(&self, target: &str) -> Option<&'static str> {
         self.shapes
             .get(target)
@@ -432,106 +536,244 @@ impl Model {
     }
 }
 
-pub(super) fn check_local_values<E>(
+pub(super) fn check_occurrence<E>(
     model: &Model,
     root: &str,
     definition: &ResolvedShape,
-    origin: &Origin<'_>,
-    scope: TargetKinds<'_, '_>,
-    defaults: &Sources,
+    (source, origin): (&str, &Origin<'_>),
+    (scope, complete): (TargetKinds<'_, '_>, bool),
+    checks: Checks<'_, '_>,
     emit: &mut Emit<'_, E>,
 ) -> Result<(), E> {
-    if !defaults.tracks_locals() {
-        return Ok(());
-    }
-    let Some(file) = scope.file_index() else {
-        return Ok(());
-    };
-    let check =
-        |id: &str, target: &str, local_kind: Option<&str>, is_member, emit: &mut Emit<'_, E>| {
-            let applications = scope.local_defaults(defaults, id);
-            if !applications.is_empty() {
-                let values = defaults.wires_at(target, file);
-                let Some(keyword) = local_kind.or_else(|| values.map(EnumValues::keyword)) else {
-                    return Ok(());
-                };
-                if values.is_none() && matches!(keyword, "enum" | "intEnum") {
-                    return Ok(());
-                }
-                let aggregate_reports_target = if is_member {
-                    is_invalid_structure_default_kind(keyword)
-                } else {
-                    matches!(keyword, "structure" | "union")
-                };
-                for local in applications {
-                    local.check(
-                        id,
-                        target,
-                        (keyword, values),
-                        aggregate_reports_target,
-                        emit,
-                    )?;
-                }
-            }
-            Ok(())
-        };
-    check(root, root, scope.contested_kind(root), false, emit)?;
-    let ResolvedShape::Structure(members) = definition else {
+    let Some(owner) = scope
+        .local_declaration(root)
+        .filter(|_| checks.0.local.is_some())
+    else {
         return Ok(());
     };
+    let occurrence = Occurrence {
+        model,
+        definition,
+        owner,
+        scope,
+        checks,
+    };
+    let check = |id: &str, target: &str, index: Option<usize>, emit: &mut Emit<'_, E>| {
+        let is_resolved = index
+            .is_none_or(|i| scope.has_local_member_target(id, origin.member_target(definition, i)))
+            && !target.is_empty()
+            && target != crate::UNIT;
+        occurrence.check(
+            id,
+            target,
+            is_resolved,
+            (
+                index.is_some(),
+                complete && checks.0.is_default_known(root, id),
+            ),
+            || origin.default_range(source, definition, index),
+            emit,
+        )
+    };
+    check(root, root, None, emit)?;
     let mut names = HashSet::new();
-    for (index, member) in members.iter().enumerate() {
+    for (index, member) in definition.members().iter().enumerate() {
         let id = format!("{root}${}", member.name);
-        if scope.has_local_member_target(&id, origin.member_target(definition, index))
-            && names.insert(member.name.to_ascii_lowercase())
-        {
-            let kind = scope.member_default_kind(
-                &id,
-                &member.target,
-                origin.member_target(definition, index),
-                model,
-                Some(defaults),
-            );
-            check(&id, &member.target, kind, true, emit)?;
+        if names.insert(member.name.to_ascii_lowercase()) {
+            check(&id, &member.target, Some(index), emit)?;
         }
     }
     Ok(())
 }
 
-impl LocalDefault {
+struct Occurrence<'a, 'd, 'id> {
+    model: &'a Model,
+    definition: &'a ResolvedShape,
+    owner: DeclarationSite<'a, 'd>,
+    scope: TargetKinds<'a, 'd>,
+    checks: Checks<'a, 'id>,
+}
+
+struct DefaultTarget<'a> {
+    keyword: &'static str,
+    wires: Option<&'a EnumValues<usize>>,
+    required: Option<(&'a Value, Option<&'a SourceRange>)>,
+}
+
+impl Occurrence<'_, '_, '_> {
+    fn select_target(&self, target: &str, application_file: usize) -> Option<DefaultTarget<'_>> {
+        let (defaults, _) = self.checks;
+        let selected = self
+            .scope
+            .local_declaration(target)
+            .map(|(_, declaration)| {
+                let file = [application_file, self.owner.0]
+                    .into_iter()
+                    .find(|&file| declaration.in_file(file).is_some())
+                    .unwrap_or(declaration.file_index);
+                (file, declaration)
+            });
+        let keyword = selected
+            .and_then(|(file, declaration)| declaration.in_file(file))
+            .map(|shape| shape.kind.keyword())
+            .or_else(|| self.model.default_target_kind(target))?;
+        let wires = selected.and_then(|(file, _)| defaults.wires_at(target, file));
+        let required = self.root_default(target, selected);
+        Some(DefaultTarget {
+            keyword,
+            wires,
+            required,
+        })
+    }
+
+    fn root_default(
+        &self,
+        target: &str,
+        selected: Option<DeclarationSite<'_, '_>>,
+    ) -> Option<(&Value, Option<&SourceRange>)> {
+        let (defaults, _) = self.checks;
+        if let Some(site) = selected {
+            if let Some(local) = defaults.direct_default(target, site) {
+                return Some((local.value.as_ref()?, Some(&local.location)));
+            }
+            if let Some(inherited) = defaults.inherited_at(target, site.0) {
+                return match inherited {
+                    InheritedDefault::Known(value) => Some((value, None)),
+                    InheritedDefault::Absent | InheritedDefault::Unavailable => None,
+                };
+            }
+            if site.0 != site.1.file_index {
+                return None;
+            }
+        }
+        defaults
+            .is_default_known(target, target)
+            .then(|| self.inherited_default(target).map(|value| (value, None)))
+            .flatten()
+    }
+
+    fn inherited_default(&self, id: &str) -> Option<&Value> {
+        // A direct application on another occurrence cannot supply inheritance.
+        if self.checks.0.locations.contains_key(id) {
+            return None;
+        }
+        self.model.default_value(id)
+    }
+
     fn check<E>(
         &self,
         id: &str,
         target: &str,
-        (keyword, values): (&str, Option<&EnumValues<usize>>),
-        aggregate_reports_target: bool,
+        is_resolved: bool,
+        (is_member, is_complete): (bool, bool),
+        primary: impl Fn() -> SourceRange,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        if aggregate_reports_target {
-            self.invalid.set(Some(true));
+        let (defaults, enum_values) = self.checks;
+        if !self.scope.uses_occurrence_default(id, target, defaults) {
             return Ok(());
         }
-        let finding = if matches!(keyword, "operation" | "service" | "resource") {
-            Some(Kind::InvalidDefaultTarget(id.to_owned()))
-        } else {
-            check_default_value(id, target, keyword, &self.value, |value| {
-                values.is_some_and(|values| values.allows_value(id, value))
-            })
+        let is_canonical = self.owner.0 == self.owner.1.file_index;
+        if is_canonical {
+            let _ = defaults.checked_defaults.borrow_mut().insert(id.into());
+        }
+        let mut report = |file, value: Option<&Value>, location: Option<&SourceRange>, complete| {
+            let selected = is_resolved
+                .then(|| self.select_target(target, file))
+                .flatten();
+            if forbids_default(
+                self.definition,
+                is_member,
+                selected.as_ref().map(|t| t.keyword),
+            ) {
+                if value.is_some() || location.is_some() {
+                    emit(Diagnostic {
+                        kind: Kind::InvalidDefaultTarget(id.to_owned()),
+                        primary: primary(),
+                        related: location.cloned(),
+                    })?;
+                }
+                return Ok(());
+            }
+            let Some(selected) = selected else {
+                return Ok(());
+            };
+            let site = || location.cloned().unwrap_or_else(&primary);
+            if let Some(kind) = self.model.find_default_value(
+                id,
+                target,
+                selected.keyword,
+                value,
+                (enum_values, selected.wires),
+            ) {
+                let is_warning = matches!(kind, Kind::InvalidBlobEncoding(_));
+                emit(Diagnostic {
+                    kind,
+                    primary: site(),
+                    related: None,
+                })?;
+                if !is_warning {
+                    return Ok(());
+                }
+            }
+            if is_member
+                && complete
+                && let Some((required, related)) = selected.required
+                && let Some(kind) = member_default_mismatch(id, Some(required), value)
+            {
+                emit(Diagnostic {
+                    kind,
+                    primary: site(),
+                    related: related.cloned(),
+                })?;
+            }
+            Ok(())
         };
-        self.invalid.set(Some(
-            finding
-                .as_ref()
-                .is_some_and(|kind| !matches!(kind, Kind::InvalidBlobEncoding(_))),
-        ));
-        if let Some(kind) = finding {
-            emit(Diagnostic {
-                kind,
-                primary: self.location.clone(),
-                related: None,
-            })?;
+        let mut applications = defaults.applications(id, self.owner).peekable();
+        if applications.peek().is_none() && is_complete {
+            let inherited = match defaults.inherited_at(id, self.owner.0) {
+                Some(InheritedDefault::Unavailable) => return Ok(()),
+                Some(InheritedDefault::Known(value)) => Some(value),
+                None if is_canonical => self.inherited_default(id),
+                Some(InheritedDefault::Absent) | None => None,
+            };
+            report(self.owner.0, inherited, None, true)?;
+        }
+        for (file, local) in applications {
+            local.checked.set(true);
+            report(
+                file,
+                local.value.as_ref(),
+                Some(&local.location),
+                local.complete,
+            )?;
         }
         Ok(())
     }
+}
+
+pub(super) fn forbids_default(
+    owner: &ResolvedShape,
+    is_member: bool,
+    target_kind: Option<&str>,
+) -> bool {
+    if is_member {
+        !matches!(owner, ResolvedShape::Structure(_))
+            || target_kind.is_some_and(is_invalid_structure_default_kind)
+    } else {
+        matches!(owner, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
+    }
+}
+
+fn member_default_mismatch(
+    id: &str,
+    required: Option<&Value>,
+    value: Option<&Value>,
+) -> Option<Kind> {
+    (value != Some(&Value::Null)
+        && required
+            .is_some_and(|required| !value.is_some_and(|v| metadata::are_equal(v, required))))
+    .then(|| Kind::DefaultMismatch(id.to_owned()))
 }
 
 fn check_default_value(

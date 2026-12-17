@@ -8,6 +8,7 @@ use crate::{
     Declaration, Declarations, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange,
     ValidationSources,
     aggregate::NamedOrigin,
+    defaults,
     enums::{ENUM_VALUE, LocalWires, Wire, Wires, wire_key},
     reconcile::{Candidate, ComparisonTarget, MixinRejections, Rejections, sorted_targets},
     traits::Relationships,
@@ -27,6 +28,81 @@ pub(in crate::mixins) struct Provider<'d> {
 
 type Occurrence = (String, usize);
 
+struct DefaultParents {
+    owner: Occurrence,
+    parents: Vec<Occurrence>,
+    members: Vec<(String, Vec<Occurrence>)>,
+    incomplete: bool,
+}
+
+impl DefaultParents {
+    fn new<'a>(
+        (id, definition): (&str, &ResolvedShape),
+        inheritance: &Inheritance<'_>,
+        exclusions: &Exclusions,
+        parent_file: &impl Fn(&str) -> Option<usize>,
+        local_parent: impl Fn(&str) -> Option<&'a ResolvedShape>,
+        has_errors: bool,
+    ) -> Self {
+        let parents = inheritance
+            .parents
+            .iter()
+            .filter_map(|&parent| {
+                let super::MixinMarker::Valid(local) = exclusions.get(parent)? else {
+                    return None;
+                };
+                let file = parent_file(parent)?;
+                (!local.contains(defaults::ID)).then(|| (parent.to_owned(), file))
+            })
+            .collect();
+        let members = if let ResolvedShape::Structure(fields) = definition {
+            Self::member_suppliers(id, fields, inheritance, parent_file, local_parent)
+        } else {
+            Vec::new()
+        };
+        Self {
+            owner: (id.to_owned(), parent_file(id).expect("indexed mixin")),
+            parents,
+            members,
+            incomplete: has_errors || inheritance.last_missing_parent.is_some(),
+        }
+    }
+
+    fn member_suppliers<'a>(
+        id: &str,
+        fields: &[crate::ResolvedMember],
+        inheritance: &Inheritance<'_>,
+        parent_file: &impl Fn(&str) -> Option<usize>,
+        local_parent: impl Fn(&str) -> Option<&'a ResolvedShape>,
+    ) -> Vec<(String, Vec<Occurrence>)> {
+        let mut suppliers = vec![Vec::new(); fields.len()];
+        let positions: HashMap<_, _> = fields
+            .iter()
+            .enumerate()
+            .map(|(index, field)| (field.name.as_str(), index))
+            .collect();
+        for &parent in &inheritance.parents {
+            let Some((file, shape)) = parent_file(parent).zip(local_parent(parent)) else {
+                continue;
+            };
+            for member in shape.members() {
+                if let Some(&index) = positions.get(member.name.as_str())
+                    && fields[index].target == member.target
+                    && !inheritance.ambiguous.contains(&member.name)
+                    && inheritance.supplies_target(parent, member)
+                {
+                    suppliers[index].push((format!("{parent}${}", member.name), file));
+                }
+            }
+        }
+        fields
+            .iter()
+            .zip(suppliers)
+            .map(|(field, parents)| (format!("{id}${}", field.name), parents))
+            .collect()
+    }
+}
+
 struct EnumInheritance {
     parents: Vec<Occurrence>,
     declared_parents: Vec<String>,
@@ -34,6 +110,19 @@ struct EnumInheritance {
     ambiguous: HashSet<String>,
     inaccessible: HashSet<String>,
     complete: bool,
+}
+
+impl EnumInheritance {
+    fn without_parents(complete: bool) -> Self {
+        Self {
+            parents: Vec::new(),
+            declared_parents: Vec::new(),
+            last_missing_parent: None,
+            ambiguous: HashSet::new(),
+            inaccessible: HashSet::new(),
+            complete,
+        }
+    }
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -54,6 +143,7 @@ pub(crate) struct LocalMixins<'d> {
     enum_groups: HashMap<String, HashMap<usize, usize>>,
     enum_representatives: Vec<Occurrence>,
     enum_member_groups: HashMap<String, HashMap<String, Vec<usize>>>,
+    default_parents: Vec<DefaultParents>,
     // Empty targets are unresolved; None marks differing resolved targets.
     member_targets: HashMap<String, HashMap<String, Option<String>>>,
 }
@@ -214,20 +304,42 @@ impl<'d> LocalMixins<'d> {
         result
     }
 
+    pub(crate) fn settle_root_defaults(
+        &self,
+        declarations: &Declarations<'_>,
+        defaults: &mut defaults::Sources,
+    ) {
+        for scope in &self.default_parents {
+            let (id, file) = &scope.owner;
+            let owner = (*file, &declarations[id]);
+            defaults.inherit_occurrence_default(
+                id,
+                owner,
+                (&scope.parents, scope.incomplete),
+                declarations,
+            );
+            for (member, parents) in &scope.members {
+                defaults.inherit_occurrence_default(
+                    member,
+                    owner,
+                    (parents, scope.incomplete),
+                    declarations,
+                );
+            }
+        }
+    }
+
     fn index_members(&mut self, id: &str, provider: &Provider<'_>) {
         let targets = self.member_targets.entry(id.into()).or_default();
         for member in provider.definition.members() {
             let _ = targets
                 .entry(member.name.clone())
                 .and_modify(|target| {
-                    if !member.target.is_empty() {
-                        match target {
-                            Some(previous) if previous.is_empty() => {
-                                previous.clone_from(&member.target);
-                            }
-                            Some(previous) if *previous != member.target => *target = None,
-                            _ => {}
-                        }
+                    if target
+                        .as_ref()
+                        .is_some_and(|previous| *previous != member.target)
+                    {
+                        *target = None;
                     }
                 })
                 .or_insert_with(|| Some(member.target.clone()));
@@ -280,7 +392,7 @@ impl<'d> LocalMixins<'d> {
     }
 
     fn compose_provider(
-        &self,
+        &mut self,
         model: &mut Model,
         (id, shape, source): (&str, &'d rusty_smithy_ast::Shape, &'d str),
         (definition, mut rejections): (ResolvedShape, Rejections),
@@ -295,16 +407,8 @@ impl<'d> LocalMixins<'d> {
             .collect();
         if edges.is_empty() {
             return Provider {
-                enum_inheritance: matches!(definition, ResolvedShape::Enum(..)).then(|| {
-                    EnumInheritance {
-                        parents: Vec::new(),
-                        declared_parents: Vec::new(),
-                        last_missing_parent: None,
-                        ambiguous: HashSet::new(),
-                        inaccessible: HashSet::new(),
-                        complete: shape.mixins.is_empty(),
-                    }
-                }),
+                enum_inheritance: matches!(definition, ResolvedShape::Enum(..))
+                    .then(|| EnumInheritance::without_parents(shape.mixins.is_empty())),
                 definition,
                 rejections,
                 origins: local_sites,
@@ -345,6 +449,15 @@ impl<'d> LocalMixins<'d> {
             .shapes
             .insert(id.into(), original)
             .expect("indexed mixin");
+        let default_parents = DefaultParents::new(
+            (id, &definition),
+            &inheritance,
+            exclusions,
+            &parent_file,
+            |id| self.definition(id, parent_file(id)?),
+            has_errors,
+        );
+        self.default_parents.push(default_parents);
         let accepted = inheritance
             .parents
             .iter()

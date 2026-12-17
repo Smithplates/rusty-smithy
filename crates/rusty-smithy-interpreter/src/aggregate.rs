@@ -135,30 +135,14 @@ impl<'a, 'd> TargetKinds<'a, 'd> {
         }
     }
 
-    fn local_declaration(self, target: &str) -> Option<(usize, &'a crate::Declaration<'d>)> {
+    pub(super) fn local_declaration(
+        self,
+        target: &str,
+    ) -> Option<(usize, &'a crate::Declaration<'d>)> {
         let Self::Local(declarations, file, _) = self else {
             return None;
         };
         Some((file, declarations.get(target)?))
-    }
-
-    pub(super) fn local_shape(self, target: &str) -> Option<(usize, &'d Shape)> {
-        let (file, declaration) = self.local_declaration(target)?;
-        Some((file, declaration.in_file(file)?))
-    }
-
-    pub(super) fn file_index(self) -> Option<usize> {
-        match self {
-            Self::Local(_, file, _) => Some(file),
-            _ => None,
-        }
-    }
-
-    pub(super) fn contested_kind(self, target: &str) -> Option<&'static str> {
-        let (file, declaration) = self.local_declaration(target)?;
-        declaration
-            .has_kind_conflict
-            .then_some(declaration.in_file(file)?.kind.keyword())
     }
 
     pub(super) fn has_local_member_target(self, id: &str, syntax: Option<&Target>) -> bool {
@@ -167,43 +151,30 @@ impl<'a, 'd> TargetKinds<'a, 'd> {
         };
         match syntax {
             Some(Target::Absolute(_) | Target::Relative(_)) => true,
-            // Composition already resolved inherited members and elisions.
-            // Do not use a fallback target from a rejected elision.
-            None | Some(Target::Elided(_)) => !rejected.contains(id),
+            // Inherited members, elisions and inline collections can have a
+            // resolved target. A rejected override cannot borrow a fallback.
+            None | Some(Target::Elided(_) | Target::List { .. } | Target::Map { .. }) => {
+                !rejected.contains(id)
+            }
             _ => false,
         }
     }
 
-    pub(super) fn member_default_kind(
+    pub(super) fn uses_occurrence_default(
         self,
         id: &str,
         target: &str,
-        syntax: Option<&Target>,
-        model: &Model,
-        defaults: Option<&crate::defaults::Sources>,
-    ) -> Option<&'static str> {
-        if !self.has_local_member_target(id, syntax) {
-            return None;
-        }
-        self.contested_kind(target).or_else(|| {
-            if !defaults.is_some_and(|defaults| defaults.contested_members.contains(id)) {
-                return None;
-            }
-            self.local_shape(target)
-                .map(|(_, shape)| shape.kind.keyword())
-                .or_else(|| model.default_target_kind(target))
-        })
-    }
-
-    pub(super) fn local_defaults<'s>(
-        self,
-        defaults: &'s crate::defaults::Sources,
-        id: &str,
-    ) -> &'s [crate::defaults::LocalDefault] {
-        let Self::Local(_, file, _) = self else {
-            return &[];
+        defaults: &crate::defaults::Sources,
+    ) -> bool {
+        let Self::Local(declarations, _, _) = self else {
+            return false;
         };
-        defaults.local(file, id)
+        let root = id.split_once('$').map_or(id, |(root, _)| root);
+        [root, target]
+            .iter()
+            .any(|id| declarations.get(*id).is_some_and(|d| d.has_kind_conflict))
+            || defaults.contested_members.contains(id)
+            || defaults.enum_wires.checked.contains_key(target)
     }
 
     fn map_key_kind(
@@ -268,6 +239,22 @@ impl ResolvedShape {
 }
 
 impl Origin<'_> {
+    pub(super) fn default_range(
+        &self,
+        source: &str,
+        shape: &ResolvedShape,
+        index: Option<usize>,
+    ) -> SourceRange {
+        let span = match self {
+            Self::Named(origin) => origin.member_name_span(shape, index),
+            Self::Inline { span, .. } => index
+                .and_then(|index| self.member_target(shape, index))
+                .and_then(Target::span)
+                .unwrap_or(span),
+        };
+        SourceRange::new(source, span)
+    }
+
     pub(super) fn member_target(&self, resolved: &ResolvedShape, index: usize) -> Option<&Target> {
         match self {
             Self::Named(origin) => origin.local_member(resolved, index).map(|m| &m.target),
@@ -344,11 +331,12 @@ impl Model {
     pub(super) fn check_aggregates<'a, E>(
         &self,
         aggregates: &'a [(&str, Aggregate<'_>)],
-        defaults: &crate::defaults::Sources,
+        checks: crate::defaults::Checks<'_, '_>,
         (declarations, selected, rejected): (&Declarations<'_>, Option<&[bool]>, &HashSet<String>),
         incomplete: Option<&BTreeSet<String>>,
         emit: &mut Emit<'_, E>,
     ) -> Result<MemberCaseConflicts<'a>, E> {
+        let (defaults, _) = checks;
         let recursive = self.invalid_recursions(
             |id| {
                 defaults.incomplete_mixins.contains(id)
@@ -365,7 +353,7 @@ impl Model {
                 ),
                 aggregate,
                 &recursive,
-                defaults,
+                checks,
                 &mut case_conflicts,
                 emit,
             )?;
@@ -378,10 +366,11 @@ impl Model {
         file: (&str, TargetKinds<'_, '_>),
         aggregate: &'a Aggregate<'_>,
         recursive: &BTreeSet<&str>,
-        defaults: &crate::defaults::Sources,
+        checks: crate::defaults::Checks<'_, '_>,
         case_conflicts: &mut MemberCaseConflicts<'a>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
+        let (defaults, _) = checks;
         let (source, map_keys) = file;
         let mut inline = aggregate.inline.iter().peekable();
         if let Some((id, origin)) = &aggregate.definition {
@@ -408,7 +397,7 @@ impl Model {
                 while let Some((_, child)) =
                     inline.next_if(|(member, _)| Position::Member(*member) < position)
                 {
-                    self.check_aggregate(file, child, recursive, defaults, case_conflicts, emit)?;
+                    self.check_aggregate(file, child, recursive, checks, case_conflicts, emit)?;
                 }
                 if rejected.is_none()
                     && let (Position::Member(index), DiagnosticKind::MemberCaseConflict(..)) =
@@ -437,22 +426,28 @@ impl Model {
                                 None
                             }
                         }
-                        DiagnosticKind::InvalidDefaultTarget(target) => self.default_origin(
-                            map_keys,
-                            defaults,
-                            (origin, shape),
-                            position,
-                            target,
-                        ),
+                        DiagnosticKind::InvalidDefaultTarget(target) => {
+                            defaults.locations.get(target).cloned()
+                        }
                         _ => None,
                     },
                     kind,
                 })?;
             }
-            crate::defaults::check_local_values(self, id, shape, origin, map_keys, defaults, emit)?;
+            if rejected.is_none() && !matches!(origin, Origin::Inline { reused: true, .. }) {
+                crate::defaults::check_occurrence(
+                    self,
+                    id,
+                    shape,
+                    (source, origin),
+                    (map_keys, !defaults.incomplete_mixins.contains(id)),
+                    checks,
+                    emit,
+                )?;
+            }
         }
         for (_, child) in inline {
-            self.check_aggregate(file, child, recursive, defaults, case_conflicts, emit)?;
+            self.check_aggregate(file, child, recursive, checks, case_conflicts, emit)?;
         }
         Ok(())
     }
@@ -463,9 +458,10 @@ impl Model {
         definition: &ResolvedShape,
         (source, shape): (&str, &Shape),
         (complete, map_keys): (bool, TargetKinds<'_, '_>),
-        defaults: &crate::defaults::Sources,
+        checks: crate::defaults::Checks<'_, '_>,
         findings: &mut Vec<Diagnostic>,
     ) {
+        let (defaults, _) = checks;
         let origin = Origin::Named(NamedOrigin::new(shape));
         for (position, kind) in self.aggregate_errors(
             id,
@@ -478,7 +474,7 @@ impl Model {
                 // Resolution and cross-declaration comparison already link these spans.
                 DiagnosticKind::MemberCaseConflict(..) => continue,
                 DiagnosticKind::InvalidDefaultTarget(target) => {
-                    self.default_origin(map_keys, defaults, (&origin, definition), position, target)
+                    defaults.locations.get(target).cloned()
                 }
                 _ => None,
             };
@@ -488,13 +484,13 @@ impl Model {
                 kind,
             });
         }
-        let Ok(()) = crate::defaults::check_local_values(
+        let Ok(()) = crate::defaults::check_occurrence(
             self,
             id,
             definition,
-            &origin,
-            map_keys,
-            defaults,
+            (source, &origin),
+            (map_keys, complete),
+            checks,
             &mut |diagnostic| {
                 findings.push(diagnostic);
                 Ok::<_, std::convert::Infallible>(())
@@ -517,9 +513,7 @@ impl Model {
             .get(id)
             .is_some_and(|traits| traits.contains_key(DEFAULT))
             && self.forbids_aggregate_default(shape, namespace, None)
-            && (map_keys.contested_kind(id).is_none()
-                || defaults
-                    .is_some_and(|defaults| !map_keys.local_defaults(defaults, id).is_empty()))
+            && !defaults.is_some_and(|defaults| map_keys.uses_occurrence_default(id, id, defaults))
         {
             errors.push((
                 Position::Start,
@@ -579,7 +573,6 @@ impl Model {
                     (id, name),
                     shape,
                     (namespace, target),
-                    syntax,
                     (map_keys, defaults),
                 )
                 && (!is_enum || reported_enum_defaults.insert(name))
@@ -608,50 +601,12 @@ impl Model {
         (id, name): (&str, &str),
         shape: &ResolvedShape,
         (namespace, target): (&str, &str),
-        syntax: Option<&Target>,
         (scope, defaults): (TargetKinds<'_, '_>, Option<&crate::defaults::Sources>),
     ) -> Option<String> {
         let member = format!("{id}${name}");
-        if matches!(shape, ResolvedShape::Structure(_))
-            && let Some(kind) = scope.member_default_kind(&member, target, syntax, self, defaults)
-        {
-            // A merged default may come from a file with a different target kind.
-            return (is_invalid_structure_default_kind(kind)
-                && defaults
-                    .is_some_and(|defaults| !scope.local_defaults(defaults, &member).is_empty()))
-            .then_some(member);
-        }
-        self.forbids_aggregate_default(shape, namespace, Some(target))
-            .then_some(member)
-    }
-
-    fn default_origin(
-        &self,
-        scope: TargetKinds<'_, '_>,
-        defaults: &crate::defaults::Sources,
-        (origin, shape): (&Origin<'_>, &ResolvedShape),
-        position: Position,
-        id: &str,
-    ) -> Option<SourceRange> {
-        let local_kind = match position {
-            Position::Start => scope.contested_kind(id),
-            Position::Member(index) => shape.members().get(index).and_then(|member| {
-                scope.member_default_kind(
-                    id,
-                    &member.target,
-                    origin.member_target(shape, index),
-                    self,
-                    Some(defaults),
-                )
-            }),
-            Position::End => None,
-        };
-        if local_kind.is_some()
-            && let Some(local) = scope.local_defaults(defaults, id).first()
-        {
-            return Some(local.location.clone());
-        }
-        defaults.locations.get(id).cloned()
+        (!defaults.is_some_and(|defaults| scope.uses_occurrence_default(&member, target, defaults))
+            && self.forbids_aggregate_default(shape, namespace, Some(target)))
+        .then_some(member)
     }
 
     fn user_data_target(&self, target: &str) -> Option<&ResolvedShape> {
@@ -695,13 +650,11 @@ impl Model {
         namespace: &str,
         member_target: Option<&str>,
     ) -> bool {
-        match member_target {
-            None => matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_)),
-            Some(target) => {
-                !matches!(shape, ResolvedShape::Structure(_))
-                    || self.is_invalid_structure_default_target(namespace, target)
-            }
-        }
+        crate::defaults::forbids_default(
+            shape,
+            member_target.is_some(),
+            member_target.and_then(|target| self.member_target_kind(namespace, target)),
+        )
     }
 
     pub(super) fn is_invalid_structure_default_target(

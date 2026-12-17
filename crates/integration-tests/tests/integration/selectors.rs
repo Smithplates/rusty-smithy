@@ -41,6 +41,20 @@ const NO_NEW_MEMBER_DOC: &str = "structure:not(> member [trait|documentation=new
 const HIDDEN_DOC: &str = "@documentation(\"local\") @mixin(localTraits: [documentation]) structure Mid with [Missing] {}\nstructure Input with [Mid] {}\n@mark operation S { input: Input }";
 const MISSING_DATA: &str = "@mark structure S { x: Missing }";
 const GATED_EXCLUSION: &str = "operation:test(operation :not(-[error]-> [trait|error=client]), service) :not(-[error]-> [id|name=B][trait|error=server])";
+const CONFLICTING_GATE: &str =
+    "operation:not(:not(-[error]-> [trait|error=client]) :test(-[error]-> [trait|error=client]))";
+const REVERSED_GATE: &str =
+    "operation:not(:test(-[error]-> [trait|error=client]) :not(-[error]-> [trait|error=client]))";
+const INDEPENDENT_GATE: &str = "operation:not(:not(-[error]-> [id|name=A][trait|error=client]) :test(-[error]-> [id|name=B][trait|error=client]))";
+const TOPDOWN_EXCLUSION: &str =
+    "operation:topdown(:not(-[error]-> [trait|error=client]), -[error]-> [trait|error=server])";
+const SPLIT_TOPDOWN: &str = "operation:topdown(:is([id|name=A] -[error]-> [trait|error=client], [id|name=B] -[error]-> [trait|error=server]))";
+const SPLIT_TEST: &str = "operation:test(:is([id|name=A] -[error]-> [trait|error=client], [id|name=B] -[error]-> [trait|error=server]))";
+const SPLIT_IN: &str = "operation:in(:is([id|name=A] -[error]-> [trait|error=client] <-[error]- [id|name=A], [id|name=B] -[error]-> [trait|error=server] <-[error]- [id|name=B]))";
+const SPLIT_ROOT: &str = " :root([id|name=Z])";
+const SHARED_ERROR: &str =
+    "operation A { errors: [E] }\noperation B { errors: [E] }\n@mark string Z";
+const INHERITED_EXCLUSION: &str = "service:test(:topdown(:test(-[error]-> [trait|error=client]), operation :root(service -[error]-> [trait|error=client])) operation, -[error]-> [trait|error=server])";
 const MISSING_PUT: &str = "@mark resource S { put: Missing }";
 const FRONTIER_TEST: &str = "operation:test(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :not(structure))";
 const FRONTIER_IN: &str = "operation:in(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :is(operation, <-[trait]- < operation))";
@@ -1054,6 +1068,17 @@ fn conditional_capture(assertion: &str, rejected: bool) {
 #[test_case("enum [trait|enum|(values) ?= true]", false; "enum entry is present")]
 #[test_case("enum [trait|enum|(values)|name ?= true]", false; "enum entry requires a name")]
 #[test_case("enum [trait|enum|(values)|value ?= true]", false; "enum entry requires a wire value")]
+#[test_case("enum [trait|enum|(values)|value != '']", false; "enum entry wire value cannot be empty")]
+#[test_case("enum [trait|enum|(values)|value ^= '']", false; "enum wire value starts with empty text")]
+#[test_case("enum [trait|enum|(values)|value $= '']", false; "enum wire value ends with empty text")]
+#[test_case("enum [trait|enum|(values)|value *= '']", false; "enum wire value contains empty text")]
+#[test_case("enum [trait|enum|(values)|value *= 'wire']", true; "enum wire value may lack a nonempty fragment")]
+#[test_case("enum [trait|enum|(values)|name|x ?= false]", false; "enum name has no child field")]
+#[test_case("enum [trait|enum|(values)|value = '']", true; "enum entry cannot match empty wire value")]
+#[test_case("enum [trait|enum|(values)|documentation ?= false]", true; "enum entry may have documentation")]
+#[test_case("enum [trait|enum|(values)|deprecated ?= false]", true; "enum entry may be deprecated")]
+#[test_case("enum [trait|enum|(values)|tags|(values) ?= false]", true; "enum entry may have tag values")]
+#[test_case("enum [trait|enum|(values)|documentation|x ?= false]", false; "optional documentation cannot have a child field")]
 #[test_case("enum :not([trait|enum|(values)|value ?= false])", false; "enum entry wire value cannot be absent")]
 #[test_case("enum [trait|enum|(values)|(length) >= 2]", false; "enum entry requires two fields")]
 #[test_case("enum [trait|enum|(values)|(length) = 2]", true; "enum entry may have extra fields")]
@@ -1073,7 +1098,9 @@ fn conditional_capture(assertion: &str, rejected: bool) {
 #[test_case("string :not(enum) [trait|enum|(values)|name]", true; "plain string has no required enum entry")]
 #[test_case("enum [trait|enum|(values)|value=X]", true; "enum probe invents no wire value")]
 #[test_case("enum :not([trait|enum|(values)|name=X])", true; "enum probe cannot exclude a member name")]
-#[test_case("enum [trait|enum='']", true; "enum probe invents no empty text")]
+#[test_case("enum [trait|enum = ''][trait|enum|(values) = '']", false; "enum list and entry compare as empty text")]
+#[test_case("enum [trait|enum != '']", true; "enum list is not unequal to empty text")]
+#[test_case("enum [trait|enum|(values) != '']", true; "enum entry is not unequal to empty text")]
 #[test_case("enum [trait|error]", true; "enum probe supplies no error marker")]
 #[test_case("string :not(enum) [trait|enum ?= true]", true; "plain string probe has no guaranteed enum trait")]
 #[test_case("string :not(enum) [trait|(length) >= 1]", true; "plain string probe permits zero traits")]
@@ -1800,6 +1827,7 @@ fn recursive_error_suffix(body: &str, value: &str, rejected: bool) {
 #[test_case("operation $s(*) $e(-[error]-> [trait|error=client] ${s}) :not(${e} -[error]-> [id|name=A] [trait|error=server])"; "second client can replay the same operation read")]
 #[test_case("operation $e(:is(-[error]-> [id|name=A] [trait|error=client], -[error]-> [id|name=B] [trait|error=server]) < operation) [var|e]"; "independent conditions cannot prove captured presence")]
 #[test_case("operation $e(-[error]-> [id|name=A] [trait|error=client] < operation) :not(${e} -[error]-> [id|name=B] [trait|error=server])"; "originating client does not constrain another error")]
+#[test_case(INDEPENDENT_GATE; "independent pins can satisfy a gated suffix")]
 fn separate_errors_cannot_complete_each_others_union(selector: &str) {
     conditional_error_pair(selector, true);
 }
@@ -1811,21 +1839,153 @@ fn separate_errors_cannot_complete_each_others_union(selector: &str) {
 #[test_case("operation:not(:not(:not(-[error]-> [id|name=A][trait|error=client]))) :not(-[error]-> [id|name=B][trait|error=server])"; "triple negation preserves independent endpoints")]
 #[test_case("operation:test(:not(:not(-[error]-> [trait|error=client])), -[error]-> [id|name=B][trait|error=server])"; "even negation retains both pins in a positive union")]
 #[test_case("operation:not(:not(-[error]-> :not(-[error]-> [trait|error=client]))) :not(-[error]-> [id|name=B][trait|error=server])"; "nested negation keeps traversal boundary")]
+#[test_case(CONFLICTING_GATE; "all nonclient pins rule out every client suffix")]
+#[test_case(REVERSED_GATE; "reversed gate rules out every client prefix")]
+#[test_case("operation:test(:topdown(:not(-[error]-> [id|name=A][trait|error=client]), -[error]-> [id|name=B][trait|error=server]), -[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server])"; "independent topdown guards retain the surviving conjunction")]
 fn possible_gated_exclusions(selector: &str) {
     check_unknown_targets(selector, "@mark operation S { errors: [A, B] }", 2);
 }
 
-#[test_case("client", "client"; "both clients")]
-#[test_case("client", "server"; "client then server")]
-#[test_case("server", "client"; "server then client")]
-#[test_case("server", "server"; "both servers")]
-fn resolved_gated_exclusion(a: &str, b: &str) {
+#[test_case(TOPDOWN_EXCLUSION, MISSING_ERROR, true; "the same missing endpoint cannot survive exclusion")]
+#[test_case("operation:topdown(:not(-[error]-> [trait|error=server]), -[error]-> [trait|error=client])", MISSING_ERROR, true; "reversed values cannot survive exclusion")]
+#[test_case("operation:topdown(*, -[error]-> [trait|error=server])", MISSING_ERROR, true; "a conditional result is not a definite target")]
+#[test_case(INHERITED_EXCLUSION, "@mark service S { operations: [O], errors: [Missing] }\noperation O {}", true; "inherited inclusion shares the excluded endpoint")]
+#[test_case("service:test(:topdown(:test(-[error]-> [trait|error=client], operation :root(service -[error]-> [trait|error=server]))) operation)", "@mark service S { operations: [O], errors: [Missing] }\noperation O {}", false; "local admission complements inherited inclusion")]
+fn incomplete_conditional_filters(selector: &str, body: &str, rejected: bool) {
+    check_incomplete_relationship(selector, body, None, rejected);
+}
+
+#[test_case(" :root([id|name=Z])", "operation A { errors: [E] }\noperation B { errors: [E] }\n@mark string Z", None; "split topdown starts converge on the same output")]
+#[test_case("", "@mark operation A { errors: [E] }\noperation B { errors: [E] }", Some("example#A"); "split topdown starts emit distinct outputs")]
+#[test_case(" :root([id|name=Z])", "operation A { errors: [E] }\noperation B { errors: [F] }\n@mark string Z", Some("example#Z"); "independent topdown starts can both miss the shared output")]
+fn split_topdown_outputs(suffix: &str, body: &str, rejected: Option<&str>) {
+    check_guarded_selection(&format!("{SPLIT_TOPDOWN}{suffix}"), body, 2, rejected);
+}
+
+#[test_case(&format!("{SPLIT_TEST}{SPLIT_ROOT}"), SHARED_ERROR, None; "test guards converge at a shared root")]
+#[test_case(&format!("{SPLIT_IN}{SPLIT_ROOT}"), SHARED_ERROR, None; "membership guards converge at a shared root")]
+#[test_case(&format!(":is({SPLIT_TEST}, blob){SPLIT_ROOT}"), SHARED_ERROR, None; "union arm retains test guards through its suffix")]
+#[test_case(&format!("string:not(:root({SPLIT_TEST}{SPLIT_ROOT}))"), SHARED_ERROR, Some("example#Z"); "negation sees the guaranteed shared root")]
+#[test_case(SPLIT_TEST, "@mark operation A { errors: [E] }\noperation B { errors: [E] }", Some("example#A"); "test guards do not qualify distinct outputs")]
+#[test_case(&format!("{SPLIT_TEST}{SPLIT_ROOT}"), "operation A { errors: [E] }\noperation B { errors: [F] }\n@mark string Z", Some("example#Z"); "independent test guards can both miss the shared root")]
+fn split_predicate_outputs(selector: &str, body: &str, rejected: Option<&str>) {
+    check_guarded_selection(selector, body, 2, rejected);
+}
+
+#[test_case(6, None; "matching pairs cover all three error choices")]
+#[test_case(5, Some("example#S"); "omitting BC servers leaves a gap")]
+fn mixed_error_coverage(arms: usize, rejected: Option<&str>) {
+    let arms = [("A", "B"), ("A", "C"), ("B", "C")]
+        .into_iter()
+        .flat_map(|(first, second)| {
+            ["client", "server"].map(|value| {
+                format!(
+                    ":test(-[error]-> [id|name={first}][trait|error={value}]) \
+                     :test(-[error]-> [id|name={second}][trait|error={value}])"
+                )
+            })
+        })
+        .take(arms)
+        .collect::<Vec<_>>()
+        .join(", ");
+    check_guarded_selection(
+        &format!("operation:is({arms})"),
+        "@mark operation S { errors: [A, B, C] }",
+        3,
+        rejected,
+    );
+}
+
+#[test_case(true, None; "narrower copies do not exhaust the mixed budget")]
+#[test_case(false, Some("example#S"); "narrower copies cannot fill the absent pair")]
+fn subsumed_error_guards(include_last_pair: bool, rejected: Option<&str>) {
+    let test = |name, value| format!(":test(-[error]-> [id|name={name}][trait|error={value}])");
+    let pairs = [("D", "E"), ("D", "F"), ("E", "F")];
+    let mut arms: Vec<_> = pairs
+        .into_iter()
+        .flat_map(|(first, second)| {
+            ["client", "server"]
+                .map(|value| format!("{} {}", test(first, value), test(second, value)))
+        })
+        .collect();
+    arms.extend(
+        (0..3)
+            .map(|i| format!("{} {}", test("A", "client"), arms[i]))
+            .collect::<Vec<_>>(),
+    );
+    if !include_last_pair {
+        drop(arms.remove(5));
+    }
+    check_guarded_selection(
+        &format!("operation:is({})", arms.join(", ")),
+        "@mark operation S { errors: [A, D, E, F] }",
+        4,
+        rejected,
+    );
+}
+
+#[test_case(1024; "1024 distinct guarded operations")]
+#[test_case(4096; "4096 distinct guarded operations")]
+fn distinct_mixed_topdown_outputs(count: usize) {
+    let mut body = String::from("@mark ");
+    for index in 0..count {
+        writeln!(
+            body,
+            "operation S{index} {{ errors: [A{index}, B{index}] }}"
+        )
+        .unwrap();
+    }
+    check_guarded_selection(
+        "operation:topdown(:not(-[error]-> [trait|error=client]))",
+        &body,
+        2 * count,
+        Some("example#S0"),
+    );
+}
+
+fn check_guarded_selection(selector: &str, body: &str, unresolved: usize, rejected: Option<&str>) {
+    let text = marked_selector_source(selector, body);
+    let document = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &document)]);
+    let Some((unknown, rest)) = report.diagnostics.split_at_checked(unresolved) else {
+        panic!("{report:?}");
+    };
+    assert!(
+        unknown
+            .iter()
+            .all(|d| matches!(d.kind, DiagnosticKind::UnknownTarget(_))),
+        "{report:?}"
+    );
+    if let Some(expected) = rejected {
+        let [error] = rest else { panic!("{report:?}") };
+        assert!(
+            matches!(&error.kind, DiagnosticKind::InvalidTraitTarget { target, trait_id, .. }
+                if target == expected && trait_id == "example#mark"),
+            "{report:?}"
+        );
+        assert_eq!(&text[error.primary.span.clone()], "@mark");
+    } else {
+        assert!(rest.is_empty(), "{report:?}");
+    }
+}
+
+#[test_case(GATED_EXCLUSION, "client", "client", Some("example#S"); "gated exclusion rejects two clients")]
+#[test_case(GATED_EXCLUSION, "client", "server", Some("example#S"); "gated exclusion rejects client and server")]
+#[test_case(GATED_EXCLUSION, "server", "client", Some("example#S"); "gated exclusion rejects server and client")]
+#[test_case(GATED_EXCLUSION, "server", "server", Some("example#S"); "gated exclusion rejects two servers")]
+#[test_case(CONFLICTING_GATE, "client", "client", None; "conflicting gate accepts two clients")]
+#[test_case(CONFLICTING_GATE, "client", "server", None; "conflicting gate accepts client and server")]
+#[test_case(CONFLICTING_GATE, "server", "client", None; "conflicting gate accepts server and client")]
+#[test_case(CONFLICTING_GATE, "server", "server", None; "conflicting gate accepts two servers")]
+#[test_case(REVERSED_GATE, "server", "client", None; "reversed conflicting gate accepts server and client")]
+#[test_case(INDEPENDENT_GATE, "server", "client", Some("example#S"); "independent gate rejects server and client")]
+fn resolved_error_gates(selector: &str, a: &str, b: &str, rejected: Option<&str>) {
     check_marked_selector(
-        GATED_EXCLUSION,
+        selector,
         &format!(
             "@mark operation S {{ errors: [A, B] }}\n@error(\"{a}\") structure A {{}}\n@error(\"{b}\") structure B {{}}"
         ),
-        Some("example#S"),
+        rejected,
     );
 }
 
@@ -2479,6 +2639,9 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("enum > member :not(>)", "enum E { @mark X }", None; "enum member has no outgoing target")]
 #[test_case("[trait|enum]", "@mark enum E { X }", None; "enum exposes synthetic trait")]
 #[test_case("enum $e(*) [var|e|trait|enum] [@var|e: @{trait|smithy.api#enum|(values)|value}=X]", "@mark enum E { X }", None; "captured enum supports both aliases")]
+#[test_case("enum [trait|enum = ''][trait|enum|(values) = '']", "@mark enum E { X }", None; "resolved enum list and entry compare as empty text")]
+#[test_case("enum [trait|enum != '']", "@mark enum E { X }", Some("example#E"); "resolved enum list fails unequal empty text")]
+#[test_case("enum [trait|enum|(values) != '']", "@mark enum E { X }", Some("example#E"); "resolved enum entry fails unequal empty text")]
 #[test_case("[trait|enum|(values)|name=X][trait|enum|(values)|value=X][trait|enum|(values)|(length)=2]", "@mark enum E { X }", None; "implicit enum entry has two required fields")]
 #[test_case("[trait|enum|(values)|name=LONG][trait|enum|(values)|value=wire][trait|enum|(values)|(length)>2]", "@mark enum E { @deprecated LONG = \"wire\"\n}", None; "explicit enum entry has distinct wire and optional field")]
 #[test_case("[trait|smithy.api#enum|(values)|value=x]", "@mark enum E { X = \"x\"\n}", None; "qualified enum projects explicit value")]
@@ -2550,6 +2713,13 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("operation:test(-[error]-> [trait|error|(length)=6] [trait|(values)|(length)=6])", "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", None; "client error lengths")]
 #[test_case("operation:test(-[error]-> [trait|error|(length)=6] [trait|(values)|(length)=6])", "@mark operation S { errors: [E] }\n@error(\"server\") structure E {}", None; "server error lengths")]
 #[test_case("map:test(> [id|member=key] > string)", "@mark map S { key: Key, value: String }\nenum Key { K }", None; "resolved string enum map key matches string")]
+#[test_case("map:test(> [id|member=key] > enum [trait|enum|(values)|value != ''])", "@mark map S { key: Key, value: String }\nenum Key { K }", None; "resolved enum map key has nonempty wire value")]
+#[test_case("map:test(> [id|member=key] > enum [trait|enum|(values)|value ^= ''][trait|enum|(values)|value $= ''][trait|enum|(values)|value *= ''])", "@mark map S { key: Key, value: String }\nenum Key { K }", None; "resolved enum map key matches empty fragments")]
+#[test_case("map:test(> [id|member=key] > enum [trait|enum|(values)|name|x ?= false])", "@mark map S { key: Key, value: String }\nenum Key { K }", None; "resolved enum map key name has no child field")]
+#[test_case(TOPDOWN_EXCLUSION, "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", Some("example#S"); "resolved client fails topdown inclusion")]
+#[test_case(TOPDOWN_EXCLUSION, "@mark operation S { errors: [E] }\n@error(\"server\") structure E {}", Some("example#S"); "resolved server triggers topdown exclusion")]
+#[test_case(INHERITED_EXCLUSION, "@mark service S { version: \"v1\", operations: [O], errors: [E] }\noperation O {}\n@error(\"client\") structure E {}", Some("example#S"); "resolved inherited client triggers exclusion")]
+#[test_case(INHERITED_EXCLUSION, "@mark service S { version: \"v1\", operations: [O], errors: [E] }\noperation O {}\n@error(\"server\") structure E {}", None; "resolved inherited server admits alternative")]
 #[test_case("map:test(> [id|member=key] > :not(string))", "@mark map S { key: Key, value: String }\nstring Key", Some("example#S"); "resolved map key rejects negated string")]
 #[test_case("operation:test(-[error]-> structure)", "@mixin operation Base { errors: [Failure] }\n@error(\"client\") structure Failure {}\n@mark operation S with [Base] {}", None; "valid operation mixin supplies an error edge")]
 #[test_case("operation:test(-[error]-> [trait|error])", "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", None; "resolved error has required trait")]
@@ -3178,6 +3348,13 @@ fn nested_error_pins(count: usize, depth: usize) {
     check_error_pins(&selector, count);
 }
 
+#[test_case(128, CONFLICTING_GATE; "128 required pins")]
+#[test_case(512, CONFLICTING_GATE; "512 required pins")]
+#[test_case(512, "operation:not(:topdown(:not(-[error]-> [trait|error=client]), -[error]-> [trait|error=server]))"; "512 topdown exclusion pins")]
+fn wide_conflicting_guards(count: usize, selector: &str) {
+    check_error_pins(selector, count);
+}
+
 fn check_error_pins(selector: &str, count: usize) {
     let mut body = String::from("@mark operation S { errors: [");
     for i in 1..=count {
@@ -3344,16 +3521,7 @@ fn unrelated_mixin_branch_preserves_error_alternatives(value: &str) {
 #[test_case("structure $d(> member >) :not([var|d|trait|error=other])", "@mark structure S { x: A, y: B }", 2; "multiple optional errors exclude illegal classes")]
 #[test_case("structure $d(> member >) :not([var|d|trait|error|(length) != 6])", "@mark structure S { x: A, y: B }", 2; "multiple optional errors retain class length")]
 fn check_unknown_targets(selector: &str, body: &str, count: usize) {
-    let text = marked_selector_source(selector, body);
-    let document = parse_document(&text).unwrap();
-    let report = assemble_with_diagnostics(&[("test", &document)]);
-    assert_eq!(report.diagnostics.len(), count);
-    assert!(
-        report
-            .diagnostics
-            .iter()
-            .all(|d| matches!(d.kind, DiagnosticKind::UnknownTarget(_)))
-    );
+    check_guarded_selection(selector, body, count, None);
 }
 
 #[test_case(1024, "member:in(> < *)"; "wildcard 1024")]

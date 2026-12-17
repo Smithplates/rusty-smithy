@@ -500,7 +500,7 @@ pub(super) fn compare(
     parents: &mixins::Parents<'_>,
     (expansion, rejected): (&mut mixins::Expansion<'_>, &HashSet<String>),
     composition: &mixins::Composition<'_, '_>,
-    (defaults, selected): (&crate::defaults::Sources, Option<&[bool]>),
+    (checks, selected): (crate::defaults::Checks<'_, '_>, Option<&[bool]>),
 ) -> Vec<Diagnostic> {
     let mut findings = Vec::new();
     if candidates.is_empty() {
@@ -543,7 +543,7 @@ pub(super) fn compare(
                 (&mut findings, &mut expansion.failures),
             );
             complete = start == findings.len()
-                && inheritance.is_complete(&edges, |p| expansion.incomplete.contains(p));
+                && inheritance.is_complete(&edges, |p| checks.0.incomplete_mixins.contains(p));
             swap_candidate(model, &id, &mut definition);
             origins = inheritance.member_origins(
                 model,
@@ -560,7 +560,7 @@ pub(super) fn compare(
             &definition,
             occurrence,
             (complete, kinds),
-            defaults,
+            checks,
             &mut findings,
         );
         let canonical = &model.shapes[&id];
