@@ -75,14 +75,6 @@ impl Applications {
                         }) {
                             continue;
                         }
-                        file.attach(
-                            &id,
-                            shape.annotations.documentation.as_ref(),
-                            &shape.annotations.traits,
-                            None,
-                            &mut applications,
-                            diagnostics,
-                        );
                         if let Some(marker) = marker {
                             let span = shape.name.span.clone();
                             let annotation = Trait {
@@ -102,6 +94,14 @@ impl Applications {
                                 diagnostics,
                             );
                         }
+                        file.attach(
+                            &id,
+                            shape.annotations.documentation.as_ref(),
+                            &shape.annotations.traits,
+                            None,
+                            &mut applications,
+                            diagnostics,
+                        );
                         for member in shape.kind.members() {
                             if member.annotations.first_span().is_some()
                                 || member.index.is_some()

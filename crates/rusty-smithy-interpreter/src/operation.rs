@@ -59,6 +59,11 @@ fn validate_target(
     structure: Option<bool>,
     has_trait: impl Fn(&str) -> bool,
 ) -> Result<(), DiagnosticKind> {
+    if has_trait("smithy.api#private")
+        && target.split_once('#').map(|(ns, _)| ns) != Some(namespace)
+    {
+        return Err(DiagnosticKind::UnknownTarget(target.into()));
+    }
     let Some(is_structure) = structure.or_else(|| {
         prelude::lookup(target)
             .filter(|s| s.is_visible_from(namespace))
