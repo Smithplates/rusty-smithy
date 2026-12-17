@@ -40,7 +40,7 @@ Differences observed with `$version: "2.0"`:
   `"Infinity"`, `"-Infinity"`, and `"NaN"`.
 - Java reads `01` as `1` in integer and `intEnum` defaults. Rust rejects
   leading zeroes per the IDL number grammar, including numbers supplied
-  directly through the public AST.
+  directly through the public AST in applications that would merge with `1`.
 
 Both report one target error for `field: Op = null` when `Op` is an
 operation, and for `field: Count = false` when `Count` defines a trait.
@@ -53,8 +53,10 @@ default. Java reports `DefaultTrait` for `"HEADER"` and `PrivateAccess` for
 
 An unresolved default expression reports a reference error without a missing
 override error. Rust continues checking any resolved override; Java stops after
-`SyntacticShapeIdTarget`. A malformed Base64 override that differs from its
-target default produces both a warning and an inheritance error.
+`SyntacticShapeIdTarget`. Both suppress a default membership error when a
+compatible enum default could match an unresolved variant. Rust still reports
+an incompatible default type. A malformed Base64 override that differs from
+its target default produces both a warning and an inheritance error.
 
 Validation covers target types and root defaults. General constraint traits
 and format overrides are outside this increment.

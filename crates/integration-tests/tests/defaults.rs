@@ -365,6 +365,139 @@ fn rejects_malformed_public_ast_default_numbers(target: &str, spelling: &str) {
     assert_eq!(assemble(&[("invalid", &doc)]).unwrap_err().span, span);
 }
 
+#[test_case("Integer", true; "integer malformed apply first")]
+#[test_case("Integer", false; "integer malformed apply last")]
+#[test_case("Code", true; "intEnum malformed apply first")]
+#[test_case("Code", false; "intEnum malformed apply last")]
+fn rejects_malformed_default_applied_before_or_after_equal_assignment(
+    target: &str,
+    apply_first: bool,
+) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\nintEnum Code {{ ONE = 1\n}}\n\
+         structure S {{ field: {target} = 1\n}}"
+    );
+    let definition = parse_document(&source).unwrap();
+    let application = "namespace a\napply S$field @default(1)";
+    let mut applied = parse_document(application).unwrap();
+    let StatementKind::Apply { traits, .. } = &mut applied.statements.last_mut().unwrap().kind
+    else {
+        panic!("expected apply");
+    };
+    traits[0].value.as_mut().unwrap().kind = NodeKind::Number("01".into());
+    let mut files = [("apply", &applied), ("definition", &definition)];
+    if !apply_first {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!(
+            "expected one malformed application: {:?}",
+            report.diagnostics
+        );
+    };
+    assert_eq!(error.kind, Kind::InvalidDefaultValue("a#S$field".into()));
+    assert_eq!(error.primary.source, "apply");
+    assert_eq!(&application[error.primary.span.clone()], "@default(1)");
+    assert!(error.related.is_none());
+}
+
+#[test_case(false; "malformed assignment with equal annotation")]
+#[test_case(true; "malformed annotation with mismatching assignment")]
+fn validates_both_default_applications_on_one_member(malformed_annotation: bool) {
+    let source = "$version: \"2.0\"\nnamespace a\n@default(0) integer Count\n\
+                  structure S { @default(1) field: Count = 1\n}";
+    let mut doc = parse_document(source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements.last_mut().unwrap().kind else {
+        panic!("expected S");
+    };
+    let ShapeKind::Structure { members, .. } = &mut shape.kind else {
+        panic!("expected structure S");
+    };
+    let field = &mut members[0];
+    let expected = if malformed_annotation {
+        field.annotations.traits[0].value.as_mut().unwrap().kind = NodeKind::Number("01".into());
+        ["@default(1)", "1"]
+    } else {
+        field.default.as_mut().unwrap().kind = NodeKind::Number("01".into());
+        ["1", "@default(1)"]
+    };
+    let report = assemble_with_diagnostics(&[("definition", &doc)]);
+    assert!(report.model.is_none());
+    let [invalid, mismatch] = report.diagnostics.as_slice() else {
+        panic!(
+            "expected a malformed application and mismatch: {:?}",
+            report.diagnostics
+        );
+    };
+    assert_eq!(invalid.kind, Kind::InvalidDefaultValue("a#S$field".into()));
+    assert_eq!(mismatch.kind, Kind::DefaultMismatch("a#S$field".into()));
+    assert_eq!(&source[invalid.primary.span.clone()], expected[0]);
+    assert_eq!(&source[mismatch.primary.span.clone()], expected[1]);
+}
+
+#[test_case("enum E { MISSING = Missing\n}", "\"a#Missing\"", false; "unresolved string assignment")]
+#[test_case("enum E { @enumValue(Missing) MISSING }", "false", true; "unresolved string annotation with wrong type")]
+#[test_case("intEnum E { MISSING = Missing\n}", "1", false; "unresolved integer assignment")]
+#[test_case("intEnum E { MISSING }\napply E$MISSING @enumValue(Missing)", "1.0", true; "unresolved integer apply with decimal default")]
+#[test_case("enum E { MISSING = Missing\n}\napply E$MISSING @enumValue(\"different\")", "\"a#Missing\"", true; "resolved replacement restores membership check")]
+fn checks_only_provable_enum_default_errors(definition: &str, default: &str, invalid: bool) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\n{definition}\nstructure S {{ field: E = {default}\n}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("definition", &doc)]);
+    assert!(report.model.is_none());
+    assert_eq!(
+        report.diagnostics.len(),
+        1 + usize::from(invalid),
+        "{:?}",
+        report.diagnostics
+    );
+    let unresolved = &report.diagnostics[0];
+    assert_eq!(
+        unresolved.kind,
+        Kind::UnknownTraitValueTarget("a#Missing".into())
+    );
+    assert_eq!(&source[unresolved.primary.span.clone()], "Missing");
+    if invalid {
+        let error = &report.diagnostics[1];
+        assert_eq!(error.kind, Kind::InvalidDefaultValue("a#S$field".into()));
+        assert_eq!(&source[error.primary.span.clone()], default);
+    }
+}
+
+#[test_case(true; "enum applications first")]
+#[test_case(false; "enum applications last")]
+fn unresolved_enum_value_does_not_invalidate_root_or_inline_default(apply_first: bool) {
+    let definition = parse_document(
+        "$version: \"2.0\"\nnamespace a\n@default(\"a#Missing\") enum E { MISSING }\n\
+         operation Run { input := { field: E = \"a#Missing\"\n} }",
+    )
+    .unwrap();
+    let application = "namespace a\napply E$MISSING @enumValue(Missing)";
+    let applied = parse_document(application).unwrap();
+    let mut files = [("apply", &applied), ("definition", &definition)];
+    if !apply_first {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!(
+            "expected only the unresolved value: {:?}",
+            report.diagnostics
+        );
+    };
+    assert_eq!(
+        error.kind,
+        Kind::UnknownTraitValueTarget("a#Missing".into())
+    );
+    assert_eq!(error.primary.source, "apply");
+    assert_eq!(&application[error.primary.span.clone()], "Missing");
+}
+
 #[test_case("structure S { field: Byte = 128\n}"; "byte overflow")]
 #[test_case("structure S { field: Short = -32769\n}"; "short underflow")]
 #[test_case("structure S { field: Integer = 1.0\n}"; "decimal integer")]
