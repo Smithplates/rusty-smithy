@@ -26,16 +26,34 @@ type Occurrence = (String, usize);
 
 struct EnumInheritance {
     parents: Vec<Occurrence>,
+    declared_parents: Vec<String>,
     last_missing_parent: Option<usize>,
     ambiguous: HashSet<String>,
     inaccessible: HashSet<String>,
     complete: bool,
 }
 
+impl Provider<'_> {
+    fn is_equivalent_enum(&self, other: &Self) -> bool {
+        let (Some(first), Some(second)) = (&self.enum_inheritance, &other.enum_inheritance) else {
+            return false;
+        };
+        self.definition
+            .is_equivalent(&other.definition, (&self.rejections, &other.rejections))
+            && first.declared_parents == second.declared_parents
+            && first
+                .parents
+                .iter()
+                .map(|(id, _)| id)
+                .eq(second.parents.iter().map(|(id, _)| id))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct LocalMixins<'d> {
     providers: HashMap<String, HashMap<usize, Provider<'d>>>,
     enum_order: Vec<Occurrence>,
+    incompatible_enum_files: HashMap<String, HashSet<usize>>,
 }
 
 impl<'d> LocalMixins<'d> {
@@ -49,6 +67,12 @@ impl<'d> LocalMixins<'d> {
 
     pub(in crate::mixins) fn rejections(&self, id: &str, file: usize) -> Option<&Rejections> {
         Some(&self.provider(id, file)?.rejections)
+    }
+
+    pub(crate) fn has_incompatible_enum_occurrence(&self, id: &str, file: usize) -> bool {
+        self.incompatible_enum_files
+            .get(id)
+            .is_some_and(|files| files.contains(&file))
     }
 
     pub(crate) fn build(
@@ -157,7 +181,25 @@ impl<'d> LocalMixins<'d> {
                     .insert(file, provider),
             );
         }
+        result.index_incompatible_enum_occurrences(declarations);
         result
+    }
+
+    fn index_incompatible_enum_occurrences(&mut self, declarations: &Declarations<'_>) {
+        for (id, file) in &self.enum_order {
+            let first = declarations[id].file_index;
+            let occurrences = &self.providers[id];
+            if *file != first
+                && let Some(canonical) = occurrences.get(&first)
+                && !canonical.is_equivalent_enum(&occurrences[file])
+            {
+                let _ = self
+                    .incompatible_enum_files
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(*file);
+            }
+        }
     }
 
     fn compose_provider(
@@ -179,6 +221,7 @@ impl<'d> LocalMixins<'d> {
                 enum_inheritance: matches!(definition, ResolvedShape::Enum(..)).then(|| {
                     EnumInheritance {
                         parents: Vec::new(),
+                        declared_parents: Vec::new(),
                         last_missing_parent: None,
                         ambiguous: HashSet::new(),
                         inaccessible: HashSet::new(),
@@ -255,6 +298,7 @@ impl<'d> LocalMixins<'d> {
                     .iter()
                     .filter_map(|&parent| Some((parent.to_owned(), parent_file(parent)?)))
                     .collect(),
+                declared_parents: edges.iter().map(|parent| parent.id.to_owned()).collect(),
                 last_missing_parent: inheritance.last_missing_parent,
                 ambiguous: inheritance.ambiguous,
                 inaccessible: inheritance.inaccessible,
@@ -386,28 +430,7 @@ impl<'d> LocalMixins<'d> {
     }
 
     fn is_contested_enum(&self, id: &str, declaration: &Declaration<'_>) -> bool {
-        if declaration.has_kind_conflict {
-            return true;
-        }
-        let providers = &self.providers[id];
-        let Some(first) = providers.get(&declaration.file_index) else {
-            return false;
-        };
-        providers.values().any(|other| {
-            !first
-                .definition
-                .is_equivalent(&other.definition, (&first.rejections, &other.rejections))
-                || !first
-                    .enum_inheritance
-                    .iter()
-                    .flat_map(|p| &p.parents)
-                    .map(|(id, _)| id)
-                    .eq(other
-                        .enum_inheritance
-                        .iter()
-                        .flat_map(|p| &p.parents)
-                        .map(|(id, _)| id))
-        })
+        declaration.has_kind_conflict || self.incompatible_enum_files.contains_key(id)
     }
 }
 

@@ -13,7 +13,7 @@ use crate::{
     enums,
     indexes::IDX,
     metadata::{self, GapStep, IdContext, LoweredNode},
-    mixins::{MIXIN, Parents},
+    mixins::{LocalMixins, MIXIN, Parents},
     operation, prelude,
     schema::{CONSTRAINTS, GapNodes},
     shape_id,
@@ -505,17 +505,16 @@ fn check_before_merge(
 fn record_local_enum_wire(
     application: &Application,
     file: usize,
-    declarations: &Declarations<'_>,
+    (declarations, local_mixins): (&Declarations<'_>, Option<&LocalMixins<'_>>),
     defaults: &mut defaults::Sources,
 ) -> bool {
     if application.id != ENUM_VALUE {
         return false;
     }
-    let Some(declaration) = application
-        .target
-        .split_once('$')
-        .and_then(|(root, _)| declarations.get(root))
-    else {
+    let Some((root, _)) = application.target.split_once('$') else {
+        return false;
+    };
+    let Some(declaration) = declarations.get(root) else {
         return false;
     };
     let occurrence = declaration.in_file(file);
@@ -535,8 +534,13 @@ fn record_local_enum_wire(
             Origin::new(application.location.clone(), file, false),
         );
     }
-    // A wire for a different kind must stay out of the merged traits.
-    occurrence.is_some_and(|shape| shape.kind.keyword() != declaration.shape.kind.keyword())
+    // Keep values from incompatible declarations available only to their
+    // occurrence checks.
+    occurrence.is_some_and(|shape| {
+        shape.kind.keyword() != declaration.shape.kind.keyword()
+            || local_mixins
+                .is_some_and(|mixins| mixins.has_incompatible_enum_occurrence(root, file))
+    })
 }
 
 impl Applications {
@@ -835,10 +839,11 @@ impl Applications {
         file_index: usize,
         applications: impl IntoIterator<Item = Application>,
         mut is_trait: impl FnMut(&str) -> bool,
-        declarations: &Declarations<'_>,
+        (declarations, local_mixins): (&Declarations<'_>, Option<&LocalMixins<'_>>),
         sources: &mut ValidationSources,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
+        let mut local_enum_values = BTreeMap::new();
         for mut application in applications {
             if application.is_user_trait_reference && !is_trait(&application.id) {
                 continue;
@@ -846,38 +851,25 @@ impl Applications {
             let local_only_wire = record_local_enum_wire(
                 &application,
                 file_index,
-                declarations,
+                (declarations, local_mixins),
                 &mut sources.defaults,
             );
-            if let Some(kind) = check_before_merge(
-                &application.id,
-                &application.target,
-                application.value.known_root(),
+            if self.reject_invalid_application(
+                &application,
                 (declarations, file_index),
+                local_only_wire,
+                sources,
+                diagnostics,
             ) {
-                diagnostics.push(Diagnostic {
-                    kind,
-                    primary: application.location.clone(),
-                    related: None,
-                });
-                if local_only_wire {
-                    continue;
-                }
-                // Partial containers still contribute settled paths. A rejected
-                // complete wire cannot settle them or displace a valid assignment.
-                if matches!(application.value, ApplicationValue::Complete(_)) {
-                    if application.id == ENUM_VALUE {
-                        let _ = self.incomplete_evidence(application.target, application.id);
-                    } else {
-                        sources.record_failure(&application.id, application.target);
-                    }
-                    continue;
-                }
-            }
-            if local_only_wire {
                 continue;
             }
-            self.record_evidence(&mut application, file_index, sources, diagnostics);
+            if local_only_wire {
+                if !matches!(application.value, ApplicationValue::Complete(_)) {
+                    continue;
+                }
+            } else {
+                self.record_evidence(&mut application, file_index, sources, diagnostics);
+            }
             let Application {
                 target,
                 id,
@@ -904,7 +896,12 @@ impl Applications {
                     .defaults
                     .record_local(file_index, &target, &value, &location);
             }
-            match self.values.entry(target.clone()).or_default().entry(id) {
+            let values = if local_only_wire {
+                &mut local_enum_values
+            } else {
+                &mut self.values
+            };
+            match values.entry(target.clone()).or_default().entry(id) {
                 Entry::Vacant(entry) => {
                     if entry.key() == MIXIN && !shape_id::is_member_id(&target) {
                         drop(
@@ -923,6 +920,9 @@ impl Applications {
                             sources.dispute_exports(&target, Some((&entry.get().0, &value)));
                         }
                         diagnostics.push(entry.get().1.conflict(&target, entry.key(), &location));
+                        if local_only_wire {
+                            continue;
+                        }
                         sources.dispute_trait(entry.key(), target.clone());
                         let id = entry.key().clone();
                         self.record_rejected(
@@ -936,6 +936,43 @@ impl Applications {
                 }
             }
         }
+    }
+
+    fn reject_invalid_application(
+        &mut self,
+        application: &Application,
+        scope: (&Declarations<'_>, usize),
+        local_only_wire: bool,
+        sources: &mut ValidationSources,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> bool {
+        let Some(kind) = check_before_merge(
+            &application.id,
+            &application.target,
+            application.value.known_root(),
+            scope,
+        ) else {
+            return false;
+        };
+        diagnostics.push(Diagnostic {
+            kind,
+            primary: application.location.clone(),
+            related: None,
+        });
+        if local_only_wire {
+            return true;
+        }
+        // Partial containers still contribute settled paths. A rejected
+        // complete wire cannot settle them or displace a valid assignment.
+        if !matches!(application.value, ApplicationValue::Complete(_)) {
+            return false;
+        }
+        if application.id == ENUM_VALUE {
+            let _ = self.incomplete_evidence(application.target.clone(), application.id.clone());
+        } else {
+            sources.record_failure(&application.id, application.target.clone());
+        }
+        true
     }
 
     pub(super) fn finish(
