@@ -235,6 +235,9 @@ can yield zero; on a bare input the first projected length is absent.
 Java accepts `>= '0.0'` as a numeric comparison but rejects `= '0.0'`
 as a text comparison on a length. A second `(length)` before `(first)`
 counts digits and raises the lower bound to one.
+Java accepts `^= ''` on the first trait name's length and `*= ''` or
+`$= 'x', '' i` on the first projected value length of a client error.
+Even zero renders as nonempty text. An absent length matches none of these.
 
 Java `4a9450b` accepts `!= ''` on `trait|(keys)|(first)`, its `name` and
 its `namespace` on a client error. It also accepts `:not([trait|(keys)|(first)|name = ''])`.
