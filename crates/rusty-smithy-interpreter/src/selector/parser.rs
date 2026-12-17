@@ -54,6 +54,30 @@ impl Effect {
 }
 
 impl Step<'_> {
+    // A traversal, even inside a predicate, can observe a different endpoint.
+    fn local_error_reads(&self) -> Option<usize> {
+        match self {
+            _ if self.uses_variables() => None,
+            Self::Type(_) => Some(0),
+            Self::Attribute(attr) => Some(usize::from(attr.reads_error_value())),
+            Self::Local(_) => Some(1),
+            Self::Test(args) => args
+                .iter()
+                .flat_map(|arg| &arg.selector.steps)
+                .map(Self::local_error_reads)
+                .sum(),
+            Self::Not(arg) | Self::In(arg) => {
+                arg.selector.steps.iter().map(Self::local_error_reads).sum()
+            }
+            Self::Union(arms) => arms
+                .iter()
+                .flat_map(|arm| &arm.steps)
+                .map(Self::local_error_reads)
+                .sum(),
+            _ => None,
+        }
+    }
+
     fn effect(&self) -> Effect {
         match self {
             _ if self.uses_variables() => Effect::Boundary,
@@ -208,6 +232,12 @@ impl<'a> Parser<'a> {
                 Step::In(arg) | Step::Not(arg) => Self::normalize(&mut arg.selector, false),
                 _ => {}
             }
+            // Normalize wrappers before factoring negation, so a lifted
+            // membership or test cannot hide an exclusion.
+            let step = match step {
+                Step::Not(arg) => Self::miss(arg.selector),
+                other => other,
+            };
             let can_lift = |arg: &Selector<'_>| {
                 (!preserve || arg.steps.iter().all(Step::is_single_filter))
                     && Effect::of(&arg.steps) == Effect::Exclusion
@@ -229,7 +259,8 @@ impl<'a> Parser<'a> {
             }
         }
         let position = selector.error_continuations.get_mut().position;
-        *selector = Self::selector(Self::combine_exclusions(result, observed), position);
+        let steps = Self::combine_exclusions(result, observed);
+        *selector = Self::selector(Self::group_local_errors(steps, observed), position);
     }
 
     // Filters keep the same input. Evaluate their exclusions as one negated
@@ -275,43 +306,50 @@ impl<'a> Parser<'a> {
                 if exclusions.len() == 1 {
                     result.append(&mut exclusions);
                 } else {
-                    Self::append_exclusions(&mut result, exclusions.drain(..));
+                    let arms = Self::excluded_paths(exclusions.drain(..), &mut result);
+                    let position = arms[0].error_continuations.borrow().position;
+                    result.push(Step::Not(Self::alternatives(position, arms)));
                 }
             }
         }
         result
     }
 
-    fn append_exclusions(result: &mut Vec<Step<'a>>, steps: impl Iterator<Item = Step<'a>>) {
+    fn excluded_paths(
+        steps: impl IntoIterator<Item = Step<'a>>,
+        gates: &mut Vec<Step<'a>>,
+    ) -> Vec<Selector<'a>> {
         let mut excluded = Vec::new();
         for step in steps {
-            match step {
-                Step::Not(arg) => excluded.push(arg.selector),
-                // A local union fails only when every arm misses. Keep that
-                // conjunction intact rather than distributing paths.
-                Step::Union(arms) if !arms.is_empty() => {
+            match (step.effect(), step) {
+                (Effect::Exclusion, Step::Not(arg)) => excluded.push(arg.selector),
+                // A local union fails only when every arm misses.
+                (Effect::Exclusion, Step::Union(arms)) => {
                     let position = arms[0].error_continuations.borrow().position;
                     let misses = arms.into_iter().map(Self::miss).collect();
                     excluded.push(Self::selector(misses, position));
                 }
-                other => result.push(other),
+                (_, other) => gates.push(other),
             }
         }
-        if let Some(first) = excluded.first() {
-            let position = first.error_continuations.borrow().position;
-            result.push(Step::Not(Self::alternatives(position, excluded)));
-        }
+        excluded
     }
 
-    fn miss(mut arm: Selector<'a>) -> Step<'a> {
-        // Double negation is existence, not a reason to collapse several
-        // independent endpoint witnesses into a single possible match.
-        if matches!(arm.steps.as_slice(), [Step::Not(_)])
-            && let Some(Step::Not(arg)) = arm.steps.pop()
-        {
-            return Step::Test(vec![arg]);
+    fn miss(arm: Selector<'a>) -> Step<'a> {
+        if Effect::of(&arm.steps) != Effect::Exclusion {
+            return Step::Not(Predicate::new(arm));
         }
-        Step::Not(Predicate::new(arm))
+        // A gated arm misses if its gates fail OR an excluded path matches.
+        // Keep each path's endpoint witnesses instead of negating a boolean
+        // for the whole arm. Nested unions stay factored.
+        let position = arm.error_continuations.borrow().position;
+        let mut gates = Vec::new();
+        let mut excluded = Self::excluded_paths(arm.steps, &mut gates);
+        if !gates.is_empty() {
+            let gate = Predicate::new(Self::selector(gates, position));
+            excluded.push(Self::selector(vec![Step::Not(gate)], position));
+        }
+        Step::Test(vec![Self::alternatives(position, excluded)])
     }
 
     fn alternatives(position: usize, mut arms: Vec<Selector<'a>>) -> Predicate<'a> {
@@ -321,6 +359,44 @@ impl<'a> Parser<'a> {
             Self::selector(vec![Step::Union(arms)], position)
         };
         Predicate::new(selector)
+    }
+
+    fn group_local_errors(steps: Vec<Step<'a>>, observed: bool) -> Vec<Step<'a>> {
+        if matches!(steps.as_slice(), [step] if !matches!(step, Step::Union(_))) {
+            return steps;
+        }
+        let last_access = steps.iter().rposition(Step::uses_variables);
+        let mut result = Vec::with_capacity(steps.len());
+        let mut steps = steps
+            .into_iter()
+            .enumerate()
+            .map(|(i, step)| {
+                // A union can emit a vertex more than once. Keep those
+                // emissions when a later binding access can observe them.
+                let preserve = observed || last_access.is_some_and(|last| i < last);
+                let reads = if preserve && matches!(step, Step::Union(_)) {
+                    None
+                } else {
+                    step.local_error_reads()
+                };
+                (step, reads)
+            })
+            .peekable();
+        while steps.peek().is_some() {
+            let start = result.len();
+            let mut reads = 0;
+            while let Some(count) = steps.peek().and_then(|(_, reads)| *reads) {
+                reads += count;
+                result.extend(steps.next().map(|(step, _)| step));
+            }
+            // Nested groups reuse the outer choice.
+            if reads > 1 {
+                let group = result.split_off(start);
+                result.push(Step::Local(group));
+            }
+            result.extend(steps.next().map(|(step, _)| step));
+        }
+        result
     }
 
     fn selector(steps: Vec<Step<'a>>, position: usize) -> Selector<'a> {

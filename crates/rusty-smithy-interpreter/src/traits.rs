@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::convert::Infallible;
 
 use rusty_smithy_ast::{
-    Document, Node, NodeKind, Shape, ShapeKind, SpannedText, StatementKind, Target, Trait,
+    Document, EnumKind, Node, NodeKind, Shape, ShapeKind, SpannedText, StatementKind, Target, Trait,
 };
 use rusty_smithy_parser::is_valid_number;
 
@@ -54,7 +54,7 @@ type ApplicationValues = BTreeMap<String, BTreeMap<String, (Value, Origin)>>;
 #[derive(Default)]
 pub(super) struct Applications {
     values: ApplicationValues,
-    enum_groups: HashMap<usize, ApplicationValues>,
+    enum_groups: HashMap<usize, BTreeMap<String, (Value, Origin)>>,
     arrays: HashMap<String, HashMap<String, ArrayEvidence>>,
     incomplete: HashMap<String, HashMap<String, PartialEvidence>>,
     mixin_locations: MixinLocations,
@@ -357,7 +357,7 @@ impl<'a> Relationships<'a> {
             file_index,
             file,
             scope,
-            declarations,
+            (declarations, None),
             |traits| !traits.is_empty(),
             |root| {
                 let Ok(root) = root else { return };
@@ -512,7 +512,6 @@ fn enum_wire_group(
     application: &Application,
     file: usize,
     (declarations, local_mixins): (&Declarations<'_>, Option<&LocalMixins<'_>>),
-    defaults: &mut defaults::Sources,
 ) -> (bool, Option<usize>) {
     if application.id != ENUM_VALUE {
         return (false, None);
@@ -524,19 +523,6 @@ fn enum_wire_group(
         return (false, None);
     };
     let occurrence = declaration.in_file(file);
-    if occurrence.is_none()
-        && defaults.tracks_locals()
-        && matches!(declaration.shape.kind, ShapeKind::Enum { .. })
-    {
-        defaults.enum_wires.record_shared(
-            &application.target,
-            match &application.value {
-                ApplicationValue::Complete(value) => Some(value),
-                ApplicationValue::Partial(_) | ApplicationValue::Failed => None,
-            },
-            Origin::new(application.location.clone(), file, false),
-        );
-    }
     let group = local_mixins.and_then(|mixins| {
         mixins
             .enum_group(root, file)
@@ -750,7 +736,7 @@ impl Applications {
         file_index: usize,
         (source, document): (&str, &Document),
         scope: Scope<'_>,
-        declarations: &Declarations<'_>,
+        (declarations, local_mixins): (&Declarations<'_>, Option<&LocalMixins<'_>>),
         (early, preparing): (&EarlyRoots<'_>, bool),
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Vec<Application> {
@@ -765,7 +751,7 @@ impl Applications {
             file_index,
             (source, document),
             scope,
-            declarations,
+            (declarations, local_mixins),
             |_| true,
             |root| match root {
                 Ok(RootApplication { id, shape, traits }) => {
@@ -847,29 +833,43 @@ impl Applications {
         sources: &mut ValidationSources,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        let mut local_enum_values = BTreeMap::new();
         for mut application in applications {
             if application.is_user_trait_reference && !is_trait(&application.id) {
                 continue;
             }
-            let (local_only_wire, enum_group) = enum_wire_group(
-                &application,
-                file_index,
-                (declarations, local_mixins),
-                &mut sources.defaults,
-            );
+            let (local_only_wire, enum_group) =
+                enum_wire_group(&application, file_index, (declarations, local_mixins));
+            if let Some(mixins) = local_mixins {
+                if let Some(group) = enum_group {
+                    self.merge_group_wire(
+                        &application,
+                        (group, mixins.enum_kind(group), file_index),
+                        sources,
+                        diagnostics,
+                    );
+                    continue;
+                }
+                if self.merge_shared_enum_wire(
+                    &application,
+                    file_index,
+                    (declarations, mixins),
+                    sources,
+                    diagnostics,
+                ) {
+                    continue;
+                }
+            }
             if self.reject_invalid_application(
                 &application,
                 (declarations, file_index),
-                (local_only_wire, enum_group),
+                local_only_wire,
                 sources,
                 diagnostics,
-            ) {
+            ) || local_only_wire
+            {
                 continue;
             }
-            if !local_only_wire {
-                self.record_evidence(&mut application, file_index, sources, diagnostics);
-            }
+            self.record_evidence(&mut application, file_index, sources, diagnostics);
             let Application {
                 target,
                 id,
@@ -896,14 +896,7 @@ impl Applications {
                     .defaults
                     .record_local(file_index, &target, &value, &location);
             }
-            let values = if let Some(group) = enum_group {
-                self.enum_groups.entry(group).or_default()
-            } else if local_only_wire {
-                &mut local_enum_values
-            } else {
-                &mut self.values
-            };
-            match values.entry(target.clone()).or_default().entry(id) {
+            match self.values.entry(target.clone()).or_default().entry(id) {
                 Entry::Vacant(entry) => {
                     if entry.key() == MIXIN && !shape_id::is_member_id(&target) {
                         drop(
@@ -921,12 +914,11 @@ impl Applications {
                         if entry.key() == MIXIN {
                             sources.dispute_exports(&target, Some((&entry.get().0, &value)));
                         }
-                        diagnostics.push(entry.get().1.conflict(&target, entry.key(), &location));
-                        if local_only_wire {
-                            if let Some(group) = enum_group {
-                                sources.defaults.enum_wires.dispute(group, target);
-                            }
-                            continue;
+                        let conflict = entry.get().1.conflict(&target, entry.key(), &location);
+                        if entry.key() != ENUM_VALUE
+                            || sources.defaults.enum_wires.remember_finding(&conflict)
+                        {
+                            diagnostics.push(conflict);
                         }
                         sources.dispute_trait(entry.key(), target.clone());
                         let id = entry.key().clone();
@@ -943,11 +935,104 @@ impl Applications {
         }
     }
 
+    fn merge_shared_enum_wire(
+        &mut self,
+        application: &Application,
+        file: usize,
+        (declarations, mixins): (&Declarations<'_>, &LocalMixins<'_>),
+        sources: &mut ValidationSources,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> bool {
+        if !application.is_apply || application.id != ENUM_VALUE {
+            return false;
+        }
+        let Some((root, member)) = application.target.split_once('$') else {
+            return false;
+        };
+        let Some(declaration) = declarations.get(root) else {
+            return false;
+        };
+        if declaration.in_file(file).is_some() {
+            return false;
+        }
+        let groups = mixins.enum_member_groups(root, member);
+        if groups.is_empty() {
+            return false;
+        }
+        let canonical = mixins.enum_group(root, declaration.file_index);
+        for &group in groups {
+            if Some(group) != canonical {
+                self.merge_group_wire(
+                    application,
+                    (group, mixins.enum_kind(group), file),
+                    sources,
+                    diagnostics,
+                );
+            }
+        }
+        // If the canonical shape lacks the member, the application belongs
+        // only to the other groups.
+        canonical.is_none_or(|group| groups.binary_search(&group).is_err())
+    }
+
+    fn merge_group_wire(
+        &mut self,
+        application: &Application,
+        (group, kind, file): (usize, EnumKind, usize),
+        sources: &mut ValidationSources,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let wires = &mut sources.defaults.enum_wires;
+        let target = &application.target;
+        let location = &application.location;
+        if let Some(value) = application.value.known_root()
+            && let Err(kind) = enums::wire_key(kind, target, Some(value))
+        {
+            let diagnostic = Diagnostic {
+                kind,
+                primary: location.clone(),
+                related: None,
+            };
+            if wires.remember_finding(&diagnostic) {
+                diagnostics.push(diagnostic);
+            }
+            wires.note_unavailable(group, target);
+            return;
+        }
+        let ApplicationValue::Complete(value) = &application.value else {
+            wires.note_unavailable(group, target);
+            return;
+        };
+        match self
+            .enum_groups
+            .entry(group)
+            .or_default()
+            .entry(target.clone())
+        {
+            Entry::Vacant(entry) => {
+                let _ = entry.insert((value.clone(), Origin::new(location.clone(), file, false)));
+            }
+            Entry::Occupied(mut entry) => {
+                let (retained, origin) = entry.get_mut();
+                if origin
+                    .merge(retained, value.clone(), location, application.kind)
+                    .is_err()
+                {
+                    let diagnostic = origin.conflict(target, ENUM_VALUE, location);
+                    if wires.remember_finding(&diagnostic) {
+                        diagnostics.push(diagnostic);
+                    }
+                    wires.dispute(group, target.clone());
+                }
+            }
+        }
+    }
+
     fn reject_invalid_application(
         &mut self,
         application: &Application,
         scope: (&Declarations<'_>, usize),
-        (local_only_wire, enum_group): (bool, Option<usize>),
+        local_only_wire: bool,
         sources: &mut ValidationSources,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> bool {
@@ -959,22 +1044,20 @@ impl Applications {
         );
         let invalid = kind.is_some();
         if let Some(kind) = kind {
-            diagnostics.push(Diagnostic {
+            let diagnostic = Diagnostic {
                 kind,
                 primary: application.location.clone(),
                 related: None,
-            });
+            };
+            if application.id != ENUM_VALUE
+                || sources.defaults.enum_wires.remember_finding(&diagnostic)
+            {
+                diagnostics.push(diagnostic);
+            }
         }
         let complete = matches!(application.value, ApplicationValue::Complete(_));
         if local_only_wire {
-            let unavailable = invalid || !complete;
-            if unavailable && let Some(group) = enum_group {
-                sources
-                    .defaults
-                    .enum_wires
-                    .note_unavailable(group, &application.target);
-            }
-            return unavailable;
+            return invalid || !complete;
         }
         // Partial containers still contribute settled paths. A rejected
         // complete wire cannot settle them or displace a valid assignment.
@@ -994,13 +1077,11 @@ impl Applications {
         sources: &mut ValidationSources,
     ) -> (BTreeMap<String, Traits>, MixinLocations) {
         for (group, values) in self.enum_groups {
-            for (target, mut traits) in values {
-                if let Some((value, origin)) = traits.remove(ENUM_VALUE) {
-                    sources
-                        .defaults
-                        .enum_wires
-                        .finish_group_wire(group, target, value, origin);
-                }
+            for (target, (value, origin)) in values {
+                sources
+                    .defaults
+                    .enum_wires
+                    .finish_group_wire(group, target, value, origin);
             }
         }
         for (target, ids) in self.incomplete {
@@ -1311,7 +1392,7 @@ fn visit_roots<'a>(
     file_index: usize,
     (source, document): (&str, &'a Document),
     scope: Scope<'_>,
-    declarations: &Declarations<'_>,
+    (declarations, local_mixins): (&Declarations<'_>, Option<&LocalMixins<'_>>),
     visits: impl Fn(&[Trait]) -> bool,
     mut visit: impl FnMut(Result<RootApplication<'a>, Diagnostic>),
 ) {
@@ -1335,6 +1416,9 @@ fn visit_roots<'a>(
             }
             StatementKind::Apply { target, traits, .. } if visits(traits) => {
                 let (id, exists, import) = shape_id::resolve(&target.value, scope, declarations);
+                let exists = local_mixins
+                    .and_then(|mixins| enum_apply_target(&id, file_index, declarations, mixins))
+                    .unwrap_or(exists);
                 let kind = if !exists {
                     Kind::UnknownApplyTarget(id)
                 } else if prelude::lookup(id.split('$').next().unwrap_or_default()).is_some() {
@@ -1356,4 +1440,18 @@ fn visit_roots<'a>(
             _ => {}
         }
     }
+}
+
+fn enum_apply_target(
+    id: &str,
+    file: usize,
+    declarations: &Declarations<'_>,
+    mixins: &LocalMixins<'_>,
+) -> Option<bool> {
+    let (root, member) = id.split_once('$')?;
+    let groups = mixins.enum_member_groups(root, member);
+    if let Some(group) = mixins.enum_group(root, file) {
+        return Some(groups.binary_search(&group).is_ok());
+    }
+    (declarations.get(root)?.in_file(file).is_none() && !groups.is_empty()).then_some(true)
 }

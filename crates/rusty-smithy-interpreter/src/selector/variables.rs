@@ -9,7 +9,7 @@ use std::rc::Rc;
 use super::{
     Evidence, Goal, Graph, Matches, Predicate, Selector, Shapes, Step, Walk,
     attribute::{Scope, alternatives, choices},
-    graph::Vertex,
+    graph::{Vertex, VertexId},
     is_kind,
 };
 
@@ -1299,7 +1299,19 @@ impl<'a> Context<'a> {
         }
         match step {
             Step::Type(name) => is_kind(node.kind, name),
-            Step::Attribute(attr) => attr.matches(node, Some(self)),
+            Step::Attribute(_) | Step::Local(_) => {
+                alternatives(Some(self), |scope| step.local_match(node, scope)) == Some(true)
+            }
+            Step::Not(arg)
+                if self.probe.is_none()
+                    && matches!(node.id, VertexId::InheritedMember(_))
+                    && !step.uses_variables()
+                    && !step.reads_error_value() =>
+            {
+                // A replay can retain an inherited member whose unknown
+                // identity does not establish an ordinary match.
+                !arg.test(graph, i, false)
+            }
             _ if self.probe.is_none() && node.traits.is_none() && !step.uses_variables() => {
                 graph.matches_filter(step, i)
             }
@@ -1484,6 +1496,7 @@ impl<'a> Context<'a> {
                     }
                     Step::Type(_)
                     | Step::Attribute(_)
+                    | Step::Local(_)
                     | Step::Test(_)
                     | Step::Not(_)
                     | Step::In(_) => self.filter(i, step),

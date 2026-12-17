@@ -40,7 +40,21 @@ Like Java `4a9450b`, the selector graph derives `smithy.synthetic#enum`
 from effective string enum members and exposes `smithy.api#enum` as a lookup
 alias. `@mark enum E { X }` matches `[trait|enum]` and `[trait|(length)=2]`.
 The synthetic entry is absent from stored traits and interchange. Integer
-enums do not receive it. Both implementations accept repeated `(length)`
+enums do not receive it. For a map key `enum Key { X }`, Java accepts
+`[trait|enum ?= true]`, `[trait|(keys)=smithy.synthetic#enum]` and
+`[trait|(length) >= 1]`. A plain `string Key` fails all three. Rust
+preserves these guarantees when probing a missing key as an enum, without
+assuming a member name or wire value.
+Scoped lookups through `enum`, `smithy.api#enum`, and `smithy.synthetic#enum`
+share that single entry. An optional `@error` adds its own key, value, and
+count only in the client and server cases. Nested local predicates and
+scoped right operands see the same choice within a capture-free group.
+For `X` and `LONG = "wire"`, Java `4a9450b` accepts `?= true` on
+`trait|enum|(values)` and its `name` and `value` fields. Both fields have
+positive length, and the entry has at least two keys. Neither entry has
+documentation. Java rejects an empty wire value with `EnumShape`.
+
+Both implementations accept repeated `(length)`
 on ID components and service versions. `[service|version|missing ?= false]`
 matches a service: the scalar version has no `missing` property. ID
 components and length results follow the same rule. An unknown property
@@ -148,6 +162,12 @@ therefore covers both values. Neither scalar has a `foo` field, so
 on resolved client and server errors. Other traits may contribute fields
 to `(values)`. Recovery does not carry a value assumption across an edge.
 
+For unresolved member targets, Rust also considers absence of `@error`.
+Java `4a9450b` accepts `:not([trait|error=client][trait|error=server])`
+and `:is([trait|error ?= false], [trait|error=client, server])` on a plain
+structure and on client and server errors. Rust checks the whole local
+sequence or union under each of those three choices before combining results.
+
 Java `4a9450b` also accepts the error union with a third `>` arm on both
 resolved values. Rust evaluates local prefixes with the same choice until
 traversal. For example, `[trait|error=client] < operation` and
@@ -175,6 +195,17 @@ boundary when later captures can observe duplicates. A write between
 wrapped exclusions can still clear an existing binding on server only.
 A new server-only name inside negation stays private for a missing error,
 while Java rejects the absence check on a resolved server.
+
+For errors `A` and `B`, Java rejects all four client/server assignments
+for `operation:test(operation :not(-[error]-> [trait|error=client]), service)
+:not(-[error]-> [id|name=B][trait|error=server])`. The inner `operation`
+filter does not change the exclusion on `B`. On a structure member target,
+`:not([trait|error])` accepts a plain structure and rejects a client error.
+Rust cannot prove this negation on an undeclared data target.
+Java also rejects all four assignments when the client exclusion is
+`:not(:not(:not(-[error]-> [trait|error=client])))` and the server
+exclusion still targets `B`. Rust keeps both endpoint alternatives through
+the inner double negation.
 
 For both resolved values Java `4a9450b` also accepts the two traversals as
 separate `:test` arguments or separate `:root` arms, and rejects the
@@ -444,6 +475,12 @@ An inherited member ID also has the owner and `$` as a guaranteed prefix.
 Its length is at least the owner's length plus two. A trait key name
 cannot contain a dot or start with a digit; namespaces allow dots between
 valid identifiers. Rust applies these bounds to unresolved selectors.
+
+A graph predicate cannot prove negation from an inherited member's unknown
+name, whether the comparison is plain or scoped. Capture replay can retain
+that candidate for subsequent selectors. Java `4a9450b` agrees across those
+forms for resolved mixins and reports only the missing mixin when it cannot
+resolve one.
 
 Identical scoped paths refer to the same value. A required count equals
 itself even when unknown, and a present projection of trait IDs equals
