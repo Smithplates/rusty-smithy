@@ -293,6 +293,7 @@ pub(super) fn index<'a, E>(
             }
             let _ = local.insert(&name.value, (source, name));
             let _ = index.declarations.entry(id).or_insert_with(|| Declaration {
+                file_index: file,
                 source,
                 shape,
                 inherited: BTreeMap::new(),
@@ -502,12 +503,6 @@ impl ResolvedShape {
             targets
         }
 
-        if let (Self::Service(left), Self::Service(right)) = (self, other)
-            && left.version.as_deref().unwrap_or_default()
-                == right.version.as_deref().unwrap_or_default()
-        {
-            return !self.changes_entity_graph(other);
-        }
         if self == other {
             return true;
         }

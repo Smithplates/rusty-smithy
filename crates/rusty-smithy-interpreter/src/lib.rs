@@ -317,11 +317,18 @@ type Emit<'a, E> = dyn FnMut(Diagnostic) -> Result<(), E> + 'a;
 type Declarations<'a> = BTreeMap<String, Declaration<'a>>;
 
 struct Declaration<'a> {
+    file_index: usize,
     source: &'a str,
     shape: &'a Shape,
     inherited: mixins::MemberOrigins<'a>,
     generated_by: Option<operation::InlineIo<'a>>,
     failed_member_targets: HashMap<&'a str, Option<String>>,
+}
+
+impl Declaration<'_> {
+    fn is_occurrence(&self, file_index: usize, shape: &Shape) -> bool {
+        self.file_index == file_index && std::ptr::eq(self.shape, shape)
+    }
 }
 
 #[derive(Default)]
@@ -339,7 +346,7 @@ fn index_dependencies<'a, E>(
     emit: &mut Emit<'_, E>,
 ) -> Result<Dependencies<'a>, E> {
     let mut index = Dependencies::default();
-    for (&(source, document), shapes) in files.iter().zip(candidates) {
+    for (file_index, (&(source, document), shapes)) in files.iter().zip(candidates).enumerate() {
         let namespace = namespace(document);
         let imports = resolve_imports(source, document, declarations, emit)?;
         let scope = Scope::File {
@@ -352,7 +359,7 @@ fn index_dependencies<'a, E>(
             .filter(|s| !s.mixins.is_empty() || matches!(s.kind, ShapeKind::Resource(_)))
         {
             let id = format!("{namespace}#{}", shape.name.value);
-            if !std::ptr::eq(declarations[&id].shape, shape) {
+            if !declarations[&id].is_occurrence(file_index, shape) {
                 continue;
             }
             if let ShapeKind::Resource(properties) = &shape.kind {
@@ -557,7 +564,9 @@ fn resolve_shapes<'a, E>(
     let declarations = resolver.declarations;
     let mut io_uses = operation::IoUses::default();
     let mut repeated = Vec::new();
-    for ((&(source, document), imports), shapes) in files.iter().zip(bindings).zip(candidates) {
+    for (file_index, ((&(source, document), imports), shapes)) in
+        files.iter().zip(bindings).zip(candidates).enumerate()
+    {
         let namespace = namespace(document);
         let scope = Scope::File {
             namespace,
@@ -572,7 +581,7 @@ fn resolve_shapes<'a, E>(
                     related: Some(SourceRange::new(source, &import.span)),
                 })?;
             }
-            let is_first = std::ptr::eq(declarations[&id].shape, shape);
+            let is_first = declarations[&id].is_occurrence(file_index, shape);
             let parents = (!is_first).then(|| reconcile::parents(shape, scope, declarations));
             let target::Members { fields, failed } = resolver.resolve_members(
                 source,
