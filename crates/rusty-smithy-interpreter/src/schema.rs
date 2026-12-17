@@ -15,11 +15,10 @@ mod equality;
 
 use crate::{
     Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues, MetadataValue as Value,
-    Model, ResolvedMember, Traits, defaults,
+    Model, ResolvedMember, Traits, ValidationSources, defaults,
     metadata::{self, NodeStep, NumberParts},
     prelude,
     shape_id::ShapeId,
-    traits::Origins,
 };
 
 const ENUM: &str = "smithy.api#enum";
@@ -41,6 +40,7 @@ pub(super) struct ValidationCache<'a> {
     patterns: HashMap<&'a str, Rc<CompiledPattern>>,
     enums: BTreeMap<&'a str, EnumValues<usize>>,
     // Effective trait nodes are immutable during a pass.
+    incomplete_arrays: HashSet<*const Value>,
     pattern_nodes: HashMap<*const Value, Rc<CompiledPattern>>,
     legacy_enums: HashMap<*const Value, LegacyEnum<'a>>,
     bounds: HashMap<BoundsKey, Option<Bounds<'a>>>,
@@ -93,6 +93,19 @@ impl LegacyEnumError<'_> {
 }
 
 impl<'a> ValidationCache<'a> {
+    pub(super) fn for_assembly(model: &'a Model, sources: &ValidationSources) -> Self {
+        // Mark retained nodes before visiting any consumers of their constraints.
+        Self {
+            incomplete_arrays: sources
+                .incomplete_arrays
+                .iter()
+                .filter_map(|(target, id)| model.traits.get(target)?.get(id))
+                .map(std::ptr::from_ref)
+                .collect(),
+            ..Self::default()
+        }
+    }
+
     fn compile_pattern(&mut self, node: &'a Value, pattern: &'a str) -> &CompiledPattern {
         self.pattern_nodes
             .entry(std::ptr::from_ref(node))
@@ -395,12 +408,12 @@ impl Model {
 
     pub(super) fn check_trait_values<E>(
         &self,
-        origins: &Origins,
+        sources: &ValidationSources,
         enums: BTreeMap<&str, EnumValues<usize>>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let mut ordered = Vec::new();
-        for (target, traits) in origins {
+        for (target, traits) in &sources.origins {
             for (id, origin) in traits {
                 // Resolution and mixin expansion report their own findings.
                 if !origin.is_inherited && self.is_applicable_trait(id) {
@@ -411,7 +424,7 @@ impl Model {
         ordered.sort_unstable_by_key(|(_, _, origin)| origin.order);
         let mut cache = ValidationCache {
             enums,
-            ..ValidationCache::default()
+            ..ValidationCache::for_assembly(self, sources)
         };
         for (target, id, origin) in ordered {
             self.visit_trait_value(
@@ -859,6 +872,9 @@ pub(super) fn constraint_error<'a: 'value, 'value>(
             }
             if kind == "string"
                 && let Some(definition) = effective(ENUM)
+                && !cache
+                    .incomplete_arrays
+                    .contains(&std::ptr::from_ref(definition))
                 && let Some(index) = cache.legacy_enum(definition)
                 && !index.wires.contains(text.as_str())
                 && cache.is_valid_prelude_trait(ENUM, definition)
@@ -885,9 +901,13 @@ pub(super) fn constraint_error<'a: 'value, 'value>(
         _ => None,
     };
     if let Some(length) = length {
-        return cache
-            .bounds(LENGTH, None, effective(LENGTH)?)?
-            .value_error(LENGTH, length.to_string().into());
+        // A partial array establishes only a lower bound on the merged length.
+        let exact = !cache.incomplete_arrays.contains(&std::ptr::from_ref(value));
+        return cache.bounds(LENGTH, None, effective(LENGTH)?)?.value_error(
+            LENGTH,
+            length.to_string().into(),
+            exact,
+        );
     }
     let bounds = effective(RANGE)?;
     if !matches!(
@@ -906,7 +926,7 @@ pub(super) fn constraint_error<'a: 'value, 'value>(
     }
     cache
         .bounds(RANGE, Some(kind), bounds)?
-        .value_error(RANGE, node_text(value)?.into())
+        .value_error(RANGE, node_text(value)?.into(), true)
 }
 
 fn node_text(value: &Value) -> Option<&str> {
@@ -1014,6 +1034,7 @@ impl<'a> Bounds<'a> {
         &self,
         constraint: &'static str,
         actual: Cow<'value, str>,
+        exact: bool,
     ) -> Option<ConstraintError<'value>>
     where
         'a: 'value,
@@ -1023,8 +1044,8 @@ impl<'a> Bounds<'a> {
         }
         let mut number = None;
         for (name, invalid, limit) in [
-            ("min", Ordering::Less, &self.min),
-            ("max", Ordering::Greater, &self.max),
+            ("min", Ordering::Less, self.min.as_ref().filter(|_| exact)),
+            ("max", Ordering::Greater, self.max.as_ref()),
         ] {
             let Some(limit) = limit else { continue };
             if match actual.as_ref() {

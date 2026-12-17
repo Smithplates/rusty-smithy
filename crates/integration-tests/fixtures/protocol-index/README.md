@@ -26,6 +26,9 @@ both file orders and compares `../reconcile/bound.json`. Pass `--regenerate`
 to refresh all three outputs.
 
 - Duplicate indexes break ties by member name. Gaps point at the next index.
+- In `conflict.smithy` Java reports only the conflicting applications on `x`.
+  Rust likewise excludes `x` from continuity checks, while still reporting
+  out-of-range applications and independent sibling errors.
 - In `recovery*.smithy` the pinned Java assembler reports only the unresolved
   value or range failure on `x`. Rust also reports the duplicate on `b` and
   missing index on `y`: [uniqueness and coverage](https://smithy.io/2.0/spec/protocol-traits.html#idx-trait)
