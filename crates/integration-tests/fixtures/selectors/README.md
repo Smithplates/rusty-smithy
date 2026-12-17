@@ -129,6 +129,11 @@ This includes nested predicates reached through a resolved operation.
 Java `4a9450b` accepts both resolved values for `:test(:recursive(:is(
 [trait|error=client], [trait|error=server] < operation)))` on an error:
 the first step witnesses existence with the error or its operation.
+Inside `operation:in`, following that recursion with `:is(< operation, operation)`
+reaches the declaring operation for both values. Java `4a9450b` rejects both
+values when a nested `:test` requires `:root(operation:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=server])) operation`.
+Rust keeps the recursive outputs separate through the suffix and checks
+the root's negations against possible matches.
 
 Java also accepts `member:in(> < *)`
 on a string member and `operation -[error]-> :is(:root(operation), blob)`

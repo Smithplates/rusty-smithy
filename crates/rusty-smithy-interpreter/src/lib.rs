@@ -1069,7 +1069,7 @@ fn validate_relationships<'a, E>(
     model.check_trait_values(&sources.origins, checks.enums, emit)?;
     entities.check(
         declarations,
-        |report| model.check_resource_bindings(report),
+        |report| model.check_resource_bindings(incomplete.as_deref(), report),
         &mut |d| collect(d, emit),
     )?;
     model.check_conflicts(&sources.origins, declarations, &sources.io_uses, emit)
