@@ -8,7 +8,7 @@ use crate::{
     indexes::{IDX, INDEXED, is_valid_indexed_value},
     traits::{Origin, Origins},
 };
-use rusty_smithy_ast::{Member, Shape};
+use rusty_smithy_ast::Member;
 
 mod idl;
 pub(super) use idl::{Expansion, select_idl_parents};
@@ -31,183 +31,45 @@ pub(super) fn distinct_parents(parents: &[String]) -> impl Iterator<Item = (usiz
 
 pub(super) type MemberOrigins<'a> = BTreeMap<&'a str, (&'a str, &'a Member)>;
 
-struct Cycle<'a, 'stack> {
-    from: &'a str,
-    target: &'a str,
-    position: usize,
-    path: &'stack [(&'a str, usize)],
-}
-
-fn order<'a, E>(
-    parents: &'a Parents,
-    on_cycle: impl FnMut(Cycle<'a, '_>) -> Result<(), E>,
-) -> Result<Vec<&'a str>, E> {
-    dependency_order(
-        parents.keys().map(String::as_str),
-        |id| parents.get(id).map(Vec::as_slice),
-        on_cycle,
-    )
-}
-
-fn dependency_order<'a, E>(
-    starts: impl Iterator<Item = &'a str>,
-    parents: impl Fn(&str) -> Option<&'a [String]>,
-    mut on_cycle: impl FnMut(Cycle<'a, '_>) -> Result<(), E>,
-) -> Result<Vec<&'a str>, E> {
+fn order<E>(
+    parents: &Parents,
+    mut cycle: impl FnMut(&str, usize) -> Result<(), E>,
+) -> Result<Vec<&str>, E> {
     let mut complete = BTreeSet::new();
-    let mut visiting = BTreeMap::new();
+    let mut visiting = BTreeSet::new();
     let mut blocked = BTreeSet::new();
     let mut ordered = Vec::new();
-    for start in starts {
-        if complete.contains(start) {
+    for start in parents.keys() {
+        if complete.contains(start.as_str()) {
             continue;
         }
-        let mut stack = vec![(start, 0)];
-        let _ = visiting.insert(start, 0);
+        let mut stack = vec![(start.as_str(), 0)];
+        let _ = visiting.insert(start.as_str());
         while let Some((id, next)) = stack.last_mut() {
-            if let Some(parent) = parents(id).and_then(|edges| edges.get(*next)) {
+            if let Some(parent) = parents[*id].get(*next) {
                 *next += 1;
-                if blocked.contains(parent.as_str()) && complete.contains(parent.as_str()) {
-                    let _ = blocked.insert(*id);
-                } else if parents(parent).is_some() && !complete.contains(parent.as_str()) {
-                    if let Some(&begin) = visiting.get(parent.as_str()) {
-                        let from = *id;
-                        let _ = blocked.insert(from);
-                        on_cycle(Cycle {
-                            from,
-                            target: parent,
-                            position: *next - 1,
-                            path: &stack[begin..],
-                        })?;
-                    } else {
-                        let _ = visiting.insert(parent.as_str(), stack.len());
+                if parents.contains_key(parent) && !complete.contains(parent.as_str()) {
+                    if visiting.insert(parent.as_str()) {
                         stack.push((parent, 0));
+                    } else {
+                        cycle(id, *next - 1)?;
+                        let _ = blocked.insert(*id);
                     }
                 }
             } else {
-                let id = *id;
-                let _ = visiting.remove(id);
-                let _ = complete.insert(id);
-                let _ = stack.pop();
-                if !blocked.contains(id) {
-                    ordered.push(id);
-                } else if let Some(&(consumer, _)) = stack.last() {
-                    // A consumer cannot be expanded before all of its parents.
-                    let _ = blocked.insert(consumer);
+                let _ = visiting.remove(*id);
+                let _ = complete.insert(*id);
+                if blocked.contains(id) || parents[*id].iter().any(|p| blocked.contains(p.as_str()))
+                {
+                    let _ = blocked.insert(*id);
+                } else {
+                    ordered.push(*id);
                 }
+                let _ = stack.pop();
             }
         }
     }
     Ok(ordered)
-}
-
-pub(super) type Cycles = BTreeMap<String, BTreeSet<usize>>;
-
-pub(super) fn repeated_cycles(
-    replacements: &BTreeMap<&str, &[String]>,
-    parents: &Parents,
-) -> Cycles {
-    let mut cycles = BTreeMap::<_, BTreeSet<_>>::new();
-    let Ok(_) = dependency_order(
-        replacements.keys().copied(),
-        |node| {
-            replacements
-                .get(node)
-                .copied()
-                .or_else(|| parents.get(node).map(Vec::as_slice))
-        },
-        |cycle| {
-            // Attribute the cycle to a replacement even if an unchanged edge closes it.
-            if let Some(&(owner, next)) = cycle
-                .path
-                .iter()
-                .rev()
-                .find(|(id, _)| replacements.contains_key(id))
-            {
-                let _ = cycles.entry(owner.to_owned()).or_default().insert(next - 1);
-            }
-            Ok::<_, std::convert::Infallible>(())
-        },
-    );
-    cycles
-}
-
-// Search the combined graph once. A back edge is evidence only if every
-// replacement document supplying an edge can coexist with the whole path.
-pub(super) fn cross_file_cycles(
-    files: &[Vec<crate::reconcile::Candidate<'_>>],
-    parents: &Parents,
-) -> Vec<Cycles> {
-    let mut cycles = vec![Cycles::new(); files.len()];
-    if files.len() < 2 {
-        return cycles;
-    }
-    let mut edges = Parents::new();
-    let mut sources = BTreeMap::<_, BTreeMap<_, _>>::new();
-    for (file, candidates) in files.iter().enumerate() {
-        for c in candidates {
-            for (position, target) in distinct_parents(&c.parents) {
-                if parents.get(&c.id).is_some_and(|p| p.contains(target)) {
-                    continue;
-                }
-                let owners = sources.entry((c.id.as_str(), target.as_str())).or_default();
-                if owners.is_empty() {
-                    edges
-                        .entry(c.id.clone())
-                        .or_insert_with(|| parents.get(&c.id).cloned().unwrap_or_default())
-                        .push(target.clone());
-                }
-                let _ = owners.insert(file, position);
-            }
-        }
-    }
-    let outgoing = |id: &str| edges.get(id).or_else(|| parents.get(id)).map(Vec::as_slice);
-    let Ok(_) = dependency_order(edges.keys().map(String::as_str), outgoing, |cycle| {
-        let ids = cycle.path.iter().map(|&(id, _)| id);
-        let path: BTreeMap<_, _> = ids.clone().zip(ids.cycle().skip(1)).collect();
-        let supports_path = |file: usize| {
-            files[file].iter().all(|c| {
-                path.get(c.id.as_str())
-                    .is_none_or(|&target| c.parents.iter().any(|p| p == target))
-            })
-        };
-        let mut common = None::<BTreeSet<usize>>;
-        let mut closing = None;
-        for &(id, _) in cycle.path {
-            let Some(owners) = sources.get(&(id, path[id])) else {
-                continue;
-            };
-            let Some((&file, &position)) = owners.iter().find(|&(&file, _)| supports_path(file))
-            else {
-                return Ok::<_, std::convert::Infallible>(());
-            };
-            closing = Some((file, id, position));
-            common
-                .get_or_insert_with(|| owners.keys().copied().collect())
-                .retain(|owner| owners.contains_key(owner));
-        }
-        // A single document supplying every changed edge was already checked.
-        if let Some((file, id, position)) = closing
-            && !common.into_iter().flatten().any(supports_path)
-        {
-            let _ = cycles[file].entry(id.into()).or_default().insert(position);
-        }
-        Ok(())
-    });
-    cycles
-}
-
-pub(super) fn cycle_diagnostic(
-    source: &str,
-    shape: &Shape,
-    parent: &str,
-    position: usize,
-) -> Diagnostic {
-    Diagnostic {
-        kind: Kind::MixinCycle(parent.into()),
-        primary: SourceRange::new(source, &shape.mixins[position].span),
-        related: None,
-    }
 }
 
 pub(super) fn index<'a, E>(
@@ -215,14 +77,13 @@ pub(super) fn index<'a, E>(
     declarations: &mut Declarations<'_>,
     emit: &mut Emit<'_, E>,
 ) -> Result<Vec<&'a str>, E> {
-    let ordered = order(parents, |cycle| {
-        let declaration = &declarations[cycle.from];
-        emit(cycle_diagnostic(
-            declaration.source,
-            declaration.shape,
-            cycle.target,
-            cycle.position,
-        ))
+    let ordered = order(parents, |id, position| {
+        let declaration = &declarations[id];
+        emit(Diagnostic {
+            kind: Kind::MixinCycle(parents[id][position].clone()),
+            primary: SourceRange::new(declaration.source, &declaration.shape.mixins[position].span),
+            related: None,
+        })
     })?;
     // `apply` and syntactic references can name an inherited member before
     // its traits and target have been resolved.
@@ -558,7 +419,9 @@ impl Model {
     /// # Errors
     /// Returns the first cycle, missing definition, private or incompatible mixin.
     pub fn expand_mixins(&mut self, parents: &BTreeMap<String, Vec<String>>) -> Result<(), Kind> {
-        let ordered = order(parents, |cycle| Err(Kind::MixinCycle(cycle.target.into())))?;
+        let ordered = order(parents, |id, position| {
+            Err(Kind::MixinCycle(parents[id][position].clone()))
+        })?;
         let applied = Origins::new();
         let mut origins = TraitOrigins::new(&applied);
         let mut selected = Vec::new();
