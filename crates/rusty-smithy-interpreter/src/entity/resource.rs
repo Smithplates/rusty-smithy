@@ -13,24 +13,46 @@ struct IdentifierBindings<'a> {
     invalid: bool,
 }
 
+impl IdentifierBindings<'_> {
+    fn violates_binding(
+        &self,
+        resource: &ResolvedResource,
+        inherited: Option<&BTreeSet<&str>>,
+        collection: bool,
+        partial: bool,
+    ) -> bool {
+        if self.invalid {
+            return false;
+        }
+        // Missing members may supply identifiers, but a collection operation
+        // that already binds every identifier is invalid even in a partial pass.
+        if self.members.len() == resource.identifiers.len() {
+            return collection;
+        }
+        !partial
+            && (!collection
+                || inherited
+                    .is_some_and(|names| names.iter().any(|name| !self.members.contains_key(name))))
+    }
+}
+
 struct PropertyChecks<'a, 'r> {
     unused: &'a mut BTreeSet<&'r str>,
-    ambiguous: BTreeSet<&'r str>,
     errors: Vec<String>,
 }
 
+// Prefer the relationship that checks field targets over one that only checks
+// names or infers usage when choosing a shared diagnostic's location.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum PropertySource {
-    Envelope,
-    Structure,
+    Nested,
+    Direct,
     Element,
+    Envelope,
     InferredElement,
 }
 
-enum Carrier<'a> {
-    Direct,
-    Nested(&'a str, PropertySource),
-}
+type Sources<'a> = BTreeMap<PropertySource, Relationship<'a>>;
 
 impl ResolvedResource {
     pub(super) fn bindings(&self) -> impl Iterator<Item = Relationship<'_>> {
@@ -105,6 +127,7 @@ impl Model {
         id: &str,
         resource: &ResolvedResource,
         inherited: Option<&BTreeSet<&str>>,
+        incomplete: Option<&BTreeSet<String>>,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
         let identifiers: BTreeSet<_> = resource
@@ -138,7 +161,7 @@ impl Model {
                 }
             }
         }
-        self.check_operation_bindings(id, resource, inherited, report)
+        self.check_operation_bindings(id, resource, inherited, incomplete, report)
     }
 
     fn check_operation_bindings<E>(
@@ -146,40 +169,58 @@ impl Model {
         id: &str,
         resource: &ResolvedResource,
         inherited: Option<&BTreeSet<&str>>,
+        incomplete: Option<&BTreeSet<String>>,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
-        let mut unused = resource.properties.keys().map(String::as_str).collect();
+        let mut unused: BTreeSet<_> = resource.properties.keys().map(String::as_str).collect();
+        let is_partial = |id: &str| incomplete.is_some_and(|ids| ids.contains(id));
         let mut operations = BTreeMap::<_, Vec<_>>::new();
         for edge in resource.bindings() {
             operations.entry(edge.target).or_default().push(edge);
         }
         for (target, edges) in operations {
             let Some(ResolvedShape::Operation(op)) = self.shapes.get(target) else {
+                if is_partial(target) {
+                    unused.clear();
+                }
                 continue;
             };
+            let partial_input = is_partial(&op.input);
+            if partial_input || is_partial(&op.output) {
+                unused.clear();
+            }
             let mut checks = PropertyChecks {
                 unused: &mut unused,
-                ambiguous: BTreeSet::new(),
                 errors: Vec::new(),
             };
             let input = self.identifier_bindings(resource, &op.input, false, &mut checks.errors);
-            let output = (op.output != op.input)
-                .then(|| self.identifier_bindings(resource, &op.output, false, &mut checks.errors));
+            // Create carries instance properties. Lifecycle edges precede ordinary
+            // edges, so list inference takes precedence over collectionOperations.
+            let mode = |elements| {
+                edges
+                    .iter()
+                    .copied()
+                    .find(|edge| matches!(edge.role, "list" | "collectionOperations") == elements)
+            };
+            let mut carriers = BTreeMap::new();
+            for io in
+                std::iter::once(&op.input).chain((op.output != op.input).then_some(&op.output))
+            {
+                self.property_sources(
+                    io,
+                    mode(false),
+                    mode(true),
+                    io == &op.output,
+                    &mut carriers,
+                    &mut checks.errors,
+                );
+            }
             let mut checked_bindings = BTreeSet::new();
-            let mut checked_properties = BTreeSet::new();
-            let has_instance = edges
-                .iter()
-                .any(|edge| !matches!(edge.role, "list" | "collectionOperations"));
             for edge in edges {
                 let role = edge.role;
                 let collection = matches!(role, "create" | "list" | "collectionOperations");
                 let invalid_binding = checked_bindings.insert(collection)
-                    && !input.invalid
-                    && ((input.members.len() == resource.identifiers.len()) == collection
-                        || (collection
-                            && inherited.is_some_and(|names| {
-                                names.iter().any(|name| !input.members.contains_key(name))
-                            })));
+                    && input.violates_binding(resource, inherited, collection, partial_input);
                 if invalid_binding || !self.has_lifecycle_traits(role, target) {
                     report(
                         id,
@@ -190,24 +231,21 @@ impl Model {
                         },
                     )?;
                 }
-                // Create requires collection identifiers but carries instance properties.
-                // Lifecycle edges precede ordinary edges, so list inference runs first.
-                let elements = matches!(role, "list" | "collectionOperations");
-                if checked_properties.insert(elements) {
-                    let sides = std::iter::once((op.input.as_str(), &input)).chain(
-                        output
-                            .as_ref()
-                            .map(|bindings| (op.output.as_str(), bindings)),
-                    );
-                    self.bind_properties(
-                        resource,
-                        sides,
-                        elements,
-                        (role == "list").then_some(op.output.as_str()),
-                        has_instance,
-                        &mut checks,
-                    );
+                for name in checks.errors.drain(..) {
+                    report(id, edge, DiagnosticKind::InvalidResourceField(name))?;
                 }
+            }
+            for (io, sources) in carriers {
+                let Some(&edge) = sources.values().next() else {
+                    continue;
+                };
+                self.bind_fields(
+                    resource,
+                    io,
+                    &mut checks,
+                    &sources,
+                    (io == op.input).then_some(&input),
+                );
                 for name in checks.errors.drain(..) {
                     report(id, edge, DiagnosticKind::InvalidResourceField(name))?;
                 }
@@ -231,7 +269,7 @@ impl Model {
         let Some(role) = Lifecycle::from_keyword(role) else {
             return true;
         };
-        let has = |key: &str| self.traits.get(target).is_some_and(|t| t.contains_key(key));
+        let has = |key| crate::has_trait(&self.traits, target, key);
         has("smithy.api#readonly") == matches!(role, Lifecycle::Read | Lifecycle::List)
             && (!matches!(role, Lifecycle::Put | Lifecycle::Delete) || has("smithy.api#idempotent"))
     }
@@ -284,123 +322,67 @@ impl Model {
         IdentifierBindings { members, invalid }
     }
 
-    fn bind_properties<'a, 'b>(
-        &'a self,
-        resource: &ResolvedResource,
-        sides: impl Iterator<Item = (&'a str, &'b IdentifierBindings<'a>)>,
-        collection: bool,
-        list_output: Option<&str>,
-        has_instance: bool,
-        checks: &mut PropertyChecks<'_, 'a>,
-    ) where
-        'a: 'b,
-    {
-        let empty = IdentifierBindings::default();
-        let mut carriers = BTreeMap::new();
-        let mut envelopes = Vec::new();
-        for (io, bindings) in sides {
-            let carrier = self.property_source(io, collection, list_output == Some(io), checks);
-            if matches!(carrier, Some(Carrier::Direct)) {
-                let _ = carriers
-                    .entry((io, PropertySource::Structure))
-                    .or_insert(bindings);
-                continue;
-            }
-            // An envelope can name properties but cannot supply their values.
-            // A second collection role must not repeat the instance checks.
-            if !collection || !has_instance {
-                envelopes.push((io, bindings));
-            }
-            if let Some(Carrier::Nested(target, source)) = carrier {
-                // Nested structures check every field, including members excluded
-                // as identifiers on the direct side. This subsumes the direct check.
-                let _ = carriers.insert((target, source), &empty);
-            }
-        }
-        for (io, bindings) in envelopes {
-            if !carriers.contains_key(&(io, PropertySource::Structure)) {
-                self.bind_fields(resource, io, checks, PropertySource::Envelope, bindings);
-            }
-        }
-        for ((target, source), direct) in carriers {
-            let element;
-            let bindings = if collection {
-                element = self.identifier_bindings(
-                    resource,
-                    target,
-                    source == PropertySource::InferredElement,
-                    &mut checks.errors,
-                );
-                &element
-            } else {
-                direct
-            };
-            self.bind_fields(resource, target, checks, source, bindings);
-        }
-    }
-
-    fn property_source<'a>(
+    fn property_sources<'a>(
         &'a self,
         io: &'a str,
-        collection: bool,
-        list_output: bool,
-        checks: &mut PropertyChecks<'_, 'a>,
-    ) -> Option<Carrier<'a>> {
+        instance: Option<Relationship<'a>>,
+        elements: Option<Relationship<'a>>,
+        output: bool,
+        carriers: &mut BTreeMap<&'a str, Sources<'a>>,
+        errors: &mut Vec<String>,
+    ) {
         let Some(shape @ ResolvedShape::Structure(_)) = self.shapes.get(io) else {
-            return None;
+            return;
         };
-        // A second carrier mode cannot disambiguate the same IO structure.
-        if checks.ambiguous.contains(io) {
-            return None;
-        }
+        let list_output = output && elements.is_some_and(|edge| edge.role == "list");
         let mut nested = None;
+        let mut ambiguous = false;
         let mut candidates = Vec::new();
         for (member, traits) in self.members_with_traits(io, shape) {
             let marked = traits.is_some_and(|t| t.contains_key("smithy.api#nestedProperties"));
-            if !marked && !list_output {
-                continue;
+            if marked && nested.replace(member.target.as_str()).is_some() {
+                errors.push(member.name.clone());
+                ambiguous = true;
             }
-            let target = if collection {
-                if let Some(ResolvedShape::List(items)) = self.shapes.get(&member.target)
-                    && let Some(item) = items.first()
-                    && matches!(
-                        self.shapes.get(&item.target),
-                        Some(ResolvedShape::Structure(_))
-                    )
+            if (marked || list_output)
+                && let Some(ResolvedShape::List(items)) = self.shapes.get(&member.target)
+                && let Some(item) = items.first()
+                && matches!(
+                    self.shapes.get(&item.target),
+                    Some(ResolvedShape::Structure(_))
+                )
+            {
+                candidates.push((marked, item.target.as_str()));
+            }
+        }
+        let mut add = |target: &'a str, source, edge| {
+            let _ = carriers.entry(target).or_default().insert(source, edge);
+        };
+        if let Some(edge) = instance.or(elements) {
+            add(io, PropertySource::Envelope, edge);
+        }
+        if ambiguous {
+            return;
+        }
+        if let Some(edge) = instance {
+            let (target, source) = match nested {
+                Some(target)
+                    if !matches!(self.shapes.get(target), Some(ResolvedShape::List(_))) =>
                 {
-                    candidates.push(&item.target);
-                    Some(&item.target)
-                } else {
-                    None
+                    (target, PropertySource::Nested)
                 }
-            } else if matches!(
-                self.shapes.get(&member.target),
-                Some(ResolvedShape::List(_))
-            ) {
-                // Only a collection binding can supply properties from list elements.
-                None
-            } else {
-                Some(&member.target)
+                _ => (io, PropertySource::Direct),
             };
-            if marked && nested.replace(target).is_some() {
-                checks.errors.push(member.name.clone());
-                let _ = checks.ambiguous.insert(io);
-            }
+            add(target, source, edge);
         }
-        if checks.ambiguous.contains(io) {
-            return None;
-        }
-        match (nested, candidates.as_slice()) {
-            (Some(Some(target)), _) if collection => {
-                Some(Carrier::Nested(target, PropertySource::Element))
+        if let Some(edge) = elements {
+            if let Some((_, target)) = candidates.iter().find(|(marked, _)| *marked) {
+                add(target, PropertySource::Element, edge);
+            } else if nested.is_none()
+                && let [(_, target)] = candidates.as_slice()
+            {
+                add(target, PropertySource::InferredElement, edge);
             }
-            (Some(Some(target)), _) => Some(Carrier::Nested(target, PropertySource::Structure)),
-            (None | Some(None), _) if !collection => Some(Carrier::Direct),
-            // A collection marker without a list element suppresses inference.
-            (None, [target]) if list_output => {
-                Some(Carrier::Nested(target, PropertySource::InferredElement))
-            }
-            _ => None,
         }
     }
 
@@ -409,20 +391,30 @@ impl Model {
         resource: &ResolvedResource,
         id: &str,
         checks: &mut PropertyChecks<'_, '_>,
-        source: PropertySource,
-        bindings: &IdentifierBindings<'_>,
+        sources: &Sources<'_>,
+        input: Option<&IdentifierBindings<'_>>,
     ) {
         let Some(shape @ ResolvedShape::Structure(_)) = self.shapes.get(id) else {
-            if source != PropertySource::Envelope {
-                checks.errors.push(id.into());
-            }
+            checks.errors.push(id.into());
             return;
         };
-        let identifiers: BTreeSet<_> = bindings.members.values().copied().collect();
+        let nested = sources.contains_key(&PropertySource::Nested);
+        let structure = nested || sources.contains_key(&PropertySource::Direct);
+        let explicit = sources.contains_key(&PropertySource::Element);
+        let inferred = sources.contains_key(&PropertySource::InferredElement);
+        let envelope = sources.contains_key(&PropertySource::Envelope);
+        let other = (input.is_none() && (envelope || explicit || inferred)).then(|| {
+            self.identifier_bindings(resource, id, !envelope && !explicit, &mut checks.errors)
+        });
+        let identifiers: BTreeSet<_> = input
+            .or(other.as_ref())
+            .into_iter()
+            .flat_map(|bindings| bindings.members.values().copied())
+            .collect();
         let mut bound = BTreeMap::new();
-        let implicit = source == PropertySource::InferredElement;
         for (member, traits) in self.members_with_traits(id, shape) {
-            if identifiers.contains(member.name.as_str()) {
+            let identifier = identifiers.contains(member.name.as_str());
+            if identifier && !nested {
                 continue;
             }
             let property = traits.and_then(|values| values.get("smithy.api#property"));
@@ -445,28 +437,32 @@ impl Model {
             let target = resource.properties.get(name);
             // Element aliases explicitly select a property. On ordinary structures
             // an exclusion prevents usage, but the alias must still name a property.
-            if source == PropertySource::Envelope
-                || (traits.is_some_and(|values| self.is_excluded_property(values))
-                    && (source == PropertySource::Structure || alias.is_none()))
-            {
-                if alias.is_some() && target.is_none() {
+            let excluded = traits.is_some_and(|values| self.is_excluded_property(values));
+            let element = !identifier && (!excluded || alias.is_some());
+            let as_structure = structure && !excluded;
+            let as_element = explicit && element;
+            let strict = as_structure || as_element;
+            if strict || (inferred && element) {
+                let _ = checks.unused.remove(name.as_str());
+            }
+            if !strict {
+                if alias.is_some() && target.is_none() && (structure || envelope) {
                     checks.errors.push(name.clone());
                 }
-                continue;
-            }
-            let _ = checks.unused.remove(name.as_str());
-            if implicit {
                 continue;
             }
             if property.is_some() || !resource.properties.is_empty() {
                 if target != Some(&member.target) {
                     checks.errors.push(name.clone());
                 }
-                *bound.entry(name).or_insert(0usize) += 1;
+                // Only members eligible in the same role can conflict.
+                let (structures, elements) = bound.entry(name).or_insert((0, 0));
+                *structures += usize::from(as_structure);
+                *elements += usize::from(as_element);
             }
         }
-        for (name, count) in bound {
-            if count > 1 {
+        for (name, (structures, elements)) in bound {
+            if structures > 1 || elements > 1 {
                 checks.errors.push(name.clone());
             }
         }
@@ -480,10 +476,7 @@ impl Model {
                     | RESOURCE_IDENTIFIER
                     | "smithy.api#idempotencyToken"
                     | "smithy.api#nestedProperties"
-            ) || self
-                .traits
-                .get(key)
-                .is_some_and(|t| t.contains_key("smithy.api#notProperty"))
+            ) || crate::has_trait(&self.traits, key, "smithy.api#notProperty")
         })
     }
 }

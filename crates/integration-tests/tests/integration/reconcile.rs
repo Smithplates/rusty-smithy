@@ -190,6 +190,118 @@ fn partial_witness_rename(reverse: bool) {
     assert_eq!(rename.kind, Kind::InvalidRename("example#O".into()));
 }
 
+#[test_case(false, true; "distinct private elisions forward")]
+#[test_case(true, true; "distinct private elisions reverse")]
+#[test_case(false, false; "same private target explicit last")]
+#[test_case(true, false; "same private target explicit first")]
+fn rejected_elision_identity(reverse: bool, distinct: bool) {
+    let resource = |ns| {
+        parse_document(&format!(
+            "namespace {ns}\n@private string Key\nresource R {{identifiers: {{id: Key}}}}"
+        ))
+        .unwrap()
+    };
+    let b = resource("b");
+    let c = resource("c");
+    let first = parse_document(&format!("{HEADER}structure S for b#R {{$id}}")).unwrap();
+    let body = if distinct {
+        "for c#R {$id}"
+    } else {
+        "{id: b#Key}"
+    };
+    let second = parse_document(&format!("{HEADER}structure S {body}")).unwrap();
+    let mut files = [("first", &first), ("second", &second), ("b", &b), ("c", &c)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let mut expected = vec![
+        Kind::PrivateTarget("b#Key".into()),
+        if distinct {
+            Kind::PrivateTarget("c#Key".into())
+        } else {
+            Kind::UnknownTarget("b#Key".into())
+        },
+    ];
+    if reverse {
+        expected.reverse();
+    }
+    if distinct {
+        expected.push(Kind::IncompatibleShape("example#S".into()));
+    }
+    assert!(
+        report.diagnostics.iter().map(|d| &d.kind).eq(&expected),
+        "{report:?}"
+    );
+}
+
+#[test_case(false, "@readonly", "id"; "complete read forward")]
+#[test_case(true, "@readonly", "id"; "complete read reverse")]
+#[test_case(false, "", "id"; "missing readonly forward")]
+#[test_case(true, "", "id"; "missing readonly reverse")]
+#[test_case(false, "@readonly", "other"; "missing identifier forward")]
+#[test_case(true, "@readonly", "other"; "missing identifier reverse")]
+fn partial_witness_read(reverse: bool, marker: &str, field: &str) {
+    let doc = |body: &str| parse_document(&format!("{HEADER}{body}")).unwrap();
+    let a = doc(&format!(
+        "resource R {{identifiers: {{id: String}} read: O}}\n\
+        {marker} operation O {{input: I}}\nstructure I with [M] {{}}"
+    ));
+    let b = doc(&format!(
+        "@mixin structure M {{@required {field}: String}}\nstructure P {{}}"
+    ));
+    let c = doc("structure P {z: String}");
+    let mut files = [("a", &a), ("b", &b), ("c", &c)];
+    let valid = !marker.is_empty() && field == "id";
+    if valid {
+        drop(assemble(&files[..2]).unwrap());
+    }
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert_eq!(
+        report.diagnostics.len(),
+        if valid { 1 } else { 2 },
+        "{report:?}"
+    );
+    assert_eq!(
+        report.diagnostics[0].kind,
+        Kind::IncompatibleShape("example#P".into())
+    );
+    if !valid {
+        assert_eq!(
+            report.diagnostics[1].kind,
+            Kind::InvalidRelationship {
+                property: "read",
+                target: "example#O".into()
+            }
+        );
+    }
+}
+
+#[test_case(false; "property mixin first")]
+#[test_case(true; "property mixin last")]
+fn partial_witness_property(reverse: bool) {
+    let doc = |body: &str| parse_document(&format!("{HEADER}{body}")).unwrap();
+    let a = doc(
+        "resource R {properties: {used: String unused: String} operations: [O]}\n\
+        operation O {input: I }\nstructure I with [M] {}",
+    );
+    let b = doc("@mixin structure M {used: String}\nstructure P {}");
+    let c = doc("structure P {z: String}");
+    let mut files = [("a", &a), ("b", &b), ("c", &c)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [conflict, unused] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(conflict.kind, Kind::IncompatibleShape("example#P".into()));
+    assert_eq!(unused.kind, Kind::InvalidResourceField("unused".into()));
+}
+
 #[test_case(false; "bound repeat")]
 #[test_case(true; "bound first")]
 fn partial_witness_private_elision(reverse: bool) {
