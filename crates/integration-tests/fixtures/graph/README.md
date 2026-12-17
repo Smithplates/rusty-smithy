@@ -174,6 +174,13 @@ For a direct selector through self-containment with `Missing` unresolved,
 pinned Java reports the cycle and unresolved operation. Rust also reports
 `InvalidTraitTarget`.
 
+When a service and a nested resource both bind an operation, the rejected
+owner's operation edges cannot support recovery. They still defeat negation,
+and the accepted owner can support a selector on its own. With `Missing`
+defined, pinned Java reports `SingleOperationBinding` without `TraitTarget`
+for a selector that requires both owners. Rust reports `InvalidTraitTarget`
+for that selector during recovery with `Missing` unresolved.
+
 With `operations: [Missing]`, `resources: [R]`, and
 `resource R { operations: [Read] }`, the selector
 `service -[operation]-> operation ~> structure > member:test(> string)`
