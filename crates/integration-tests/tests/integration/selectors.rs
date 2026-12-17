@@ -265,6 +265,9 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case(&format!("operation:in(:is({ERROR_ROOT}, blob) < operation)"), MISSING_ERROR, true; "error root membership misses server")]
 #[test_case("operation :is(-[error]-> :is([trait|error=client], [trait|error=server] < operation), blob) :is(structure, operation)", "@mark operation S { errors: [Missing] }", true; "nested set needs a common result")]
 #[test_case("operation -[error]-> :is([trait|error=client] :root(operation), [trait|error=server] < operation)", "@mark operation S { errors: [Missing] }", false; "root and local choices converge")]
+#[test_case(&format!(":root(:is({ERROR_ROOT}, blob) operation)"), MISSING_ERROR, true; "rooted union suffix must match both choices")]
+#[test_case(&format!(":root(:is({ERROR_ROOT}, blob) :is(< operation, operation))"), MISSING_ERROR, false; "rooted union choices converge through suffix")]
+#[test_case(":root(:is(operation, string :root(blob)) :recursive(> :not([trait|error=client])) operation)", MISSING_ERROR, true; "rooted union does not emit an unreached start")]
 #[test_case("operation -[error]-> :is([trait|error=client] :root(operation), [trait|error=server] :root(blob))", "@mark operation S { errors: [Missing] }", true; "disjoint roots do not converge")]
 #[test_case("operation:test(:is(-[error]-> :is([trait|error=client], [trait|error=server] < operation), blob) :is(structure, operation))", "@mark operation S { errors: [Missing] }", false; "nested existence permits distinct witnesses")]
 #[test_case("operation:in(-[error]-> :is([trait|error=client], [trait|error=server] < operation) :is(structure, operation))", "@mark operation S { errors: [Missing] }", true; "membership suffix has distinct witnesses")]
@@ -1774,6 +1777,7 @@ fn cached_root_membership_across_many_applications(selector: &str) {
 #[test_case(512, ":is(:is(:root(string), blob), integer)"; "error root unrelated 512")]
 #[test_case(2048, ":is(:is(:root(string), blob), integer)"; "error root unrelated 2048")]
 #[test_case(2048, &format!("{ERROR_ROOT} :is(< operation, operation) :root(string)"); "error root shared continuation")]
+#[test_case(512, ":root(:is(string, :root(blob)) :recursive(:is(string, operation -[error]-> [trait|error=client])) string)"; "cached rooted union retains first emissions")]
 fn membership_with_missing_error(count: usize, selector: &str) {
     let mut body = String::from("operation O { errors: [Missing] }\n");
     for index in 0..count {
@@ -1897,6 +1901,7 @@ fn recursive_membership_misses_fixed_and_local_results() {
 }
 
 const CHAIN: &str = "structure :recursive(> :not([trait|error=client]))";
+const ROOTED_SUFFIX: &str = ":recursive(> :not([trait|error=client])) structure";
 
 #[test_case(128, "structure :recursive(> :not(blob))"; "unrelated error 128")]
 #[test_case(256, "structure :recursive(> :not(blob))"; "unrelated error 256")]
@@ -1907,6 +1912,11 @@ const CHAIN: &str = "structure :recursive(> :not([trait|error=client]))";
 #[test_case(512, &format!(":is({CHAIN}, blob)"); "union chain")]
 #[test_case(512, &format!(":is(:root({CHAIN}), blob) structure"); "fixed chain with suffix")]
 #[test_case(512, &format!(":is({CHAIN}, :root(blob)) structure"); "local chain with suffix")]
+#[test_case(512, &format!(":root(:is(structure, :root(blob)) {ROOTED_SUFFIX})"); "rooted union before closure 512")]
+#[test_case(1024, &format!(":root(:is(structure, :root(blob)) {ROOTED_SUFFIX})"); "rooted union before closure 1024")]
+#[test_case(1024, &format!(":root(:is(structure, blob) {ROOTED_SUFFIX})"); "local union before closure 1024")]
+#[test_case(1024, &format!(":root(:each(blob, :is(:root(structure), string)) {ROOTED_SUFFIX})"); "nested fixed starts before closure")]
+#[test_case(1024, &format!(":is(:is(structure, :root(blob)) {ROOTED_SUFFIX}, integer)"); "one shot union before closure")]
 fn recursive_chain_with_missing_error(count: usize, selector: &str) {
     let mut body = String::from("operation Bad { errors: [Missing] }\n@mark structure S0 {}\n");
     for index in 1..count {

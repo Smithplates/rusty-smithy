@@ -54,6 +54,7 @@ type SeedUnions = (Vec<Seed>, Vec<Seed>);
 #[derive(Default)]
 struct ErrorCache {
     position: usize,
+    transient: bool,
     roots: Fixed,
     intersections: BTreeMap<SeedUnions, (Seed, Rc<Matches>)>,
 }
@@ -581,14 +582,19 @@ impl Recursion {
 }
 
 impl Layer {
-    // A local layer contributes its entire forward frontier to the union
-    // over starts. Roots need a cache entry; choices need per-input results.
-    fn is_local(&self) -> bool {
+    // The forward frontier already includes every uncached root's exits.
+    // Fold them together only when no separate continuation is needed.
+    // A cache hit has no forward seeds and must replay its saved result.
+    fn can_fold(&self, fold_roots: bool) -> bool {
         match self {
             Self::Paths(_) => true,
             Self::Recursive(plan) => !plan.has_choices,
-            Self::Union(arms) => arms.iter().flatten().all(Self::is_local),
-            Self::Root(..) | Self::Choices(..) => false,
+            Self::Union(arms) => arms
+                .iter()
+                .flatten()
+                .all(|layer| layer.can_fold(fold_roots)),
+            Self::Root(_, _, seeds) => fold_roots && !seeds.is_empty(),
+            Self::Choices(..) => false,
         }
     }
 
@@ -608,7 +614,7 @@ impl Layer {
                 // Only the outer root owns the shared continuation. A
                 // cached root is always terminal and handled by resolve.
                 outer_root = outer_root.or(Some(*root));
-            } else if !first.is_local() {
+            } else if !first.can_fold(cache.transient || outer_root.is_some()) {
                 break;
             }
             layers = tail;
@@ -953,20 +959,27 @@ impl Graph<'_> {
 
     fn possible_targets(
         &self,
-        stripped: &OnceCell<Option<Self>>,
+        (model, evidence): (&Model, &OnceCell<Option<[Self; 2]>>),
         selector: &str,
         steps: &Selector<'_>,
         applications: &[(&str, &str)],
     ) -> Rc<Matches> {
         let mut matches = self.typed_targets(selector, steps, applications);
-        // A declared operation defeats negation, but cannot alone justify
-        // a positive match when another error blocks recovery.
+        // Only matches relying on declared service operations need to
+        // survive removal of invalid concrete relationships. Never add
+        // matches created by negation on either reduced graph.
+        let select = |graph: &Self| {
+            let steps = parser::parse(selector).ok()?;
+            Some(graph.typed_targets(selector, &steps, applications))
+        };
         if !matches.is_empty()
-            && let Some(graph) = stripped.get_or_init(|| self.without_blocked_operations())
-            && let Ok(steps) = parser::parse(selector)
+            && let Some([valid, independent]) = evidence.get_or_init(|| self.evidence_graphs(model))
+            && let Some(independent) = select(independent)
+            && !matches.is_subset(&independent)
+            && let Some(valid) = select(valid)
         {
-            let independent = graph.typed_targets(selector, &steps, applications);
-            Rc::make_mut(&mut matches).retain(|index| independent.contains(index));
+            Rc::make_mut(&mut matches)
+                .retain(|index| independent.contains(index) || valid.contains(index));
         }
         matches
     }
@@ -1135,7 +1148,10 @@ impl Graph<'_> {
         cache: Option<&RefCell<ErrorCache>>,
     ) -> Output {
         let mut cache = cache.map(RefCell::borrow_mut);
-        let mut temporary = ErrorCache::default();
+        let mut temporary = ErrorCache {
+            transient: true,
+            ..ErrorCache::default()
+        };
         let cache = cache.as_deref_mut().unwrap_or(&mut temporary);
         let layers = self.error_layers(
             &mut states,
@@ -1178,7 +1194,7 @@ impl Graph<'_> {
         cache: &mut ErrorCache,
         index: impl Fn(ErrorState) -> usize,
     ) -> Output {
-        if layers.iter().all(Layer::is_local) {
+        if layers.iter().all(|layer| layer.can_fold(cache.transient)) {
             return Output {
                 local: Rc::new(states.into_iter().map(index).collect()),
                 fixed: Fixed::new(),
@@ -1958,7 +1974,8 @@ impl Model {
                 continue;
             }
             let graph = graph.get_or_init(|| Graph::new(self, recovery));
-            let matches = graph.possible_targets(&stripped, selector, &steps, &applications);
+            let matches =
+                graph.possible_targets((self, &stripped), selector, &steps, &applications);
             let incomplete = || {
                 incomplete
                     .get_or_init(|| {
@@ -1979,7 +1996,7 @@ impl Model {
                         let graph = incomplete()?;
                         let steps = parser::parse(selector).ok()?;
                         Some(graph.possible_targets(
-                            &stripped_incomplete,
+                            (self, &stripped_incomplete),
                             selector,
                             &steps,
                             &applications,

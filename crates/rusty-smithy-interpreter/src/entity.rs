@@ -422,7 +422,7 @@ impl Model {
         Some(corrected)
     }
 
-    fn check_relationship(
+    pub(super) fn check_relationship(
         &self,
         owner: &str,
         property: &'static str,

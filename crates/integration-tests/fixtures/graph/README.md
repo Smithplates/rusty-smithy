@@ -46,15 +46,17 @@ events as `[Read, Missing]`, with the `DANGER` at 10:18. Rust reports only
 `InvalidRelationship`. Both edits previously caused a second Rust error on
 `@rank(5)` because the service could no longer reach `Branch`.
 
-A selector that only requires the operation role can use a placeholder
-when the unresolved service binding is the sole blocking error. This
-does not require a declared operation or bind any real operation.
-The declared role defeats `service:not(-[operation]-> operation)` even
-when another error blocks repair. In that case a match must also hold
-without the isolated placeholder, so it cannot justify traversal through
-another invalid relationship.
-With `Api.operations: [Missing]` and `Other.operations: [Absent]`, pinned
-Java reports only the two unresolved references and syntactic ID events.
+A declared unresolved operation satisfies
+`service:test(-[operation]-> operation)` and defeats its negation even
+when other errors block concrete repair. The placeholder cannot supply
+an operation's input or output. A target that needs the declared service
+operation must still match without invalid entity or operation relationships.
+Targets that match without declared service operations keep their original
+result, even for another application of the same selector.
+Pinned Java reports only the unresolved references and syntactic ID
+events with `Api.operations: [Missing]`, whether `Other` is absent,
+references `Absent`, or shares `Missing`. Java accepts the positive
+selector with a valid binding and reports `TraitTarget` with `operations: []`.
 After both operations are defined, Java reports `TraitTarget` on `Api`
 for the negated selector.
 When multiple operation references share a missing ID, their placeholder
@@ -104,6 +106,19 @@ input. Likewise, a string in `Api.resources` cannot justify `@mark` through
 `service:test(-[operation]-> operation) -[resource]-> string`. Pinned Java
 reports `Target` for the wrong-kind edge along with the unresolved-operation
 events in both cases. Rust also reports `InvalidTraitTarget` on `@mark`.
+
+With `@mark service Api { resources: [Text] }` and `string Text`,
+`service:test(-[resource]-> *)` matches independently of `Other.operations:
+[Absent]`. Adding `Other` adds only unresolved-reference events in Java
+and `UnknownTarget` in Rust. Both retain the resource error.
+
+With `Api.operations: [Missing, Read]`, `Other.operations: [Absent]` and
+`Read.input: Text`, the selector `service:test(-[operation]-> operation[id|name = Missing])
+-[operation]-> operation -[input]-> string` relies on both a placeholder
+and invalid input. Java reports the relationship events; Rust also rejects
+`@mark` on `Text`. Define both missing operations and retarget the input to
+`structure Request {}`: Java reports `TraitTarget` on `Text` and Rust reports
+`InvalidTraitTarget`. The same holds for `output`.
 
 An integer map key cannot justify a match through `map > member[id|member = key]
 > integer`. An invalid or unresolved member target also cannot justify a match
