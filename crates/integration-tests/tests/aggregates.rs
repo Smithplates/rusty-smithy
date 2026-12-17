@@ -164,6 +164,30 @@ fn reports_only_recursive_shapes(body: &str, expected: &[&str]) {
     }
 }
 
+#[test_case(
+    "union A { next: I }\n@input structure I { @required next: Loop }\n\
+     structure Loop { @required next: Loop }",
+    &[DiagnosticKind::InvalidMemberTarget("a#I".into()), DiagnosticKind::InvalidRecursion("a#Loop".into())];
+    "rejected union alternative"
+)]
+#[test_case(
+    "union A { next: S }\nstructure S { @required next: I }\n\
+     @input structure I { @required next: S }",
+    &[DiagnosticKind::InvalidMemberTarget("a#I".into())];
+    "rejected required edge"
+)]
+fn recursion_ignores_rejected_member_targets(body: &str, expected: &[DiagnosticKind]) {
+    let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("a", &doc)]);
+    assert!(report.model.is_none());
+    assert!(
+        report.diagnostics.iter().map(|d| &d.kind).eq(expected),
+        "{:?}",
+        report.diagnostics
+    );
+}
+
 #[test_case("a", "union U { next: S }\nstructure S { next: U }"; "optional structure exit")]
 #[test_case("a", "union U { next: S stop: Unit }\nstructure S { @required left: U @required right: U }"; "union exit satisfies both required members")]
 #[test_case("a", "union U { next: S }\nstructure S { @required next: L }\nlist L { member: U }"; "empty collection exit")]
