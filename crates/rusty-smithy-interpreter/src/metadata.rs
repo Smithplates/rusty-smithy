@@ -34,6 +34,18 @@ pub(super) enum NodeStep<'a> {
     Index(usize),
 }
 
+pub(super) enum GapStep {
+    Field(String),
+    Index(usize),
+}
+
+pub(super) struct LoweredNode {
+    pub value: MetadataValue,
+    // Null placeholders at these paths are for traversal only.
+    pub gaps: Vec<Vec<GapStep>>,
+    pub malformed: bool,
+}
+
 pub(super) fn assemble_metadata<E>(
     files: &[(&str, &Document)],
     shapes: &Declarations<'_>,
@@ -153,15 +165,31 @@ pub(super) fn resolve_node<E>(
     shapes: &Declarations<'_>,
     emit: &mut Emit<'_, E>,
 ) -> Result<Option<MetadataValue>, E> {
+    let node = lower_node(source, node, scope, shapes, emit)?;
+    Ok((node.gaps.is_empty() && !node.malformed).then_some(node.value))
+}
+
+pub(super) fn lower_node<E>(
+    source: &str,
+    node: &Node,
+    scope: Scope<'_>,
+    shapes: &Declarations<'_>,
+    emit: &mut Emit<'_, E>,
+) -> Result<LoweredNode, E> {
     let mut resolver = NodeResolver {
         source,
         scope,
         shapes,
         emit,
-        valid: true,
+        malformed: false,
+        gaps: Vec::new(),
     };
-    let value = resolver.lower_node(node, 0)?;
-    Ok(resolver.valid.then_some(value))
+    let value = resolver.lower_node(node, &mut Vec::new())?;
+    Ok(LoweredNode {
+        value,
+        gaps: resolver.gaps,
+        malformed: resolver.malformed,
+    })
 }
 
 struct NodeResolver<'a, 'e, E> {
@@ -169,13 +197,19 @@ struct NodeResolver<'a, 'e, E> {
     scope: Scope<'a>,
     shapes: &'a Declarations<'a>,
     emit: &'a mut Emit<'e, E>,
-    valid: bool,
+    malformed: bool,
+    gaps: Vec<Vec<GapStep>>,
 }
 
 impl<E> NodeResolver<'_, '_, E> {
-    fn lower_node(&mut self, node: &Node, depth: usize) -> Result<MetadataValue, E> {
+    fn lower_node<'a>(
+        &mut self,
+        node: &'a Node,
+        path: &mut Vec<NodeStep<'a>>,
+    ) -> Result<MetadataValue, E> {
         Ok(match &node.kind {
-            _ if exceeds_node_depth(node, depth) => {
+            _ if exceeds_node_depth(node, path.len()) => {
+                self.malformed = true;
                 self.reject(DiagnosticKind::NodeDepthExceeded, &node.span, None)?;
                 MetadataValue::Null
             }
@@ -183,33 +217,60 @@ impl<E> NodeResolver<'_, '_, E> {
             NodeKind::Number(value) => MetadataValue::Number(value.clone()),
             NodeKind::Boolean(value) => MetadataValue::Boolean(*value),
             NodeKind::Null => MetadataValue::Null,
-            NodeKind::ShapeId(value) => MetadataValue::String(self.resolve_id(value, node)?),
+            NodeKind::ShapeId(value) => self.resolve_id(value, node, path)?,
             NodeKind::Array(values) => MetadataValue::Array(
                 values
                     .iter()
-                    .map(|value| self.lower_node(value, depth + 1))
+                    .enumerate()
+                    .map(|(i, value)| self.lower_child(value, NodeStep::Index(i), path))
                     .collect::<Result<_, _>>()?,
             ),
-            NodeKind::Object(entries) => MetadataValue::Object(self.lower_object(entries, depth)?),
+            NodeKind::Object(entries) => MetadataValue::Object(self.lower_object(entries, path)?),
         })
     }
 
-    fn resolve_id(&mut self, value: &str, node: &Node) -> Result<String, E> {
+    fn lower_child<'a>(
+        &mut self,
+        child: &'a Node,
+        step: NodeStep<'a>,
+        path: &mut Vec<NodeStep<'a>>,
+    ) -> Result<MetadataValue, E> {
+        path.push(step);
+        let result = self.lower_node(child, path);
+        let _ = path.pop();
+        result
+    }
+
+    fn resolve_id(
+        &mut self,
+        value: &str,
+        node: &Node,
+        path: &[NodeStep<'_>],
+    ) -> Result<MetadataValue, E> {
         let (id, exists, import) = shape_id::resolve(value, self.scope, self.shapes);
         if !exists {
             let kind = match self.scope {
-                Scope::Metadata => DiagnosticKind::UnknownMetadataTarget(id.clone()),
-                Scope::File { .. } => DiagnosticKind::UnknownTraitValueTarget(id.clone()),
+                Scope::Metadata => DiagnosticKind::UnknownMetadataTarget(id),
+                Scope::File { .. } => DiagnosticKind::UnknownTraitValueTarget(id),
             };
             self.reject(kind, &node.span, import.map(|target| &target.span))?;
+            self.gaps.push(
+                path.iter()
+                    .map(|step| match *step {
+                        NodeStep::Field(name) => GapStep::Field(name.into()),
+                        NodeStep::Index(index) => GapStep::Index(index),
+                    })
+                    .collect(),
+            );
+            return Ok(MetadataValue::Null);
         }
-        Ok(id)
+        Ok(MetadataValue::String(id))
     }
 
-    fn lower_object(
+    fn lower_object<'a>(
         &mut self,
-        entries: &[(SpannedText, Node)],
-        depth: usize,
+        entries: &'a [(SpannedText, Node)],
+        path: &mut Vec<NodeStep<'a>>,
     ) -> Result<BTreeMap<String, MetadataValue>, E> {
         let mut first_keys = BTreeMap::new();
         let mut fields = BTreeMap::new();
@@ -218,6 +279,7 @@ impl<E> NodeResolver<'_, '_, E> {
                 && entries.len() > 1
                 && let Some(first) = duplicate_key(&mut first_keys, key)
             {
+                self.malformed = true;
                 self.reject(
                     DiagnosticKind::DuplicateTraitObjectKey(key.value.clone()),
                     &key.span,
@@ -225,7 +287,8 @@ impl<E> NodeResolver<'_, '_, E> {
                 )?;
                 continue;
             }
-            drop(fields.insert(key.value.clone(), self.lower_node(value, depth + 1)?));
+            let value = self.lower_child(value, NodeStep::Field(&key.value), path)?;
+            drop(fields.insert(key.value.clone(), value));
         }
         Ok(fields)
     }
@@ -236,7 +299,6 @@ impl<E> NodeResolver<'_, '_, E> {
         span: &std::ops::Range<usize>,
         first: Option<&std::ops::Range<usize>>,
     ) -> Result<(), E> {
-        self.valid = false;
         (self.emit)(Diagnostic {
             kind,
             primary: SourceRange::new(self.source, span),
