@@ -746,21 +746,26 @@ impl Applications {
         // The index pass only sees the retained value.
         if matches!(id.as_str(), IDX | INDEXED) {
             let (constructible, error) = classify_application(&id, &target, &evidence.node.value);
-            let location = evidence.origin.first;
             if constructible {
                 let conflicts = if id == IDX {
                     &mut sources.conflicting_indexes
                 } else {
                     &mut sources.conflicting_policies
                 };
-                conflicts.entry(target).or_default().push(location.clone());
+                conflicts
+                    .entry(target.clone())
+                    .or_default()
+                    .push(evidence.origin.first.clone());
             }
             if let Some(kind) = error {
                 diagnostics.push(Diagnostic {
                     kind,
-                    primary: location,
+                    primary: evidence.origin.first,
                     related: None,
                 });
+            } else if id == INDEXED {
+                // The protocol pass checks object constructibility, not its fields.
+                sources.evidence.push((target, id, evidence));
             }
         } else if let Value::Array(items) = &evidence.node.value
             && let Some(array) = self
@@ -856,22 +861,14 @@ impl Applications {
                         }
                         diagnostics.push(entry.get().1.conflict(&target, entry.key(), &location));
                         sources.dispute_trait(entry.key(), target.clone());
-                        let id = entry.key().as_str();
-                        if application.is_user_trait_reference
-                            || matches!(kind, "list" | "set")
-                            || matches!(id, IDX | INDEXED)
-                            || operation::is_relationship_trait(id)
-                            || CONSTRAINTS.contains(&id)
-                        {
-                            let id = id.to_owned();
-                            self.record_rejected(
-                                target,
-                                id,
-                                TraitEvidence::rejected(value, location, file_index),
-                                sources,
-                                diagnostics,
-                            );
-                        }
+                        let id = entry.key().clone();
+                        self.record_rejected(
+                            target,
+                            id,
+                            TraitEvidence::rejected(value, location, file_index),
+                            sources,
+                            diagnostics,
+                        );
                     }
                 }
             }
