@@ -174,13 +174,21 @@ still project when their marker keys are known.
 
 Java `4a9450b` exposes `enumValue` and its trait edge on resolved string
 and integer enum members. Rust retains both for a missing mixin member;
-it does not assume the wire value. Java rejects negating documentation
+it also retains them on known members whose wire value may come from
+the missing parent. Java accepts `[trait|enumValue=wire]` on a resolved
+member when the parent supplies that wire. Rust does not assume that
+a missing parent supplies the inferred member name as the wire value.
+Java rejects negating documentation
 when the parent member supplies it. Rust also rejects that negation
 when the parent is missing because its member could supply documentation
-by name or through either direction of the trait edge.
+by name or through either direction of the trait edge. Negated name and
+full-ID filters use the same possible member identity, with or without
+an `enumValue` presence filter.
 
 Java rejects empty lists, maps, and unions, and accepts empty structures.
-Rust retains a member on missing mixin parents of the first three kinds.
+Rust retains the named `member` slot on missing list mixins and `key`
+and `value` slots on missing map mixins. The map key still targets the
+string family. A missing union mixin guarantees an unnamed member.
 Selectors requiring an empty list, map, or union cannot supply optional
 traits; selectors requiring an empty structure still can.
 

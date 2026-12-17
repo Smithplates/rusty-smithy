@@ -532,10 +532,10 @@ impl Selector<'_> {
         self.steps.iter().any(|step| step.any_step(test))
     }
 
-    fn reads_traits(&self) -> bool {
+    fn reads_open_vertices(&self) -> bool {
         self.any_step(|step| match step {
             Step::Neighbor(_, labels) => labels.contains(&"trait"),
-            Step::Attribute(attr) => attr.reads_traits(),
+            Step::Attribute(attr) => attr.reads_open_vertex(),
             _ => false,
         })
     }
@@ -1060,8 +1060,9 @@ impl<'a> Predicate<'a> {
     }
 
     fn test(&self, graph: &Graph<'_>, i: usize, goal: Goal, probe_mixins: bool) -> bool {
-        let probe =
-            probe_mixins && !graph.open_trait_sources.is_empty() && self.steps.reads_traits();
+        let probe = probe_mixins
+            && !graph.open_trait_sources.is_empty()
+            && self.steps.reads_open_vertices();
         let key = (Projection::input((i, None), goal), probe);
         *self.ordinary.borrow_mut().entry(key).or_insert_with(|| {
             let mode = if probe {
