@@ -73,6 +73,16 @@ Java `4a9450b` rejects `:test(-[member]-> structure)`, `:test(-[unknown]->)`,
 Rust tracks possible kinds from each starting kind, including the member's
 container. A root resets the kind only if the prefix can reach it.
 
+Java `4a9450b` rejects `:not(:root(structure))` and
+`:not(:in(:root(structure)))` on a structure. A structure member always
+reaches its owner and can return to itself, so Java also rejects
+`:not(<-[member]- structure)` and `:not(:in(<-[member]- -[member]->))`
+on that member. An empty structure still matches `:not(-[member]->)`.
+On a service operation, Java rejects `:topdown(string)` and
+`:topdown(*, serviceType)` but accepts `service :topdown(service)` and
+`service :topdown(operation, service)`. A child can qualify independently
+of an excluded parent.
+
 Java `4a9450b` accepts a plain grandparent for both
 `structure:not(-[mixin]-> [trait|documentation])` and its equivalent
 `-[trait]-> [id=smithy.api#documentation]` check. It reports `TraitTarget`

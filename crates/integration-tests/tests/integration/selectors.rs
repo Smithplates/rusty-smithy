@@ -609,6 +609,13 @@ fn incomplete_relationship_preserves_independent_errors(
 #[test_case(":in(structure > member)", false; "membership checks final kind after traversal")]
 #[test_case(":in(string > structure)", false; "membership still requires compatible starting kind")]
 #[test_case(":in(:root(operation))", false; "membership rejects incompatible root output")]
+#[test_case(":not(:root(structure))", false; "root includes the starting structure")]
+#[test_case(":not(:in(:root(structure)))", false; "root guarantees structure membership")]
+#[test_case(":not(:in(:root(:is(string, aggregateType)) structure))", false; "root union guarantees compatible suffix")]
+#[test_case(":not(:in(:root(structure[trait|documentation])))", true; "conditional root may miss the starting structure")]
+#[test_case(":not(:root(structure) string)", true; "root guarantee does not survive incompatible filter")]
+#[test_case(":not(:in(:root(operation) -[input]->))", true; "possible root traversal does not guarantee identity")]
+#[test_case(":not(-[member]->)", true; "structure may be empty")]
 #[test_case(":not(:in(-[member]->))", true; "negation keeps impossible membership")]
 #[test_case(":test(-[member, operation]->)", true; "existence can end on a member")]
 #[test_case(":test(:is(-[member, operation]->, string))", true; "existence keeps nonlocal union result")]
@@ -683,6 +690,16 @@ fn optional_trait_target_kinds(rule: &str, rejected: bool) {
 #[test_case(":test(-[input]-> structure)", "operation S with [Missing] {}", true; "operation input existential positive")]
 #[test_case(":in(-[input]-> <-[input]-)", "operation S with [Missing] {}", true; "operation input round trip")]
 #[test_case(":test(-[member]-> >)", "enum S with [Missing] { A }", false; "enum members have no target edge")]
+#[test_case(":topdown(string)", "operation S with [Missing] {}", false; "topdown needs a service family seed")]
+#[test_case(":topdown(*, serviceType)", "operation S with [Missing] {}", false; "topdown excludes every service kind")]
+#[test_case(":topdown(service, operation)", "operation S with [Missing] {}", false; "topdown excludes inherited operation")]
+#[test_case(":topdown(service, service)", "operation S with [Missing] {}", false; "excluded seed cannot pass down a match")]
+#[test_case("operation :topdown(service)", "operation S with [Missing] {}", false; "topdown cannot climb from operation")]
+#[test_case("service :topdown(service)", "operation S with [Missing] {}", true; "operation inherits service match")]
+#[test_case("service :topdown(operation, service)", "operation S with [Missing] {}", true; "child can qualify after parent exclusion")]
+#[test_case(":topdown(*, [trait|documentation])", "operation S with [Missing] {}", true; "possible exclusion allows operation")]
+#[test_case(":not(:in(:topdown(operation)))", "operation S with [Missing] {}", false; "topdown guarantees local operation")]
+#[test_case(":topdown(-[input]-> structure)", "operation S with [Missing] {}", true; "topdown seed uses existential traversal")]
 fn optional_trait_mixed_destinations(rule: &str, target: &str, rejected: bool) {
     let body = format!("@trait(selector: \"{rule}\") structure custom {{}}\n@mark {target}");
     check_incomplete_relationship(":not([trait|example#custom])", &body, None, rejected);
@@ -695,6 +712,14 @@ fn optional_trait_mixed_destinations(rule: &str, target: &str, rejected: bool) {
 #[test_case(":test(<-[member]- union)", false; "member predicate retains structure owner")]
 #[test_case(":in(<-[member]- structure -[member]->)", true; "member returns through matching owner filter")]
 #[test_case(":test(<-[member]- structure)", true; "member existence can end at owner")]
+#[test_case(":not(<-[member]- structure)", false; "member always has structure owner")]
+#[test_case(":not(:in(<-[member]- -[member]->))", false; "owner always returns original member")]
+#[test_case(":not(:in(< :is(union, structure) > member))", false; "owner guarantee survives union and wildcard edges")]
+#[test_case(":not(:in(<-[member]-))", true; "guaranteed owner is not the member")]
+#[test_case(":not(<-[member]- union)", true; "wrong owner kind does not disprove negation")]
+#[test_case(":not(:in(<-[member]- [trait|documentation] -[member]->))", true; "conditional owner may not return member")]
+#[test_case(":not(:in(:root(structure) -[member]->))", false; "root owner includes original member")]
+#[test_case(":not(:in(:recursive(:is(<-[member]-, -[member]->))))", false; "recursive owner round trip is guaranteed")]
 #[test_case("operation -[member]->", false; "operation cannot emit structure member")]
 #[test_case("structure -[operation, member]->", true; "operation label does not exclude members")]
 #[test_case("structure -[unknown, member]->", true; "unknown label does not exclude members")]
@@ -711,6 +736,36 @@ fn optional_trait_member_kinds(rule: &str, rejected: bool) {
         None,
         rejected,
     );
+}
+
+const OPEN_STRUCTURE: &str = "structure S with [Missing] {}";
+const OPEN_OPERATION: &str = "operation S with [Missing] {}";
+const OPEN_MEMBER: &str = "structure S with [Missing] { x: String }";
+const NO_CUSTOM_EDGE: &str = ":not(-[trait]-> [id=example#custom])";
+const NO_CUSTOM_REVERSE: &str = ":not(:root([id=example#custom]) <-[trait]- [id=example#S])";
+const NO_MEMBER_EDGE: &str = ":not(> member -[trait]-> [id=example#custom])";
+const NO_MEMBER_REVERSE: &str = ":not(:root([id=example#custom]) <-[trait]- [id='example#S$x'])";
+
+#[test_case(":not(:root(structure))", OPEN_STRUCTURE, ":not([trait|example#custom])", false; "root exclusion blocks named trait")]
+#[test_case(":not(:root(structure))", OPEN_STRUCTURE, NO_CUSTOM_EDGE, false; "root blocks forward edge")]
+#[test_case(":not(:root(structure))", OPEN_STRUCTURE, NO_CUSTOM_REVERSE, false; "root blocks reverse edge")]
+#[test_case(":not(:in(:root(structure)))", OPEN_STRUCTURE, NO_CUSTOM_EDGE, false; "root membership blocks forward edge")]
+#[test_case(":not(:in(:root(structure)))", OPEN_STRUCTURE, NO_CUSTOM_REVERSE, false; "root membership blocks reverse edge")]
+#[test_case(":topdown(string)", OPEN_OPERATION, NO_CUSTOM_EDGE, false; "impossible seed blocks forward edge")]
+#[test_case(":topdown(string)", OPEN_OPERATION, NO_CUSTOM_REVERSE, false; "impossible seed blocks reverse edge")]
+#[test_case(":topdown(*, serviceType)", OPEN_OPERATION, NO_CUSTOM_EDGE, false; "exclusion blocks forward edge")]
+#[test_case(":topdown(*, serviceType)", OPEN_OPERATION, NO_CUSTOM_REVERSE, false; "exclusion blocks reverse edge")]
+#[test_case(":topdown(service)", OPEN_OPERATION, NO_CUSTOM_EDGE, true; "inherited operation keeps forward edge")]
+#[test_case(":topdown(service)", OPEN_OPERATION, NO_CUSTOM_REVERSE, true; "inherited operation keeps reverse edge")]
+#[test_case(":not(<-[member]- structure)", OPEN_MEMBER, NO_MEMBER_EDGE, false; "owner blocks forward edge")]
+#[test_case(":not(<-[member]- structure)", OPEN_MEMBER, NO_MEMBER_REVERSE, false; "owner blocks reverse edge")]
+#[test_case(":not(:in(<-[member]- -[member]->))", OPEN_MEMBER, NO_MEMBER_EDGE, false; "owner return blocks forward edge")]
+#[test_case(":not(:in(<-[member]- -[member]->))", OPEN_MEMBER, NO_MEMBER_REVERSE, false; "owner return blocks reverse edge")]
+#[test_case(":not(<-[member]- union)", OPEN_MEMBER, NO_MEMBER_EDGE, true; "unrelated owner keeps forward edge")]
+#[test_case(":not(<-[member]- union)", OPEN_MEMBER, NO_MEMBER_REVERSE, true; "unrelated owner keeps reverse edge")]
+fn optional_trait_guaranteed_paths(rule: &str, target: &str, selector: &str, rejected: bool) {
+    let body = format!("@trait(selector: \"{rule}\") structure custom {{}}\n@mark {target}");
+    check_incomplete_relationship(selector, &body, None, rejected);
 }
 
 #[test_case("-[error]->", "server", false; "unfiltered recursive error")]
