@@ -11,6 +11,7 @@ if [[ -z ${SMITHY_JAVA_CP:-} ]]; then
     ! -name module-info.java > "$work/sources.txt"
   javac -encoding UTF-8 -d "$work/classes" @"$work/sources.txt"
   SMITHY_JAVA_CP="$work/classes:$work/smithy-model/src/main/resources"
+  export SMITHY_LOADER="$work/smithy-model/src/test/resources/software/amazon/smithy/model/loader"
 fi
 export CLASSPATH="$work:$SMITHY_JAVA_CP"
 javac -d "$work" Interchange.java Diagnostics.java
@@ -69,3 +70,6 @@ diff -ru rejected "$work/rejected"
 export SMITHY_ROUNDTRIP_DIR="$work"
 cargo test --locked -p integration-tests --test integration versions:: -- --ignored --test-threads=2
 cargo test --locked -p integration-tests --test integration assembly::live_ -- --ignored --test-threads=2
+if [[ -n ${SMITHY_LOADER:-} ]]; then
+  cargo test --locked -p integration-tests --test integration assembly::upstream_ -- --ignored
+fi

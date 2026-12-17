@@ -449,24 +449,33 @@ fn compare_inline(mut actual: Model, expected: &Model) {
     assert_eq!(&actual, expected);
 }
 
-#[test_case("2", ""; "bare major")]
-#[test_case("2.1", ""; "lists maps and nested collections")]
-#[test_case("2.1", "-grouping"; "shared targets")]
-#[test_case("2.1", "-local-target"; "local targets")]
-#[test_case("2.1", "-nested-local-target"; "nested local targets")]
-#[test_case("2.1", "-union"; "union members")]
-#[test_case("2.1", "-use"; "imported target")]
+fn loader_fixture(name: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os("SMITHY_LOADER").unwrap()).join(name)
+}
+
+#[test_case("2/inline-collections"; "bare major collections")]
+#[test_case("2/tagged-literals"; "bare major tags")]
+#[test_case("2.1/inline-collections"; "lists maps and nested collections")]
+#[test_case("2.1/inline-collections-grouping"; "shared targets")]
+#[test_case("2.1/inline-collections-local-target"; "local targets")]
+#[test_case("2.1/inline-collections-nested-local-target"; "nested local targets")]
+#[test_case("2.1/inline-collections-union"; "union members")]
+#[test_case("2.1/inline-collections-use"; "imported target")]
+#[test_case("2.1/tagged-literals"; "quoted tags")]
+#[test_case("2.1/tagged-literals-textblock"; "block tags")]
+#[test_case("2.1/enums"; "enum members")]
+#[test_case("2.1/inline-io"; "operation input and output")]
+#[test_case("2.1/mixins"; "mixins")]
+#[test_case("2.1/resource-properties"; "resource properties")]
+#[test_case("2.1/simple-shapes"; "simple shapes")]
 #[ignore = "requires pinned Java loader resources; see fixtures/compatibility"]
-fn upstream_inline_collections(version: &str, suffix: &str) {
-    let base = PathBuf::from(std::env::var_os("SMITHY_LOADER").unwrap())
-        .join("valid")
-        .join(version)
-        .join(format!("inline-collections{suffix}"));
+fn upstream_model(name: &str) {
+    let base = loader_fixture("valid").join(name);
     let idl = fs::read_to_string(base.with_extension("smithy")).unwrap();
     let mut json = fs::read_to_string(base.with_extension("json")).unwrap();
     let mut files = vec![("input.smithy".into(), idl)];
     // The Java loader fixture leaves the imported target unresolved.
-    if suffix == "-use" {
+    if name == "2.1/inline-collections-use" {
         files.push((
             "widget.smithy".into(),
             "namespace foo.example\nstring Widget".into(),
@@ -477,10 +486,46 @@ fn upstream_inline_collections(version: &str, suffix: &str) {
             1,
         );
     }
-    check_inline_roundtrip(&files, &from_json_ast(&json).unwrap());
+    check_model_roundtrip(&files, &from_json_ast(&json).unwrap());
 }
 
-fn check_inline_roundtrip(files: &Files, expected: &Model) {
+#[test_case("list"; "list element")]
+#[test_case("map-key"; "map key")]
+#[test_case("map-value"; "map value")]
+#[ignore = "requires pinned Java loader resources; see fixtures/compatibility"]
+fn upstream_unresolved_target(role: &str) {
+    let file = loader_fixture(&format!(
+        "invalid/2.1/inline-collection-unresolved-target-{role}.smithy"
+    ));
+    let source = fs::read_to_string(file).unwrap();
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("input", &doc)]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one target error: {report:?}");
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::UnknownTarget("smithy.example#Missing".into())
+    );
+    assert_eq!(error.primary.span.start, source.rfind("Missing").unwrap());
+    assert_eq!(&source[error.primary.span.clone()], "Missing");
+}
+
+#[test_case("2", &DiagnosticKind::IndexGap("smithy.protocols#Indexed$inherited".into(), 2, 2); "bare major gap")]
+#[test_case("2.1", &DiagnosticKind::IndexRange("smithy.protocols#Indexed$index2147483644".into()); "protocol range")]
+#[ignore = "requires pinned Java loader resources; see fixtures/compatibility"]
+fn upstream_protocol_difference(version: &str, first: &DiagnosticKind) {
+    let source = fs::read_to_string(loader_fixture(&format!(
+        "valid/{version}/member-indexes.smithy"
+    )))
+    .unwrap();
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("input", &doc)]);
+    assert!(report.model.is_none());
+    assert_eq!(&report.diagnostics[0].kind, first);
+}
+
+fn check_model_roundtrip(files: &Files, expected: &Model) {
     let model = load_idl(files, Origin::Input);
     let output = Output::from_model(&model);
     assert_eq!(from_json_ast(&output.json).unwrap(), model);
@@ -521,7 +566,7 @@ fn assembles_mixed_service(reverse: bool, bare: bool) {
     assert_eq!(map.members()[1].target, results.target);
     assert_eq!(list.keyword(), "list");
     assert_eq!(list.members()[0].target, "example.types#Label");
-    check_inline_roundtrip(&files, &expected);
+    check_model_roundtrip(&files, &expected);
 }
 
 #[test_case("SearchInput$filters", "2"; "map precedes lower index")]
@@ -565,7 +610,7 @@ fn many_mixed_version_consumers_share_nested_collections(reverse: bool) {
     if reverse {
         files.reverse();
     }
-    check_inline_roundtrip(&files, &expected);
+    check_model_roundtrip(&files, &expected);
 }
 
 #[test_case("fixtures/mixins", true; "diamond json")]

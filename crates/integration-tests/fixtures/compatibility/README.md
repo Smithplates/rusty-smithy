@@ -52,18 +52,21 @@ Only the index probe loads the external protocol definitions.
 
 ## Pinned Java loader fixtures
 
-From the Rust workspace, point `SMITHY_LOADER` at the
+The assembly runner checks the loader fixtures when it downloads Java.
+With precompiled classes, point `SMITHY_LOADER` at the
 [loader resources](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/test/resources/software/amazon/smithy/model/loader)
 in the pinned Java checkout:
 
 ```sh
 export SMITHY_LOADER="$SMITHY_JAVA_ROOT/smithy-model/src/test/resources/software/amazon/smithy/model/loader"
-cargo test --locked -p integration-tests --test integration upstream_inline_collections -- --ignored
+cargo test --locked -p integration-tests --test integration assembly::upstream_ -- --ignored
 ```
 
-Seven cases compare the assembled IDL with the adjacent Java JSON and
-reload both Rust formats. The `-use` fixture omits `foo.example#Widget`;
-the test supplies the same string definition to both inputs.
+Fifteen cases compare the assembled IDL with adjacent Java JSON and reload
+both Rust formats. The `-use` fixture omits `foo.example#Widget`; the test
+supplies the same string definition to both inputs. Three negative cases
+check the unresolved target and its exact span. Two cases check the protocol
+differences below.
 
 The broader loader corpus is not a 2.1 conformance suite. In particular:
 
