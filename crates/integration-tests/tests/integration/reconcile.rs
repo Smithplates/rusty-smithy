@@ -37,6 +37,183 @@ fn isolates_selector_recovery(primary: &str, alternative: &str, unknown: &str, r
     assert_eq!(errors.next(), None, "{report:?}");
 }
 
+#[test_case([0, 1, 2]; "default owner peer incompatible target")]
+#[test_case([0, 2, 1]; "default owner incompatible target peer")]
+#[test_case([1, 0, 2]; "peer default owner incompatible target")]
+#[test_case([1, 2, 0]; "peer incompatible target default owner")]
+#[test_case([2, 0, 1]; "incompatible target default owner peer")]
+#[test_case([2, 1, 0]; "incompatible target peer default owner")]
+fn compatible_owners_and_targets_share_the_member_default(order: [usize; 3]) {
+    compare_defaults_with_conflicts(
+        &[
+            ("owner", "@default(1) integer K\nstructure S {x: K = 1\n}"),
+            ("peer", "integer K\nstructure S {x: K}"),
+            ("other", "string K"),
+        ],
+        &order,
+        2,
+        ("example#K", if order[0] == 2 { 2 } else { 1 }),
+        None,
+    );
+}
+
+#[test_case(false; "required integer first")]
+#[test_case(true; "required integer last")]
+fn compatible_owners_cannot_share_defaults_across_incompatible_targets(reverse: bool) {
+    compare_default_with_conflict(
+        &[
+            ("integer", "@default(1) integer K\nstructure S {x: K}"),
+            ("string", "string K\nstructure S {x: K = \"s\"\n}"),
+        ],
+        if reverse { &[1, 0] } else { &[0, 1] },
+        1,
+        "example#K",
+        Some(&Kind::DefaultMismatch("example#S$x".into())),
+    );
+}
+
+#[test_case([0, 1, 2], false; "integer string application")]
+#[test_case([0, 2, 1], false; "integer application string")]
+#[test_case([1, 0, 2], false; "string integer application")]
+#[test_case([1, 2, 0], false; "string application integer")]
+#[test_case([2, 0, 1], false; "application integer string")]
+#[test_case([2, 1, 0], false; "application string integer")]
+#[test_case([0, 1, 2], true; "integer string conflicting applications")]
+#[test_case([0, 2, 1], true; "integer conflicting applications string")]
+#[test_case([1, 0, 2], true; "string integer conflicting applications")]
+#[test_case([1, 2, 0], true; "string conflicting applications integer")]
+#[test_case([2, 0, 1], true; "conflicting applications integer string")]
+#[test_case([2, 1, 0], true; "conflicting applications string integer")]
+fn ambiguous_external_defaults_do_not_validate_against_a_canonical_owner(
+    order: [usize; 3],
+    conflicting: bool,
+) {
+    let integer_text = format!("{HEADER}@default(1) integer K\nstructure S {{x: K}}");
+    let integer = parse_document(&integer_text).unwrap();
+    let string = parse_document(&format!("{HEADER}structure S {{x: String}}")).unwrap();
+    let mut source = format!("{HEADER}apply S$x @default(1)");
+    if conflicting {
+        source.push_str("\napply S$x @default(2)");
+    }
+    let applied = parse_document(&source).unwrap();
+    let files = [
+        ("integer", &integer),
+        ("string", &string),
+        ("applied", &applied),
+    ];
+    let missing = assemble_with_diagnostics(&files[..1]);
+    let [required] = missing.diagnostics.as_slice() else {
+        panic!("{missing:?}");
+    };
+    assert_eq!(required.kind, Kind::DefaultMismatch("example#S$x".into()));
+    assert_eq!(&integer_text[required.primary.span.clone()], "x");
+    assert_eq!(
+        &integer_text[required.related.as_ref().unwrap().span.clone()],
+        "@default(1)"
+    );
+
+    let invalid = assemble_with_diagnostics(&files[1..]);
+    assert_eq!(
+        invalid
+            .diagnostics
+            .iter()
+            .filter(|d| d.kind == Kind::InvalidDefaultValue("example#S$x".into()))
+            .count(),
+        1 + usize::from(conflicting),
+        "{invalid:?}"
+    );
+    let control = assemble_with_diagnostics(&[files[0], files[2]]);
+    assert_eq!(
+        control.diagnostics.len(),
+        usize::from(conflicting),
+        "{control:?}"
+    );
+    let trait_conflicts: Vec<_> = control
+        .diagnostics
+        .into_iter()
+        .filter(|d| matches!(d.kind, Kind::TraitConflict { .. }))
+        .collect();
+    if let [conflict] = trait_conflicts.as_slice() {
+        assert_eq!(&source[conflict.primary.span.clone()], "@default(2)");
+        assert_eq!(
+            &source[conflict.related.as_ref().unwrap().span.clone()],
+            "@default(1)"
+        );
+    }
+    let report = assemble_with_diagnostics(&order.map(|i| files[i]));
+    let (conflicts, diagnostics): (Vec<_>, Vec<_>) = report
+        .diagnostics
+        .into_iter()
+        .partition(|d| d.kind == Kind::IncompatibleShape("example#S".into()));
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(diagnostics, trait_conflicts);
+}
+
+#[test_case(false; "mixin default first")]
+#[test_case(true; "mixin default last")]
+fn checks_defaults_collected_during_mixin_root_preparation(reverse: bool) {
+    compare_default_with_conflict(
+        &[
+            (
+                "owner",
+                "@mixin(localTraits: [default])\n@default(\"bad\") integer K",
+            ),
+            ("other", "string K"),
+        ],
+        if reverse { &[1, 0] } else { &[0, 1] },
+        1,
+        "example#K",
+        Some(&Kind::InvalidDefaultValue("example#K".into())),
+    );
+}
+
+#[test_case(false; "annotated unresolved elision first")]
+#[test_case(true; "annotated unresolved elision last")]
+fn default_rejection_does_not_filter_other_traits_on_an_unresolved_elision(reverse: bool) {
+    let source = format!(
+        "{HEADER}resource R {{identifiers: {{x: Missing}}}}\n\
+         structure S for R {{@documentation(\"member\") @default(\"bad\") $x}}\n\
+         apply S$x @documentation(\"application\")"
+    );
+    let annotated = parse_document(&source).unwrap();
+    let other = parse_document(&format!(
+        "{HEADER}resource T {{identifiers: {{x: Other}}}}\nstructure S for T {{$x}}"
+    ))
+    .unwrap();
+    let mut files = [("annotated", &annotated), ("other", &other)];
+    let isolated = assemble_with_diagnostics(&files[..1]);
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let kind = Kind::TraitConflict {
+        target: "example#S$x".into(),
+        trait_id: "smithy.api#documentation".into(),
+    };
+    let expected: Vec<_> = isolated
+        .diagnostics
+        .iter()
+        .filter(|d| d.kind == kind)
+        .collect();
+    let actual: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.kind == kind)
+        .collect();
+    let [conflict] = expected.as_slice() else {
+        panic!("{isolated:?}");
+    };
+    assert_eq!(actual, expected, "{report:?}");
+    assert_eq!(
+        &source[conflict.primary.span.clone()],
+        "@documentation(\"application\")"
+    );
+    assert_eq!(
+        &source[conflict.related.as_ref().unwrap().span.clone()],
+        "@documentation(\"member\")"
+    );
+}
+
 #[test_case(false, "structure S {y: Integer = \"bad\"\n}", Kind::InvalidDefaultValue; "invalid candidate last")]
 #[test_case(true, "structure S {y: Integer = \"bad\"\n}", Kind::InvalidDefaultValue; "invalid candidate first")]
 #[test_case(false, "@mixin @default(1) integer Base\ninteger K with [Base]\nstructure S {y: K}", Kind::DefaultMismatch; "missing inherited default last")]
@@ -478,6 +655,16 @@ fn compare_default_with_conflict(
     conflict: &str,
     expected: Option<&Kind>,
 ) {
+    compare_defaults_with_conflicts(files, order, competitor, (conflict, 1), expected);
+}
+
+fn compare_defaults_with_conflicts(
+    files: &[(&str, &str)],
+    order: &[usize],
+    competitor: usize,
+    (conflict, count): (&str, usize),
+    expected: Option<&Kind>,
+) {
     let documents: Vec<_> = files
         .iter()
         .map(|(source, body)| (*source, parse_document(&format!("{HEADER}{body}")).unwrap()))
@@ -505,7 +692,7 @@ fn compare_default_with_conflict(
         .diagnostics
         .into_iter()
         .partition(|d| d.kind == Kind::IncompatibleShape(conflict.into()));
-    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(conflicts.len(), count, "{conflicts:?}");
     assert_eq!(defaults, control.diagnostics);
 }
 

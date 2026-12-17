@@ -177,6 +177,17 @@ shared `:root`. An exhaustive positive test still admits an ordinary uncertain
 exclusion in Rust. Inserting an identity `:is(operation)` or reversing the
 filters does not change that result. Java `4a9450b` accepts the resolved
 server control and rejects the client control in each case.
+An ordinary `:test` or `:in` of a rooted exclusion retains the endpoint
+choice until the enclosing selector is checked. Opposite exclusions of the
+same endpoint fail, including across roots. Exclusions on independent
+endpoints can both hold. Repeating an exclusion after a union does not
+change the union's positive guards. The resolved controls agree with
+Java `4a9450b`.
+An identity `:is(operation)` after a rooted exclusion preserves the same
+evidence as the rooted exclusion alone. Recursive selectors can revisit
+the same guarded roots; reapplying a condition does not add a new
+requirement. A guarded root also shares its continuation when its exits
+select different shapes.
 For `operation:not(:not(-[error]-> [trait|error=client])
 :test(-[error]-> [trait|error=client]))`, all four assignments of two resolved
 errors match in Java `4a9450b`. Rust also matches when both errors are missing:

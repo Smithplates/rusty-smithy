@@ -954,6 +954,26 @@ fn optional_choice_preserves_exclusions(prefix: &str, rejected: Option<&str>) {
     );
 }
 
+#[test_case("@mark ", "", Some("example#S"); "optional split cannot reconcile conflicting guards on the same root exit")]
+#[test_case("", "@mark ", None; "optional split preserves an independent guarded root exit")]
+fn optional_choice_preserves_distinct_root_exits(
+    mark_start: &str,
+    mark_other: &str,
+    rejected: Option<&str>,
+) {
+    check_guarded_selection(
+        "operation[id|name=S] -[input]-> > member > :is([trait|error ?= false], [trait|error], < service) \
+         < member < structure <-[input]- :not(-[error]-> [trait|error=client]) \
+         :root(operation) :not(-[error]-> [trait|error=server])",
+        &format!(
+            "{mark_start}operation S {{ input: Holder, errors: [A] }}\n\
+             {mark_other}operation T {{ errors: [B] }}\nstructure Holder {{ x: Other }}"
+        ),
+        3,
+        rejected,
+    );
+}
+
 #[test_case("server", Some("example#Z"); "opposite exclusions across a root cannot both hold")]
 #[test_case("client", None; "repeated exclusions across a root remain satisfiable")]
 fn exclusions_join_across_roots(value: &str, rejected: Option<&str>) {
@@ -963,6 +983,115 @@ fn exclusions_join_across_roots(value: &str, rejected: Option<&str>) {
         ),
         "operation S { errors: [E] }\n@mark string Z",
         1,
+        rejected,
+    );
+}
+
+#[test_case(":test", "server", Some("example#S"); "nested existence keeps an incompatible exclusion")]
+#[test_case(":in", "server", Some("example#S"); "nested membership keeps an incompatible exclusion")]
+#[test_case(":test", "client", None; "nested existence permits a repeated exclusion")]
+#[test_case(":in", "client", None; "nested membership permits a repeated exclusion")]
+fn nested_root_exclusion(predicate: &str, excluded: &str, rejected: Option<&str>) {
+    check_guarded_selection(
+        &format!(
+            "operation{predicate}(:root(operation:not(-[error]-> [trait|error=client]))):not(-[error]-> [trait|error={excluded}])"
+        ),
+        MISSING_ERROR,
+        1,
+        rejected,
+    );
+}
+
+#[test_case(":test", "client", None; "existence retains ordinary evidence through an identity union")]
+#[test_case(":in", "client", None; "membership retains ordinary evidence through an identity union")]
+#[test_case(":test", "server", Some("example#S"); "identity union cannot hide incompatible existence guards")]
+#[test_case(":in", "server", Some("example#S"); "identity union cannot hide incompatible membership guards")]
+fn preserving_union_after_nested_exclusion(
+    predicate: &str,
+    excluded: &str,
+    rejected: Option<&str>,
+) {
+    check_guarded_selection(
+        &format!(
+            "operation{predicate}(:root(operation:not(-[error]-> [trait|error=client])):is(operation)):not(-[error]-> [trait|error={excluded}])"
+        ),
+        MISSING_ERROR,
+        1,
+        rejected,
+    );
+}
+
+#[test_case("", "B", None; "recursive roots reuse one factored guard")]
+#[test_case(":test(:root(operation:not(-[error]-> [trait|error=server])))", "B", None; "recursive roots retain two different satisfiable factors")]
+#[test_case(":test(:root(operation:not(-[error]-> [trait|error=server])))", "A", Some("example#S"); "recursive roots retain conflicting factors on one error")]
+fn recursive_guard_factors_converge(second: &str, other_error: &str, rejected: Option<&str>) {
+    check_guarded_selection(
+        &format!(
+            "[id|name=S] :recursive(:test(:root(operation:not(-[error]-> [trait|error=client]))){second} :root(operation))"
+        ),
+        &format!("@mark operation S {{ errors: [A] }}\noperation T {{ errors: [{other_error}] }}"),
+        2,
+        rejected,
+    );
+}
+
+#[test_case("B", None; "alternating recursive branches retain distinct factors")]
+#[test_case("A", None; "either recursive branch can provide a satisfiable exclusion")]
+fn recursive_guard_alternatives_converge(other_error: &str, rejected: Option<&str>) {
+    check_guarded_selection(
+        "[id|name=S] :recursive(:is(:test(:root(operation:not(-[error]-> [trait|error=client]))) :root(operation), :test(:root(operation:not(-[error]-> [trait|error=server]))) :root(operation)))",
+        &format!("@mark operation S {{ errors: [A] }}\noperation T {{ errors: [{other_error}] }}"),
+        2,
+        rejected,
+    );
+}
+
+#[test_case("client", "", Some("example#S"); "an isolated positive arm remains conditional")]
+#[test_case("client", ":not(-[error]-> [trait|error=server])", Some("example#S"); "duplicate exclusion cannot discharge a positive arm")]
+#[test_case("client", ":not(-[error]-> [trait|error=client])", Some("example#S"); "opposite exclusion cannot discharge a positive arm")]
+#[test_case("client,server", "", None; "an exhaustive positive arm permits uncertain exclusion")]
+#[test_case("client,server", ":not(-[error]-> [trait|error=server])", None; "duplicate exclusion preserves an exhaustive positive arm")]
+fn exclusions_preserve_positive_union_arms(values: &str, suffix: &str, rejected: Option<&str>) {
+    check_guarded_selection(
+        &format!(
+            "operation:is(:test(-[error]-> [trait|error={values}]):not(-[error]-> [trait|error=server])){suffix}"
+        ),
+        MISSING_ERROR,
+        1,
+        rejected,
+    );
+}
+
+#[test_case(1, Some("example#Z"); "a shared endpoint cannot satisfy opposite exclusions")]
+#[test_case(256, None; "256 independent guarded root inputs")]
+#[test_case(512, None; "512 independent guarded root inputs")]
+#[test_case(1024, None; "1024 independent guarded root inputs")]
+fn shared_root_exclusions_stay_factored(count: usize, rejected: Option<&str>) {
+    let mut body = String::from("@mark string Z\n");
+    for id in 0..count {
+        writeln!(body, "operation S{id} {{ errors: [E{id}] }}").unwrap();
+    }
+    check_guarded_selection(
+        "operation:not(-[error]-> [trait|error=client]) :root(operation):not(-[error]-> [trait|error=server]) :root(string)",
+        &body,
+        count,
+        rejected,
+    );
+}
+
+#[test_case(1, Some("example#S0"); "one output has conflicting exclusions")]
+#[test_case(256, None; "256 independent guarded root exits")]
+#[test_case(512, None; "512 independent guarded root exits")]
+#[test_case(1024, None; "1024 independent guarded root exits")]
+fn distinct_root_exclusions_stay_factored(count: usize, rejected: Option<&str>) {
+    let mut body = String::from("@mark ");
+    for id in 0..count {
+        writeln!(body, "operation S{id} {{ errors: [E{id}] }}").unwrap();
+    }
+    check_guarded_selection(
+        "operation:not(-[error]-> [trait|error=client]) :root(operation):not(-[error]-> [trait|error=server])",
+        &body,
+        count,
         rejected,
     );
 }
