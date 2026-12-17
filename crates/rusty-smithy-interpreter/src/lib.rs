@@ -587,6 +587,7 @@ struct ValidationSources {
     enum_values: BTreeMap<String, SourceRange>,
     indexes: indexes::IndexLocations,
     failed_indexes: HashSet<String>,
+    conflicting_indexes: HashSet<String>,
 }
 
 impl ValidationSources {
