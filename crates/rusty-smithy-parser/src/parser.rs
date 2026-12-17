@@ -5,8 +5,8 @@ use std::fmt;
 use std::ops::Range;
 
 use rusty_smithy_ast::{
-    Document, Member, Node, Shape, ShapeKind, SimpleType, SpannedText, Statement, StatementKind,
-    Target, Version,
+    Document, Member, Shape, ShapeKind, SimpleType, SpannedText, Statement, StatementKind, Target,
+    Version,
 };
 
 use crate::lexer::{Kind, Token, next_token};
@@ -67,7 +67,8 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
             let start = parser.advance().start;
             let _ = parser.expect(Kind::Space, "expected space after use")?;
             let first = parser.expect(Kind::Identifier, "expected namespace identifier")?;
-            let id = parser.parse_shape_id(first, IdContext::Import)?;
+            let id = parser.parse_absolute_root_id(first, "expected imported shape name")?;
+            let _ = parser.advance();
             statements.push(Statement {
                 span: start..id.end,
                 kind: StatementKind::Use(parser.name(id)),
@@ -90,13 +91,6 @@ fn documentation_statement(comment: SpannedText) -> Statement {
         span: comment.span,
         kind: StatementKind::Documentation(comment.value),
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum IdContext {
-    Import,
-    Target,
-    Node,
 }
 
 struct Parser<'a> {
@@ -135,10 +129,15 @@ impl Parser<'_> {
         std::mem::replace(&mut self.current, next).span
     }
 
-    fn expect(&mut self, kind: Kind, message: &'static str) -> Result<Range<usize>, ParseError> {
+    fn require(&self, kind: Kind, message: &'static str) -> Result<(), ParseError> {
         if self.current.kind != kind {
             return Err(self.error(message));
         }
+        Ok(())
+    }
+
+    fn expect(&mut self, kind: Kind, message: &'static str) -> Result<Range<usize>, ParseError> {
+        self.require(kind, message)?;
         Ok(self.advance())
     }
 
@@ -190,27 +189,16 @@ impl Parser<'_> {
         Ok(span)
     }
 
-    fn parse_shape_id(
+    // Leaves the shape name current so a node can validate before advancing.
+    fn parse_absolute_root_id(
         &mut self,
         first: Range<usize>,
-        context: IdContext,
+        missing_name: &'static str,
     ) -> Result<Range<usize>, ParseError> {
-        let mut span = first;
-        if context == IdContext::Import || matches!(self.current.kind, Kind::Dot | Kind::Hash) {
-            span = self.parse_namespace_tail(span)?;
-            let _ = self.expect(Kind::Hash, "expected # in absolute shape ID")?;
-            span.end = self.expect(Kind::Identifier, "expected shape name")?.end;
-        }
-        if self.current.kind == Kind::Dollar {
-            if context != IdContext::Node {
-                return Err(self.error("expected a root shape ID"));
-            }
-            let _ = self.advance();
-            span.end = self
-                .expect(Kind::Identifier, "expected member name after $")?
-                .end;
-        }
-        Ok(span)
+        let namespace = self.parse_namespace_tail(first)?;
+        let _ = self.expect(Kind::Hash, "expected # in absolute shape ID")?;
+        self.require(Kind::Identifier, missing_name)?;
+        Ok(namespace.start..self.current.span.end)
     }
 
     fn parse_shape(&mut self, has_namespace: bool) -> Result<Statement, ParseError> {
@@ -301,14 +289,14 @@ impl Parser<'_> {
             return Err(self.error("inline collections require Smithy 2.1"));
         }
         let first = self.expect(Kind::Identifier, "expected member target")?;
-        let first_end = first.end;
-        let id = self.parse_shape_id(first, IdContext::Target)?;
-        let end = id.end;
-        let text = self.name(id);
-        let target = if end > first_end {
-            Target::Absolute(text)
+        let (target, end) = if matches!(self.current.kind, Kind::Dot | Kind::Hash) {
+            let id = self.parse_absolute_root_id(first, "expected target shape name")?;
+            let _ = self.advance();
+            let end = id.end;
+            (Target::Absolute(self.name(id)), end)
         } else {
-            Target::Relative(text)
+            let end = first.end;
+            (Target::Relative(self.name(first)), end)
         };
         Ok(Member {
             span: name.start..end,
@@ -328,14 +316,11 @@ impl Parser<'_> {
             let kind = if key.value == "version" {
                 StatementKind::Version(self.parse_version()?)
             } else {
-                let value = if matches!(
+                let requires_string = matches!(
                     key.value.as_str(),
                     "operationInputSuffix" | "operationOutputSuffix"
-                ) {
-                    self.parse_operation_suffix()?
-                } else {
-                    self.parse_node(0)?
-                };
+                );
+                let value = self.parse_node(0, requires_string)?;
                 StatementKind::Control { key, value }
             };
             let span = start..self.current.span.start;
@@ -343,25 +328,6 @@ impl Parser<'_> {
             self.finish_statement(statements)?;
         }
         Ok(())
-    }
-
-    fn parse_operation_suffix(&mut self) -> Result<Node, ParseError> {
-        const EXPECTED_SUFFIX: &str = "expected string for operation suffix";
-        // A boolean or null spelling can also begin a shape ID.
-        let is_bare_keyword = self.current.kind == Kind::Identifier
-            && matches!(self.text(), "true" | "false" | "null")
-            && !self.source[self.current.span.end..].starts_with(['.', '#', '$']);
-        if self.current.kind == Kind::Number || is_bare_keyword {
-            return Err(self.error(EXPECTED_SUFFIX));
-        }
-        let value = self.parse_node(0)?;
-        if value.string_value().is_none() {
-            return Err(ParseError {
-                span: value.span,
-                message: EXPECTED_SUFFIX,
-            });
-        }
-        Ok(value)
     }
 
     fn parse_version(&mut self) -> Result<SpannedText, ParseError> {
@@ -441,6 +407,10 @@ mod tests {
     #[test_case("$operationInputSuffix: ", "true", "expected string for operation suffix"; "true suffix")]
     #[test_case("$operationOutputSuffix: ", "false", "expected string for operation suffix"; "false suffix")]
     #[test_case("$operationInputSuffix: ", "null", "expected string for operation suffix"; "null suffix")]
+    #[test_case("$operationInputSuffix: ", "[1]", "expected string for operation suffix"; "array suffix")]
+    #[test_case("$operationOutputSuffix: ", "{x: [1]}", "expected string for operation suffix"; "object suffix")]
+    #[test_case("$operationInputSuffix: [{x: ", "}", "expected node value"; "nested suffix syntax error")]
+    #[test_case("$operationOutputSuffix: [{x: 1 ", r#""\u0078""#, "duplicate object key"; "nested suffix duplicate key")]
     fn rejects_current_token_without_lexing_the_next_token(
         prefix: &str,
         token: &str,
@@ -455,7 +425,7 @@ mod tests {
         let error = parser.parse_controls(&mut Vec::new()).unwrap_err();
         assert_eq!(error.message, message);
         assert_eq!(error.span, prefix.len()..prefix.len() + token.len());
-        assert_eq!(parser.current.span, error.span);
+        assert_eq!(parser.current.span.end, error.span.end);
     }
 
     #[test_case("$\"\"\"\nversion\"\"\": \"2.0\"", "\"\"\"\nversion\"\"\""; "text block key")]
