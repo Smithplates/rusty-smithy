@@ -49,10 +49,13 @@ The [selector grammar](https://smithy.io/2.0/spec/selectors.html#grammar)
 distinguishes quoted path values from function properties. Rust looks up
 `'(length)'`, `'(keys)'`, and `'(values)'` as literal object keys. Pinned
 Java dispatches them as functions even when quoted and rejects whitespace
-inside function parentheses, which the grammar permits between tokens.
+inside attribute-function parentheses or after `:` before a selector-function
+name. The grammar permits whitespace between those tokens.
 
 During error recovery, Rust defers a trait-target error if the selector
 matches after restoring an unresolved relationship with its known target
-category, or adding anonymous member or service relationships for a failed
-mixin expansion. Recovery does not supply missing attributes or start
-selectors at placeholder shapes.
+category, or adding anonymous inherited relationships for a failed mixin
+expansion. For an application on a member with an unresolved target, Rust
+also checks possible data target kinds. It still reports independent
+mismatches such as a wrong member name; pinned Java skips those checks.
+Recovery does not supply missing attributes or start selectors at placeholders.

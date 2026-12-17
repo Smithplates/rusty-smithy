@@ -2,6 +2,23 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{EntityRef, Model, ResolvedShape, Traits, prelude};
 
+static NO_TRAITS: Traits = Traits::new();
+
+fn has_member_targets(kind: &str) -> bool {
+    !matches!(kind, "enum" | "intEnum")
+}
+
+fn target_kind(label: &str) -> &'static str {
+    match label {
+        "input" | "output" | "error" => "structure",
+        "member" => "member",
+        "resource" => "resource",
+        "identifier" => "string",
+        "" | "property" => "dataType",
+        _ => "operation",
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Vertex<'a> {
     pub id: String,
@@ -65,7 +82,7 @@ impl<'a> Graph<'a> {
         for shape in prelude::SHAPES {
             let id = format!("smithy.api#{}", shape.name);
             for member in shape.members {
-                let target = (!matches!(shape.kind, "enum" | "intEnum")).then_some(member.target);
+                let target = has_member_targets(shape.kind).then_some(member.target);
                 graph.member(&id, member.name, target);
             }
         }
@@ -118,7 +135,6 @@ impl<'a> Graph<'a> {
     }
 
     pub(super) fn with_missing_edges(&self, unavailable: &BTreeSet<&str>) -> Option<Self> {
-        static NO_TRAITS: Traits = Traits::new();
         if self.missing.is_empty() && unavailable.is_empty() {
             return None;
         }
@@ -127,13 +143,7 @@ impl<'a> Graph<'a> {
         // Starting shapes, lookup by ID, and the resolved model stay unchanged.
         let mut missing_targets = BTreeMap::new();
         for &(owner, label, target) in &self.missing {
-            let kind = match label {
-                "input" | "output" | "error" => "structure",
-                "resource" => "resource",
-                "identifier" => "string",
-                "" | "property" => "dataType",
-                _ => "operation",
-            };
+            let kind = target_kind(label);
             let dest = *missing_targets.entry((target, kind)).or_insert_with(|| {
                 let dest = graph.nodes.len();
                 graph.push(target.into(), kind, &NO_TRAITS);
@@ -145,24 +155,37 @@ impl<'a> Graph<'a> {
             let Some(&owner) = self.ids.get(*id) else {
                 continue;
             };
-            let inherited: &[(&str, &str)] = match self.nodes[owner].kind {
-                "structure" | "union" | "list" | "map" | "enum" | "intEnum" => {
-                    &[("member", "member")]
-                }
-                "service" => &[
-                    ("operation", "operation"),
-                    ("resource", "resource"),
-                    ("error", "structure"),
-                ],
+            let kind = self.nodes[owner].kind;
+            let inherited: &[&str] = match kind {
+                "structure" | "union" | "list" | "map" | "enum" | "intEnum" => &["member"],
+                "service" => &["operation", "resource", "error"],
+                "operation" => &["error"],
                 _ => &[],
             };
-            for &(label, kind) in inherited {
-                let dest = graph.nodes.len();
-                graph.push(String::new(), kind, &NO_TRAITS);
-                graph.link(owner, label, dest);
+            for &label in inherited {
+                let dest = graph.anonymous_edge(owner, label);
+                if label == "member" && has_member_targets(kind) {
+                    let _ = graph.anonymous_edge(dest, "");
+                }
             }
         }
         (graph.nodes.len() != self.nodes.len()).then_some(graph)
+    }
+
+    fn anonymous_edge(&mut self, source: usize, label: &'static str) -> usize {
+        let dest = self.nodes.len();
+        self.push(String::new(), target_kind(label), &NO_TRAITS);
+        self.link(source, label, dest);
+        dest
+    }
+
+    pub(super) fn missing_member_targets(&self) -> impl Iterator<Item = usize> + '_ {
+        (self.root_count..self.nodes.len()).filter(|&i| {
+            self.nodes[i]
+                .reverse
+                .iter()
+                .any(|&(label, member)| label.is_empty() && self.nodes[member].unresolved_member)
+        })
     }
 
     fn member(&mut self, root: &str, name: &str, target: Option<&'a str>) {
@@ -202,8 +225,8 @@ impl<'a> Graph<'a> {
             }
             _ => {
                 for member in shape.members() {
-                    let target = (!matches!(shape, ResolvedShape::Enum(..)))
-                        .then_some(member.target.as_str());
+                    let target =
+                        has_member_targets(shape.keyword()).then_some(member.target.as_str());
                     self.member(id, &member.name, target);
                 }
             }
