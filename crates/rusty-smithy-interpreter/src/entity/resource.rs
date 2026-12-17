@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusty_smithy_ast::Lifecycle;
 
-use super::{Relationship, Report, ResolvedResource};
+use super::{Relationship, Report, ResolvedResource, ResourceBindingCheck};
 use crate::{DiagnosticKind, MetadataValue, Model, ResolvedShape, Traits, mixins::namespace};
 
 const RESOURCE_IDENTIFIER: &str = "smithy.api#resourceIdentifier";
@@ -128,7 +128,7 @@ impl Model {
         id: &str,
         resource: &ResolvedResource,
         inherited: Option<&BTreeSet<&str>>,
-        incomplete: Option<&BTreeSet<String>>,
+        pass: (Option<&BTreeSet<String>>, ResourceBindingCheck),
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
         let identifiers: BTreeSet<_> = resource
@@ -162,7 +162,7 @@ impl Model {
                 }
             }
         }
-        self.check_operation_bindings(id, resource, inherited, incomplete, report)
+        self.check_operation_bindings(id, resource, inherited, pass, report)
     }
 
     fn check_operation_bindings<E>(
@@ -170,7 +170,7 @@ impl Model {
         id: &str,
         resource: &ResolvedResource,
         inherited: Option<&BTreeSet<&str>>,
-        incomplete: Option<&BTreeSet<String>>,
+        (incomplete, check): (Option<&BTreeSet<String>>, ResourceBindingCheck),
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
         let mut unused: BTreeSet<_> = resource.properties.keys().map(String::as_str).collect();
@@ -227,7 +227,8 @@ impl Model {
                 let role = edge.role;
                 let collection = matches!(role, "create" | "list" | "collectionOperations");
                 let invalid_binding = !(partial_input && op.input == crate::UNIT)
-                    && checked_bindings.insert(collection)
+                    && (check == ResourceBindingCheck::Evidence
+                        || checked_bindings.insert(collection))
                     && input.violates_binding(resource, inherited, collection, partial_input);
                 if invalid_binding
                     || (!partial_operation && !self.has_lifecycle_traits(role, target))
@@ -276,7 +277,7 @@ impl Model {
         Ok(())
     }
 
-    pub(crate) fn has_lifecycle_traits(&self, role: &str, target: &str) -> bool {
+    fn has_lifecycle_traits(&self, role: &str, target: &str) -> bool {
         let Some(role) = Lifecycle::from_keyword(role) else {
             return true;
         };

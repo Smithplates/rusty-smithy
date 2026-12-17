@@ -144,10 +144,12 @@ reports only relationship events for those broken models and reports
 `TraitTarget` once the operation and member references are fixed.
 
 A rejected member target cannot supply a typed placeholder to a
-service-operation-dependent match. A genuinely unresolved member retains
-its possible target kinds. Lifecycle bindings must also satisfy their
-trait requirements, such as `@readonly` on `read` and `list` and
-`@idempotent` on `put`. Excluded edges remain visible under negation.
+service-operation-dependent match, including an inaccessible private target
+reported as `UnknownTarget`. A genuinely unresolved member retains its
+possible target kinds. Resource operation bindings must satisfy their
+identifier and lifecycle trait requirements. A diagnostic shared by several
+roles excludes each invalid edge, and excluded edges remain visible under
+negation.
 
 With `operations: [Missing]`, `resources: [R]`, and
 `resource R { operations: [Read] }`, the selector

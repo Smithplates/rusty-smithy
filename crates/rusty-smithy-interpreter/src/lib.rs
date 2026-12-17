@@ -1261,7 +1261,13 @@ fn validate_relationships<'a, E>(
     entities.check(
         declarations,
         |_| None,
-        |report| model.check_resource_bindings(incomplete.as_deref(), report),
+        |report| {
+            model.check_resource_bindings(
+                incomplete.as_deref(),
+                entity::ResourceBindingCheck::Diagnostics,
+                report,
+            )
+        },
         &mut |d| collect(d, emit),
     )?;
     model.check_conflicts(location, sources, emit)?;
@@ -1461,7 +1467,7 @@ impl<'d> FileResolver<'_, 'd> {
         is_absolute: bool,
         is_inline_leaf: bool,
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> (String, bool) {
+    ) -> Result<String, target::MemberTargetFailure> {
         let namespace = self.state.namespace;
         let (target, root, import) = if is_absolute {
             (
@@ -1483,26 +1489,35 @@ impl<'d> FileResolver<'_, 'd> {
             .and_then(|file| self.declarations.get(&target)?.in_file(file))
             .map(RootKind::of_declaration)
             .or(root);
-        let kind = match root.filter(|_| !is_member_id(&target)) {
+        let rejected = |kind| (kind, target::MemberTargetFailure::Rejected);
+        let (kind, failure) = match root.filter(|_| !is_member_id(&target)) {
             Some(_)
                 if self.has_trait(&target, "smithy.api#private")
                     && target.split_once('#').map(|(ns, _)| ns) != Some(namespace) =>
             {
-                DiagnosticKind::UnknownTarget(target)
+                rejected(DiagnosticKind::UnknownTarget(target))
             }
-            Some(RootKind::Trait) => DiagnosticKind::TraitTarget(target),
-            Some(_) if self.has_trait(&target, TRAIT_ID) => DiagnosticKind::TraitTarget(target),
+            Some(RootKind::Trait) => rejected(DiagnosticKind::TraitTarget(target)),
+            Some(_) if self.has_trait(&target, TRAIT_ID) => {
+                rejected(DiagnosticKind::TraitTarget(target))
+            }
             Some(_) if self.has_trait(&target, mixins::MIXIN) => {
-                DiagnosticKind::MixinTarget(target)
+                rejected(DiagnosticKind::MixinTarget(target))
             }
             Some(kind)
                 if matches!(kind, RootKind::ServiceType)
                     || operation::is_io(|id| self.has_trait(&target, id)) =>
             {
-                DiagnosticKind::InvalidMemberTarget(target)
+                rejected(DiagnosticKind::InvalidMemberTarget(target))
             }
-            Some(_) => return (target, false),
-            None => DiagnosticKind::UnknownTarget(target),
+            Some(_) => return Ok(target),
+            None if prelude::lookup(&target).is_some() => {
+                rejected(DiagnosticKind::UnknownTarget(target))
+            }
+            None => (
+                DiagnosticKind::UnknownTarget(target.clone()),
+                target::MemberTargetFailure::Unresolved(target),
+            ),
         };
         diagnostics.push(Diagnostic {
             kind,
@@ -1510,7 +1525,7 @@ impl<'d> FileResolver<'_, 'd> {
             related: import.map(|target| SourceRange::new(self.source, &target.span)),
         });
         // A rejected spelling must not become an edge to a generated shape.
-        (String::new(), true)
+        Err(failure)
     }
 }
 

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::ops::Range;
 
-use rusty_smithy_ast::{MAX_INLINE_DEPTH, Shape, ShapeKind, Target};
+use rusty_smithy_ast::{MAX_INLINE_DEPTH, Member, Shape, ShapeKind, SpannedText, Target};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, FileResolver, MetadataValue, Model, ResolvedMember,
@@ -240,27 +240,29 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
     fn record_member_target_failure(
         &mut self,
         id: &str,
-        name: &str,
-        target: &Target,
-        diagnostic: Option<&Diagnostic>,
+        member: &Member,
+        (failure, diagnostic): (Option<MemberTargetFailure>, Option<&Diagnostic>),
     ) {
-        let failure = match diagnostic.map(|d| &d.kind) {
-            Some(DiagnosticKind::UnknownTarget(missing))
-                if !matches!(target, Target::List { .. } | Target::Map { .. }) =>
-            {
-                MemberTargetFailure::Unresolved(missing.clone())
+        let failure = failure.or_else(|| match diagnostic.map(|d| &d.kind) {
+            Some(DiagnosticKind::UnknownTarget(missing)) => {
+                Some(MemberTargetFailure::Unresolved(missing.clone()))
             }
             Some(
                 DiagnosticKind::InvalidMemberTarget(_)
                 | DiagnosticKind::TraitTarget(_)
                 | DiagnosticKind::MixinTarget(_),
-            ) => MemberTargetFailure::Rejected,
-            _ => return,
-        };
-        let _ = self
-            .member_target_failures
-            .entry(format!("{id}${name}"))
-            .or_insert(failure);
+            ) => Some(MemberTargetFailure::Rejected),
+            _ => None,
+        });
+        if let Some(failure) = failure
+            && !(matches!(failure, MemberTargetFailure::Unresolved(_))
+                && matches!(member.target, Target::List { .. } | Target::Map { .. }))
+        {
+            let _ = self
+                .member_target_failures
+                .entry(format!("{id}${}", member.name.value))
+                .or_insert(failure);
+        }
     }
 
     fn resolve_members(
@@ -296,6 +298,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                     |(names, _)| names.contains(name),
                 );
             let mut rejected_fields = Vec::new();
+            let mut failure = None;
             let (target, rejected, inline) = if let Target::Elided(span) = &member.target {
                 let result = file.elide(
                     &binding,
@@ -340,10 +343,10 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 // Preserve a malformed member without inventing a Unit edge.
                 (String::new(), true, Aggregate::default())
             } else {
-                self.resolve(file, &member.target, 0, diagnostics)
+                self.resolve(file, &member.target, 0, &mut failure, diagnostics)
             };
             if parents.is_none() {
-                self.record_member_target_failure(id, name, &member.target, diagnostics.get(start));
+                self.record_member_target_failure(id, member, (failure, diagnostics.get(start)));
             }
             aggregate.add_inline(index, inline);
             // A caller-edited AST may repeat a local declaration. Diagnose it
@@ -351,12 +354,8 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
             if (is_mixed || parents.is_some())
                 && let Some(previous) = local_names.insert(name, &member.name.span)
             {
-                let member_id = format!("{id}${name}");
-                diagnostics.push(Diagnostic {
-                    kind: DiagnosticKind::MemberCaseConflict(member_id.clone(), member_id),
-                    primary: SourceRange::new(file.source, &member.name.span),
-                    related: Some(SourceRange::new(file.source, previous)),
-                });
+                let error = repeated_member_error(id, file.source, &member.name, previous);
+                diagnostics.push(error);
                 if is_mixed {
                     continue;
                 }
@@ -407,6 +406,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         file: &FileResolver<'_, 'a>,
         target: &'a Target,
         depth: usize,
+        failure: &mut Option<MemberTargetFailure>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> (String, bool, Aggregate<'a>) {
         let mut aggregate = Aggregate::default();
@@ -421,13 +421,18 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
             }
             Target::EnumValue(_) => return (UNIT.into(), false, aggregate),
             Target::Absolute(text) | Target::Relative(text) => {
-                let (id, rejected) = file.resolve_member_target(
+                return match file.resolve_member_target(
                     text,
                     matches!(target, Target::Absolute(_)),
                     depth != 0,
                     diagnostics,
-                );
-                return (id, rejected, aggregate);
+                ) {
+                    Ok(id) => (id, false, aggregate),
+                    Err(reason) => {
+                        let _ = failure.get_or_insert(reason);
+                        (String::new(), true, aggregate)
+                    }
+                };
             }
             Target::List { span, .. } | Target::Map { span, .. } if depth >= MAX_INLINE_DEPTH => {
                 diagnostics.push(Diagnostic {
@@ -443,7 +448,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         let mut complete = true;
         let mut members = Vec::with_capacity(1 + usize::from(second.is_some()));
         for (index, (name, child)) in std::iter::once(first).chain(second).enumerate() {
-            let (id, rejected, inline) = self.resolve(file, child, depth + 1, diagnostics);
+            let (id, rejected, inline) = self.resolve(file, child, depth + 1, failure, diagnostics);
             aggregate.add_inline(index, inline);
             complete &= !rejected;
             members.push(ResolvedMember {
@@ -499,6 +504,20 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
             },
         ));
         (resolved, !complete, aggregate)
+    }
+}
+
+fn repeated_member_error(
+    id: &str,
+    source: &str,
+    name: &SpannedText,
+    previous: &Range<usize>,
+) -> Diagnostic {
+    let member_id = format!("{id}${}", name.value);
+    Diagnostic {
+        kind: DiagnosticKind::MemberCaseConflict(member_id.clone(), member_id),
+        primary: SourceRange::new(source, &name.span),
+        related: Some(SourceRange::new(source, previous)),
     }
 }
 

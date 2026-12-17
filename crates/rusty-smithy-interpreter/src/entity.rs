@@ -270,6 +270,13 @@ impl Locations {
 
 type Report<'a, E> = dyn FnMut(&str, Relationship<'_>, DiagnosticKind) -> Result<(), E> + 'a;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResourceBindingCheck {
+    Diagnostics,
+    // Evidence needs every invalid edge, including roles sharing a diagnostic.
+    Evidence,
+}
+
 impl Model {
     pub(super) fn forbids_entity_relationships(&self, id: &str, entity: EntityRef<'_>) -> bool {
         matches!(entity, EntityRef::Resource(_)) && self.is_mixin(id)
@@ -283,7 +290,7 @@ impl Model {
         let report: &mut Report<'_, _> = &mut |_, _, kind| Err(kind);
         self.check_entity_targets(None, report)?;
         self.check_entity_graph(None, report)?;
-        self.check_resource_bindings(None, report)
+        self.check_resource_bindings(None, ResourceBindingCheck::Diagnostics, report)
     }
 
     pub(super) fn check_entity_targets<E>(
@@ -404,6 +411,7 @@ impl Model {
     pub(super) fn check_resource_bindings<E>(
         &self,
         incomplete: Option<&BTreeSet<String>>,
+        check: ResourceBindingCheck,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
         self.check_explicit_identifiers(report)?;
@@ -412,7 +420,13 @@ impl Model {
             if let ResolvedShape::Resource(resource) = shape
                 && !self.is_mixin(id)
             {
-                self.check_resource(id, resource, inherited.get(id.as_str()), incomplete, report)?;
+                self.check_resource(
+                    id,
+                    resource,
+                    inherited.get(id.as_str()),
+                    (incomplete, check),
+                    report,
+                )?;
             }
         }
         Ok(())
