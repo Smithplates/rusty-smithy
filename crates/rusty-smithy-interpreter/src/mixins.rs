@@ -6,9 +6,9 @@ use std::ops::Range;
 use rusty_smithy_ast::{EnumKind, Target, is_valid_absolute_root_id};
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value,
-    Model, ResolvedMember, ResolvedService, ResolvedShape, SourceRange, Traits, ValidationSources,
-    defaults,
+    Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, IntroducedBindings,
+    MetadataValue as Value, Model, ResolvedMember, ResolvedService, ResolvedShape, SourceRange,
+    Traits, ValidationSources, defaults,
     indexes::{IDX, is_constructible_trait},
     operation, prelude,
     reconcile::{MixinRejections, Rejections},
@@ -1092,7 +1092,8 @@ impl Model {
     }
 
     /// Expand the ordered mixin relationships. For consumers with a nonempty
-    /// parent list, replay locally introduced applications, members and bindings.
+    /// parent list, replay locally introduced applications, members, service
+    /// bindings and operation errors. Operation input and output stay local.
     /// Resource-backed elisions survive in memory. Sparse JSON and IDL omit
     /// inherited elisions, so reloading cannot recover their resource targets.
     /// Consumers whose parent lists are absent or empty keep their effective
@@ -1270,15 +1271,18 @@ impl Model {
             if !parents.contains_key(id.as_str()) {
                 continue;
             }
-            let Some(shape) = self.shapes.get_mut(&id).filter(|shape| {
-                matches!(
-                    local,
-                    ResolvedShape::Operation(_) | ResolvedShape::Service(_)
-                ) && shape.keyword() == local.keyword()
-            }) else {
-                return Err(Kind::MixinConflict(id));
-            };
-            *shape = local;
+            match (self.shapes.get_mut(&id), local) {
+                (Some(ResolvedShape::Service(service)), IntroducedBindings::Service(local)) => {
+                    *service = local;
+                }
+                (
+                    Some(ResolvedShape::Operation(operation)),
+                    IntroducedBindings::Operation(errors),
+                ) => {
+                    operation.errors = errors;
+                }
+                _ => return Err(Kind::MixinConflict(id)),
+            }
         }
         Ok(())
     }
@@ -1511,13 +1515,10 @@ impl Model {
     }
 
     fn retain_bindings(&mut self, id: &str) {
-        if let Some(shape @ (ResolvedShape::Service(_) | ResolvedShape::Operation(_))) =
-            self.shapes.get(id)
+        if !self.introduced_bindings.contains_key(id)
+            && let Some(local) = self.shapes.get(id).and_then(IntroducedBindings::capture)
         {
-            let _ = self
-                .introduced_bindings
-                .entry(id.into())
-                .or_insert_with(|| shape.clone());
+            drop(self.introduced_bindings.insert(id.into(), local));
         }
     }
 

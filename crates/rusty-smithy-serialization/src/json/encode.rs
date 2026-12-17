@@ -1,7 +1,7 @@
 use rusty_smithy_ast::{EnumKind, SimpleType};
 use rusty_smithy_interpreter::{
-    ENUM_VALUE, EntityRef, MemberIter, MetadataValue, Model, ModelVisitor, ResolvedOperation,
-    ResolvedShape, Traits,
+    ENUM_VALUE, EntityRef, MemberIter, MetadataValue, Model, ModelVisitor, OperationRef,
+    ResolvedOperation, ResolvedShape, Traits,
 };
 use serde::{Serialize, Serializer, ser, ser::SerializeMap};
 use serde_json::value::RawValue;
@@ -240,10 +240,11 @@ impl<'a> ModelVisitor<'a> for JsonModel<'a> {
         Ok(())
     }
 
-    fn visit_operation(
+    fn visit_operation_bindings(
         &mut self,
         id: &'a str,
-        operation: &'a ResolvedOperation,
+        operation: OperationRef<'a>,
+        _effective: &ResolvedOperation,
     ) -> Result<(), Self::Error> {
         self.add_shape(id, "operation", None, crate::operation_fields(operation));
         Ok(())
