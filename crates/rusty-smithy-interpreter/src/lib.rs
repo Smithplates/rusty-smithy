@@ -923,11 +923,9 @@ fn assemble_pass<'d, E>(
     ));
     let selected = graph.as_ref().and_then(|checks| checks.selected);
     if selected.is_none() {
-        expansion.local_mixins.check_enum_occurrences(
-            &declarations,
-            &mut sources.defaults.enum_wires,
-            emit,
-        )?;
+        expansion
+            .local_mixins
+            .check_enum_occurrences(&declarations, &model, &mut sources, emit)?;
     }
     let private_bindings = std::mem::take(&mut expansion.private_bindings);
     let local_mixins = std::mem::take(&mut expansion.local_mixins);
