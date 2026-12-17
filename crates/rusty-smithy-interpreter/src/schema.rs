@@ -1,5 +1,6 @@
 //! Validate effective trait nodes against user definitions and the private prelude graph.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::fmt::Write as _;
@@ -573,7 +574,7 @@ impl<'model, E> Visitor<'model, '_, E> {
         };
         if let Some(reason) = constraint_error(self.model, self.cache, shape.kind, value, effective)
         {
-            self.invalid(format!("{path}: {reason}"))?;
+            self.invalid(format!("{path}: {}", reason.into_reason()))?;
         }
         match value {
             Value::Array(items) => {
@@ -783,24 +784,50 @@ fn absolute_id(text: &str) -> Result<ShapeId<'_>, String> {
     }
 }
 
-fn constraint_error<'a>(
+pub(super) enum ConstraintError<'a> {
+    InvalidBlobEncoding,
+    Violation(String),
+    Bound {
+        constraint: &'static str,
+        name: &'static str,
+        limit: &'a str,
+        actual: Cow<'a, str>,
+    },
+}
+
+impl ConstraintError<'_> {
+    pub(super) fn into_reason(self) -> String {
+        match self {
+            Self::InvalidBlobEncoding => "invalid Base64 blob".into(),
+            Self::Violation(reason) => reason,
+            Self::Bound {
+                constraint,
+                name,
+                limit,
+                actual,
+            } => format!("{constraint} {name} {limit}, found {actual}"),
+        }
+    }
+}
+
+pub(super) fn constraint_error<'a: 'value, 'value>(
     model: &'a Model,
     cache: &mut ValidationCache<'a>,
     kind: &'static str,
-    value: &Value,
+    value: &'value Value,
     effective: impl Fn(&'static str) -> Option<&'a Value>,
-) -> Option<String> {
+) -> Option<ConstraintError<'value>> {
     let length = match (kind, value) {
         ("blob", Value::String(text)) => match defaults::base64_len(text) {
             Some(length) => Some(length),
-            None => return Some("invalid Base64 blob".into()),
+            None => return Some(ConstraintError::InvalidBlobEncoding),
         },
         ("string" | "enum", Value::String(text)) => {
             if let Some(definition @ Value::Object(config)) = effective(ID_REF)
                 && cache.is_valid_prelude_trait(ID_REF, definition)
                 && let Some(reason) = cache.id_ref_error(model, text, config)
             {
-                return Some(reason);
+                return Some(ConstraintError::Violation(reason));
             }
             if kind == "string"
                 && let Some(definition) = effective(ENUM)
@@ -808,7 +835,9 @@ fn constraint_error<'a>(
                 && !index.wires.contains(text.as_str())
                 && cache.is_valid_prelude_trait(ENUM, definition)
             {
-                return Some(format!("{text:?} is not a member of {ENUM}"));
+                return Some(ConstraintError::Violation(format!(
+                    "{text:?} is not a member of {ENUM}"
+                )));
             }
             if let Some(node @ Value::String(pattern)) = effective(PATTERN)
                 && let Ok(regex) = cache.compile_pattern(node, pattern)
@@ -817,7 +846,9 @@ fn constraint_error<'a>(
                     .next()
                     .is_none()
             {
-                return Some(format!("does not match pattern {pattern:?}"));
+                return Some(ConstraintError::Violation(format!(
+                    "does not match pattern {pattern:?}"
+                )));
             }
             effective(LENGTH).map(|_| text.chars().count())
         }
@@ -828,7 +859,7 @@ fn constraint_error<'a>(
     if let Some(length) = length {
         return cache
             .bounds(LENGTH, None, effective(LENGTH)?)?
-            .value_error(LENGTH, &length.to_string());
+            .value_error(LENGTH, length.to_string().into());
     }
     let bounds = effective(RANGE)?;
     if !matches!(
@@ -847,7 +878,7 @@ fn constraint_error<'a>(
     }
     cache
         .bounds(RANGE, Some(kind), bounds)?
-        .value_error(RANGE, node_text(value)?)
+        .value_error(RANGE, node_text(value)?.into())
 }
 
 fn node_text(value: &Value) -> Option<&str> {
@@ -951,7 +982,14 @@ impl<'a> Bounds<'a> {
         None
     }
 
-    fn value_error(&self, constraint: &str, actual: &str) -> Option<String> {
+    fn value_error<'value>(
+        &self,
+        constraint: &'static str,
+        actual: Cow<'value, str>,
+    ) -> Option<ConstraintError<'value>>
+    where
+        'a: 'value,
+    {
         if self.has_malformed_limit || self.error.is_some() {
             return None;
         }
@@ -961,25 +999,27 @@ impl<'a> Bounds<'a> {
             ("max", Ordering::Greater, &self.max),
         ] {
             let Some(limit) = limit else { continue };
-            if match actual {
+            if match actual.as_ref() {
                 "NaN" => {
-                    return Some(format!(
+                    return Some(ConstraintError::Violation(format!(
                         "{constraint} requires an ordered number, found NaN"
-                    ));
+                    )));
                 }
                 "Infinity" => invalid == Ordering::Greater,
                 "-Infinity" => invalid == Ordering::Less,
                 _ => {
                     number
-                        .get_or_insert_with(|| NumberParts::split(actual))
+                        .get_or_insert_with(|| NumberParts::split(&actual))
                         .compare(&limit.number)
                         == invalid
                 }
             } {
-                return Some(format!(
-                    "{constraint} {name} {}, found {actual}",
-                    limit.text
-                ));
+                return Some(ConstraintError::Bound {
+                    constraint,
+                    name,
+                    limit: limit.text,
+                    actual,
+                });
             }
         }
         None

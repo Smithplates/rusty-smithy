@@ -7,10 +7,15 @@ use crate::{
     CheckedEnums, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
     MetadataValue as Value, Model, ResolvedShape, SourceRange,
     aggregate::{Aggregate, Origin},
-    metadata, prelude,
+    metadata, prelude, schema,
 };
 
 pub(super) const ID: &str = "smithy.api#default";
+
+enum DefaultFinding<'a> {
+    Error(Kind),
+    Warning(schema::ConstraintError<'a>),
+}
 
 #[derive(Default)]
 pub(super) struct Sources {
@@ -62,48 +67,65 @@ impl Model {
         enum_values: &BTreeMap<&str, EnumValues<usize>>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
+        let mut cache = schema::ValidationCache::default();
         for (source, aggregate) in ordered {
             let Some((root, Origin::Named(origin))) = &aggregate.definition else {
                 continue;
             };
-            self.visit_defaults(root, defaults, enum_values, |index, id, kind| {
-                let primary = defaults.locations.get(id).cloned().unwrap_or_else(|| {
-                    let span = origin.member_name_span(&self.shapes[root], index);
-                    SourceRange::new(source, span)
-                });
-                let related = if matches!(kind, Kind::DefaultMismatch(_)) {
-                    index.and_then(|i| {
-                        defaults
-                            .locations
-                            .get(&self.shapes[root].members()[i].target)
-                            .cloned()
+            self.visit_defaults(
+                root,
+                defaults,
+                enum_values,
+                &mut cache,
+                |index, id, finding| {
+                    let kind = match finding {
+                        DefaultFinding::Error(kind) => kind,
+                        DefaultFinding::Warning(schema::ConstraintError::InvalidBlobEncoding) => {
+                            Kind::InvalidBlobEncoding(id.to_owned())
+                        }
+                        DefaultFinding::Warning(error) => {
+                            Kind::ZeroDefaultOutOfRange(id.to_owned(), error.into_reason())
+                        }
+                    };
+                    let primary = defaults.locations.get(id).cloned().unwrap_or_else(|| {
+                        let span = origin.member_name_span(&self.shapes[root], index);
+                        SourceRange::new(source, span)
+                    });
+                    let related = if matches!(kind, Kind::DefaultMismatch(_)) {
+                        index.and_then(|i| {
+                            defaults
+                                .locations
+                                .get(&self.shapes[root].members()[i].target)
+                                .cloned()
+                        })
+                    } else {
+                        None
+                    };
+                    emit(Diagnostic {
+                        kind,
+                        primary,
+                        related,
                     })
-                } else {
-                    None
-                };
-                emit(Diagnostic {
-                    kind,
-                    primary,
-                    related,
-                })
-            })?;
+                },
+            )?;
         }
         Ok(())
     }
 
-    fn visit_defaults<E, T>(
-        &self,
+    fn visit_defaults<'a, E, T>(
+        &'a self,
         root: &str,
         sources: &Sources,
         enum_values: &BTreeMap<&str, EnumValues<T>>,
-        mut report: impl FnMut(Option<usize>, &str, Kind) -> Result<(), E>,
+        cache: &mut schema::ValidationCache<'a>,
+        mut report: impl FnMut(Option<usize>, &str, DefaultFinding<'a>) -> Result<(), E>,
     ) -> Result<(), E> {
         let shape = &self.shapes[root];
         // Aggregate validation owns forbidden aggregate and member locations.
         if !matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
             && let Some(value) = self.default_value(root)
             && sources.is_default_known(root, root)
-            && let Some(kind) = self.default_finding(root, root, value, enum_values)
+            && let Some(kind) = self.default_finding(root, root, value, enum_values, cache)
         {
             report(None, root, kind)?;
         }
@@ -124,18 +146,28 @@ impl Model {
                 continue;
             }
             let value = self.default_value(&id);
-            if let Some(kind) = value
-                .and_then(|value| self.default_finding(&id, &member.target, value, enum_values))
-            {
-                let is_warning = matches!(kind, Kind::InvalidBlobEncoding(_));
-                report(Some(i), &id, kind)?;
-                if !is_warning {
+            let finding = value.and_then(|value| {
+                self.default_finding(&id, &member.target, value, enum_values, cache)
+            });
+            // Blob warnings precede a mismatch; zero warnings yield to it.
+            let deferred = match finding {
+                Some(
+                    kind @ DefaultFinding::Warning(schema::ConstraintError::InvalidBlobEncoding),
+                ) => {
+                    report(Some(i), &id, kind)?;
+                    None
+                }
+                Some(DefaultFinding::Warning(_)) | None => finding,
+                Some(kind) => {
+                    report(Some(i), &id, kind)?;
                     continue;
                 }
-            }
-            if sources.is_default_known(&member.target, &member.target)
-                && let Some(kind) = self.member_default_mismatch(&id, &member.target, value)
-            {
+            };
+            let mismatch = sources
+                .is_default_known(&member.target, &member.target)
+                .then(|| self.member_default_mismatch(&id, &member.target, value))
+                .flatten();
+            if let Some(kind) = mismatch.map(DefaultFinding::Error).or(deferred) {
                 report(Some(i), &id, kind)?;
             }
         }
@@ -163,23 +195,26 @@ impl Model {
         None
     }
 
-    fn default_finding<T>(
-        &self,
+    fn default_finding<'a, T>(
+        &'a self,
         id: &str,
         target: &str,
-        value: &Value,
+        value: &'a Value,
         enum_values: &BTreeMap<&str, EnumValues<T>>,
-    ) -> Option<Kind> {
+        cache: &mut schema::ValidationCache<'a>,
+    ) -> Option<DefaultFinding<'a>> {
         let shape = self.shapes.get(target);
         let catalog = prelude::lookup(target);
         let keyword = shape
             .map(ResolvedShape::keyword)
             .or_else(|| catalog.map(|shape| shape.kind))?;
         if matches!(keyword, "operation" | "service" | "resource") {
-            return Some(Kind::InvalidDefaultTarget(id.to_owned()));
+            return Some(DefaultFinding::Error(Kind::InvalidDefaultTarget(
+                id.to_owned(),
+            )));
         }
         if let Some(kind) = check_number(id, value) {
-            return Some(kind);
+            return Some(DefaultFinding::Error(kind));
         }
         let valid = match (value, shape) {
             (Value::Null, _) => id != target,
@@ -193,12 +228,30 @@ impl Model {
                     .get(ENUM_VALUE)
                     == Some(value)
             }),
-            (Value::String(text), _) if keyword == "blob" && base64_len(text).is_none() => {
-                return Some(Kind::InvalidBlobEncoding(id.to_owned()));
-            }
             _ => is_scalar_value(keyword, value),
         };
-        (!valid).then(|| Kind::InvalidDefaultValue(id.to_owned()))
+        if !valid {
+            return Some(DefaultFinding::Error(Kind::InvalidDefaultValue(
+                id.to_owned(),
+            )));
+        }
+        let member = (id != target).then(|| self.schema_traits(id));
+        let target = self.schema_traits(target);
+        let error = schema::constraint_error(self, cache, keyword, value, |key| {
+            member
+                .and_then(|traits| traits.get(key))
+                .or_else(|| target.get(key))
+        })?;
+        if matches!(error, schema::ConstraintError::InvalidBlobEncoding)
+            || matches!(value, Value::Number(number) if metadata::compare_numbers(number, "0").is_eq())
+        {
+            Some(DefaultFinding::Warning(error))
+        } else {
+            Some(DefaultFinding::Error(Kind::DefaultConstraint(
+                id.to_owned(),
+                error.into_reason(),
+            )))
+        }
     }
 }
 
@@ -209,12 +262,18 @@ impl CheckedEnums<'_> {
     /// Returns the first forbidden, incompatible or missing default.
     pub fn validate_defaults(&self) -> Result<(), Kind> {
         let sources = Sources::default();
+        let mut cache = schema::ValidationCache::default();
         for root in self.model.shapes.keys() {
-            self.model
-                .visit_defaults(root, &sources, &self.values, |_, _, kind| match kind {
-                    Kind::InvalidBlobEncoding(_) => Ok(()),
-                    _ => Err(kind),
-                })?;
+            self.model.visit_defaults(
+                root,
+                &sources,
+                &self.values,
+                &mut cache,
+                |_, _, finding| match finding {
+                    DefaultFinding::Warning(_) => Ok(()),
+                    DefaultFinding::Error(kind) => Err(kind),
+                },
+            )?;
         }
         Ok(())
     }

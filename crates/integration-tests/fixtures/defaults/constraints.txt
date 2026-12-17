@@ -1,0 +1,5 @@
+ERROR DefaultTrait 11:1
+ERROR DefaultTrait 15:18
+WARNING DefaultTrait.Target.InvalidRange 16:20
+ERROR DefaultTrait.Member.InvalidRange 18:22
+ERROR DefaultTrait 20:19

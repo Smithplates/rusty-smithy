@@ -18,6 +18,32 @@ pub(super) fn position(source: &str, offset: usize) -> String {
     format!("{line}:{column}")
 }
 
+#[test_case(0, "@default(\"z\")"; "root pattern")]
+#[test_case(1, "\"é\""; "inherited Unicode length")]
+#[test_case(2, "0"; "inherited zero warning")]
+#[test_case(3, "3"; "member range")]
+#[test_case(4, "\"\""; "member blob length")]
+fn matches_java_default_constraints(index: usize, token: &str) {
+    let source = include_str!("../../fixtures/defaults/constraints.smithy");
+    let expected = include_str!("../../fixtures/defaults/constraints.txt");
+    let doc = parse_document(source).unwrap();
+    let report = assemble_with_diagnostics(&[("constraints", &doc)]);
+    assert!(report.model.is_none());
+    assert_eq!(report.diagnostics.len(), expected.lines().count());
+    let finding = &report.diagnostics[index];
+    let event = expected.lines().nth(index).unwrap();
+    assert_eq!(&source[finding.primary.span.clone()], token);
+    assert!(event.starts_with(&format!("{} DefaultTrait", finding.severity())));
+    assert!(event.ends_with(&format!(
+        " {}",
+        position(source, finding.primary.span.start)
+    )));
+    assert!(matches!(
+        finding.kind,
+        Kind::DefaultConstraint(..) | Kind::ZeroDefaultOutOfRange(..)
+    ));
+}
+
 #[test_case("unused", true; "unused missing import permits a model")]
 #[test_case("used", false; "missing import shadows prelude")]
 #[test_case("target", false; "invalid member target")]

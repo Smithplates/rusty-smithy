@@ -411,7 +411,11 @@ impl<'a> NumberParts<'a> {
             is_negative: mantissa.starts_with('-'),
             digits,
             exponent: exponent_digits,
-            exponent_sign: if exponent.starts_with('-') { -1 } else { 1 },
+            exponent_sign: if exponent.starts_with('-') && !exponent_digits.is_empty() {
+                -1
+            } else {
+                1
+            },
             power_offset: trailing_zeros as i128 - fraction.len() as i128,
         }
     }

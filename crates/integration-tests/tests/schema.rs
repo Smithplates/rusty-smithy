@@ -441,6 +441,7 @@ fn matches_java_severities_for_trait_fields_and_omitted_map() {
 #[test_case("@trait structure t { v: U }\nunion U { a: String }\n@t(v: {b:1})", "unknown union member"; "unknown alternative")]
 #[test_case("@trait structure t { v: E }\nintEnum E { A = 1\n}\n@t(v: 2)", "intEnum value"; "integer enum")]
 #[test_case("@trait list t { member: E }\nenum E { A = \"x\"\n}\n@t([\"A\"])", "enum value"; "string enum wire value")]
+#[test_case("@trait @enum([{value: \"ok\"}]) string t\n@t(\"bad\")", "smithy.api#enum"; "deprecated enum wire value")]
 #[test_case("@trait @range(max: 1.000000000000000001) bigDecimal t\n@t(1.000000000000000002)", "range max"; "decimal precision")]
 #[test_case("@trait @range(min: -1e100000000000000000000) bigDecimal t\n@t(-1e100000000000000000001)", "range min"; "huge negative magnitude")]
 #[test_case("@trait structure t { v: Num }\n@range(max:2) integer Num\n@t(v:3)", "range max"; "target range fallback")]
@@ -1267,6 +1268,31 @@ fn reports_duplicate_at_the_contributing_apply() {
     assert!(finding.kind.to_string().contains("$[2]: duplicate item"));
 }
 
+#[test_case(r#"^a\"b$"#, "a\"b"; "escaped quote")]
+#[test_case(r#"^a\\"b$"#, "a\\\"b"; "literal backslash then quote")]
+#[test_case(r#"^a\\\"b$"#, "a\\\"b"; "literal backslash then escaped quote")]
+#[test_case(r#"^\"..\"$"#, "\"🌷\""; "supplementary character between escaped quotes")]
+fn pattern_quotes_preserve_spelling(pattern: &str, value: &str) {
+    let input = format!("{HEADER}@trait @pattern({pattern:?}) string t\n@t({value:?}) string S");
+    let doc = parse_document(&input).unwrap();
+    let model = assemble(&[("input", &doc)]).unwrap();
+    assert_eq!(
+        model.traits["example.schema#t"]["smithy.api#pattern"],
+        MetadataValue::String(pattern.into())
+    );
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+    let idl = to_idl(&model).unwrap();
+    let reloaded = parse_document(&idl["example.schema.smithy"]).unwrap();
+    assert_eq!(assemble(&[("idl", &reloaded)]).unwrap(), model);
+    let bad = parse_document(&input.replace(&format!("@t({value:?})"), "@t(\"wrong\")")).unwrap();
+    assert!(
+        assemble(&[("bad", &bad)])
+            .unwrap_err()
+            .to_string()
+            .contains("does not match pattern")
+    );
+}
+
 #[test]
 fn orders_merged_trait_findings_by_first_application() {
     let source = format!(
@@ -1285,9 +1311,10 @@ fn orders_merged_trait_findings_by_first_application() {
     assert!(flag.kind.to_string().contains("$: expected boolean"));
 }
 
-#[test]
-fn reports_invalid_pattern_without_an_application() {
-    let doc = parse_document(&format!("{HEADER}@pattern(\"[\") string Text")).unwrap();
+#[test_case("["; "unclosed class")]
+#[test_case(r#"\"\"#; "trailing backslash after quote")]
+fn reports_invalid_pattern_without_an_application(pattern: &str) {
+    let doc = parse_document(&format!("{HEADER}@pattern({pattern:?}) string Text")).unwrap();
     let error = assemble(&[("input", &doc)]).unwrap_err();
     assert!(error.to_string().contains("invalid pattern"));
 }
