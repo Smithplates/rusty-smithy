@@ -169,6 +169,7 @@ fn matches_java_severities_for_trait_fields_and_omitted_map() {
 #[test_case("@trait @pattern(\"^ok$\") string t\n@t(\"no\")", "does not match pattern"; "pattern mismatch")]
 #[test_case("@trait @pattern(\"^.$\") string t\n@t(\"🌷\")", "does not match pattern"; "flagless pattern uses UTF-16 code units")]
 #[test_case("@trait structure t { @length(max:2) v: Text }\n@pattern(\"^ok$\") string Text\n@t(v:\"no\")", "does not match pattern"; "unrelated member constraint preserves target pattern")]
+#[test_case("@enum([{value:\"target\"}]) string Text\n@trait structure t { @enum([{value:\"member\"}]) v: Text }\n@t(v:\"target\")", "$.v: \"target\" is not a member"; "member legacy enum rejects target wire value")]
 #[test_case("@trait @idRef string t\n@t(\"Relative\")", "expected absolute shape ID"; "quoted relative idRef")]
 #[test_case("@trait @idRef string t\n@t(\"bad..ns#Root\")", "expected absolute shape ID"; "malformed idRef namespace")]
 #[test_case("@trait @idRef string t\n@t(\"example.schema#Root$\")", "expected absolute shape ID"; "empty idRef member")]
@@ -206,6 +207,9 @@ fn rejects_invalid_values(body: &str, reason: &str) {
 #[test_case("@trait structure t { @range(min:0) v: Num }\n@range(min:1) integer Num\n@t(v:0)"; "member range replaces matching target bound")]
 #[test_case("@trait @range(min:\"9223372036854775808\") bigInteger t\n@t(\"9223372036854775808\")"; "quoted integer")]
 #[test_case("@trait @range(max:\"1.234567890123456789\") bigDecimal t\n@t(\"1.2345678901234567890\")"; "quoted decimal")]
+#[test_case("@trait @enum([{value:\"yes\", name:\"YES\"}]) string t\n@t(\"yes\")"; "legacy enum wire value")]
+#[test_case("@enum([{value:\"target\"}]) string Text\n@trait structure t { @enum([{value:\"member\"}]) v: Text }\n@t(v:\"member\")"; "member legacy enum replaces target enum")]
+#[test_case("@range(min: 2) intEnum E { ONE = 1\n}\n@trait structure t { @range(min: 1) v: E }\n@t(v: 1)"; "member range replaces intEnum target range")]
 #[test_case("@trait @length(min:1 max:1) blob t\n@t(\"AA==\")"; "one decoded blob byte")]
 #[test_case("@trait @length(max:1) blob t\n@t(\"AA\")"; "unpadded blob")]
 #[test_case("@trait @range(min:0) float t\n@t(\"Infinity\")"; "positive infinity satisfies minimum")]
@@ -262,6 +266,117 @@ fn requires_bound_without_trait_application(id: &str, kind: &str, bound: &str, l
     ));
     assert!(to_json_ast(&model).unwrap_err().contains(&reason));
     assert!(to_idl(&model).unwrap_err().contains(&reason));
+}
+
+#[test_case("BOUND string S", "S", "length", "min", "0", "-1", "min must be nonnegative"; "negative length")]
+#[test_case("BOUND string S", "S", "length", "max", "0", "-1", "max must be nonnegative"; "negative maximum length")]
+#[test_case("BOUND string S", "S", "length", "min: 2, max", "2", "1", "min 2 exceeds max 1"; "reversed length")]
+#[test_case("BOUND integer S", "S", "range", "min: 2, max", "2", "1", "min 2 exceeds max 1"; "reversed range")]
+#[test_case("BOUND integer S", "S", "range", "min", "0", "0.5", "does not fit integer"; "fractional integer bound")]
+#[test_case("BOUND byte S", "S", "range", "max", "127", "256", "does not fit byte"; "byte overflow")]
+#[test_case("BOUND long S", "S", "range", "min", "-9223372036854775808", "-9223372036854775809", "does not fit long"; "long underflow")]
+#[test_case("BOUND float S", "S", "range", "max", "340282346638528859811704183484516925440", "340282346638528859811704183484516925441", "does not fit float"; "float bound compared before rounding")]
+#[test_case("BOUND double S", "S", "range", "min", "-1e308", "-1e309", "does not fit double"; "double underflow")]
+#[test_case("structure S { BOUND v: Byte }", "S$v", "range", "max", "127", "128", "does not fit byte"; "prelude member target")]
+#[test_case("short Small\n@mixin structure Source { v: Small }\nstructure S with [Source] {}\napply S$v BOUND", "S$v", "range", "min", "-32768", "-32769", "does not fit short"; "resolved inherited member target")]
+#[test_case("BOUND intEnum S { ONE = 1\n}", "S", "range", "max", "2147483647", "2147483648", "does not fit intEnum"; "intEnum bound overflow")]
+fn validates_bound_definition(
+    body: &str,
+    target: &str,
+    id: &str,
+    fields: &str,
+    valid: &str,
+    invalid: &str,
+    reason: &str,
+) {
+    let invalid_annotation = format!("@{id}({fields}: {invalid})");
+    let source = format!("{HEADER}{}", body.replace("BOUND", &invalid_annotation));
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("input", &doc)]);
+    assert!(report.model.is_none());
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(&source[finding.primary.span.clone()], invalid_annotation);
+    let target = format!("example.schema#{target}");
+    assert!(
+        matches!(&finding.kind, DiagnosticKind::InvalidTraitValue {target: id, reason: detail, ..}
+        if id == &target && detail.contains(reason)),
+        "{finding:?}"
+    );
+
+    let annotation = format!("@{id}({fields}: {valid})");
+    let doc = parse_document(&source.replace(&invalid_annotation, &annotation)).unwrap();
+    let mut model = assemble(&[("valid", &doc)]).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+    assert!(to_idl(&model).is_ok());
+    let field = fields.rsplit_once(", ").map_or(fields, |(_, field)| field);
+    let invalid_json = json.replace(
+        &format!("\"{field}\":{valid}"),
+        &format!("\"{field}\":{invalid}"),
+    );
+    assert!(from_json_ast(&invalid_json).unwrap_err().contains(reason));
+    let MetadataValue::Object(bounds) = model
+        .traits
+        .get_mut(&target)
+        .unwrap()
+        .get_mut(&format!("smithy.api#{id}"))
+        .unwrap()
+    else {
+        panic!("expected bounds");
+    };
+    *bounds.get_mut(field).unwrap() = MetadataValue::Number(invalid.into());
+    assert!(to_json_ast(&model).unwrap_err().contains(reason));
+    assert!(to_idl(&model).unwrap_err().contains(reason));
+}
+
+#[test_case("@trait @enum([{value:\"yes\", name:\"YES\"}]) string t", "\"yes\"", "\"YES\"", MetadataValue::String("YES".into()), "is not a member"; "legacy enum uses wire values")]
+#[test_case("@range(min:2) intEnum E { ONE = 1\nTWO = 2\n}\n@trait structure t { v: E }", r#"{"v":2}"#, r#"{"v":1}"#, MetadataValue::Object(BTreeMap::from([("v".into(), MetadataValue::Number("1".into()))])), "$.v: smithy.api#range min 2"; "intEnum membership must also satisfy range")]
+#[test_case("@trait timestamp t", "\"2016-12-31T23:59:60Z\"", "\"2016-12-31T12:34:60Z\"", MetadataValue::String("2016-12-31T12:34:60Z".into()), "expected timestamp"; "leap second outside last UTC minute")]
+#[test_case("@trait timestamp t", "\"2016-12-31T23:59:60Z\"", "\"2020-01-01T23:59:60Z\"", MetadataValue::String("2020-01-01T23:59:60Z".into()), "expected timestamp"; "leap second on wrong UTC date")]
+fn rejects_invalid_values_across_interchange(
+    schema: &str,
+    valid: &str,
+    invalid: &str,
+    invalid_node: MetadataValue,
+    reason: &str,
+) {
+    rejects_invalid_values(&format!("{schema}\n@t({invalid})"), reason);
+    let doc = parse_document(&format!("{HEADER}{schema}\n@t({valid}) string S")).unwrap();
+    let mut model = assemble(&[("valid", &doc)]).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+    assert!(to_idl(&model).is_ok());
+    let traits = model.traits.get_mut("example.schema#S").unwrap();
+    drop(traits.insert("example.schema#t".into(), invalid_node));
+    let invalid_json = json.replace(
+        &format!("\"example.schema#t\":{valid}"),
+        &format!("\"example.schema#t\":{invalid}"),
+    );
+    assert!(from_json_ast(&invalid_json).unwrap_err().contains(reason));
+    assert!(to_json_ast(&model).unwrap_err().contains(reason));
+    assert!(to_idl(&model).unwrap_err().contains(reason));
+}
+
+#[test_case("Relative", "expected absolute shape ID"; "missing namespace separator")]
+#[test_case("bad..ns#S", "invalid user shape ID"; "empty namespace segment")]
+#[test_case("example.schema#S$member", "invalid user shape ID"; "member suffix on root")]
+#[test_case("smithy.api#String", "invalid user shape ID"; "prelude root")]
+fn interchange_checks_absolute_root_ids(invalid: &str, reason: &str) {
+    let doc = parse_document("$version: \"2.0\"\nnamespace _1.good\nstring _2").unwrap();
+    let mut model = assemble(&[("valid", &doc)]).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+    assert!(
+        from_json_ast(&json.replace("_1.good#_2", invalid))
+            .unwrap_err()
+            .contains(reason)
+    );
+    let shape = model.shapes.remove("_1.good#_2").unwrap();
+    drop(model.shapes.insert(invalid.into(), shape));
+    assert!(to_json_ast(&model).unwrap_err().contains(reason));
+    assert!(to_idl(&model).unwrap_err().contains(reason));
 }
 
 #[test_case("@discriminated", "@discriminated(\"__type\")"; "omitted first")]

@@ -1,5 +1,4 @@
 use base64::prelude::{BASE64_STANDARD, Engine};
-use chrono::{DateTime, Datelike};
 use rusty_smithy_ast::NodeKind;
 
 use super::{Kind, ParseError, Parser};
@@ -109,19 +108,10 @@ fn binary_bytes(content: &str) -> Option<Vec<u8>> {
 }
 
 fn epoch_seconds(content: &str) -> Option<String> {
-    if !content.is_ascii() || !matches!(content.as_bytes().get(10), Some(b'T' | b't')) {
-        return None;
-    }
-    let instant = DateTime::parse_from_rfc3339(content).ok()?.to_utc();
+    let instant = crate::parse_rfc3339_timestamp(content)?;
     let seconds = instant.timestamp();
     let fraction = instant.timestamp_subsec_millis();
     // Chrono represents :60 as :59 plus an extra second. Fold it onto :59 like Java.
-    if fraction >= 1000
-        && (seconds.rem_euclid(86400) != 86399
-            || !matches!((instant.month(), instant.day()), (6, 30) | (12, 31)))
-    {
-        return None;
-    }
     let millis = seconds * 1000 + i64::from(fraction % 1000);
     if millis % 1000 == 0 {
         return Some(seconds.to_string());

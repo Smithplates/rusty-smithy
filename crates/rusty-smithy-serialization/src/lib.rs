@@ -10,7 +10,7 @@ use rusty_smithy_interpreter::{
     DiagnosticKind, ENUM_VALUE, EntityRef, EnumValues, MetadataValue, Model, ResolvedOperation,
     ResolvedShape, UNIT, is_prelude_id, prelude,
 };
-use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
+use rusty_smithy_parser::{is_valid_absolute_root_id, is_valid_identifier, is_valid_number};
 
 pub use idl::to_idl;
 pub use json::{from_json_ast, from_json_reader, to_json_ast, to_json_writer};
@@ -92,13 +92,10 @@ fn entity_fields(entity: EntityRef<'_>) -> Fields<'_> {
 }
 
 fn validate_names(id: &str, shape: &ResolvedShape) -> Result<(), String> {
-    let Some((namespace, name)) = id.split_once('#') else {
+    if !id.contains('#') {
         return Err(format!("expected absolute shape ID: {id}"));
-    };
-    if !namespace.split('.').all(is_valid_identifier)
-        || !is_valid_identifier(name)
-        || is_prelude_id(id)
-    {
+    }
+    if !is_valid_absolute_root_id(id) || is_prelude_id(id) {
         return Err(format!("invalid user shape ID: {id}"));
     }
     if let ResolvedShape::Service(service) = shape

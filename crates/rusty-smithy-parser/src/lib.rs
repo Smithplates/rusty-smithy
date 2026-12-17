@@ -6,6 +6,26 @@ mod parser;
 
 pub use parser::{ParseError, parse_document};
 
+/// Parse an RFC 3339 timestamp with leap seconds restricted to the end of June or December UTC.
+#[must_use]
+pub fn parse_rfc3339_timestamp(value: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    use chrono::Datelike as _;
+
+    if !value.is_ascii() || !matches!(value.as_bytes().get(10), Some(b'T' | b't')) {
+        return None;
+    }
+    let instant = chrono::DateTime::parse_from_rfc3339(value).ok()?;
+    if instant.timestamp_subsec_millis() >= 1000 {
+        let utc = instant.to_utc();
+        if utc.timestamp().rem_euclid(86400) != 86399
+            || !matches!((utc.month(), utc.day()), (6, 30) | (12, 31))
+        {
+            return None;
+        }
+    }
+    Some(instant)
+}
+
 /// Returns whether the complete input is one Smithy number without whitespace.
 #[must_use]
 pub fn is_valid_number(value: &str) -> bool {

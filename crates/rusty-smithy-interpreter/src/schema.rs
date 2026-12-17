@@ -13,6 +13,7 @@ use crate::{
     ResolvedMember, ShapeId, Traits, defaults, metadata, prelude, traits::Origins,
 };
 
+const ENUM: &str = "smithy.api#enum";
 const ID_REF: &str = "smithy.api#idRef";
 const LENGTH: &str = "smithy.api#length";
 const PATTERN: &str = "smithy.api#pattern";
@@ -107,6 +108,20 @@ impl Model {
         })
     }
 
+    fn constraint_target_kind(&self, id: &str) -> Option<&'static str> {
+        let target = if let Some((root, name)) = id.split_once('$') {
+            self.schema(root)?
+                .members
+                .iter()
+                .find(|member| member.name == name)?
+                .target
+                .as_str()
+        } else {
+            id
+        };
+        Some(self.schema(target)?.kind)
+    }
+
     pub(super) fn matches_enum(&self, id: &str, members: &[ResolvedMember], value: &Value) -> bool {
         members.iter().any(|member| {
             self.schema_traits(&format!("{id}${}", member.name))
@@ -191,10 +206,10 @@ impl Model {
         };
         if matches!(id, LENGTH | RANGE)
             && let Value::Object(bounds) = value
-            && !bounds.contains_key("min")
-            && !bounds.contains_key("max")
+            && let Some(reason) =
+                bound_definition_error(id, bounds, || self.constraint_target_kind(target))
         {
-            visitor.invalid(format!("$: {id} requires min or max"))?;
+            visitor.invalid(format!("$: {reason}"))?;
         }
         if id == PATTERN
             && let Value::String(pattern) = value
@@ -401,6 +416,13 @@ fn constraint_error<'a>(
             {
                 return Some(reason);
             }
+            if let Some(Value::Array(variants)) = effective(ENUM)
+                && !variants.iter().any(|variant| {
+                    matches!(variant, Value::Object(fields) if fields.get("value") == Some(value))
+                })
+            {
+                return Some(format!("{text:?} is not a member of {ENUM}"));
+            }
             if let Some(Value::String(pattern)) = effective(PATTERN)
                 && let Ok(regex) = compile_pattern(patterns, pattern)
                 && regex
@@ -422,7 +444,15 @@ fn constraint_error<'a>(
     let bounds = effective(RANGE)?;
     if !matches!(
         kind,
-        "byte" | "short" | "integer" | "long" | "float" | "double" | "bigInteger" | "bigDecimal"
+        "byte"
+            | "short"
+            | "integer"
+            | "intEnum"
+            | "long"
+            | "float"
+            | "double"
+            | "bigInteger"
+            | "bigDecimal"
     ) {
         return None;
     }
@@ -459,6 +489,64 @@ fn node_text(value: &Value) -> Option<&str> {
     }
 }
 
+fn bound_definition_error(
+    constraint: &str,
+    bounds: &BTreeMap<String, Value>,
+    target_kind: impl FnOnce() -> Option<&'static str>,
+) -> Option<String> {
+    if !bounds.contains_key("min") && !bounds.contains_key("max") {
+        return Some(format!("{constraint} requires min or max"));
+    }
+    // Malformed bound nodes are diagnosed by the prelude schema.
+    let [min, max] = ["min", "max"].map(|name| {
+        bounds
+            .get(name)
+            .filter(|value| constraint != LENGTH || defaults::is_scalar_value("long", value))
+            .and_then(node_text)
+            .filter(|s| is_valid_number(s))
+    });
+    let kind = (constraint == RANGE).then(target_kind).flatten();
+    for (name, limit) in [("min", min), ("max", max)] {
+        let Some(limit) = limit else { continue };
+        if constraint == LENGTH && metadata::compare_numbers(limit, "0") == Ordering::Less {
+            return Some(format!(
+                "{constraint} {name} must be nonnegative, found {limit}"
+            ));
+        }
+        if let Some(kind) = kind
+            && !fits_range_target(kind, limit)
+        {
+            return Some(format!("{constraint} {name} {limit} does not fit {kind}"));
+        }
+    }
+    if let (Some(min), Some(max)) = (min, max)
+        && metadata::compare_numbers(min, max) == Ordering::Greater
+    {
+        return Some(format!("{constraint} min {min} exceeds max {max}"));
+    }
+    None
+}
+
+fn fits_range_target(kind: &str, limit: &str) -> bool {
+    match kind {
+        "byte" | "short" | "integer" | "long" | "bigInteger" => {
+            defaults::is_integer_value(kind, limit)
+        }
+        "intEnum" => defaults::is_integer_value("integer", limit),
+        "float" | "double" => {
+            let max = if kind == "float" {
+                f64::from(f32::MAX)
+            } else {
+                f64::MAX
+            };
+            // Compare before rounding the bound to the target floating-point type.
+            let magnitude = limit.strip_prefix('-').unwrap_or(limit);
+            metadata::compare_numbers(magnitude, &format!("{max:.0}")) != Ordering::Greater
+        }
+        _ => true,
+    }
+}
+
 fn bound_error(constraint: &str, bounds: &Value, actual: &str) -> Option<String> {
     let Value::Object(bounds) = bounds else {
         return None;
@@ -471,6 +559,7 @@ fn bound_error(constraint: &str, bounds: &Value, actual: &str) -> Option<String>
     for (name, invalid) in [("min", Ordering::Less), ("max", Ordering::Greater)] {
         if let Some(limit) = bounds
             .get(name)
+            .filter(|value| constraint != LENGTH || defaults::is_scalar_value("long", value))
             .and_then(node_text)
             .filter(|s| is_valid_number(s))
             && match actual {

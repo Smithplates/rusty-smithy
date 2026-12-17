@@ -137,24 +137,29 @@ pub(super) fn is_scalar_value(keyword: &str, value: &Value) -> bool {
             _ => false,
         },
         Value::Number(text) => match keyword {
-            "byte" => text.parse::<i8>().is_ok(),
-            "short" => text.parse::<i16>().is_ok(),
-            "integer" => text.parse::<i32>().is_ok(),
-            "long" => text.parse::<i64>().is_ok(),
-            "bigInteger" => !text.contains(['.', 'e', 'E']),
             "float" | "double" | "bigDecimal" | "timestamp" | "document" => true,
-            _ => false,
+            _ => is_integer_value(keyword, text),
         },
         _ => keyword == "document",
     }
 }
 
-pub(super) fn parse_timestamp(text: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
-    if text.ends_with('Z') && matches!(text.as_bytes().get(10), Some(b'T' | b't')) {
-        chrono::DateTime::parse_from_rfc3339(text).ok()
-    } else {
-        None
+pub(super) fn is_integer_value(keyword: &str, text: &str) -> bool {
+    match keyword {
+        "byte" => text.parse::<i8>().is_ok(),
+        "short" => text.parse::<i16>().is_ok(),
+        "integer" => text.parse::<i32>().is_ok(),
+        "long" => text.parse::<i64>().is_ok(),
+        "bigInteger" => !text.contains(['.', 'e', 'E']),
+        _ => false,
     }
+}
+
+pub(super) fn parse_timestamp(text: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    if !text.ends_with('Z') {
+        return None;
+    }
+    rusty_smithy_parser::parse_rfc3339_timestamp(text)
 }
 
 // The Java decoder allows omitted padding but rejects partial or extra padding.
