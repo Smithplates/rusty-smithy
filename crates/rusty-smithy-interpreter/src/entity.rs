@@ -4,7 +4,7 @@ use rusty_smithy_ast::{EntityProperty, EntityPropertyKind as Property, Lifecycle
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, Scope, ShapeId,
-    SourceRange, UNIT, mixins::is_private_from, operation, prelude,
+    SourceRange, UNIT, mixins::is_private_from, prelude,
 };
 
 mod closure;
@@ -268,13 +268,7 @@ impl Model {
         }
         let valid = match property {
             "resources" => matches!(shape, Some(ResolvedShape::Resource(_))),
-            "errors" => operation::validate_target(
-                property,
-                target,
-                shape.map(|s| matches!(s, ResolvedShape::Structure(_))),
-                self.traits.get(target),
-            )
-            .is_ok(),
+            "errors" => self.check_operation_target(property, target).is_ok(),
             "identifiers" => !self.is_non_string_target(owner, target),
             "properties" => {
                 target != UNIT

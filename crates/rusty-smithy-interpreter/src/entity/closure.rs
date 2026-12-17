@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusty_smithy_ast::SimpleType;
 
 use super::{Report, ResolvedService};
-use crate::{DiagnosticKind, Model, ResolvedShape, UNIT, metadata, prelude, schema};
+use crate::{
+    DiagnosticKind, Model, ResolvedMember, ResolvedShape, UNIT, metadata, prelude, schema,
+};
 
 impl Model {
     // Enter/leave frames keep deep containment independent of the call stack.
@@ -81,7 +83,7 @@ impl Model {
     pub(crate) fn service_closure<'a>(
         &'a self,
         mut pending: Vec<&'a str>,
-        check_entity_relationships: bool,
+        check_targets: bool,
     ) -> BTreeSet<&'a str> {
         let mut seen = BTreeSet::new();
         while let Some(id) = pending.pop() {
@@ -97,23 +99,50 @@ impl Model {
                         .relationships()
                         .into_iter()
                         .filter_map(|(role, target)| {
-                            (!check_entity_relationships
-                                || self.check_relationship(id, role, target).is_ok())
-                            .then_some(target)
+                            (!check_targets || self.check_relationship(id, role, target).is_ok())
+                                .then_some(target)
                         }),
                 );
             } else if let ResolvedShape::Operation(op) = shape {
-                pending.extend(op.errors.iter().map(String::as_str));
-                pending.extend(
-                    [op.input.as_str(), op.output.as_str()]
-                        .into_iter()
-                        .filter(|id| *id != UNIT),
-                );
+                pending.extend(op.relationships().filter_map(|(role, target)| {
+                    ((target != UNIT || role == "errors")
+                        && (!check_targets || self.check_operation_target(role, target).is_ok()))
+                    .then_some(target)
+                }));
             } else if !matches!(shape, ResolvedShape::Enum(..)) {
-                pending.extend(shape.members().iter().map(|member| member.target.as_str()));
+                pending.extend(
+                    shape
+                        .members()
+                        .iter()
+                        .filter(|member| {
+                            !check_targets || self.is_closure_member(id, shape, member)
+                        })
+                        .map(|member| member.target.as_str()),
+                );
             }
         }
         seen
+    }
+
+    fn is_closure_member(
+        &self,
+        id: &str,
+        container: &ResolvedShape,
+        member: &ResolvedMember,
+    ) -> bool {
+        let target = &member.target;
+        let Some(shape) = self.shapes.get(target) else {
+            // Prelude leaves cannot contribute candidates.
+            return false;
+        };
+        // Dedicated I/O misuse is diagnosed separately from target resolution in Java.
+        !(shape.entity().is_some()
+            || matches!(shape, ResolvedShape::Operation(_))
+            || self.is_trait(target)
+            || self.is_mixin(target)
+            || (matches!(container, ResolvedShape::Map(_))
+                && member.name == "key"
+                && self.is_non_string_target(id, target)))
     }
 
     pub(super) fn check_service<E>(
