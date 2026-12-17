@@ -4,8 +4,8 @@ use rusty_smithy_ast::timestamp;
 use rusty_smithy_parser::is_valid_number;
 
 use crate::{
-    CheckedEnums, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
-    MetadataValue as Value, Model, ResolvedShape, SourceRange,
+    CheckedEnums, Diagnostic, DiagnosticKind as Kind, Emit, EnumValues, MetadataValue as Value,
+    Model, ResolvedShape, SourceRange,
     aggregate::{Aggregate, Origin},
     metadata, prelude,
 };
@@ -21,15 +21,6 @@ pub(super) struct Sources {
 }
 
 impl Sources {
-    pub(super) fn record_failure(&mut self, id: &str, target: String) {
-        let failed = match id {
-            ID => &mut self.unresolved,
-            ENUM_VALUE => &mut self.failed_enum_values,
-            _ => return,
-        };
-        let _ = failed.insert(target);
-    }
-
     fn is_default_known(&self, root: &str, id: &str) -> bool {
         // A successful local application takes precedence over provisional inheritance.
         self.locations.contains_key(id)

@@ -269,10 +269,15 @@ fn collect_local_traits(
     }
 }
 
-fn index_trait(index: &SpannedText) -> Trait {
-    Trait {
+fn index_trait(index: &SpannedText) -> Option<Trait> {
+    if !matches!(index.value.as_bytes().first(), Some(b'1'..=b'9'))
+        || index.value.parse::<i32>().is_err()
+    {
+        return None;
+    }
+    Some(Trait {
         id: SpannedText {
-            value: "smithy.protocols#idx".into(),
+            value: IDX.into(),
             span: index.span.clone(),
         },
         value: Some(Node {
@@ -280,7 +285,7 @@ fn index_trait(index: &SpannedText) -> Trait {
             span: index.span.clone(),
         }),
         span: index.span.clone(),
-    }
+    })
 }
 
 impl Applications {
@@ -399,7 +404,7 @@ impl Applications {
                         .entry(target)
                         .or_insert((file_index, location));
                 } else {
-                    sources.defaults.record_failure(&id, target);
+                    sources.record_failure(&id, target);
                 }
                 continue;
             };
@@ -430,10 +435,8 @@ impl Applications {
                     None
                 };
             if let Some(kind) = invalid {
-                if id == IDX {
-                    let _ = sources.failed_indexes.insert(target);
-                } else if !matches!(kind, Kind::InvalidEnumValueTarget(_)) {
-                    sources.defaults.record_failure(&id, target);
+                if !matches!(kind, Kind::InvalidEnumValueTarget(_)) {
+                    sources.record_failure(&id, target);
                 }
                 diagnostics.push(Diagnostic {
                     kind,
@@ -649,12 +652,7 @@ impl File<'_> {
                 is_user_trait_reference: false,
             });
         }
-        let shorthand = index
-            .filter(|index| {
-                matches!(index.value.as_bytes().first(), Some(b'1'..=b'9'))
-                    && index.value.parse::<i32>().is_ok()
-            })
-            .map(index_trait);
+        let shorthand = index.and_then(index_trait);
         for annotation in traits.iter().chain(&shorthand) {
             let (id, exists, import) = shape_id::resolve(&annotation.id.value, scope, declarations);
             if !self.includes(&id) {
@@ -705,7 +703,7 @@ impl File<'_> {
                 continue;
             }
             let value = self.trait_value(annotation.value.as_ref(), kind, diagnostics);
-            if value.is_none() && !matches!(id.as_str(), defaults::ID | ENUM_VALUE | MIXIN) {
+            if value.is_none() && !matches!(id.as_str(), defaults::ID | ENUM_VALUE | IDX | MIXIN) {
                 continue;
             }
             applications.push(Application {
@@ -719,10 +717,21 @@ impl File<'_> {
             });
         }
         if let (Some(index), None) = (index, shorthand) {
+            let location = SourceRange::new(source, &index.span);
             diagnostics.push(Diagnostic {
                 kind: Kind::InvalidMemberIndex,
-                primary: SourceRange::new(source, &index.span),
+                primary: location.clone(),
                 related: None,
+            });
+            // Keep the failure subject to the same override filtering as a valid index.
+            applications.push(Application {
+                target: target.to_owned(),
+                id: IDX.into(),
+                value: None,
+                is_apply: false,
+                location,
+                kind: "integer",
+                is_user_trait_reference: false,
             });
         }
     }

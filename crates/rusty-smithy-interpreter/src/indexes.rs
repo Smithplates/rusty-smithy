@@ -152,7 +152,7 @@ impl Model {
                 members.as_mut().and_then(MemberIter::next_keyed)
             {
                 let Some(value) = traits.and_then(|values| values.get(IDX)) else {
-                    // A rejected spelling leaves no value to invalidate continuity below.
+                    // Failed applications leave no value for check_index to inspect.
                     invalid |= sources.failed_indexes.contains(key.as_str());
                     if check_continuity
                         && let Some(shape) = shape
