@@ -87,6 +87,7 @@ pub(super) struct Graph<'a> {
     pub root_count: usize,
     pub string_targets: Vec<usize>,
     missing: Vec<MissingEdge<'a>>,
+    missing_errors: BTreeMap<&'a str, usize>,
 }
 
 impl<'a> Graph<'a> {
@@ -168,6 +169,17 @@ impl<'a> Graph<'a> {
         kind: TargetKind,
     ) {
         if !self.edge(owner, label, target) {
+            // A declared error always implies a structure with @error. Include
+            // it before evaluating negations, even when the target is missing.
+            if kind == TargetKind::Error {
+                let dest = self.missing_errors.get(target).copied().unwrap_or_else(|| {
+                    let dest = self.placeholder(VertexId::Known(target.into()), kind);
+                    let _ = self.missing_errors.insert(target, dest);
+                    dest
+                });
+                self.link(owner, label, dest);
+                return;
+            }
             self.missing.push(MissingEdge {
                 owner,
                 label,
@@ -199,8 +211,12 @@ impl<'a> Graph<'a> {
                 edge
             })
             .collect();
-        let mut data_requirements = BTreeMap::new();
         let mut operation_uses = BTreeMap::new();
+        let mut data_requirements: BTreeMap<_, _> = self
+            .missing_errors
+            .keys()
+            .map(|&target| (target, Some(TargetKind::Error)))
+            .collect();
         for &MissingEdge { target, kind, .. } in &edges {
             let is_restricted_data = match kind {
                 TargetKind::Shape("operation") => {
@@ -217,7 +233,11 @@ impl<'a> Graph<'a> {
                 }
             }
         }
-        let mut missing_targets = BTreeMap::new();
+        let mut missing_targets: BTreeMap<_, _> = self
+            .missing_errors
+            .iter()
+            .map(|(&target, &dest)| ((target, TargetKind::Error), dest))
+            .collect();
         for MissingEdge {
             owner,
             label,
@@ -252,31 +272,36 @@ impl<'a> Graph<'a> {
             graph.link(owner, label, dest);
         }
         for id in unavailable {
-            let Some(&owner) = self.ids.get(*id) else {
-                continue;
+            graph.add_inherited_placeholders(id);
+        }
+        // A missing member may link to an existing error without adding a node.
+        (!self.missing.is_empty() || graph.nodes.len() != self.nodes.len()).then_some(graph)
+    }
+
+    fn add_inherited_placeholders(&mut self, id: &str) {
+        let Some(&owner) = self.ids.get(id) else {
+            return;
+        };
+        let kind = self.nodes[owner].kind;
+        let inherited: &[&str] = match kind {
+            "structure" | "union" | "list" | "map" | "enum" | "intEnum" => &["member"],
+            "service" => &["operation", "resource", "error"],
+            "operation" => &["error"],
+            _ => &[],
+        };
+        for &label in inherited {
+            let identity = if label == "member" {
+                VertexId::InheritedMember(id.into())
+            } else {
+                VertexId::Anonymous
             };
-            let kind = self.nodes[owner].kind;
-            let inherited: &[&str] = match kind {
-                "structure" | "union" | "list" | "map" | "enum" | "intEnum" => &["member"],
-                "service" => &["operation", "resource", "error"],
-                "operation" => &["error"],
-                _ => &[],
-            };
-            for &label in inherited {
-                let identity = if label == "member" {
-                    VertexId::InheritedMember((*id).into())
-                } else {
-                    VertexId::Anonymous
-                };
-                let dest = graph.placeholder(identity, target_kind(label));
-                graph.link(owner, label, dest);
-                if label == "member" && has_member_targets(kind) {
-                    let target = graph.placeholder(VertexId::Anonymous, target_kind(""));
-                    graph.link(dest, "", target);
-                }
+            let dest = self.placeholder(identity, target_kind(label));
+            self.link(owner, label, dest);
+            if label == "member" && has_member_targets(kind) {
+                let target = self.placeholder(VertexId::Anonymous, target_kind(""));
+                self.link(dest, "", target);
             }
         }
-        (graph.nodes.len() != self.nodes.len()).then_some(graph)
     }
 
     fn placeholder(&mut self, id: VertexId, kind: TargetKind) -> usize {
