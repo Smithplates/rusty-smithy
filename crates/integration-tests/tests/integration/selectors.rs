@@ -13,6 +13,13 @@ const MARKED_STRING: &str = "@mark @length(min: 2) string S\nstructure T { a: S 
 const ERROR_ROOT: &str =
     ":root(operation -[error]-> :is([trait|error=client], [trait|error=server] < operation))";
 const MISSING_ERROR: &str = "@mark operation S { errors: [Missing] }";
+const MID: &str = "@mixin structure Mid with [Missing] {}\n@mark structure S with [Mid] {}";
+const NO_PARENT_DOC: &str = "structure:not(-[mixin]-> [trait|documentation])";
+const NO_PARENT_DOC_EDGE: &str =
+    "structure:not(-[mixin]-> -[trait]-> [id=smithy.api#documentation])";
+const NO_INPUT_ANCESTOR_DOC: &str =
+    "operation:not(-[input]-> -[mixin]-> -[mixin]-> -[trait]-> [id=smithy.api#documentation])";
+const INPUT_CHAIN: &str = "@mixin structure Mid with [Missing] {}\nstructure Input with [Mid] {}\n@mark operation S { input: Input }";
 const FRONTIER_TEST: &str = "operation:test(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :not(structure))";
 const FRONTIER_IN: &str = "operation:in(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :is(operation, <-[trait]- < operation))";
 const RECURSIVE_WITNESS: &str = "operation:test(-[error]-> :test(:recursive(:is([trait|error=client], [trait|error=server] < operation))))";
@@ -339,6 +346,17 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:not(:is(-[mixin]->, blob) -[trait]-> [id=smithy.api#documentation])", "@mark structure S with [Missing] {}", true; "consumer cannot negate union parent edge")]
 #[test_case("structure:not(:test(-[mixin]-> -[trait]-> [id=smithy.api#documentation]))", "@mark structure S with [Missing] {}", true; "consumer cannot negate tested parent edge")]
 #[test_case("structure:not(-[mixin]-> [trait|documentation])", "@mark structure S with [Missing] {}", true; "consumer cannot negate possible documentation attribute")]
+#[test_case(NO_PARENT_DOC, MID, true; "resolved parent may inherit documentation attribute")]
+#[test_case(NO_PARENT_DOC_EDGE, MID, true; "resolved parent may inherit documentation edge")]
+#[test_case("structure:test(-[mixin]-> :not([trait|documentation]))", MID, true; "resolved parent cannot negate inherited documentation")]
+#[test_case("structure:test(-[mixin]-> :not([trait|documentation=other]))", "@documentation(\"local\") @mixin structure Mid with [Missing] {}\n@mark structure S with [Mid] {}", false; "local documentation settles inherited value")]
+#[test_case("structure:test(-[mixin]-> :not([trait|mixin|localTraits]))", MID, false; "local marker configuration is settled")]
+#[test_case("structure:test(-[mixin]-> [trait|(length)>=2])", "@documentation(\"local\") @mixin structure Mid with [Missing] {}\n@mark structure S with [Mid] {}", false; "local traits establish minimum count")]
+#[test_case("structure:test(-[mixin]-> [trait|(length)=1])", MID, true; "local traits do not establish exact count")]
+#[test_case("operation:not(-[input]-> -[mixin]-> [trait|documentation])", "structure Input with [Missing] {}\n@mark operation S { input: Input }", true; "traversed input direct missing parent")]
+#[test_case(NO_INPUT_ANCESTOR_DOC, INPUT_CHAIN, true; "traversed input transitive missing parent")]
+#[test_case("operation:not(-[input]-> -[mixin]-> [trait|documentation])", INPUT_CHAIN, true; "traversed input resolved incomplete parent")]
+#[test_case("operation:not(-[input]-> -[mixin]-> [trait|documentation])", "structure Other with [Missing] {}\n@mixin structure Base {}\nstructure Input with [Base] {}\n@mark operation S { input: Input }", false; "unrelated missing parent cannot affect plain input")]
 #[test_case("structure:not(-[mixin]-> -[trait]-> [id=smithy.api#String])", "@mark structure S with [Missing] {}", false; "consumer can negate impossible trait edge")]
 #[test_case("structure:test(-[mixin]-> :not(-[trait]-> [id=smithy.api#String]))", "@mark structure S with [Missing] {}", false; "optional trait edge cannot target ordinary string")]
 #[test_case("structure:test(-[mixin]-> :not(> [id=smithy.api#error]))", "@mark structure S with [Missing] {}", false; "optional trait edge excluded from ordinary neighbors")]
@@ -1110,12 +1128,41 @@ fn check_distinct_errors(count: usize, selector: &str) {
     check_unknown_targets(selector, &body, count);
 }
 
+#[test_case(NO_PARENT_DOC, "", false; "plain parent attribute")]
+#[test_case(NO_PARENT_DOC, "@documentation(\"doc\")", true; "documented parent attribute")]
+#[test_case(NO_PARENT_DOC_EDGE, "", false; "plain parent edge")]
+#[test_case(NO_PARENT_DOC_EDGE, "@documentation(\"doc\")", true; "documented parent edge")]
+#[test_case(NO_INPUT_ANCESTOR_DOC, "", false; "plain input ancestor")]
+#[test_case(NO_INPUT_ANCESTOR_DOC, "@documentation(\"doc\")", true; "documented input ancestor")]
+fn resolved_ancestor_documentation(selector: &str, annotation: &str, rejected: bool) {
+    let consumer = if selector == NO_INPUT_ANCESTOR_DOC {
+        INPUT_CHAIN
+    } else {
+        MID
+    };
+    check_marked_selector(
+        selector,
+        &format!("{annotation} @mixin structure Missing {{}}\n{consumer}"),
+        rejected.then_some("example#S"),
+    );
+}
+
 #[test_case("client"; "missing parent does not pin independent client error")]
 #[test_case("server"; "missing parent does not pin independent server error")]
 fn unrelated_parent_preserves_error_alternatives(value: &str) {
     check_unknown_targets(
         &format!("operation:not(-[error]-> [trait|error={value}])"),
         "@mark operation S with [Missing] {errors:[Other]}",
+        2,
+    );
+}
+
+#[test_case("client"; "unreachable mixin arm preserves client alternative")]
+#[test_case("server"; "unreachable mixin arm preserves server alternative")]
+fn unrelated_mixin_branch_preserves_error_alternatives(value: &str) {
+    check_unknown_targets(
+        &format!("operation:not(:is(-[input]-> -[mixin]->, -[error]-> [trait|error={value}]))"),
+        "structure Other with [Missing] {}\n@mark operation S {errors:[Unknown]}",
         2,
     );
 }

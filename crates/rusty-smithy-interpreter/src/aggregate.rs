@@ -70,6 +70,7 @@ impl<'a> NamedOrigin<'a> {
 
 #[derive(Default)]
 pub(super) struct Aggregate<'a> {
+    pub file_index: usize,
     pub definition: Option<(String, Origin<'a>)>,
     pub inline: Vec<(usize, Aggregate<'a>)>,
 }
@@ -195,7 +196,7 @@ impl Model {
                 return Err(DiagnosticKind::ShapeCaseCollision(id.clone(), previous));
             }
             if let Some((_, kind)) = self
-                .aggregate_errors(id, &self.shapes[id], None, true)
+                .aggregate_errors(id, &self.shapes[id], None, true, true)
                 .into_iter()
                 .next()
             {
@@ -212,13 +213,17 @@ impl Model {
         &self,
         aggregates: &'a [(&str, Aggregate<'_>)],
         defaults: &crate::defaults::Sources,
+        selected: Option<&[bool]>,
         emit: &mut Emit<'_, E>,
     ) -> Result<MemberCaseConflicts<'a>, E> {
         let recursive = self.invalid_recursions(&defaults.incomplete_mixins);
         let mut case_conflicts = MemberCaseConflicts::new();
         for (source, aggregate) in aggregates {
             self.check_aggregate(
-                source,
+                (
+                    source,
+                    selected.is_none_or(|files| files[aggregate.file_index]),
+                ),
                 aggregate,
                 &recursive,
                 defaults,
@@ -231,13 +236,14 @@ impl Model {
 
     fn check_aggregate<'a, E>(
         &self,
-        source: &str,
+        file: (&str, bool),
         aggregate: &'a Aggregate<'_>,
         recursive: &BTreeSet<&str>,
         defaults: &crate::defaults::Sources,
         case_conflicts: &mut MemberCaseConflicts<'a>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
+        let (source, check_map_keys) = file;
         let mut inline = aggregate.inline.iter().peekable();
         if let Some((id, origin)) = &aggregate.definition {
             let rejected = match origin {
@@ -250,6 +256,7 @@ impl Model {
                 shape,
                 Some(origin),
                 !defaults.incomplete_mixins.contains(id),
+                check_map_keys,
             );
             if rejected.is_none() && recursive.contains(id.as_str()) {
                 errors.push((Position::End, DiagnosticKind::InvalidRecursion(id.clone())));
@@ -259,7 +266,7 @@ impl Model {
                 while let Some((_, child)) =
                     inline.next_if(|(member, _)| Position::Member(*member) < position)
                 {
-                    self.check_aggregate(source, child, recursive, defaults, case_conflicts, emit)?;
+                    self.check_aggregate(file, child, recursive, defaults, case_conflicts, emit)?;
                 }
                 if rejected.is_none()
                     && let (Position::Member(index), DiagnosticKind::MemberCaseConflict(..)) =
@@ -298,7 +305,7 @@ impl Model {
             }
         }
         for (_, child) in inline {
-            self.check_aggregate(source, child, recursive, defaults, case_conflicts, emit)?;
+            self.check_aggregate(file, child, recursive, defaults, case_conflicts, emit)?;
         }
         Ok(())
     }
@@ -308,12 +315,14 @@ impl Model {
         id: &str,
         definition: &ResolvedShape,
         (source, shape): (&str, &Shape),
-        complete: bool,
+        (complete, check_map_keys): (bool, bool),
         defaults: &crate::defaults::Sources,
         findings: &mut Vec<Diagnostic>,
     ) {
         let origin = Origin::Named(NamedOrigin::new(shape));
-        for (position, kind) in self.aggregate_errors(id, definition, Some(&origin), complete) {
+        for (position, kind) in
+            self.aggregate_errors(id, definition, Some(&origin), complete, check_map_keys)
+        {
             let related = match &kind {
                 // Resolution and cross-declaration comparison already link these spans.
                 DiagnosticKind::MemberCaseConflict(..) => continue,
@@ -336,10 +345,11 @@ impl Model {
         shape: &ResolvedShape,
         origin: Option<&Origin<'_>>,
         has_complete_members: bool,
+        check_map_keys: bool,
     ) -> Vec<(Position, DiagnosticKind)> {
         let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
         let mut errors = Vec::new();
-        if matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
+        if self.forbids_aggregate_default(shape, namespace, None)
             && self
                 .traits
                 .get(id)
@@ -390,7 +400,8 @@ impl Model {
                 DiagnosticKind::UnexpectedMember(format!("{id}${name}"))
             } else if shape.is_invalid_unit_target(target) {
                 DiagnosticKind::UnitTarget(format!("{id}${name}"))
-            } else if shape.is_map_key(name)
+            } else if check_map_keys
+                && shape.is_map_key(name)
                 && let Some(non_string) = self.non_string_target(
                     namespace,
                     target,
@@ -400,8 +411,7 @@ impl Model {
                 DiagnosticKind::InvalidMapKey(non_string.to_owned())
             } else if !matches!(origin, Some(Origin::Inline { .. }))
                 && traits.is_some_and(|traits| traits.contains_key(DEFAULT))
-                && (!matches!(shape, ResolvedShape::Structure(_))
-                    || self.is_invalid_structure_default_target(namespace, target))
+                && self.forbids_aggregate_default(shape, namespace, Some(target))
                 && (!is_enum || reported_enum_defaults.insert(name))
             {
                 DiagnosticKind::InvalidDefaultTarget(format!("{id}${name}"))
@@ -456,6 +466,21 @@ impl Model {
         (!matches!(kind, "service" | "resource")
             && (!shape.is_map_key(name) || is_string_kind(kind)))
         .then_some(kind)
+    }
+
+    pub(super) fn forbids_aggregate_default(
+        &self,
+        shape: &ResolvedShape,
+        namespace: &str,
+        member_target: Option<&str>,
+    ) -> bool {
+        match member_target {
+            None => matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_)),
+            Some(target) => {
+                !matches!(shape, ResolvedShape::Structure(_))
+                    || self.is_invalid_structure_default_target(namespace, target)
+            }
+        }
     }
 
     pub(super) fn is_invalid_structure_default_target(
