@@ -59,6 +59,11 @@ Java's rendering follows the backing number type and can retain scale or
 spell the exponent differently. Numeric ordering is exact; interchange
 retains the original number lexeme.
 
+For quoted selector literals, Rust follows Java `4a9450b` rather than the
+grammar's nonempty character range. Both accept empty text, backslashes
+and control characters. The IDL reader decodes escapes once. The selector
+then compares the text up to the matching quote without decoding it again.
+
 Declared edges participate in traversal before negation. Rust rejects
 `member:not(>)` on a structure member and `resource:not(-[put]-> operation)`
 on a resource declaring `put`, even if their targets are missing. Java
@@ -266,6 +271,11 @@ its namespace and name each have length one. Rust retains these lower bounds
 for unresolved errors because `@error` guarantees a key. A length of two is
 impossible, but `2` can start a longer length. An unresolved input may have no keys:
 absence matches neither `= ''` nor `!= ''`.
+
+Without `(first)`, Java `4a9450b` also accepts `:not([trait|(keys)|name = ''])`
+and the corresponding namespace and full ID checks. Rust rules out empty
+additional trait keys even when the required key misses. Object keys can
+be empty: both implementations allow `''` in `trait|(values)|(keys)`.
 
 Java `4a9450b` accepts `:not([trait|(keys)|(length) = 2])` on a client error.
 On an unresolved error, neither the required key nor any additional key
