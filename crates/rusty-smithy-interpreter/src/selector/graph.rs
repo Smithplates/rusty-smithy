@@ -163,6 +163,26 @@ impl ReverseChecks {
         self.active.append(observed);
         changed
     }
+
+    fn record(&self, edge: Edge, history: &mut ReverseHistory) {
+        if let Some(rejected) = self.rejections.get(&edge) {
+            // Keep exact exclusions only for destinations visited by this query.
+            for &scope in rejected {
+                if self.active.contains(&scope) {
+                    history.exclusions.exclude(scope);
+                } else {
+                    history.deferred = true;
+                }
+            }
+        }
+    }
+
+    fn allows(&self, scope: usize, history: &ReverseHistory) -> bool {
+        if history.deferred {
+            let _ = self.observe(scope);
+        }
+        !history.exclusions.blocks(scope)
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -171,8 +191,21 @@ struct Traversal {
     // Zero is the deferred service lane. It can discover new destinations.
     destination: Option<usize>,
     // A later fork must validate the same witness as the earlier one.
-    resource_history: ResourceHistory,
-    has_unchecked_resources: bool,
+    resource_history: ReverseHistory,
+    // Check service exclusions crossed under possible evidence at the destination.
+    possible_service_history: ReverseHistory,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct ReverseHistory {
+    exclusions: Exclusions,
+    deferred: bool,
+}
+
+impl ReverseHistory {
+    fn is_clear(&self) -> bool {
+        self.exclusions == Exclusions::Clear && !self.deferred
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -194,14 +227,14 @@ impl Scope {
 }
 
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
-enum ResourceHistory {
+enum Exclusions {
     #[default]
     Clear,
     Exact(Rc<BTreeSet<usize>>),
     Overflow,
 }
 
-impl ResourceHistory {
+impl Exclusions {
     fn exclude(&mut self, scope: usize) {
         match self {
             Self::Clear => *self = Self::Exact(Rc::new(BTreeSet::from([scope]))),
@@ -224,37 +257,48 @@ impl ResourceHistory {
 
 // Reserve one exact slot for the empty history. Bound new histories before
 // interning, including those built inside an error layer or union arm.
-const EXACT_RESOURCE_HISTORIES: usize = 4;
-type ReversePosition = (usize, Scope, Option<usize>, bool);
+const EXACT_HISTORIES: usize = 4;
+type ReversePosition = (usize, Scope, Option<usize>, bool, bool);
+type PositionHistories = [BTreeSet<Rc<BTreeSet<usize>>>; 2];
 
 #[derive(Clone, Default)]
 struct ReverseContexts {
     ids: BTreeMap<Traversal, usize>,
     values: Vec<Traversal>,
-    histories: BTreeMap<ReversePosition, BTreeSet<Rc<BTreeSet<usize>>>>,
+    histories: BTreeMap<ReversePosition, PositionHistories>,
 }
 
 impl ReverseContexts {
     fn bound_history(&mut self, origin: usize, traversal: &mut Traversal) {
-        let ResourceHistory::Exact(blocked) = &traversal.resource_history else {
+        let resources = &mut traversal.resource_history;
+        let services = &mut traversal.possible_service_history;
+        if !matches!(resources.exclusions, Exclusions::Exact(_))
+            && !matches!(services.exclusions, Exclusions::Exact(_))
+        {
             return;
-        };
+        }
         let histories = self
             .histories
             .entry((
                 origin,
                 traversal.scope,
                 traversal.destination,
-                traversal.has_unchecked_resources,
+                resources.deferred,
+                services.deferred,
             ))
             .or_default();
-        if histories.contains(blocked) {
-            return;
-        }
-        if histories.len() < EXACT_RESOURCE_HISTORIES - 1 {
-            let _ = histories.insert(Rc::clone(blocked));
-        } else {
-            traversal.resource_history = ResourceHistory::Overflow;
+        for (history, seen) in [resources, services].into_iter().zip(histories) {
+            let Exclusions::Exact(blocked) = &history.exclusions else {
+                continue;
+            };
+            if seen.contains(blocked) {
+                continue;
+            }
+            if seen.len() < EXACT_HISTORIES - 1 {
+                let _ = seen.insert(Rc::clone(blocked));
+            } else {
+                history.exclusions = Exclusions::Overflow;
+            }
         }
     }
 }
@@ -752,21 +796,24 @@ impl<'a> Graph<'a> {
                 }
                 let check_reverse = reverse && !evidence.include_excluded_edges;
                 if self.nodes[next].kind == "service" {
-                    let scope = self.root_scope(next);
-                    let matches = !check_reverse
-                        || traversal.destination.is_none_or(|candidate| {
-                            candidate == scope
-                                || (candidate == 0 && self.service_checks.observe(scope))
-                        });
-                    return matches.then_some((next, Traversal::default(), None));
+                    return (!check_reverse || self.check_reverse_service(&traversal, next))
+                        .then_some((next, Traversal::default(), None));
                 }
                 let mut next_traversal = traversal.clone();
                 if reverse {
                     let scope = self.root_scope(next);
+                    self.resource_checks
+                        .record(edge, &mut next_traversal.resource_history);
                     if check_reverse
-                        && !self.check_reverse_resource(&mut next_traversal, edge, scope)
+                        && !self
+                            .resource_checks
+                            .allows(scope, &next_traversal.resource_history)
                     {
                         return None;
+                    }
+                    if !check_reverse {
+                        self.service_checks
+                            .record(edge, &mut next_traversal.possible_service_history);
                     }
                     if self.nodes[next].kind == "resource"
                         && !matches!(next_traversal.scope, Scope::Established(_))
@@ -803,22 +850,13 @@ impl<'a> Graph<'a> {
             })
     }
 
-    fn check_reverse_resource(&self, traversal: &mut Traversal, edge: Edge, scope: usize) -> bool {
-        let checks = &self.resource_checks;
-        if let Some(rejected) = checks.rejections.get(&edge) {
-            // Keep exact exclusions only for forks actually visited by this query.
-            for &scope in rejected {
-                if checks.active.contains(&scope) {
-                    traversal.resource_history.exclude(scope);
-                } else {
-                    traversal.has_unchecked_resources = true;
-                }
-            }
-        }
-        if traversal.has_unchecked_resources {
-            let _ = checks.observe(scope);
-        }
-        !traversal.resource_history.blocks(scope)
+    fn check_reverse_service(&self, traversal: &Traversal, next: usize) -> bool {
+        let scope = self.root_scope(next);
+        traversal.destination.is_none_or(|candidate| {
+            candidate == scope || (candidate == 0 && self.service_checks.observe(scope))
+        }) && self
+            .service_checks
+            .allows(scope, &traversal.possible_service_history)
     }
 
     fn root_scope(&self, root: usize) -> usize {
@@ -839,8 +877,8 @@ impl<'a> Graph<'a> {
 
     fn context(&self, origin: usize, mut traversal: Traversal) -> usize {
         if traversal.destination.is_none()
-            && traversal.resource_history == ResourceHistory::Clear
-            && !traversal.has_unchecked_resources
+            && traversal.resource_history.is_clear()
+            && traversal.possible_service_history.is_clear()
         {
             match traversal.scope {
                 Scope::Unscoped => return 0,
@@ -1125,14 +1163,12 @@ fn relationship_label(role: &'static str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        BTreeMap, BTreeSet, BindingScopes, EXACT_RESOURCE_HISTORIES, Evidence, Graph, Rc,
-        ResourceHistory, Scope, VertexId,
+        BTreeMap, BTreeSet, BindingScopes, EXACT_HISTORIES, Evidence, Exclusions, Graph, Rc, Scope,
+        VertexId,
     };
     use crate::selector::parser;
 
-    #[test]
-    fn recursive_reverse_traversal_creates_only_demanded_lanes() {
-        let size = 2048;
+    fn service_forks(size: usize) -> Graph<'static> {
         let mut graph = Graph::default();
         graph.push(VertexId::Known("example#Read".into()), "operation", None);
         let mut scopes: BindingScopes = BTreeMap::new();
@@ -1151,6 +1187,13 @@ mod tests {
         }
         graph.root_count = graph.nodes.len();
         graph.install_scopes(scopes);
+        graph
+    }
+
+    #[test]
+    fn recursive_reverse_traversal_creates_only_demanded_lanes() {
+        let size = 2048;
+        let mut graph = service_forks(size);
         let selector = parser::parse(
             "operation[id|name=Read] :is(\
              :recursive(<-[operation]- resource -[operation]-> operation), \
@@ -1161,6 +1204,35 @@ mod tests {
         assert_eq!(*graph.evaluate_targets(&selector, &[]), BTreeSet::from([0]));
         assert!(!graph.activate_reverse_checks());
         assert_eq!(graph.reverse_contexts.borrow().values.len(), 1);
+    }
+
+    #[test]
+    fn possible_reverse_service_overflow_does_not_prove_absence() {
+        let mut graph = service_forks(EXACT_HISTORIES + 1);
+        let lower = Evidence::ORDINARY;
+        let upper = graph.negated_evidence(lower);
+        let layout = graph.vertex_layout();
+        for resource in graph.neighbors_of_kind(0, true, &["operation"], Some("resource"), upper) {
+            assert!(
+                graph
+                    .neighbors(resource, true, &["resource"], lower)
+                    .next()
+                    .is_some()
+            );
+        }
+        assert!(graph.activate_reverse_checks());
+        let overflow = graph
+            .neighbors_of_kind(0, true, &["operation"], Some("resource"), upper)
+            .flat_map(|resource| graph.neighbors(resource, false, &["operation"], upper))
+            .find(|&i| {
+                let path = graph.traversal(layout.position(i).1);
+                path.possible_service_history.exclusions == Exclusions::Overflow
+            })
+            .expect("distinct possible prefixes exhaust the exact history budget");
+        let parents =
+            |mode| graph.neighbors_of_kind(overflow, true, &["operation"], Some("service"), mode);
+        assert!(parents(lower).next().is_none());
+        assert!(parents(upper).next().is_some());
     }
 
     #[test]
@@ -1195,14 +1267,15 @@ mod tests {
             contexts
                 .histories
                 .values()
-                .all(|paths| paths.len() < EXACT_RESOURCE_HISTORIES)
+                .all(|paths| paths.iter().all(|part| part.len() < EXACT_HISTORIES))
         );
-        assert!(contexts.values.len() <= graph.root_count * (EXACT_RESOURCE_HISTORIES + 1));
+        assert!(contexts.values.len() <= graph.root_count * (EXACT_HISTORIES + 1));
         let overflow = contexts
             .values
             .iter()
             .position(|path| {
-                path.scope == Scope::Unscoped && path.resource_history == ResourceHistory::Overflow
+                path.scope == Scope::Unscoped
+                    && path.resource_history.exclusions == Exclusions::Overflow
             })
             .unwrap_or_else(|| panic!("fixture must overflow the exact history bound"));
         drop(contexts);

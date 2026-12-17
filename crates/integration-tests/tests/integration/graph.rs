@@ -1591,6 +1591,77 @@ resource Sibling {{}}
     check_errors(&source, &errors);
 }
 
+#[test_case("Parent", true; "checked resource hop rejects the possible excluded prefix")]
+#[test_case("Other", false; "another resource fork can use the possible prefix")]
+fn nested_negation_retains_reverse_resource_exclusions(parent: &str, rejected: bool) {
+    let selector = format!(
+        "service{MISSING_OPERATION_TEST} :root(resource[id|name=Child]) :not(<-[resource]- resource[id|name=R] :not(<-[resource]- resource[id|name={parent}]))"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service S {{ operations: [Missing] }}
+resource Parent {{ resources: [Child, R] }}
+resource Other {{ resources: [R, Leaf] }}
+resource R {{ resources: [Child, Leaf] }}
+@mark resource Child {{}}
+resource Leaf {{}}
+"#
+    );
+    let mut errors = vec![
+        missing_operation(),
+        (Kind::MultipleBindings("example#Child".into()), "Child"),
+        (Kind::MultipleBindings("example#Leaf".into()), "Leaf"),
+    ];
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#Child".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
+#[test_case("Api", true; "checked service hop rejects the possible excluded prefix")]
+#[test_case("Other", false; "another scoped service can use the possible prefix")]
+fn nested_negation_retains_reverse_service_exclusions(service: &str, rejected: bool) {
+    let selector = format!(
+        "service{MISSING_OPERATION_TEST} :root(operation[id|name=Read]) :not(<-[operation]- resource[id|name=R] :not(<-[resource]- service[id|name={service}]))"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing, Read], resources: [R] }}
+service Other {{ operations: [Sibling], resources: [R] }}
+resource R {{ operations: [Read, Sibling] }}
+@mark operation Read {{}}
+operation Sibling {{}}
+"#
+    );
+    let mut errors = vec![
+        missing_operation(),
+        (Kind::MultipleBindings("example#Read".into()), "Read"),
+        (Kind::MultipleBindings("example#Sibling".into()), "Sibling"),
+    ];
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#Read".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
 #[test_case("", false; "reverse ancestor selects its scope without a nested fork")]
 #[test_case(", Sub", true; "reverse ancestor replaces an intermediate fork before the forward turn")]
 fn declared_reverse_evidence_pins_the_ancestor_at_the_forward_turn(

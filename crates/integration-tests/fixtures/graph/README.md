@@ -218,12 +218,18 @@ provisional resource scope at each ancestor. The next forward edge pins
 that scope, and a service's scope survives detours until another service
 is reached.
 
-Malformed-model recovery keeps up to four exact resource histories per
-traversal position, including the empty history, plus one overflow state.
-Overflow preserves forward traversal, unscoped reverse edges, and service
-destination checks. It cannot prove a checked reverse path into a scoped
-resource or prove that such a path is absent under negation. This limit can
-discard a valid witness in malformed models with many competing paths.
+Possible reverse traversal records exclusions without enforcing them. If
+nested negation switches back to checked traversal, the destination must
+validate the prefix as well as the new hops. An unrelated fork or service
+can still use the same prefix.
+
+Malformed-model recovery keeps up to four exact histories per traversal
+position for resource forks and, independently, for service exclusions
+crossed under possible evidence. Each budget includes the empty history and
+has one overflow state. Overflow preserves forward traversal and unscoped
+reverse edges. It cannot prove a checked reverse entry for its scope kind
+or establish absence under negation. This limit can discard a valid
+witness in malformed models with many competing paths.
 Pinned Java reports `ResourceCycle` for the fork once `Missing` is defined;
 Rust reports `MultipleBindings` and rejects the dependent trait target
 during recovery.
