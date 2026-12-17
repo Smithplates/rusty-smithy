@@ -2,18 +2,20 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use rusty_smithy_ast::{
-    Document, OperationIo, OperationProperty, OperationPropertyKind as Property, Shape, ShapeKind,
+    OperationIo, OperationProperty, OperationPropertyKind as Property, Shape, ShapeKind,
     SpannedText,
 };
 
-use super::{IdContext, Kind, ParseError, Parser};
+use super::{BlockChoices, Kind, ParseError, Parser};
 
 impl Parser<'_> {
     pub(super) fn parse_operation(
         &mut self,
         name: &str,
-        document: &Document,
+        (input_suffix, output_suffix): (&str, &str),
+        choices: &mut BlockChoices,
     ) -> Result<(ShapeKind, usize), ParseError> {
+        let documentation_start = self.documentation.len();
         self.skip_whitespace();
         let _ = self.expect(Kind::LeftBrace, "expected opening brace for operation")?;
         let mut properties = Vec::new();
@@ -21,7 +23,14 @@ impl Parser<'_> {
         loop {
             self.skip_whitespace();
             if self.current.kind == Kind::RightBrace {
-                return Ok((ShapeKind::Operation(properties), self.advance().end));
+                let documentation = self.documentation.split_off(documentation_start);
+                return Ok((
+                    ShapeKind::Operation {
+                        properties,
+                        documentation,
+                    },
+                    self.advance().end,
+                ));
             }
             let key = self.expect(Kind::Identifier, "expected operation property or }")?;
             let keyword = &self.source[key.clone()];
@@ -41,14 +50,8 @@ impl Parser<'_> {
             let _ = self.expect(Kind::Colon, "expected colon after operation property")?;
             let start = key.start;
             let kind = match keyword {
-                "input" => {
-                    Property::Input(self.parse_io(name, document.operation_input_suffix(), key)?)
-                }
-                "output" => Property::Output(self.parse_io(
-                    name,
-                    document.operation_output_suffix(),
-                    key,
-                )?),
+                "input" => Property::Input(self.parse_io(name, input_suffix, key, choices)?),
+                "output" => Property::Output(self.parse_io(name, output_suffix, key, choices)?),
                 _ => Property::Errors(self.parse_errors()?),
             };
             properties.push(OperationProperty {
@@ -63,10 +66,13 @@ impl Parser<'_> {
         operation: &str,
         suffix: &str,
         key: Range<usize>,
+        choices: &mut BlockChoices,
     ) -> Result<OperationIo, ParseError> {
         if self.current.kind != Kind::Equals {
             self.skip_whitespace();
-            return self.operation_target().map(OperationIo::Named);
+            return self
+                .parse_target_reference("expected operation target")
+                .map(OperationIo::Named);
         }
         let _ = self.advance();
         let value = format!("{operation}{suffix}");
@@ -76,11 +82,12 @@ impl Parser<'_> {
                 message: "invalid generated operation shape name",
             });
         }
+        let documentation_start = self.documentation.len();
         self.skip_whitespace();
-        let annotations = self.parse_annotations()?;
+        let annotations = self.parse_annotations(choices)?;
         let resource = self.parse_resource_binding()?;
         let (mixins, _) = self.parse_mixins(key.end)?;
-        let (kind, _) = self.parse_member_shape("structure")?;
+        let (kind, _) = self.parse_member_shape("structure", documentation_start, choices)?;
         Ok(OperationIo::Inline(Box::new(Shape {
             mixins,
             resource,
@@ -93,21 +100,8 @@ impl Parser<'_> {
     fn parse_errors(&mut self) -> Result<Vec<SpannedText>, ParseError> {
         self.skip_whitespace();
         let _ = self.expect(Kind::LeftBracket, "expected [ before operation errors")?;
-        let mut errors = Vec::new();
-        loop {
-            self.skip_whitespace();
-            if self.current.kind == Kind::RightBracket {
-                let _ = self.advance();
-                return Ok(errors);
-            }
-            errors.push(self.operation_target()?);
-        }
-    }
-
-    fn operation_target(&mut self) -> Result<SpannedText, ParseError> {
-        let first = self.expect(Kind::Identifier, "expected operation target")?;
-        let span = self.parse_shape_id(first, IdContext::Target)?;
-        Ok(self.name(span))
+        self.parse_target_list("expected operation target")
+            .map(|(errors, _)| errors)
     }
 }
 
@@ -117,15 +111,17 @@ mod tests {
     use test_case::test_case;
 
     use super::{OperationIo, Property, ShapeKind};
-    use crate::{parse_document, parser::preview};
+    use crate::parser::preview;
 
     #[test_case("input", "[String]", "[]"; "list input")]
     #[test_case("output", "{Key: [String]}", "{}"; "map output")]
     fn preview_preserves_inline_collection_and_default(role: &str, target: &str, default: &str) {
         let source = format!("{{ {role} := {{ names: {target} = {default}\n}} }}");
-        let document = parse_document("namespace example").unwrap();
-        let (ShapeKind::Operation(properties), _) =
-            preview(&source).parse_operation("Read", &document).unwrap()
+        let (ShapeKind::Operation { properties, .. }, _) = preview(&source)
+            .with_block_choices(|parser, choices| {
+                parser.parse_operation("Read", ("Input", "Output"), choices)
+            })
+            .unwrap()
         else {
             panic!()
         };
@@ -149,9 +145,11 @@ mod tests {
             r#"{{ {role} := {{ @pattern(#re "^\d+$") 1. code: String = #re "123"
         }} }}"#
         );
-        let document = parse_document("namespace example").unwrap();
-        let (ShapeKind::Operation(properties), _) =
-            preview(&source).parse_operation("Read", &document).unwrap()
+        let (ShapeKind::Operation { properties, .. }, _) = preview(&source)
+            .with_block_choices(|parser, choices| {
+                parser.parse_operation("Read", ("Input", "Output"), choices)
+            })
+            .unwrap()
         else {
             panic!()
         };

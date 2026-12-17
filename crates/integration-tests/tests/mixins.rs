@@ -1,8 +1,11 @@
 //! Effective inheritance through the public model API.
 
+use std::collections::BTreeMap;
+
 use rusty_smithy_ast::StatementKind;
 use rusty_smithy_interpreter::{
-    DiagnosticKind as Kind, MetadataValue as Value, assemble, assemble_with_diagnostics,
+    DiagnosticKind as Kind, MetadataValue as Value, ResolvedShape, assemble,
+    assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
@@ -11,6 +14,1348 @@ use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
 
+#[test_case("structure T with [Empty] {}", &Kind::NotATrait("example#T".into()); "mixed non trait")]
+#[test_case("@trait @mixin structure T {}", &Kind::MixinTrait("example#T".into()); "trait mixin")]
+#[test_case("@trait @mixin structure T with [Empty] {}", &Kind::MixinTrait("example#T".into()); "mixed trait mixin")]
+fn invalid_local_trait_blocks_marker(definition: &str, expected: &Kind) {
+    let doc = parse_document(&format!(
+        "{HEADER}@mixin structure Empty {{}}\n{definition}\n\
+         @mixin(localTraits: [T]) @T structure M {{ @required x: S }}\nstructure S with [M] {{}}"
+    ))
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    let [marker, application] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert!(
+        matches!(&marker.kind, Kind::InvalidMixinTrait { target, .. } if target == "example#M")
+    );
+    assert_eq!(&application.kind, expected);
+}
+
+#[test_case("@trait", ""; "inherited trait")]
+#[test_case("", "apply Base @trait"; "inherited cross file apply")]
+#[test_case("", "apply T @trait"; "direct cross file apply")]
+fn effective_local_trait_enables_marker(annotation: &str, apply: &str) {
+    let doc = parse_document(&format!(
+        "{HEADER}{annotation} @mixin structure Base {{}}\nstructure T with [Base] {{}}\n\
+         @mixin(localTraits: [T]) @T structure M {{ x: String }}\nstructure S with [M] {{}}"
+    ))
+    .unwrap();
+    let other = parse_document(&format!("{HEADER}{apply}")).unwrap();
+    let model = assemble(&[("model", &doc), ("other", &other)]).unwrap();
+    assert!(model.is_trait("example#T"));
+    assert_eq!(model.shapes["example#S"].members()[0].name, "x");
+    assert!(!model.traits.contains_key("example#S"));
+}
+
+#[test_case("Broken$x", 0, true; "lost inherited privacy restores a consumer member")]
+#[test_case("Broken$x", 70, true; "long acyclic chain restores a consumer member")]
+#[test_case("consumer#C$y", 0, false; "circular inherited privacy terminates conservatively")]
+fn dependent_privacy_rechecks_member_visibility(initial: &str, depth: usize, restored: bool) {
+    use std::fmt::Write;
+    let mut chain = String::new();
+    let mut reference = initial.to_owned();
+    for i in 0..depth {
+        writeln!(
+            chain,
+            "@mixin(localTraits: [documentation]) @documentation({reference}) structure Link{i} {{ x: String }}\n\
+             structure Step{i} with [Link{i}] {{}}"
+        ).unwrap();
+        reference = format!("Step{i}$x");
+    }
+    let provider = parse_document(&format!(
+        "{HEADER}structure Plain {{ x: String }}\nstructure Broken with [Plain] {{}}\n{chain}\
+         @private @mixin(localTraits: [documentation]) @documentation({reference}) structure Base {{}}\n\
+         @mixin structure M with [Base] {{ y: String }}"
+    )).unwrap();
+    let consumer = parse_document(
+        "namespace consumer\nstructure C with [example#M] {}\n@default(C$y) string N",
+    )
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("provider", &provider), ("consumer", &consumer)]);
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.primary.source == "consumer"
+                && d.kind == Kind::UnknownTraitValueTarget("consumer#C$y".into())),
+        !restored,
+        "{report:?}"
+    );
+}
+
+#[test_case("structure A { x: String }", false; "dependent marker loses its local trait")]
+#[test_case("@mixin structure A { x: String }", true; "valid local trait retains dependent marker")]
+fn dependent_marker_uses_final_member_names(base: &str, known: bool) {
+    let source = format!(
+        "{HEADER}{base}\nstructure B with [A] {{}}\n\
+         @mixin(localTraits: [documentation]) @documentation(B$x) structure M {{ y: String }}\n\
+         structure C with [M] {{}}\n@default(C$y) string N\nstructure S {{ z: N }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == Kind::UnknownTraitValueTarget("example#C$y".into())),
+        !known
+    );
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == Kind::DefaultMismatch("example#S$z".into())),
+        known
+    );
+}
+
+#[test_case("@mixin @T string M"; "early lookup from a mixin")]
+#[test_case("@mixin string M"; "no early lookup")]
+fn rejected_members_do_not_mark_trait_definitions(marker: &str) {
+    let source = format!(
+        "{HEADER}@T string Early\nstructure A {{ x: String }}\nstructure B with [A] {{}}\n\
+         @trait(selector: B$x) structure T {{}}\n{marker}\nstructure Use {{ field: T }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let files = [("model", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    let first = &report.diagnostics[0];
+    assert_eq!(first.kind, Kind::NotATrait("example#T".into()));
+    assert_eq!(assemble(&files).unwrap_err().span, first.primary.span);
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d.kind, Kind::TraitTarget(_)))
+    );
+}
+
+#[test_case("structure B with [A] {}", "B$x", "", false; "invalid marker removes member")]
+#[test_case("@mixin structure Mid with [A] {}\nstructure B with [Mid] {}", "B$x", "", false; "invalid transitive parent")]
+#[test_case("structure B with [A] {}\n@mixin string Base", "B$x", "with [Base]", false; "early root reference")]
+#[test_case("structure B with [A, Good] {}", "B$x", "", true; "valid sibling supplies member")]
+#[test_case("structure B with [A] {}", "\"example#B$x\"", "", true; "quoted id is ordinary text")]
+fn default_requires_effective_member(body: &str, value: &str, marker: &str, known: bool) {
+    let source = format!(
+        "{HEADER}@mixin(localTraits: \"bad\") structure A {{ x: String }}\n\
+         @mixin structure Good {{ x: String }}\n{body}\n\
+         @default({value}) string N {marker}\nstructure S {{ y: N }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    let [invalid, other] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert!(matches!(invalid.kind, Kind::InvalidMixinTrait { .. }));
+    assert_eq!(
+        other.kind,
+        if known {
+            Kind::DefaultMismatch("example#S$y".into())
+        } else {
+            Kind::UnknownTraitValueTarget("example#B$x".into())
+        }
+    );
+}
+
+#[test_case("structure S with [M] { @required next: T }", &[]; "local edge")]
+#[test_case("@mixin structure N { next: T }\nstructure S with [M, N] { @required next: T }", &[]; "ambiguous parents with local edge")]
+#[test_case("@mixin structure N { @required next: T }\nstructure S with [N, M] {}", &[]; "ambiguous parents without local edge")]
+#[test_case("@mixin structure Mid with [M] { @required next: T }\nstructure S with [Mid] {}", &[]; "transitive local edge")]
+#[test_case("structure S with [M] { next: Integer = \"bad\"\n }", &[]; "rejected local default")]
+#[test_case("structure S with [M] { next: Integer = 1\n }\napply S$next @default(2)", &[Kind::InvalidDefaultValue("example#S$next".into())]; "independent apply checks inherited type")]
+#[test_case("structure S with [M] { @required next: T, @required other: S }", &[Kind::InvalidRecursion("example#S".into())]; "independent local cycle")]
+#[test_case("@mixin structure N { other: S }\nstructure S with [M, N] { @required next: T, @required other: S }", &[Kind::InvalidRecursion("example#S".into())]; "same target override remains required")]
+#[test_case("@mixin structure N { next: T, @required other: S }\nstructure S with [M, N] {}", &[Kind::InvalidRecursion("example#S".into())]; "independent inherited cycle after parent conflict")]
+#[test_case("structure S with [M] { @required next: T }\nstructure Other { @required x: Other }", &[Kind::InvalidRecursion("example#Other".into())]; "independent shape cycle")]
+fn conflicting_member_recovery(body: &str, expected: &[Kind]) {
+    let source = format!(
+        "{HEADER}@mixin structure M {{ next: String }}\n{body}\nstructure T {{ @required next: S }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    let (conflict, rest) = report.diagnostics.split_first().unwrap();
+    let owner = if body.contains("Mid") { "Mid" } else { "S" };
+    assert_eq!(
+        conflict.kind,
+        Kind::MixinConflict(format!("example#{owner}$next"))
+    );
+    assert_eq!(
+        rest.iter().map(|d| d.kind.clone()).collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test_case("@mixin list M { member: String }\nlist S with [M] { member: S }", "member"; "list cycle")]
+#[test_case("@mixin map M { key: String, value: String }\nmap S with [M] { key: Integer }", "key"; "map key type")]
+#[test_case("@mixin structure M { next: S }\nstructure S with [M] { @required next: String }", "next"; "local annotation cannot require recovered edge")]
+fn conflicting_member_has_no_secondary_error(body: &str, member: &str) {
+    let doc = parse_document(&format!("{HEADER}{body}")).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics)
+    };
+    assert_eq!(
+        error.kind,
+        Kind::MixinConflict(format!("example#S${member}"))
+    );
+}
+
+#[test_case("@mixin(localTraits: [Missing]) structure M { @required next: S }", ""; "annotation")]
+#[test_case("structure M { @required next: S }", "apply M @mixin(localTraits: [Missing])"; "external apply")]
+fn unresolved_marker_recovery(body: &str, apply: &str) {
+    let source = format!(
+        "{HEADER}{body}\nstructure S with [M] {{}}\nstructure Unmarked {{}}\nstructure Other with [Unmarked] {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let external = format!("{HEADER}{apply}");
+    let application = parse_document(&external).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc), ("external", &application)]);
+    let [unknown, unmarked] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics)
+    };
+    assert_eq!(
+        unknown.kind,
+        Kind::UnknownTraitValueTarget("example#Missing".into())
+    );
+    let text = if unknown.primary.source == "external" {
+        &external
+    } else {
+        &source
+    };
+    assert_eq!(&text[unknown.primary.span.clone()], "Missing");
+    assert_eq!(unmarked.kind, Kind::NotAMixin("example#Unmarked".into()));
+}
+
+#[test_case("@mixin(localTraits: [Missing])", "@mixin"; "valid apply after failed annotation")]
+#[test_case("@mixin", "@mixin(localTraits: [Missing])"; "failed apply after valid annotation")]
+fn resolved_marker_still_supplies_members(annotation: &str, apply: &str) {
+    let source = format!(
+        "{HEADER}{annotation} structure M {{ @required next: S }}\n\
+         structure S with [M] {{}}\napply M {apply}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    let [unknown, cycle] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(
+        unknown.kind,
+        Kind::UnknownTraitValueTarget("example#Missing".into())
+    );
+    assert_eq!(cycle.kind, Kind::InvalidRecursion("example#S".into()));
+}
+
+#[test_case("structure C with [base#Good, rejected#Bad] {}"; "rejected later parent")]
+#[test_case("@mixin structure Mid with [base#Good, rejected#Bad] {}\nstructure C with [Mid] {}"; "rejected transitive parent")]
+fn not_a_trait_points_to_accepted_mixin_member(body: &str) {
+    let consumer =
+        parse_document(&format!("{HEADER}@C$field structure Referent {{}}\n{body}")).unwrap();
+    let good_source = "namespace base\n@mixin structure Good { field: String }";
+    let good = parse_document(good_source).unwrap();
+    let bad = parse_document("namespace rejected\nstructure Bad { field: String }").unwrap();
+    let report =
+        assemble_with_diagnostics(&[("consumer", &consumer), ("good", &good), ("bad", &bad)]);
+    let [not_trait, not_mixin] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(not_trait.kind, Kind::NotATrait("example#C$field".into()));
+    let related = not_trait.related.as_ref().unwrap();
+    assert_eq!(related.source, "good");
+    assert_eq!(&good_source[related.span.clone()], "field");
+    assert_eq!(not_mixin.kind, Kind::NotAMixin("rejected#Bad".into()));
+}
+
+#[test_case("string N with [A, B]", false; "failed later parent")]
+#[test_case("@mixin string Mid with [A, B]\nstring N with [A, Mid]", false; "failed transitive parent")]
+#[test_case("@default(Missing) string N with [A]", false; "failed local annotation")]
+#[test_case("string N with [A]\napply N @default(Missing)", false; "failed local apply")]
+#[test_case("string N with [B, A]", true; "known later parent")]
+#[test_case("@default(\"ok\") string N with [A, B]", true; "known local annotation")]
+#[test_case("string N with [A, B]\napply N @default(\"ok\")", true; "known local apply")]
+#[test_case("@mixin(localTraits: [default]) @default(Missing) string Local\nstring N with [A, Local]", true; "excluded failure leaves earlier winner")]
+fn root_default_recovery(definition: &str, mismatch: bool) {
+    let parent = if definition.contains('B') {
+        "@mixin @default(Missing) string B\n"
+    } else {
+        ""
+    };
+    let source = format!(
+        "{HEADER}@mixin @default(\"ok\") string A\n{parent}{definition}\n\
+         structure S {{ @default(\"example#Missing\") v: N }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    let (unknown, rest) = report.diagnostics.split_first().unwrap();
+    assert_eq!(
+        unknown.kind,
+        Kind::UnknownTraitValueTarget("example#Missing".into())
+    );
+    assert_eq!(&source[unknown.primary.span.clone()], "Missing");
+    assert_eq!(rest.len(), usize::from(mismatch), "{rest:?}");
+    if let Some(error) = rest.first() {
+        assert_eq!(error.kind, Kind::DefaultMismatch("example#S$v".into()));
+    }
+}
+
+#[test_case("structure S with [M] { @required next: Missing }", false; "rejected local annotation")]
+#[test_case("@mixin structure Mid with [M] { @required next: Missing }\nstructure S with [Mid] {}", false; "recovered parent edge")]
+#[test_case("structure S with [M] { next: Missing }\napply S$next @required", true; "standalone apply")]
+#[test_case("structure S with [M] { @required next: S }", true; "valid local annotation")]
+fn local_member_recovery(definition: &str, recursive: bool) {
+    let source = format!("{HEADER}@mixin structure M {{ next: S }}\n{definition}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    let mut expected = Vec::new();
+    if definition.contains("Missing") {
+        expected.push(Kind::UnknownTarget("example#Missing".into()));
+    }
+    if recursive {
+        expected.push(Kind::InvalidRecursion("example#S".into()));
+    }
+    assert_eq!(
+        report
+            .diagnostics
+            .into_iter()
+            .map(|d| d.kind)
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test_case("v: Missing = \"bad\"\n", "", &[]; "rejected assignment")]
+#[test_case("@default(\"bad\") v: Missing", "apply S$v @default(2)", &[Kind::DefaultMismatch("example#S$v".into())]; "independent apply replaces rejected annotation")]
+#[test_case("v: Missing = 2\n", "apply S$v @default(Unknown)", &[Kind::UnknownTraitValueTarget("example#Unknown".into())]; "failed apply blocks inherited value")]
+fn recovered_member_defaults(local: &str, apply: &str, expected: &[Kind]) {
+    let source = format!(
+        "{HEADER}@default(1) integer N\n@mixin structure M {{ v: N = 1\n }}\n\
+         structure S with [M] {{ {local} }}\n{apply}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    let (unknown, rest) = report.diagnostics.split_first().unwrap();
+    assert_eq!(unknown.kind, Kind::UnknownTarget("example#Missing".into()));
+    assert_eq!(
+        rest.iter().map(|d| d.kind.clone()).collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test_case(true; "apply before declaration")]
+#[test_case(false; "apply after declaration")]
+fn independent_apply_survives_failed_redeclaration(first: bool) {
+    let source = format!(
+        "{HEADER}@default(1) integer N\n@mixin structure M {{ v: N = 1\n }}\n\
+         structure S with [M] {{ v: Missing = Unknown\n }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let apply = "namespace example\napply S$v @default(2)";
+    let application = parse_document(apply).unwrap();
+    let mut files = [("model", &doc), ("apply", &application)];
+    if first {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [target, value, mismatch] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(target.kind, Kind::UnknownTarget("example#Missing".into()));
+    assert_eq!(
+        value.kind,
+        Kind::UnknownTraitValueTarget("example#Unknown".into())
+    );
+    assert_eq!(mismatch.kind, Kind::DefaultMismatch("example#S$v".into()));
+    assert_eq!(mismatch.primary.source, "apply");
+    assert_eq!(&apply[mismatch.primary.span.clone()], "@default(2)");
+}
+
+#[test]
+fn rejected_default_cannot_mask_inherited_mismatch() {
+    let source = format!(
+        "{HEADER}@default(1) integer N\n@mixin structure M {{ v: N }}\n\
+         structure S with [M] {{ v: Missing = Unknown\n }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    let kinds: Vec<_> = report.diagnostics.into_iter().map(|d| d.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            Kind::UnknownTarget("example#Missing".into()),
+            Kind::UnknownTraitValueTarget("example#Unknown".into()),
+            Kind::DefaultMismatch("example#M$v".into()),
+            Kind::DefaultMismatch("example#S$v".into()),
+        ]
+    );
+}
+
+#[test_case("M", "", "", &[]; "transitive unresolved default")]
+#[test_case("Wrong, M", "", "", &["Wrong"]; "later unresolved default wins")]
+#[test_case("M, Bare", "", "", &["Bare"]; "absent default preserves unresolved candidate")]
+#[test_case("M, Wrong", "", "", &["Wrong", "Mid", "S"]; "later resolved default wins")]
+#[test_case("M", "apply Mid$v @default(\"wrong\")\n", "", &["Mid", "S"]; "resolved apply overrides unresolved parent")]
+#[test_case("M", "", "v: N = \"wrong\"\n", &["S"]; "resolved local assignment overrides unresolved parent")]
+#[test_case("Wrong", "apply Mid$v @default(Missing)\n", "", &["Wrong"]; "unresolved apply overrides resolved parent")]
+fn inherited_defaults_follow_member_precedence(
+    parents: &str,
+    apply: &str,
+    local: &str,
+    mismatches: &[&str],
+) {
+    let failed = if parents.contains('M') {
+        "@mixin structure M { v: N = Missing\n}\n"
+    } else {
+        ""
+    };
+    let wrong = if parents.contains("Wrong") {
+        "@mixin structure Wrong { v: N = \"wrong\"\n}\n"
+    } else {
+        ""
+    };
+    let bare = if parents.contains("Bare") {
+        "@mixin structure Bare { v: N }\n"
+    } else {
+        ""
+    };
+    let source = format!(
+        "{HEADER}@default(\"example#Missing\") string N\n\
+         {failed}{wrong}{bare}\
+         @mixin structure Mid with [{parents}] {{}}\n{apply}structure S with [Mid] {{ {local} }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    assert!(report.model.is_none());
+    let (unknown, defaults) = report.diagnostics.split_first().unwrap();
+    assert_eq!(
+        unknown.kind,
+        Kind::UnknownTraitValueTarget("example#Missing".into())
+    );
+    assert_eq!(&source[unknown.primary.span.clone()], "Missing");
+    assert_eq!(
+        defaults.iter().map(|d| d.kind.clone()).collect::<Vec<_>>(),
+        mismatches
+            .iter()
+            .map(|id| Kind::DefaultMismatch(format!("example#{id}$v")))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test_case("Good, Bad", "", ""; "rejected later parent")]
+#[test_case("Bad, Good", "", ""; "rejected first parent")]
+#[test_case("Good, Mid", "", ""; "transitively rejected parent")]
+#[test_case("Bad, Good", "@required", ""; "valid parent still makes edge required")]
+#[test_case("Good, Bad", "", "apply S$next @required"; "local apply still makes edge required")]
+fn rejected_parent_member_traits_do_not_leak(parents: &str, required: &str, apply: &str) {
+    let source = format!(
+        "{HEADER}@mixin structure Good {{ {required} next: S }}\n\
+         @mixin structure Bad {{ @required next: Missing }}\n\
+         @mixin structure Mid with [Bad] {{}}\nstructure S with [{parents}] {{}}\n{apply}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    assert!(report.model.is_none());
+    let (unknown, rest) = report.diagnostics.split_first().unwrap();
+    assert_eq!(unknown.kind, Kind::UnknownTarget("example#Missing".into()));
+    assert_eq!(&source[unknown.primary.span.clone()], "Missing");
+    if required.is_empty() && apply.is_empty() {
+        assert!(rest.is_empty(), "{rest:?}");
+    } else {
+        assert_eq!(rest.len(), 1, "{rest:?}");
+        assert_eq!(rest[0].kind, Kind::InvalidRecursion("example#S".into()));
+    }
+}
+
+#[test]
+fn rejected_parent_member_keeps_its_slot_without_its_default() {
+    let source = format!(
+        "{HEADER}@default(1) integer N\n\
+         @mixin structure Bad {{ first: Missing = \"wrong\"\n }}\n\
+         @mixin structure Good {{ second: N, first: N }}\n\
+         structure S with [Bad, Good] {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    assert_eq!(
+        report
+            .diagnostics
+            .into_iter()
+            .map(|d| d.kind)
+            .collect::<Vec<_>>(),
+        [
+            Kind::UnknownTarget("example#Missing".into()),
+            Kind::DefaultMismatch("example#Good$second".into()),
+            Kind::DefaultMismatch("example#Good$first".into()),
+            Kind::DefaultMismatch("example#S$first".into()),
+            Kind::DefaultMismatch("example#S$second".into()),
+        ]
+    );
+}
+
+#[test_case(false; "effective model")]
+#[test_case(true; "conflicting member")]
+fn json_owned_expansion_keeps_public_results(conflict: bool) {
+    let json = r#"{"smithy":"2.0","metadata":{"owner":"example"},"shapes":{
+        "example#Unrelated":{"type":"string","traits":{"smithy.api#documentation":"kept"}},
+        "example#M":{"type":"structure","traits":{"smithy.api#mixin":{}},
+            "members":{"x":{"target":"smithy.api#String","traits":{"smithy.api#required":{}}}}},
+        "example#S":{"type":"structure","mixins":[{"target":"example#M"}],$MEMBERS}
+    }}"#;
+    let members = if conflict {
+        r#""members":{"x":{"target":"smithy.api#Integer"}}"#
+    } else {
+        r#""members":{}"#
+    };
+    let result = from_json_ast(&json.replace("$MEMBERS", members));
+    if conflict {
+        assert_eq!(
+            result.unwrap_err(),
+            Kind::MixinConflict("example#S$x".into()).to_string()
+        );
+    } else {
+        let doc = parse_document(
+            "metadata owner = \"example\"\nnamespace example\n\
+             @documentation(\"kept\") string Unrelated\n\
+             @mixin structure M { @required x: String }\nstructure S with [M] {}",
+        )
+        .unwrap();
+        assert_eq!(result.unwrap(), assemble(&[("model", &doc)]).unwrap());
+    }
+}
+
+#[test_case("", "Bad", "x: Integer = \"wrong\"\n", "", "\"wrong\""; "known local target after rejected parent")]
+#[test_case("@mixin structure Good { x: Integer }\n", "Bad, Good", "", "\napply S$x @default(\"wrong\")", "@default(\"wrong\")"; "known later parent target after rejected parent")]
+fn rejected_mixin_target_keeps_known_member_type(
+    good: &str,
+    parents: &str,
+    members: &str,
+    apply: &str,
+    expected_span: &str,
+) {
+    let source = format!(
+        "{HEADER}@mixin structure Bad {{ x: Missing }}\n\
+         {good}structure S with [{parents}] {{ {members}}}{apply}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    assert!(report.model.is_none());
+    let [unknown, invalid] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(unknown.kind, Kind::UnknownTarget("example#Missing".into()));
+    assert_eq!(&source[unknown.primary.span.clone()], "Missing");
+    assert_eq!(
+        invalid.kind,
+        Kind::InvalidDefaultValue("example#S$x".into())
+    );
+    assert_eq!(&source[invalid.primary.span.clone()], expected_span);
+}
+
+#[test_case("other"; "later resolved inherited target visible")]
+#[test_case("example"; "later resolved inherited target private")]
+fn recovered_mixin_target_respects_visibility(namespace: &str) {
+    let parents = parse_document(
+        "namespace other\n@private string Hidden\n\
+         @mixin structure Bad { x: Missing }\n@mixin structure Good { x: Hidden }",
+    )
+    .unwrap();
+    let source = format!("namespace {namespace}\nstructure S with [other#Bad, other#Good] {{}}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("parents", &parents), ("model", &doc)]);
+    assert!(report.model.is_none());
+    let (unknown, rest) = report.diagnostics.split_first().unwrap();
+    assert_eq!(unknown.kind, Kind::UnknownTarget("other#Missing".into()));
+    if namespace == "other" {
+        assert!(rest.is_empty(), "{rest:?}");
+    } else {
+        let [private] = rest else {
+            panic!("{rest:?}");
+        };
+        assert_eq!(
+            private.kind,
+            Kind::PrivateInheritedTarget {
+                member: "example#S$x".into(),
+                target: "other#Hidden".into(),
+            }
+        );
+        assert_eq!(&source[private.primary.span.clone()], "other#Good");
+    }
+}
+
+#[test_case("Bad, First, Second", "", "Second"; "conflicting later parent")]
+#[test_case("Bad, First", "x: String", "First"; "conflicting local override")]
+fn recovered_mixin_target_still_checks_conflicts(parents: &str, members: &str, conflict: &str) {
+    let source = format!(
+        "{HEADER}@mixin structure Bad {{ x: Missing }}\n\
+         @mixin structure First {{ x: Integer }}\n@mixin structure Second {{ x: String }}\n\
+         structure S with [{parents}] {{ {members} }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    let [unknown, mismatch] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(unknown.kind, Kind::UnknownTarget("example#Missing".into()));
+    assert_eq!(mismatch.kind, Kind::MixinConflict("example#S$x".into()));
+    assert_eq!(&source[mismatch.primary.span.clone()], conflict);
+}
+
+#[test_case("", "String"; "unmixed control")]
+#[test_case(" with [M]", "String"; "duplicate inherited override")]
+#[test_case(" with [M]", "Integer"; "duplicate inherited override with different target")]
+#[test_case(" with [Empty]", "String"; "duplicate new member on mixed shape")]
+fn edited_ast_duplicate_local_member_is_rejected(mixins: &str, target: &str) {
+    let source = format!(
+        "{HEADER}@mixin structure M {{ x: String }}\n@mixin structure Empty {{}}\n\
+         structure S{mixins} {{ x: String, duplicate: {target} }}"
+    );
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements.last_mut().unwrap().kind else {
+        panic!("expected a shape");
+    };
+    let rusty_smithy_ast::ShapeKind::Structure { members, .. } = &mut shape.kind else {
+        panic!("expected a structure");
+    };
+    members[1].name.value = "x".into();
+    let files = [("edited", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [duplicate] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(
+        duplicate.kind,
+        Kind::MemberCaseConflict("example#S$x".into(), "example#S$x".into())
+    );
+    assert_eq!(duplicate.primary.source, "edited");
+    assert_eq!(&source[duplicate.primary.span.clone()], "duplicate");
+    assert_eq!(assemble(&files).unwrap_err().span, duplicate.primary.span);
+}
+
+#[test_case(false; "IDL writer")]
+#[test_case(true; "JSON writer")]
+fn writers_reject_duplicate_constructed_operation_errors(json: bool) {
+    let doc = parse_document(&format!(
+        "{HEADER}@error(\"client\") structure E {{}}\noperation O {{ errors: [E] }}"
+    ))
+    .unwrap();
+    let mut model = assemble(&[("model", &doc)]).unwrap();
+    let ResolvedShape::Operation(operation) = model.shapes.get_mut("example#O").unwrap() else {
+        panic!("expected operation");
+    };
+    operation.errors.push("example#E".into());
+    let error = if json {
+        to_json_ast(&model).unwrap_err()
+    } else {
+        to_idl(&model).unwrap_err()
+    };
+    assert_eq!(error, "duplicate error example#E on operation example#O");
+}
+
+#[test_case("structure M { @required x: S }\nstructure S with [M] {}", ""; "malformed marker supplies no recursive member")]
+#[test_case("operation M { errors: [Hidden] }\n@private @error(\"client\") structure Hidden {}", "namespace consumer\noperation O with [example#M] {}"; "malformed marker supplies no private operation error")]
+fn malformed_mixin_supplies_no_structural_inheritance(body: &str, consumer: &str) {
+    let marker = "@mixin(localTraits: \"bad\")";
+    let source = format!("{HEADER}{marker}\n{body}");
+    let doc = parse_document(&source).unwrap();
+    let child = parse_document(consumer).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc), ("consumer", &child)]);
+    assert!(report.model.is_none());
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert!(
+        matches!(&finding.kind, Kind::InvalidMixinTrait { target, .. } if target == "example#M")
+    );
+    assert_eq!(finding.primary.source, "model");
+    assert_eq!(&source[finding.primary.span.clone()], marker);
+}
+
+#[test_case(false; "rejected error alone")]
+#[test_case(true; "valid private error still checked when inherited")]
+fn rejected_operation_error_is_not_inherited(include_valid: bool) {
+    let local_error = if include_valid { "Local" } else { "" };
+    let source = format!(
+        "{HEADER}@private @error(\"client\") structure Local {{}}\n\
+         @mixin operation M {{ errors: [other#Hidden {local_error}] }}"
+    );
+    let base = parse_document(&source).unwrap();
+    let other =
+        parse_document("namespace other\n@private @error(\"client\") structure Hidden {}").unwrap();
+    let consumer = parse_document("namespace consumer\noperation O with [example#M] {}").unwrap();
+    let report =
+        assemble_with_diagnostics(&[("base", &base), ("other", &other), ("consumer", &consumer)]);
+    assert!(report.model.is_none());
+    let mut findings = report.diagnostics.iter();
+    let original = findings.next().unwrap();
+    assert_eq!(original.kind, Kind::UnknownTarget("other#Hidden".into()));
+    assert_eq!(original.primary.source, "base");
+    assert_eq!(&source[original.primary.span.clone()], "other#Hidden");
+    if include_valid {
+        assert_eq!(
+            findings.next().unwrap().kind,
+            Kind::PrivateInheritedOperationError {
+                operation: "consumer#O".into(),
+                target: "example#Local".into(),
+            }
+        );
+    }
+    assert_eq!(findings.next(), None);
+}
+
+#[test_case("example#M"; "continue within one parent")]
+#[test_case("example#M, example#Repeat"; "deduplicate rejected targets across parents")]
+fn reports_each_private_inherited_operation_error(parents: &str) {
+    let provider = parse_document(&format!(
+        "{HEADER}@private @error(\"client\") structure HiddenA {{}}\n\
+         @error(\"client\") structure Visible {{}}\n\
+         @private @error(\"client\") structure HiddenB {{}}\n\
+         @mixin operation M {{ errors: [HiddenA, Visible, HiddenB] }}\n\
+         @mixin operation Repeat {{ errors: [HiddenB, HiddenA] }}"
+    ))
+    .unwrap();
+    let source = format!("namespace consumer\noperation O with [{parents}] {{}}");
+    let consumer = parse_document(&source).unwrap();
+    let files = [("provider", &provider), ("consumer", &consumer)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [first, second] = report.diagnostics.as_slice() else {
+        panic!("expected both private errors: {:?}", report.diagnostics);
+    };
+    for (finding, target) in [(first, "example#HiddenA"), (second, "example#HiddenB")] {
+        assert_eq!(
+            finding.kind,
+            Kind::PrivateInheritedOperationError {
+                operation: "consumer#O".into(),
+                target: target.into(),
+            }
+        );
+        assert_eq!(finding.primary.source, "consumer");
+        assert_eq!(&source[finding.primary.span.clone()], "example#M");
+        assert_eq!(finding.related.as_ref().unwrap().source, "provider");
+    }
+    let strict = assemble(&files).unwrap_err();
+    assert_eq!(strict.span, first.primary.span);
+    assert_eq!(strict.message, first.kind.to_string());
+}
+
+#[test_case("structure S with [M, Missing] { x: N }"; "local member would inherit a default")]
+#[test_case("@mixin structure Broken with [M, Missing] { x: N }\nstructure S with [Broken] { x: N }"; "failed expansion propagates to consumers")]
+fn incomplete_mixins_do_not_create_default_mismatches(body: &str) {
+    let source = format!(
+        "{HEADER}@default(1) integer N\n@mixin structure M {{ x: N = 1\n}}\n\
+         {body}\nstructure Independent {{ y: N }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    assert!(report.model.is_none());
+    let [missing, independent] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(missing.kind, Kind::UnknownTarget("example#Missing".into()));
+    assert_eq!(&source[missing.primary.span.clone()], "Missing");
+    assert_eq!(
+        independent.kind,
+        Kind::DefaultMismatch("example#Independent$y".into())
+    );
+    assert_eq!(&source[independent.primary.span.clone()], "y");
+}
+
+#[test_case(
+    "@mixin intEnum A { X = 1\n}\n@mixin intEnum Bad with [A, Missing] { X }\nintEnum C with [Bad] {}",
+    &Kind::UnknownTarget("example#Missing".into()); "integer slot after failed expansion"
+)]
+#[test_case(
+    "@mixin enum A { X = \"wire\"\n}\n@mixin enum Bad with [A, Missing] { X }\nenum C with [Bad] { Y = \"X\"\n}",
+    &Kind::UnknownTarget("example#Missing".into()); "string inference after failed expansion"
+)]
+#[test_case(
+    "@mixin enum A { X = \"wire\"\n}\nenum C with [A] { X = Missing\nY = \"wire\"\n}",
+    &Kind::UnknownTraitValueTarget("example#Missing".into()); "failed local override"
+)]
+#[test_case(
+    "@mixin enum A { X }\n@mixin enum Bad { X = Missing\n}\nenum C with [A, Bad] { Y = \"X\"\n}",
+    &Kind::UnknownTraitValueTarget("example#Missing".into()); "failed later parent override"
+)]
+#[test_case(
+    "@mixin intEnum A { X = 1\n}\n@mixin intEnum Bad with [A] { X = Missing\n}\nintEnum C with [Bad] { Y = 1\n}",
+    &Kind::UnknownTraitValueTarget("example#Missing".into()); "failed override inherited transitively"
+)]
+fn provisional_enum_value_has_no_secondary_diagnostic(body: &str, kind: &Kind) {
+    let source = format!("{HEADER}{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    assert!(report.model.is_none());
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(&finding.kind, kind);
+    assert_eq!(&source[finding.primary.span.clone()], "Missing");
+}
+
+#[test_case(
+    "enum C with [Missing] { X = \"same\"\nY = \"same\"\n}",
+    &Kind::UnknownTarget("example#Missing".into()), "\"same\"", "\"same\""; "known local values on incomplete enum"
+)]
+#[test_case(
+    "@mixin enum Bad { X = Missing\n}\n@mixin enum Good { X = \"same\"\n}\nenum C with [Bad, Good] { Y = \"same\"\n}",
+    &Kind::UnknownTraitValueTarget("example#Missing".into()), "\"same\"", "C"; "later parent supplies a known value"
+)]
+#[test_case(
+    "@mixin enum Bad { X = Missing\n}\nenum C with [Bad] { X = \"same\"\nY = \"same\"\n}",
+    &Kind::UnknownTraitValueTarget("example#Missing".into()), "\"same\"", "\"same\""; "local override supplies a known value"
+)]
+fn provable_enum_duplicates_survive_inheritance_errors(
+    body: &str,
+    cause: &Kind,
+    primary: &str,
+    related: &str,
+) {
+    let source = format!("{HEADER}{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    let [failure, duplicate] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(&failure.kind, cause);
+    assert_eq!(
+        duplicate.kind,
+        Kind::DuplicateEnumValue("example#C$Y".into())
+    );
+    assert_eq!(&source[duplicate.primary.span.clone()], primary);
+    assert_eq!(
+        &source[duplicate.related.as_ref().unwrap().span.clone()],
+        related
+    );
+}
+
+#[test_case("@default(\"wrong\") integer N with [Missing]", "example#N", "@default(\"wrong\")"; "root annotation")]
+#[test_case("structure S with [Missing] { x: Integer = \"wrong\"\n}", "example#S$x", "\"wrong\""; "member assignment")]
+#[test_case("structure S with [Missing] { x: Integer }\napply S$x @default(\"wrong\")", "example#S$x", "@default(\"wrong\")"; "member apply")]
+fn incomplete_mixins_keep_invalid_local_defaults(body: &str, id: &str, span: &str) {
+    let source = format!("{HEADER}{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    assert!(report.model.is_none());
+    let [missing, invalid] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(missing.kind, Kind::UnknownTarget("example#Missing".into()));
+    assert_eq!(&source[missing.primary.span.clone()], "Missing");
+    assert_eq!(invalid.kind, Kind::InvalidDefaultValue(id.into()));
+    assert_eq!(invalid.primary.source, "model");
+    assert_eq!(&source[invalid.primary.span.clone()], span);
+}
+
+#[test_case("list L with [Missing] {}", &[]; "missing list member")]
+#[test_case("map M with [Missing] { key: Integer }", &[(Kind::InvalidMapKey("smithy.api#Integer".into()), "Integer")]; "missing map value with invalid local key")]
+#[test_case("enum E with [Missing] {}", &[]; "empty enum")]
+#[test_case("union U with [Missing] {}", &[]; "empty union")]
+#[test_case("union U with [Missing] { next: V }\nunion V { next: U }\nunion Loop { next: Loop }", &[(Kind::InvalidRecursion("example#Loop".into()), "Loop")]; "union may inherit a terminating alternative")]
+fn incomplete_mixins_keep_only_provable_aggregate_findings(body: &str, expected: &[(Kind, &str)]) {
+    let source = format!("{HEADER}{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    assert!(report.model.is_none());
+    let (missing, findings) = report.diagnostics.split_first().unwrap();
+    assert_eq!(missing.kind, Kind::UnknownTarget("example#Missing".into()));
+    assert_eq!(&source[missing.primary.span.clone()], "Missing");
+    assert_eq!(findings.len(), expected.len(), "{findings:?}");
+    for (finding, (kind, span)) in findings.iter().zip(expected) {
+        assert_eq!(&finding.kind, kind);
+        assert_eq!(finding.primary.source, "model");
+        assert_eq!(&source[finding.primary.span.clone()], *span);
+    }
+}
+
+#[test_case("@mixin @default(1) integer M\ninteger N with [M, Missing]", ""; "root default may be overridden by the missing mixin")]
+#[test_case("@mixin enum M { Present }\nenum N with [M, Missing] { Local }", " = \"Present\"\n"; "enum default may match an inherited value")]
+fn defaults_do_not_assume_targets_have_expanded(definition: &str, default: &str) {
+    let source = format!("{HEADER}{definition}\nstructure S {{ x: N{default} }}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    assert!(report.model.is_none());
+    let [missing] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(missing.kind, Kind::UnknownTarget("example#Missing".into()));
+    assert_eq!(&source[missing.primary.span.clone()], "Missing");
+}
+
+#[test_case("string S with [ , ]", "]", "expected mixin ID"; "empty mixin list")]
+#[test_case("string S with {A}", "{", "expected [ after with"; "mixin opener")]
+#[test_case("string S with [A, 1]", "1", "expected mixin ID"; "invalid mixin entry")]
+#[test_case("operation O { errors: {E} }", "{", "expected [ before operation errors"; "errors opener")]
+#[test_case("operation O { errors: [E, 1] }", "1", "expected operation target"; "invalid error entry")]
+fn bracketed_references_keep_their_syntax_diagnostics(body: &str, token: &str, message: &str) {
+    let source = format!("{HEADER}{body}");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, message);
+    assert_eq!(&source[error.span], token);
+}
+
+#[test]
+fn bracketed_references_keep_order_and_scalar_span() {
+    let source = format!(
+        "{HEADER}@mixin string A\n@mixin string B\nstring S with [ A,\n example#B, ]\n\
+         @error(\"client\") structure E {{}}\n@error(\"server\") structure F {{}}\n\
+         operation O {{ errors: [ E,\n example#F, ] }}\noperation Empty {{ errors: [] }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    assert_eq!(
+        &source[doc.statements[4].span.clone()],
+        "string S with [ A,\n example#B, ]"
+    );
+    let model = assemble(&[("model", &doc)]).unwrap();
+    let ResolvedShape::Operation(operation) = &model.shapes["example#O"] else {
+        panic!("expected operation");
+    };
+    assert_eq!(operation.errors, ["example#E", "example#F"]);
+}
+
+#[test_case(false, "example", false; "member crosses namespace")]
+#[test_case(true, "example", false; "operation error crosses namespace")]
+#[test_case(false, "other", false; "member in defining namespace")]
+#[test_case(true, "other", false; "operation error in defining namespace")]
+#[test_case(false, "example", true; "local privacy does not reach member target")]
+#[test_case(true, "example", true; "local privacy does not reach operation error")]
+fn direct_targets_respect_effective_privacy(operation: bool, namespace: &str, local: bool) {
+    let marker = if local {
+        "(localTraits: [private])"
+    } else {
+        ""
+    };
+    let base = parse_document(&format!(
+        "namespace other\n@mixin{marker} @private @error(\"client\") structure Marker {{}}\n\
+         structure Hidden with [Marker] {{}}"
+    ))
+    .unwrap();
+    let (body, fields) = if operation {
+        (
+            "operation Use { errors: [Hidden] }",
+            r#""type":"operation","errors":[{"target":"other#Hidden"}]"#,
+        )
+    } else {
+        (
+            "structure Use { field: Hidden }",
+            r#""type":"structure","members":{"field":{"target":"other#Hidden"}}"#,
+        )
+    };
+    let import = if namespace == "other" {
+        ""
+    } else {
+        "use other#Hidden\n"
+    };
+    let source = format!("namespace {namespace}\n{import}{body}");
+    let doc = parse_document(&source).unwrap();
+    let config = if local {
+        r#"{"localTraits":["smithy.api#private"]}"#
+    } else {
+        "{}"
+    };
+    let json = format!(
+        r#"{{"smithy":"2","shapes":{{
+            "{namespace}#Use":{{{fields}}},
+            "other#Hidden":{{"type":"structure","mixins":[{{"target":"other#Marker"}}]}},
+            "other#Marker":{{"type":"structure","traits":{{
+                "smithy.api#mixin":{config},"smithy.api#private":{{}},"smithy.api#error":"client"}}}}
+        }}}}"#
+    );
+    let report = assemble_with_diagnostics(&[("consumer", &doc), ("types", &base)]);
+    if local || namespace == "other" {
+        assert_eq!(report.model.unwrap(), from_json_ast(&json).unwrap());
+    } else {
+        assert!(report.model.is_none());
+        let [diagnostic] = report.diagnostics.as_slice() else {
+            panic!("expected one finding: {:?}", report.diagnostics);
+        };
+        assert_eq!(diagnostic.kind, Kind::UnknownTarget("other#Hidden".into()));
+        assert_eq!(&source[diagnostic.primary.span.clone()], "Hidden");
+        assert_eq!(
+            &source[diagnostic.related.as_ref().unwrap().span.clone()],
+            "other#Hidden"
+        );
+        assert!(
+            from_json_ast(&json)
+                .unwrap_err()
+                .starts_with("unknown target other#Hidden")
+        );
+    }
+}
+
+#[test_case("@mixin @default(1) integer N\n@mixin structure M { x: N }", "N", &Kind::MixinTarget("example#N".into()); "default through intermediate mixin")]
+#[test_case("@mixin structure M { @required x: GetInput }\noperation Get { input := { @required back: S } }", "GetInput", &Kind::InvalidMemberTarget("example#GetInput".into()); "cycle through intermediate mixin")]
+#[test_case("@mixin structure M { x: Missing }\nstructure Local with [M] { x: String }", "Missing", &Kind::UnknownTarget("example#Missing".into()); "rejected edge has no conflicting target")]
+fn inherited_rejected_edges_keep_only_the_original_diagnostic(
+    body: &str,
+    token: &str,
+    kind: &Kind,
+) {
+    let source = format!(
+        "{HEADER}{body}\n@mixin structure Middle with [M] {{}}\nstructure S with [Middle] {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    assert!(report.model.is_none());
+    let [diagnostic] = report.diagnostics.as_slice() else {
+        panic!("expected one finding: {:?}", report.diagnostics);
+    };
+    assert_eq!(&diagnostic.kind, kind);
+    assert_eq!(&source[diagnostic.primary.span.clone()], token);
+}
+
+#[test_case(false; "idl entry")]
+#[test_case(true; "json entry")]
+fn operation_errors_keep_first_seen_mixin_order(json: bool) {
+    let model = if json {
+        from_json_ast(r#"{"smithy":"2","shapes":{
+            "example#A":{"type":"structure","traits":{"smithy.api#error":"client"}},
+            "example#B":{"type":"structure","traits":{"smithy.api#error":"client"}},
+            "example#M":{"type":"structure","traits":{"smithy.api#error":"client"}},
+            "example#Z":{"type":"structure","traits":{"smithy.api#error":"client"}},
+            "example#First":{"type":"operation","traits":{"smithy.api#mixin":{}},
+                "errors":[{"target":"example#Z"},{"target":"example#M"}]},
+            "example#Second":{"type":"operation","traits":{"smithy.api#mixin":{}},
+                "errors":[{"target":"example#B"},{"target":"example#Z"}]},
+            "example#Get":{"type":"operation","mixins":[{"target":"example#First"},{"target":"example#Second"}],
+                "errors":[{"target":"example#A"},{"target":"example#Z"}]}
+        }}"#).unwrap()
+    } else {
+        let doc = parse_document(&format!(
+            "{HEADER}@error(\"client\") structure A {{}}\n@error(\"client\") structure B {{}}\n\
+             @error(\"client\") structure M {{}}\n@error(\"client\") structure Z {{}}\n\
+             @mixin operation First {{ errors: [Z, M] }}\n\
+             @mixin operation Second {{ errors: [B, Z] }}\n\
+             operation Get with [First, Second] {{ errors: [A, Z] }}"
+        ))
+        .unwrap();
+        assemble(&[("source", &doc)]).unwrap()
+    };
+    let output = to_json_ast(&model).unwrap();
+    assert!(output.contains(r#""errors":[{"target":"example#Z"},{"target":"example#M"},{"target":"example#B"},{"target":"example#A"}]"#));
+    assert_eq!(from_json_ast(&output).unwrap(), model);
+    let idl = to_idl(&model).unwrap();
+    let doc = parse_document(&idl["example.smithy"]).unwrap();
+    assert_eq!(assemble(&[("roundtrip", &doc)]).unwrap(), model);
+}
+
+#[test_case(1; "single branch")]
+#[test_case(64; "shared errors across many branches")]
+fn operation_error_fan_in_keeps_one_ordered_copy(branches: usize) {
+    use std::fmt::Write as _;
+
+    let mut source = format!("{HEADER}@error(\"client\") structure Local {{}}\n");
+    for i in 0..64 {
+        writeln!(source, "@error(\"client\") structure E{i} {{}}").unwrap();
+    }
+    let errors: Vec<_> = (0..64).rev().map(|i| format!("E{i}")).collect();
+    writeln!(
+        source,
+        "@mixin operation Base {{ errors: [{}] }}",
+        errors.join(", ")
+    )
+    .unwrap();
+    let parents: Vec<_> = (0..branches).map(|i| format!("P{i}")).collect();
+    for parent in &parents {
+        writeln!(source, "@mixin operation {parent} with [Base] {{}}").unwrap();
+    }
+    writeln!(
+        source,
+        "operation Get with [{}] {{ errors: [E0, Local] }}",
+        parents.join(", ")
+    )
+    .unwrap();
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("model", &doc)]).unwrap();
+    let ResolvedShape::Operation(operation) = &model.shapes["example#Get"] else {
+        panic!("expected operation");
+    };
+    let expected: Vec<_> = errors
+        .iter()
+        .map(String::as_str)
+        .chain(["Local"])
+        .map(|id| format!("example#{id}"))
+        .collect();
+    assert_eq!(operation.errors, expected);
+}
+
+#[test_case(false; "inline marker after earlier errors")]
+#[test_case(true; "external marker in later file with same source name")]
+fn malformed_mixin_markers_follow_file_diagnostic_order(external: bool) {
+    let marker = "@mixin(localTraits: \"x\")";
+    let mut source = format!("{HEADER}use other#Missing\nstructure S {{ x: Missing }}\n");
+    if !external {
+        source.push_str(marker);
+    }
+    source.push_str("\nstring M");
+    let first = parse_document(&source).unwrap();
+    let apply = format!("{HEADER}apply M {marker}");
+    let second = parse_document(&apply).unwrap();
+    let all = [("input", &first), ("input", &second)];
+    let files = if external { &all[..] } else { &all[..1] };
+    let report = assemble_with_diagnostics(files);
+    let [import, target, config] = report.diagnostics.as_slice() else {
+        panic!("expected three findings: {:?}", report.diagnostics);
+    };
+    assert_eq!(import.kind, Kind::UnknownImport("other#Missing".into()));
+    assert_eq!(target.kind, Kind::UnknownTarget("other#Missing".into()));
+    assert!(matches!(config.kind, Kind::InvalidMixinTrait { .. }));
+    let marker_source = if external { &apply } else { &source };
+    assert_eq!(&marker_source[config.primary.span.clone()], marker);
+    assert_eq!(assemble(files).unwrap_err().span, import.primary.span);
+}
+
+#[test_case("@mixin", "@documentation(\"later\")", None; "plain marker")]
+#[test_case("@mixin(localTraits: [])", "@documentation(\"later\")", None; "empty local traits")]
+#[test_case("@mixin(localTraits: [documentation]) @documentation(\"here\")", "", None; "local trait in same file")]
+#[test_case("@mixin(localTraits: [documentation])", "@documentation(\"later\")", None; "local trait applied later")]
+#[test_case("@mixin(localTraits: [documentation])", "", Some("localTraits entry smithy.api#documentation must be applied directly to the mixin"); "local trait absent")]
+#[test_case("@mixin(localTraits: \"bad\")", "", Some("expected localTraits to be an array"); "malformed local traits")]
+fn unused_mixin_marker_checks_preserve_file_order(marker: &str, apply: &str, reason: Option<&str>) {
+    let source = format!("{HEADER}{marker}\nstring M");
+    let first = parse_document(&source).unwrap();
+    let later_source = if apply.is_empty() {
+        format!("{HEADER}structure Bad {{ x: Missing }}")
+    } else {
+        format!("{HEADER}structure Bad {{ x: Missing }}\napply M {apply}")
+    };
+    let later = parse_document(&later_source).unwrap();
+    let files = [("marker", &first), ("later", &later)];
+    let report = assemble_with_diagnostics(&files);
+    let mut findings = report.diagnostics.iter();
+    if let Some(reason) = reason {
+        let finding = findings.next().unwrap();
+        assert_eq!(
+            finding.kind,
+            Kind::InvalidMixinTrait {
+                target: "example#M".into(),
+                reason: reason.into(),
+            }
+        );
+        assert_eq!(finding.primary.source, "marker");
+        assert_eq!(&source[finding.primary.span.clone()], marker);
+    }
+    let missing = findings.next().unwrap();
+    assert_eq!(missing.kind, Kind::UnknownTarget("example#Missing".into()));
+    assert_eq!(missing.primary.source, "later");
+    assert_eq!(&later_source[missing.primary.span.clone()], "Missing");
+    assert_eq!(findings.next(), None);
+    let strict = assemble(&files).unwrap_err();
+    let first = &report.diagnostics[0];
+    assert_eq!(strict.source, first.primary.source);
+    assert_eq!(strict.span, first.primary.span);
+    assert_eq!(strict.message, first.kind.to_string());
+}
+
+#[test_case("[]", true; "empty mixin list matches omitted field")]
+#[test_case("[{}]", false; "malformed reference still rejected")]
+fn empty_json_mixin_list_has_no_edges(field: &str, valid: bool) {
+    let json = format!(
+        r#"{{"smithy":"2","shapes":{{"example#S":{{"type":"string","mixins":{field}}}}}}}"#
+    );
+    if valid {
+        let absent = json.replace(r#","mixins":[]"#, "");
+        assert_eq!(
+            from_json_ast(&json).unwrap(),
+            from_json_ast(&absent).unwrap()
+        );
+    } else {
+        assert!(from_json_ast(&json).unwrap_err().contains("target"));
+    }
+}
+
+#[test_case("", r#""mixins":[{"target":"example#M"}],"#; "empty target with mixin")]
+#[test_case("", ""; "empty target without mixin")]
+#[test_case("String", r#""mixins":[{"target":"example#M"}],"#; "relative target with mixin")]
+#[test_case("example#M$x", r#""mixins":[{"target":"example#M"}],"#; "member qualified target with mixin")]
+fn json_rejects_non_root_member_targets(target: &str, mixins: &str) {
+    let json = format!(
+        r#"{{"smithy":"2.0","shapes":{{
+            "example#M":{{"type":"structure","traits":{{"smithy.api#mixin":{{}}}},
+                          "members":{{"x":{{"target":"smithy.api#String"}}}}}},
+            "example#S":{{"type":"structure",{mixins}"members":{{"x":{{"target":"{target}"}}}}}}
+        }}}}"#
+    );
+    assert_eq!(
+        from_json_ast(&json).unwrap_err(),
+        format!(
+            "shape \"example#S\": member \"x\": expected absolute root shape ID for target, got {target:?}"
+        )
+    );
+}
+
+#[test_case("list", "member: String", r#""member":{"target":"smithy.api#String"}"#; "list")]
+#[test_case("map", "key: String value: Integer", r#""key":{"target":"smithy.api#String"},"value":{"target":"smithy.api#Integer"}"#; "map")]
+fn json_expands_collection_mixins(kind: &str, members: &str, fields: &str) {
+    let source = format!("{HEADER}@mixin {kind} M {{ {members} }}\n{kind} S with [M] {{}}");
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("collections", &doc)]).unwrap();
+    let json = format!(
+        r#"{{"smithy":"2","shapes":{{
+            "example#S":{{"type":"{kind}","mixins":[{{"target":"example#M"}}]}},
+            "example#M":{{"type":"{kind}","traits":{{"smithy.api#mixin":{{}}}},{fields}}}
+        }}}}"#
+    );
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+    assert!(
+        from_json_ast(&json.replace(r#""mixins":"#, r#""unexpected":"#))
+            .unwrap_err()
+            .contains(r#"unknown field "unexpected""#)
+    );
+}
+
+#[test_case("example"; "cross namespace")]
+#[test_case("other"; "same namespace")]
+fn checks_inherited_operation_error_visibility(namespace: &str) {
+    let base = parse_document(
+        "namespace other\n@mixin @private @error(\"client\") structure ErrorTraits {}\n\
+         structure Hidden with [ErrorTraits] {}\n\
+         @mixin operation Common { errors: [Hidden] }\n\
+         @mixin operation Also { errors: [Hidden] }",
+    )
+    .unwrap();
+    let source =
+        format!("namespace {namespace}\noperation Get with [other#Common other#Also] {{}}");
+    let child = parse_document(&source).unwrap();
+    let files = [("child", &child), ("base", &base)];
+    let consumer = format!("{namespace}#Get");
+    let json = format!(
+        r#"{{"smithy":"2","shapes":{{
+            "other#ErrorTraits":{{"type":"structure","traits":{{
+                "smithy.api#mixin":{{}},"smithy.api#private":{{}},"smithy.api#error":"client"}}}},
+            "other#Hidden":{{"type":"structure","mixins":[{{"target":"other#ErrorTraits"}}]}},
+            "other#Common":{{"type":"operation","traits":{{"smithy.api#mixin":{{}}}},
+                             "errors":[{{"target":"other#Hidden"}}]}},
+            "other#Also":{{"type":"operation","traits":{{"smithy.api#mixin":{{}}}},
+                           "errors":[{{"target":"other#Hidden"}}]}},
+            "{consumer}":{{"type":"operation","mixins":[{{"target":"other#Common"}},{{"target":"other#Also"}}]}}
+        }}}}"#
+    );
+    let decoded = from_json_ast(&json);
+    let report = assemble_with_diagnostics(&files);
+    if namespace == "other" {
+        let model = report.model.unwrap();
+        assert_eq!(decoded.unwrap(), model);
+        let ResolvedShape::Operation(operation) = &model.shapes[&consumer] else {
+            panic!("expected operation");
+        };
+        assert_eq!(operation.errors, ["other#Hidden"]);
+    } else {
+        assert!(report.model.is_none());
+        let [diagnostic] = report.diagnostics.as_slice() else {
+            panic!("expected one finding: {:?}", report.diagnostics);
+        };
+        assert_eq!(&source[diagnostic.primary.span.clone()], "other#Common");
+        assert_eq!(diagnostic.related.as_ref().unwrap().source, "base");
+        assert_eq!(
+            diagnostic.kind,
+            Kind::PrivateInheritedOperationError {
+                operation: consumer,
+                target: "other#Hidden".into(),
+            }
+        );
+        assert_eq!(assemble(&files).unwrap_err().span, diagnostic.primary.span);
+        assert_eq!(decoded.unwrap_err(), diagnostic.kind.to_string());
+    }
+}
+
+#[test_case("document", "", "[1]", Some("[1]"); "equal document arrays coalesce")]
+#[test_case("document", "", "[2]", None; "unequal document arrays conflict")]
+#[test_case("list", "{ member: Integer }", "[2]", Some("[1,2]"); "list values concatenate")]
+fn merges_repeated_member_traits_by_definition(
+    kind: &str,
+    body: &str,
+    applied: &str,
+    expected: Option<&str>,
+) {
+    let source = format!(
+        "{HEADER}structure S {{ @Marker([1]) x: String }}\n\
+         apply S$x @Marker({applied})\n@trait {kind} Marker {body}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let assembled = assemble_with_diagnostics(&[("traits", &doc)]);
+    let list_member = if kind == "list" {
+        r#","member":{"target":"smithy.api#Integer"}"#
+    } else {
+        ""
+    };
+    let json = format!(
+        r#"{{"smithy":"2","shapes":{{
+            "example#S":{{"type":"structure","members":{{
+                "x":{{"target":"smithy.api#String","traits":{{"example#Marker":[1]}}}}}}}},
+            "example#S$x":{{"type":"apply","traits":{{"example#Marker":{applied}}}}},
+            "example#Marker":{{"type":"{kind}","traits":{{"smithy.api#trait":{{}}}}{list_member}}}
+        }}}}"#
+    );
+    let decoded = from_json_ast(&json);
+    if let Some(expected) = expected {
+        let model = decoded.unwrap();
+        assert_eq!(model, assembled.model.unwrap());
+        assert!(
+            to_json_ast(&model)
+                .unwrap()
+                .contains(&format!(r#""example#Marker":{expected}"#))
+        );
+    } else {
+        let kind = Kind::TraitConflict {
+            target: "example#S$x".into(),
+            trait_id: "example#Marker".into(),
+        };
+        assert!(assembled.model.is_none());
+        assert_eq!(assembled.diagnostics.len(), 1);
+        assert_eq!(assembled.diagnostics[0].kind, kind);
+        assert!(decoded.unwrap_err().contains(&kind.to_string()));
+    }
+}
+
+#[test_case("input", "Input"; "input")]
+#[test_case("output", "Output"; "output")]
+fn reports_one_inline_io_import_collision(property: &str, suffix: &str) {
+    let imported = format!("other#Get{suffix}");
+    let source = format!(
+        "{HEADER}use {imported}\n@mixin structure M {{}}\n\
+         operation Get {{ {property} := with [M] {{}} }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let other = parse_document(&format!("namespace other\nstructure Get{suffix} {{}}")).unwrap();
+    let report = assemble_with_diagnostics(&[("consumer", &doc), ("other", &other)]);
+    assert!(report.model.is_none());
+    let [diagnostic] = report.diagnostics.as_slice() else {
+        panic!("expected one finding: {:?}", report.diagnostics);
+    };
+    assert_eq!(
+        diagnostic.kind,
+        Kind::ImportCollision(format!("example#Get{suffix}"), imported.clone())
+    );
+    assert_eq!(&source[diagnostic.primary.span.clone()], property);
+    assert_eq!(
+        &source[diagnostic.related.as_ref().unwrap().span.clone()],
+        imported
+    );
+}
+
+#[test_case("example#S$x", Value::Object(BTreeMap::new()), "@mixin can only be applied to root shapes"; "member marker")]
+#[test_case("example#S", Value::String("invalid".into()), "expected an object"; "non-object marker")]
+#[test_case("example#S", Value::Object(BTreeMap::from([("localTraits".into(), Value::Array(vec![Value::String("smithy.api#tags".into())]))])), "localTraits entry smithy.api#tags must be applied directly to the mixin"; "unapplied local trait")]
+fn writers_reject_invalid_mixin_markers(target: &str, value: Value, reason: &str) {
+    let doc = parse_document(&format!("{HEADER}structure S {{ x: String }}")).unwrap();
+    let mut model = assemble(&[("writer", &doc)]).unwrap();
+    drop(
+        model
+            .traits
+            .entry(target.into())
+            .or_default()
+            .insert("smithy.api#mixin".into(), value),
+    );
+    let expected = Kind::InvalidMixinTrait {
+        target: target.into(),
+        reason: reason.into(),
+    }
+    .to_string();
+    assert_eq!(to_json_ast(&model).unwrap_err(), expected);
+    assert_eq!(to_idl(&model).unwrap_err(), expected);
+}
+
 #[test]
 fn operation_inherits_errors_and_inline_input_members() {
     let source = format!(
@@ -18,11 +1363,10 @@ fn operation_inherits_errors_and_inline_input_members() {
     );
     let doc = parse_document(&source).unwrap();
     let model = assemble(&[("api", &doc)]).unwrap();
-    let rusty_smithy_interpreter::ResolvedShape::Operation(get) = &model.shapes["example#Get"]
-    else {
+    let ResolvedShape::Operation(get) = &model.shapes["example#Get"] else {
         panic!("expected operation")
     };
-    assert!(get.errors.contains("example#Problem"));
+    assert_eq!(get.errors, ["example#Problem"]);
     assert_eq!(model.shapes[&get.input].members()[0].name, "name");
 }
 
@@ -88,7 +1432,7 @@ fn preserves_spelling_and_resolves_in_consumer_scope() {
 #[test_case("@mixin intEnum M { A = 1\n}\nintEnum S with [M] { B = 1\n}", Kind::DuplicateEnumValue("example#S$B".into()); "duplicate inherited integer value")]
 #[test_case("@mixin @default(1) integer M\ninteger N with [M]\nstructure S { n: N }", Kind::DefaultMismatch("example#S$n".into()); "inherited root default")]
 #[test_case("@mixin structure M { a: Integer }\n@default(1) integer N\nstructure S with [M] { n: N }", Kind::DefaultMismatch("example#S$n".into()); "missing default after inherited slot")]
-#[test_case("structure Input {}\n@mixin operation M { input: Input }", Kind::MixinIo("example#M".into()); "operation mixin input")]
+#[test_case("structure Input {}\n@mixin operation M { input: Input }", Kind::InvalidOperationTarget { property: "input", target: "example#Input".into() }; "operation mixin input")]
 #[test_case("structure M {}\nstructure S with [M] {}", Kind::NotAMixin("example#M".into()); "ordinary shape")]
 #[test_case("@mixin string M\ninteger S with [M]", Kind::MixinKind("example#M".into()); "different scalar")]
 #[test_case("@mixin structure M {}\nunion S with [M] {a: String}", Kind::MixinKind("example#M".into()); "different aggregate")]
@@ -114,15 +1458,15 @@ fn rejects_invalid_inheritance(body: &str, expected: Kind) {
 const JSON_MIXIN: &str = r#""traits":{"smithy.api#mixin":{}}"#;
 const JSON_PARENT: &str = r#""mixins":[{"target":"example#A"}]"#;
 
-#[test_case("smithy.api#String", "", JSON_PARENT, "", "example#B$id"; "empty local target")]
-#[test_case("", "smithy.api#String", JSON_MIXIN, r#", "mixins":[{"target":"example#A"},{"target":"example#B"}]"#, "example#S$id"; "empty first parent target")]
-#[test_case("smithy.api#String", "", JSON_MIXIN, r#", "mixins":[{"target":"example#A"},{"target":"example#B"}]"#, "example#S$id"; "empty later parent target")]
+#[test_case("smithy.api#String", "", JSON_PARENT, "", "example#B"; "empty local target")]
+#[test_case("", "smithy.api#String", JSON_MIXIN, r#", "mixins":[{"target":"example#A"},{"target":"example#B"}]"#, "example#A"; "empty first parent target")]
+#[test_case("smithy.api#String", "", JSON_MIXIN, r#", "mixins":[{"target":"example#A"},{"target":"example#B"}]"#, "example#B"; "empty later parent target")]
 fn rejects_empty_json_mixin_targets(
     first: &str,
     second: &str,
     second_relationship: &str,
     consumer_relationship: &str,
-    member: &str,
+    owner: &str,
 ) {
     let json = format!(
         r#"{{
@@ -138,7 +1482,9 @@ fn rejects_empty_json_mixin_targets(
     );
     assert_eq!(
         from_json_ast(&json).unwrap_err(),
-        Kind::MixinConflict(member.into()).to_string()
+        format!(
+            "shape {owner:?}: member \"id\": expected absolute root shape ID for target, got \"\""
+        )
     );
 }
 
@@ -262,6 +1608,39 @@ fn local_traits_json(local: &str) -> String {
             "example#S":{{"type":"string","mixins":[{{"target":"example#M"}}]}}
         }}}}"#
     )
+}
+
+#[test_case("", "structure S with [First, Later] {}", "later", "later member"; "later parent wins for shape and member")]
+#[test_case(
+    "",
+    "@documentation(\"local\") structure S with [First, Later] {}\napply S$x @documentation(\"local member\")",
+    "local", "local member";
+    "local traits win for shape and member"
+)]
+#[test_case("(localTraits: [documentation])", "structure S with [First, Later] {}", "first", "later member"; "localTraits filters shapes only")]
+fn chooses_effective_mixin_documentation(
+    config: &str,
+    consumer: &str,
+    shape_doc: &str,
+    member_doc: &str,
+) {
+    let source = format!(
+        "{HEADER}@mixin @documentation(\"first\") structure First {{
+            @documentation(\"first member\") x: String
+        }}
+        @mixin{config} @documentation(\"later\") structure Later {{
+            @documentation(\"later member\") x: String
+        }}
+        {consumer}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("traits", &doc)]).unwrap();
+    for (id, expected) in [("example#S", shape_doc), ("example#S$x", member_doc)] {
+        assert_eq!(
+            model.traits[id]["smithy.api#documentation"],
+            Value::String(expected.into())
+        );
+    }
 }
 
 #[test_case("enum", "\"first\"", ""; "all string members inherited")]
@@ -519,6 +1898,169 @@ fn json_validates_empty_applications_after_expansion(traits: &str, member: &str,
         assert_eq!(
             result.unwrap_err(),
             "unknown trait target example#S$missing"
+        );
+    }
+}
+
+#[test_case("smithy.api", "smithy.api", "LocalMixinTrait"; "same namespace prelude private target")]
+#[test_case("smithy.api", "example", "LocalMixinTrait"; "cross namespace prelude private target")]
+#[test_case("other", "other", "Hidden"; "same namespace effective private target")]
+#[test_case("other", "example", "Hidden"; "cross namespace effective private target")]
+fn checks_inherited_member_visibility(namespace: &str, consumer: &str, target: &str) {
+    let target_id = format!("{namespace}#{target}");
+    let parent_id = format!("{namespace}#M");
+    let consumer_id = format!("{consumer}#S");
+    let base = format!("namespace {namespace}\n@mixin structure M {{ x: {target_id} }}");
+    let private_target =
+        "namespace other\n@mixin @private string Private\nstring Hidden with [Private]";
+    let source = format!("namespace {consumer}\nstructure S with [{parent_id}] {{}}");
+    let parent = parse_document(&base).unwrap();
+    let child = parse_document(&source).unwrap();
+    let hidden = parse_document(private_target).unwrap();
+    let files = [("child", &child), ("parent", &parent), ("private", &hidden)];
+    let json = format!(
+        r#"{{"smithy":"2","shapes":{{
+            "other#Private":{{"type":"string","traits":{{"smithy.api#mixin":{{}},"smithy.api#private":{{}}}}}},
+            "other#Hidden":{{"type":"string","mixins":[{{"target":"other#Private"}}]}},
+            "{parent_id}":{{"type":"structure","traits":{{"smithy.api#mixin":{{}}}},
+                          "members":{{"x":{{"target":"{target_id}"}}}}}},
+            "{consumer_id}":{{"type":"structure","mixins":[{{"target":"{parent_id}"}}]}}
+        }}}}"#
+    );
+    let decoded = from_json_ast(&json);
+    let report = assemble_with_diagnostics(&files);
+    if namespace == consumer {
+        let model = assemble(&files).unwrap();
+        assert_eq!(report.model.unwrap(), model);
+        assert_eq!(decoded.unwrap(), model);
+        assert_eq!(model.shapes[&consumer_id].members()[0].target, target_id);
+        assert!(to_idl(&model).is_ok());
+        assert!(to_json_ast(&model).is_ok());
+    } else {
+        assert!(report.model.is_none());
+        let [diagnostic] = report.diagnostics.as_slice() else {
+            panic!("expected one finding: {:?}", report.diagnostics);
+        };
+        assert_eq!(
+            diagnostic.kind,
+            Kind::PrivateInheritedTarget {
+                member: format!("{consumer_id}$x"),
+                target: target_id,
+            }
+        );
+        assert_eq!(diagnostic.primary.source, "child");
+        assert_eq!(&source[diagnostic.primary.span.clone()], parent_id);
+        assert_eq!(assemble(&files).unwrap_err().span, diagnostic.primary.span);
+        assert_eq!(decoded.unwrap_err(), diagnostic.kind.to_string());
+    }
+}
+
+#[test_case("@mixin ", "", r#","traits":{"smithy.api#mixin":{}}"#, ""; "annotation on mixin member")]
+#[test_case("", "\napply M$x @mixin", "", r#","example#M$x":{"type":"apply","traits":{"smithy.api#mixin":{}}}"#; "apply on mixin member")]
+fn rejects_mixin_marker_on_members(annotation: &str, apply: &str, traits: &str, entry: &str) {
+    let source = format!(
+        "{HEADER}@mixin structure M {{ {annotation}x: String }}\nstructure S with [M] {{}}{apply}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let files = [("member-marker", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [diagnostic] = report.diagnostics.as_slice() else {
+        panic!("expected one finding: {:?}", report.diagnostics);
+    };
+    assert!(matches!(
+        &diagnostic.kind,
+        Kind::InvalidMixinTrait { target, .. } if target == "example#M$x"
+    ));
+    assert_eq!(
+        diagnostic.primary.span.start,
+        source.rfind("@mixin").unwrap()
+    );
+    assert_eq!(assemble(&files).unwrap_err().span, diagnostic.primary.span);
+    let json = format!(
+        r#"{{"smithy":"2","shapes":{{
+            "example#M":{{"type":"structure","traits":{{"smithy.api#mixin":{{}}}},
+                         "members":{{"x":{{"target":"smithy.api#String"{traits}}}}}}},
+            "example#S":{{"type":"structure","mixins":[{{"target":"example#M"}}]}}{entry}
+        }}}}"#
+    );
+    assert_eq!(
+        from_json_ast(&json).unwrap_err(),
+        diagnostic.kind.to_string()
+    );
+}
+
+#[test_case("Missing", &Kind::UnknownTarget("example#Missing".into()); "missing edge after repeats")]
+#[test_case("example#S", &Kind::MixinCycle("example#S".into()); "cycle edge after repeats")]
+fn locates_mixin_edges_after_repeats(edge: &str, expected: &Kind) {
+    let source = format!(
+        "{HEADER}@mixin structure M {{ x: String }}\n@mixin structure S with [M example#M {edge}] {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("repeated", &doc)]);
+    let [diagnostic] = report.diagnostics.as_slice() else {
+        panic!("expected one finding: {:?}", report.diagnostics);
+    };
+    assert_eq!(&diagnostic.kind, expected);
+    assert_eq!(&source[diagnostic.primary.span.clone()], edge);
+}
+
+#[test]
+fn indexes_members_of_repeated_parent() {
+    use std::fmt::Write as _;
+
+    let mut source = format!("{HEADER}@mixin structure M {{\n");
+    for index in 0..4000 {
+        writeln!(source, "x{index}: String").unwrap();
+    }
+    write!(
+        source,
+        "}}\nstructure S with [{}] {{}}\napply S$x3999 @required",
+        "M example#M ".repeat(2000)
+    )
+    .unwrap();
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("repeated", &doc)]).unwrap();
+    assert_eq!(
+        model.shapes["example#S"].members(),
+        model.shapes["example#M"].members()
+    );
+    assert!(model.traits["example#S$x3999"].contains_key("smithy.api#required"));
+}
+
+#[test]
+fn failed_public_expansion_can_be_retried() {
+    let source = format!(
+        "{HEADER}@mixin @documentation(\"a\") structure A {{ @documentation(\"a\") x: String }}\n\
+         @mixin @documentation(\"b\") structure B {{ @documentation(\"b\") x: String }}\n\
+         structure S {{}}\n@documentation(\"local\") structure T {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let mut fresh = assemble(&[("retry", &doc)]).unwrap();
+    let mut retry = fresh.clone();
+    let invalid = BTreeMap::from([
+        ("example#S".into(), vec!["example#A".into()]),
+        (
+            "example#T".into(),
+            vec!["example#A".into(), "example#Missing".into()],
+        ),
+    ]);
+    assert_eq!(
+        retry.expand_mixins(&invalid),
+        Err(Kind::UnknownTarget("example#Missing".into()))
+    );
+    assert_eq!(retry, fresh);
+    let valid = BTreeMap::from([
+        ("example#S".into(), vec!["example#B".into()]),
+        ("example#T".into(), vec!["example#B".into()]),
+    ]);
+    retry.expand_mixins(&valid).unwrap();
+    fresh.expand_mixins(&valid).unwrap();
+    assert_eq!(retry, fresh);
+    for (target, expected) in [("S", "b"), ("S$x", "b"), ("T", "local")] {
+        assert_eq!(
+            retry.traits[&format!("example#{target}")]["smithy.api#documentation"],
+            Value::String(expected.into())
         );
     }
 }

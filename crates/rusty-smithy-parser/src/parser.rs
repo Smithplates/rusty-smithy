@@ -4,7 +4,7 @@ mod operation;
 mod tagged;
 mod traits;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 
@@ -14,6 +14,8 @@ use rusty_smithy_ast::{
 };
 
 use crate::lexer::{Kind, Token, next_token};
+
+use self::node::{BlockChoices, NodeContext};
 
 /// The first syntax or version error encountered in a document.
 #[derive(Debug, PartialEq, Eq)]
@@ -45,16 +47,29 @@ impl std::error::Error for ParseError {}
 /// Returns a located error for malformed or unsupported syntax, unsupported
 /// versions, duplicate names or more than 64 nested node containers.
 pub fn parse_document(source: &str) -> Result<Document, ParseError> {
-    let mut parser = Parser {
-        source,
-        current: next_token(source, 0, false),
-        effective_version: Version::V2_0,
-        documentation: Vec::new(),
-        dangling_documentation: Vec::new(),
-        adjacent_documentation: None,
-        #[cfg(test)]
-        preview_2_1: false,
-    };
+    let mut parser = Parser::new(source);
+    let first = parse_statements(&mut parser);
+    if first.is_ok() {
+        return first;
+    }
+    // A block can contain an entire apparent statement, including its line
+    // break. Reconsider completed statements only if the document fails.
+    for _ in 0..node::MAX_RETRIES {
+        if !parser.retry_statement() {
+            break;
+        }
+        parser = Parser {
+            alternatives: parser.alternatives,
+            ..Parser::new(source)
+        };
+        if let Ok(doc) = parse_statements(&mut parser) {
+            return Ok(doc);
+        }
+    }
+    first
+}
+
+fn parse_statements(parser: &mut Parser<'_>) -> Result<Document, ParseError> {
     parser.skip_whitespace();
     let mut statements = parser
         .documentation
@@ -80,7 +95,11 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
             let start = parser.advance().start;
             let _ = parser.expect(Kind::Space, "expected space after use")?;
             let first = parser.expect(Kind::Identifier, "expected namespace identifier")?;
-            let id = parser.parse_shape_id(first, IdContext::Import)?;
+            let id = parser.parse_absolute_root_id(first, "expected imported shape name")?;
+            let _ = parser.advance();
+            if parser.current.kind == Kind::Dollar {
+                return Err(parser.error("expected a root shape ID"));
+            }
             statements.push(Statement {
                 span: start..id.end,
                 kind: StatementKind::Use(parser.name(id)),
@@ -93,6 +112,8 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
         statements,
         dangling_documentation: Vec::new(),
     };
+    let input_suffix = document.operation_input_suffix().to_owned();
+    let output_suffix = document.operation_output_suffix().to_owned();
     while parser.current.kind != Kind::Eof {
         let statement = if parser.text() == "apply" {
             if !has_namespace {
@@ -100,13 +121,20 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
             }
             parser.parse_apply()?
         } else {
-            let annotations = parser.parse_annotations()?;
-            parser.parse_shape(has_namespace, annotations, &document)?
+            parser.with_block_choices(|parser, choices| {
+                let annotations = parser.parse_annotations(choices)?;
+                parser.parse_shape(
+                    has_namespace,
+                    annotations,
+                    (&input_suffix, &output_suffix),
+                    choices,
+                )
+            })?
         };
         document.statements.push(statement);
         parser.finish_statement(&mut document.statements)?;
     }
-    document.dangling_documentation = parser.dangling_documentation;
+    document.dangling_documentation = std::mem::take(&mut parser.dangling_documentation);
     Ok(document)
 }
 
@@ -117,13 +145,6 @@ fn documentation_statement(comment: SpannedText) -> Statement {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum IdContext {
-    Import,
-    Target,
-    RootOrMember,
-}
-
 struct Parser<'a> {
     source: &'a str,
     current: Token,
@@ -131,11 +152,26 @@ struct Parser<'a> {
     documentation: Vec<SpannedText>,
     dangling_documentation: Vec<Range<usize>>,
     adjacent_documentation: Option<usize>,
+    alternatives: BTreeMap<usize, BlockChoices>,
     #[cfg(test)]
     preview_2_1: bool,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            current: next_token(source, 0, false),
+            effective_version: Version::V2_0,
+            documentation: Vec::new(),
+            dangling_documentation: Vec::new(),
+            adjacent_documentation: None,
+            alternatives: BTreeMap::new(),
+            #[cfg(test)]
+            preview_2_1: false,
+        }
+    }
+
     fn supports_2_1_syntax(&self) -> bool {
         #[cfg(test)]
         if self.preview_2_1 {
@@ -165,18 +201,23 @@ impl Parser<'_> {
     }
 
     fn advance(&mut self) -> Range<usize> {
-        let next = self.token_at(self.current.span.end);
+        let next = next_token(
+            self.source,
+            self.current.span.end,
+            self.supports_2_1_syntax(),
+        );
         std::mem::replace(&mut self.current, next).span
     }
 
-    fn token_at(&self, offset: usize) -> Token {
-        next_token(self.source, offset, self.supports_2_1_syntax())
-    }
-
-    fn expect(&mut self, kind: Kind, message: &'static str) -> Result<Range<usize>, ParseError> {
+    fn require(&self, kind: Kind, message: &'static str) -> Result<(), ParseError> {
         if self.current.kind != kind {
             return Err(self.error(message));
         }
+        Ok(())
+    }
+
+    fn expect(&mut self, kind: Kind, message: &'static str) -> Result<Range<usize>, ParseError> {
+        self.require(kind, message)?;
         Ok(self.advance())
     }
 
@@ -197,19 +238,30 @@ impl Parser<'_> {
         }
     }
 
-    fn require_break(&mut self) -> Result<(), ParseError> {
-        self.skip_space();
+    fn require_statement_end(&self) -> Result<(), ParseError> {
+        let token = if self.current.kind == Kind::Space {
+            &next_token(
+                self.source,
+                self.current.span.end,
+                self.supports_2_1_syntax(),
+            )
+        } else {
+            &self.current
+        };
         if !matches!(
-            self.current.kind,
+            token.kind,
             Kind::Newline | Kind::Comment | Kind::Documentation | Kind::Eof
         ) {
-            return Err(self.error("expected a line break"));
+            return Err(ParseError {
+                span: token.span.clone(),
+                message: "expected a line break",
+            });
         }
         Ok(())
     }
 
     fn finish_statement(&mut self, statements: &mut Vec<Statement>) -> Result<(), ParseError> {
-        self.require_break()?;
+        self.require_statement_end()?;
         self.skip_whitespace();
         statements.extend(self.documentation.drain(..).map(documentation_statement));
         Ok(())
@@ -230,34 +282,59 @@ impl Parser<'_> {
         Ok(span)
     }
 
-    fn parse_shape_id(
+    // Leaves the shape name current so a node can validate before advancing.
+    fn parse_absolute_root_id(
         &mut self,
         first: Range<usize>,
-        context: IdContext,
+        missing_name: &'static str,
     ) -> Result<Range<usize>, ParseError> {
-        let mut span = first;
-        if context == IdContext::Import || matches!(self.current.kind, Kind::Dot | Kind::Hash) {
-            span = self.parse_namespace_tail(span)?;
-            let _ = self.expect(Kind::Hash, "expected # in absolute shape ID")?;
-            span.end = self.expect(Kind::Identifier, "expected shape name")?.end;
+        let namespace = self.parse_namespace_tail(first)?;
+        let _ = self.expect(Kind::Hash, "expected # in absolute shape ID")?;
+        self.require(Kind::Identifier, missing_name)?;
+        Ok(namespace.start..self.current.span.end)
+    }
+
+    // Leaves the final identifier current for node validation and shorthand splitting.
+    fn parse_root_or_member_id(
+        &mut self,
+        missing_id: &'static str,
+    ) -> Result<Range<usize>, ParseError> {
+        self.require(Kind::Identifier, missing_id)?;
+        let start = self.current.span.start;
+        if self.source[self.current.span.end..].starts_with(['.', '#']) {
+            let first = self.advance();
+            let _ = self.parse_absolute_root_id(first, "expected shape name")?;
+        }
+        if self.source[self.current.span.end..].starts_with('$') {
+            let _ = self.advance();
+            let _ = self.advance();
+            self.require(Kind::Identifier, "expected member name after $")?;
+        }
+        Ok(start..self.current.span.end)
+    }
+
+    fn parse_root_id(
+        &mut self,
+        missing_id: &'static str,
+        missing_name: &'static str,
+    ) -> Result<Range<usize>, ParseError> {
+        let mut id = self.expect(Kind::Identifier, missing_id)?;
+        if matches!(self.current.kind, Kind::Dot | Kind::Hash) {
+            id = self.parse_absolute_root_id(id, missing_name)?;
+            let _ = self.advance();
         }
         if self.current.kind == Kind::Dollar {
-            if context != IdContext::RootOrMember {
-                return Err(self.error("expected a root shape ID"));
-            }
-            let _ = self.advance();
-            span.end = self
-                .expect(Kind::Identifier, "expected member name after $")?
-                .end;
+            return Err(self.error("expected a root shape ID"));
         }
-        Ok(span)
+        Ok(id)
     }
 
     fn parse_shape(
         &mut self,
         has_namespace: bool,
         annotations: Annotations,
-        document: &Document,
+        operation_suffixes: (&str, &str),
+        choices: &mut BlockChoices,
     ) -> Result<Statement, ParseError> {
         let scalar = match self.text() {
             "apply" => return Err(self.error("cannot annotate an apply statement")),
@@ -291,11 +368,12 @@ impl Parser<'_> {
         let (kind, end) = if let Some(scalar) = scalar {
             (ShapeKind::Simple(scalar), header_end)
         } else if &self.source[keyword.clone()] == "operation" {
-            self.parse_operation(&self.source[name_span.clone()], document)?
+            self.parse_operation(&self.source[name_span.clone()], operation_suffixes, choices)?
         } else if matches!(&self.source[keyword.clone()], "service" | "resource") {
-            self.parse_entity(&self.source[keyword] == "service")?
+            self.parse_entity(&self.source[keyword] == "service", choices)?
         } else {
-            let (kind, end) = self.parse_member_shape(&self.source[keyword])?;
+            let (kind, end) =
+                self.parse_member_shape(&self.source[keyword], self.documentation.len(), choices)?;
             if mixins.is_empty()
                 && matches!(&kind, ShapeKind::Enum { members, .. } if members.is_empty())
             {
@@ -320,22 +398,30 @@ impl Parser<'_> {
 
     fn parse_mixins(&mut self, end: usize) -> Result<(Vec<SpannedText>, usize), ParseError> {
         self.skip_space();
-        let mut mixins = Vec::new();
         if self.text() != "with" {
-            return Ok((mixins, end));
+            return Ok((Vec::new(), end));
         }
         let _ = self.advance();
         self.skip_whitespace();
         let _ = self.expect(Kind::LeftBracket, "expected [ after with")?;
         self.skip_whitespace();
+        if self.current.kind == Kind::RightBracket {
+            return Err(self.error("expected mixin ID"));
+        }
+        self.parse_target_list("expected mixin ID")
+    }
+
+    fn parse_target_list(
+        &mut self,
+        expected_target: &'static str,
+    ) -> Result<(Vec<SpannedText>, usize), ParseError> {
+        let mut targets = Vec::new();
         loop {
-            let first = self.expect(Kind::Identifier, "expected mixin ID")?;
-            let span = self.parse_shape_id(first, IdContext::Target)?;
-            mixins.push(self.name(span));
             self.skip_whitespace();
             if self.current.kind == Kind::RightBracket {
-                return Ok((mixins, self.advance().end));
+                return Ok((targets, self.advance().end));
             }
+            targets.push(self.parse_target_reference(expected_target)?);
         }
     }
 
@@ -350,17 +436,28 @@ impl Parser<'_> {
         }
         let start = self.advance().start;
         let _ = self.expect(Kind::Space, "expected space after for")?;
-        let first = self.expect(Kind::Identifier, "expected resource shape ID")?;
-        let id = self.parse_shape_id(first, IdContext::Target)?;
+        let id = self.parse_root_id("expected resource shape ID", "expected shape name")?;
         Ok(Some(ResourceBinding {
             span: start..id.end,
             target: self.name(id),
         }))
     }
 
-    fn parse_member_shape(&mut self, keyword: &str) -> Result<(ShapeKind, usize), ParseError> {
+    fn parse_target_reference(
+        &mut self,
+        expected_target: &'static str,
+    ) -> Result<SpannedText, ParseError> {
+        let span = self.parse_root_id(expected_target, "expected shape name")?;
+        Ok(self.name(span))
+    }
+
+    fn parse_member_shape(
+        &mut self,
+        keyword: &str,
+        documentation_start: usize,
+        choices: &mut BlockChoices,
+    ) -> Result<(ShapeKind, usize), ParseError> {
         let enumeration = EnumKind::from_keyword(keyword);
-        let documentation_start = self.documentation.len();
         self.skip_whitespace();
         let _ = self.expect(Kind::LeftBrace, "expected opening brace")?;
         let mut members = Vec::new();
@@ -370,7 +467,7 @@ impl Parser<'_> {
             if matches!(self.current.kind, Kind::RightBrace | Kind::Eof) {
                 break;
             }
-            let annotations = self.parse_annotations()?;
+            let annotations = self.parse_annotations(choices)?;
             let index = if enumeration.is_some() {
                 None
             } else {
@@ -385,7 +482,7 @@ impl Parser<'_> {
                     message: "duplicate member name",
                 });
             }
-            members.push(self.parse_member(name, annotations, index, keyword, elision)?);
+            members.push(self.parse_member(name, annotations, index, keyword, elision, choices)?);
         }
         let end = self.expect(Kind::RightBrace, "expected closing brace")?.end;
         let documentation = self.documentation.split_off(documentation_start);
@@ -452,10 +549,11 @@ impl Parser<'_> {
         index: Option<SpannedText>,
         keyword: &str,
         elision: Option<usize>,
+        choices: &mut BlockChoices,
     ) -> Result<Member, ParseError> {
         self.skip_space();
         let (target, end) = if EnumKind::from_keyword(keyword).is_some() {
-            let value = self.parse_assignment()?;
+            let value = self.parse_assignment(choices)?;
             let end = value.as_ref().map_or(name.end, |node| node.span.end);
             (Target::EnumValue(value), end)
         } else if let Some(start) = elision {
@@ -465,7 +563,7 @@ impl Parser<'_> {
         };
         let default = if keyword == "structure" {
             self.skip_space();
-            self.parse_assignment()?
+            self.parse_assignment(choices)?
         } else {
             None
         };
@@ -483,18 +581,18 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_assignment(&mut self) -> Result<Option<Node>, ParseError> {
+    fn parse_assignment(&mut self, choices: &mut BlockChoices) -> Result<Option<Node>, ParseError> {
         if self.current.kind != Kind::Equals {
             return Ok(None);
         }
         let _ = self.advance();
         self.skip_space();
-        let value = self.parse_node(0, false)?;
+        let value = self.parse_value(0, NodeContext::Ordinary, choices)?;
         self.skip_space();
         if self.current.kind == Kind::Comma {
             let _ = self.advance();
         }
-        self.require_break()?;
+        self.require_statement_end()?;
         Ok(Some(value))
     }
 
@@ -502,14 +600,16 @@ impl Parser<'_> {
         let _ = self.expect(Kind::Colon, "expected colon after member name")?;
         self.skip_space();
         let target = self.parse_target(0)?;
-        Ok((target, self.current.span.start))
+        let end = target
+            .span()
+            .map_or(self.current.span.start, |span| span.end);
+        Ok((target, end))
     }
 
     fn parse_target(&mut self, depth: usize) -> Result<Target, ParseError> {
         let opening = self.current.kind;
         if !matches!(opening, Kind::LeftBracket | Kind::LeftBrace) {
-            let first = self.expect(Kind::Identifier, "expected member target")?;
-            let id = self.parse_shape_id(first, IdContext::Target)?;
+            let id = self.parse_root_id("expected member target", "expected target shape name")?;
             let text = self.name(id);
             return Ok(if text.value.contains('#') {
                 Target::Absolute(text)
@@ -554,24 +654,22 @@ impl Parser<'_> {
         let mut keys = HashSet::new();
         while self.current.kind == Kind::Dollar {
             let start = self.advance().start;
-            let key = self.parse_unique_key(&mut keys, "duplicate control key")?;
+            let key = self.parse_unique_key(|key| keys.insert(key), "duplicate control key")?;
             self.skip_space();
             let _ = self.expect(Kind::Colon, "expected colon after control key")?;
             self.skip_space();
             let kind = if key.value == "version" {
                 StatementKind::Version(self.parse_version()?)
             } else {
-                let value = self.parse_node(0, false)?;
-                if matches!(
+                let context = if matches!(
                     key.value.as_str(),
                     "operationInputSuffix" | "operationOutputSuffix"
-                ) && value.string_value().is_none()
-                {
-                    return Err(ParseError {
-                        span: value.span,
-                        message: "expected string for operation suffix",
-                    });
-                }
+                ) {
+                    NodeContext::OperationSuffix
+                } else {
+                    NodeContext::Ordinary
+                };
+                let value = self.parse_node(context)?;
                 StatementKind::Control { key, value }
             };
             let span = start..self.current.span.start;
@@ -582,12 +680,12 @@ impl Parser<'_> {
     }
 
     fn parse_version(&mut self) -> Result<SpannedText, ParseError> {
-        let value = self.parse_string("expected quoted version string")?;
-        self.effective_version = select_version(&value.value).map_err(|message| ParseError {
-            span: value.span.clone(),
-            message,
-        })?;
-        Ok(value)
+        let value = self.decode_current_string("expected quoted version string")?;
+        self.effective_version = select_version(&value).map_err(|message| self.error(message))?;
+        Ok(SpannedText {
+            value,
+            span: self.advance(),
+        })
     }
 }
 
@@ -610,13 +708,9 @@ fn select_version(value: &str) -> Result<Version, &'static str> {
 #[cfg(test)]
 fn preview(source: &str) -> Parser<'_> {
     Parser {
-        source,
         current: next_token(source, 0, true),
-        effective_version: Version::V2_0,
-        documentation: Vec::new(),
-        adjacent_documentation: None,
-        dangling_documentation: Vec::new(),
         preview_2_1: true,
+        ..Parser::new(source)
     }
 }
 
@@ -624,7 +718,7 @@ fn preview(source: &str) -> Parser<'_> {
 mod tests {
     use test_case::test_case;
 
-    use super::{ShapeKind, StatementKind, Target, Version, parse_document, preview};
+    use super::{Parser, ShapeKind, StatementKind, Target, Version, parse_document, preview};
 
     #[test_case("structure"; "structure")]
     #[test_case("union"; "union")]
@@ -632,7 +726,9 @@ mod tests {
     #[test_case("map"; "map")]
     fn inline_target_spans(keyword: &str) {
         let input = "{ 1. names: [{ // café\r\n String : [ other.ns#Name ] }] }";
-        let (shape, end) = preview(input).parse_member_shape(keyword).unwrap();
+        let (shape, end) = preview(input)
+            .with_block_choices(|parser, choices| parser.parse_member_shape(keyword, 0, choices))
+            .unwrap();
         assert_eq!(end, input.len());
         let field = &shape.members()[0];
         assert_eq!(&input[field.span.clone()], &input[2..end - 2]);
@@ -666,10 +762,16 @@ mod tests {
         assert_eq!(error.span, offset..offset + 1);
     }
 
+    fn preview_members(input: &str, keyword: &str) -> Result<ShapeKind, super::ParseError> {
+        preview(input)
+            .with_block_choices(|parser, choices| parser.parse_member_shape(keyword, 0, choices))
+            .map(|(kind, _)| kind)
+    }
+
     #[test_case("enum"; "string")]
     #[test_case("intEnum"; "integer")]
     fn rejects_index_on_enum_even_in_preview(keyword: &str) {
-        let error = preview("{ 1. A }").parse_member_shape(keyword).unwrap_err();
+        let error = preview_members("{ 1. A }", keyword).unwrap_err();
         assert_eq!(error.message, "expected member name");
     }
 
@@ -678,8 +780,7 @@ mod tests {
     #[test_case("123456789012345678901234567890", "  "; "unbounded syntax")]
     fn preserves_member_index(digits: &str, gap: &str) {
         let input = format!("{{ @required {digits}.{gap}name: String }}");
-        let (ShapeKind::Structure { members, .. }, _) =
-            preview(&input).parse_member_shape("structure").unwrap()
+        let ShapeKind::Structure { members, .. } = preview_members(&input, "structure").unwrap()
         else {
             panic!("expected structure");
         };
@@ -693,7 +794,7 @@ mod tests {
     #[test_case("union"; "indexed alternative")]
     fn separates_index_and_elision_spans(keyword: &str) {
         let input = "{ 12. $id }";
-        let (kind, _) = preview(input).parse_member_shape(keyword).unwrap();
+        let kind = preview_members(input, keyword).unwrap();
         let member = &kind.members()[0];
         assert_eq!(&input[member.span.clone()], "12. $id");
         assert_eq!(&input[member.index.as_ref().unwrap().span.clone()], "12");
@@ -712,7 +813,7 @@ mod tests {
     #[test_case("1. @required ", "@"; "trait after index")]
     fn rejects_invalid_member_index(prefix: &str, token: &str) {
         let input = format!("{{ {prefix}name: String }}");
-        let error = preview(&input).parse_member_shape("structure").unwrap_err();
+        let error = preview_members(&input, "structure").unwrap_err();
         assert_eq!(&input[error.span], token);
     }
 
@@ -738,6 +839,8 @@ mod tests {
 
     #[test_case("2", "expected quoted version string"; "unquoted value")]
     #[test_case("\"2", "expected quoted version string"; "unterminated string")]
+    #[test_case("[", "expected quoted version string"; "unterminated array")]
+    #[test_case(r#""2\q""#, "expected quoted version string"; "invalid escape")]
     #[test_case("\"2.\"", "malformed Smithy version"; "missing minor")]
     #[test_case("\"\"", "malformed Smithy version"; "empty string")]
     #[test_case("\"1.0\"", "unsupported Smithy version"; "unsupported major")]
@@ -745,10 +848,35 @@ mod tests {
     #[test_case("\"\"\"\n2.1\"\"\"", "unsupported Smithy version"; "unsupported text block version")]
     #[test_case("\"\"\"\n2.0\n\"\"\"", "malformed Smithy version"; "trailing newline in text block")]
     fn rejects_invalid_versions_at_the_value(value: &str, message: &str) {
-        let input = format!("$version: {value}");
+        let prefix = "$version: ";
+        let input = format!("{prefix}{value}");
         let error = parse_document(&input).unwrap_err();
         assert_eq!(error.message, message, "{input}");
-        assert_eq!(&input[error.span], value);
+        assert_eq!(error.span, prefix.len()..input.len(), "{input}");
+    }
+
+    #[test_case("$version: ", "\"3\"", "unsupported Smithy version"; "unsupported version")]
+    #[test_case("$x: true\n$", "x", "duplicate control key"; "duplicate control key")]
+    #[test_case("$x: { x: true ", r#""\u0078""#, "duplicate object key"; "duplicate object key")]
+    #[test_case("$operationOutputSuffix: ", "2", "expected string for operation suffix"; "numeric suffix")]
+    #[test_case("$operationInputSuffix: ", "true", "expected string for operation suffix"; "true suffix")]
+    #[test_case("$operationOutputSuffix: ", "false", "expected string for operation suffix"; "false suffix")]
+    #[test_case("$operationInputSuffix: ", "null", "expected string for operation suffix"; "null suffix")]
+    #[test_case("$operationInputSuffix: ", "[1]", "expected string for operation suffix"; "array suffix")]
+    #[test_case("$operationOutputSuffix: ", "{x: [1]}", "expected string for operation suffix"; "object suffix")]
+    #[test_case("$operationInputSuffix: [{x: ", "}", "expected node value"; "nested suffix syntax error")]
+    #[test_case("$operationOutputSuffix: [{x: 1 ", r#""\u0078""#, "duplicate object key"; "nested suffix duplicate key")]
+    fn rejects_current_token_without_lexing_the_next_token(
+        prefix: &str,
+        token: &str,
+        message: &str,
+    ) {
+        let source = format!("{prefix}{token}\"unterminated");
+        let mut parser = Parser::new(&source);
+        let error = parser.parse_controls(&mut Vec::new()).unwrap_err();
+        assert_eq!(error.message, message);
+        assert_eq!(error.span, prefix.len()..prefix.len() + token.len());
+        assert_eq!(parser.current.span.end, error.span.end);
     }
 
     #[test_case("$\"\"\"\nversion\"\"\": \"2.0\"", "\"\"\"\nversion\"\"\""; "text block key")]

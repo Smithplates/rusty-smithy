@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rusty_smithy_ast::{is_valid_absolute_root_id, is_valid_identifier};
 use rusty_smithy_interpreter::{
-    DiagnosticKind, ENUM_VALUE, EntityRef, EnumValues, MetadataValue, Model, ResolvedOperation,
-    ResolvedShape, UNIT, is_prelude_id, prelude,
+    DiagnosticKind, ENUM_VALUE, EntityRef, MetadataValue, Model, ResolvedOperation, ResolvedShape,
+    prelude,
 };
 
 pub use idl::to_idl;
@@ -46,7 +46,12 @@ fn operation_fields(operation: &ResolvedOperation) -> Fields<'_> {
         ("input", Field::Target(&operation.input)),
         ("output", Field::Target(&operation.output)),
     ];
-    add_targets(&mut fields, "errors", &operation.errors);
+    if !operation.errors.is_empty() {
+        fields.push((
+            "errors",
+            Field::Targets(operation.errors.iter().map(String::as_str).collect()),
+        ));
+    }
     fields
 }
 
@@ -95,7 +100,7 @@ fn validate_names<'a>(id: &'a str, shape: &ResolvedShape) -> Result<&'a str, Str
     let Some((namespace, _)) = id.split_once('#') else {
         return Err(format!("expected absolute shape ID: {id}"));
     };
-    if !is_valid_absolute_root_id(id) || is_prelude_id(id) {
+    if !is_valid_absolute_root_id(id) || prelude::is_reserved_declaration(id) {
         return Err(format!("invalid user shape ID: {id}"));
     }
     if let ResolvedShape::Service(service) = shape
@@ -118,6 +123,13 @@ fn validate_names<'a>(id: &'a str, shape: &ResolvedShape) -> Result<&'a str, Str
     Ok(namespace)
 }
 
+fn validate_for_write(model: &Model) -> Result<(), String> {
+    model
+        .validate_mixin_traits()
+        .map_err(|error| error.to_string())?;
+    validate_model(model, &[])
+}
+
 fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String> {
     model
         .validate_operation_targets()
@@ -126,30 +138,15 @@ fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String>
     let mut member_ids = HashSet::new();
     for (id, shape) in &model.shapes {
         let namespace = validate_names(id, shape)?;
-        if let ResolvedShape::Enum(kind, members) = shape {
-            if members.is_empty() {
-                return Err(format!("expected enum member in {id}"));
-            }
-            let mut values = EnumValues::new(*kind);
-            for member in members {
-                let member_id = format!("{id}${}", member.name);
-                if member.target != UNIT {
-                    return Err(format!("expected {UNIT} target for {member_id}"));
-                }
-                let value = model
-                    .traits
-                    .get(&member_id)
-                    .and_then(|traits| traits.get(ENUM_VALUE));
-                values
-                    .check(&member_id, value, ())
-                    .map_err(|(kind, _)| kind.to_string())?;
-            }
-        }
         for member in shape.members() {
             if !is_valid_identifier(&member.name)
                 || !member_ids.insert((id.as_str(), member.name.as_str()))
             {
                 return Err(format!("invalid or repeated member {id}${}", member.name));
+            }
+            if matches!(shape, ResolvedShape::Enum(..)) {
+                // Aggregate validation requires enum members to target Unit.
+                continue;
             }
             if model.is_operation_or_io(&member.target)
                 || matches!(
@@ -174,8 +171,9 @@ fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String>
                     member.target, member.name
                 ));
             }
-            if !model.shapes.contains_key(&member.target)
-                && !prelude::is_member_target_from(&member.target, namespace)
+            if model.is_target_private_from(&member.target, namespace)
+                || !model.shapes.contains_key(&member.target)
+                    && !prelude::is_member_target_from(&member.target, namespace)
             {
                 return Err(format!(
                     "unknown target {} for {id}${}",
@@ -187,8 +185,11 @@ fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String>
     model
         .validate_aggregates()
         .map_err(|error| error.to_string())?;
+    let enums = model
+        .validate_enum_values()
+        .map_err(|error| error.to_string())?;
     validate_applications(model, &member_ids, empty_applies)?;
-    model
+    enums
         .validate_defaults()
         .and_then(|()| model.validate_indexes())
         .and_then(|()| model.validate_trait_values())
@@ -211,7 +212,8 @@ fn validate_applications(
         .map(|(target, traits)| (target, Some(traits)))
         .chain(empty_applies.iter().map(|target| (target, None)));
     for (target, traits) in applications {
-        let exists = match target.split_once('$') {
+        let member = target.split_once('$');
+        let exists = match member {
             Some(member) => member_ids.contains(&member),
             None => model.shapes.contains_key(target),
         };
@@ -223,6 +225,13 @@ fn validate_applications(
         };
         if traits.is_empty() {
             return Err(format!("empty trait set for {target}"));
+        }
+        if traits.contains_key(ENUM_VALUE)
+            && !member.is_some_and(|(root, _)| {
+                matches!(model.shapes.get(root), Some(ResolvedShape::Enum(..)))
+            })
+        {
+            return Err(DiagnosticKind::InvalidEnumValueTarget(target.clone()).to_string());
         }
         for (id, value) in traits {
             if !model.is_trait(id) {

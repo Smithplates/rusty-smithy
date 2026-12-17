@@ -14,6 +14,28 @@ use test_case::test_case;
 const HEADER: &str = "$version: \"2.0\"\nnamespace example.schema\n";
 const SCHEMA: &str = include_str!("../fixtures/traits/schema.smithy");
 
+#[test_case("documentation", "tags"; "early local trait")]
+#[test_case("tags", "documentation"; "deferred trait")]
+fn preserves_both_mixin_application_origins(local: &str, other: &str) {
+    let root = parse_document(&format!(
+        "{HEADER}@mixin(localTraits: [{local}]) structure M {{}}"
+    ))
+    .unwrap();
+    let early = parse_document(&format!("{HEADER}apply M @{local}(1)")).unwrap();
+    let late = parse_document(&format!("{HEADER}apply M @{other}(1)")).unwrap();
+    let report = assemble_with_diagnostics(&[("root", &root), ("early", &early), ("late", &late)]);
+    let mut sources = report
+        .diagnostics
+        .iter()
+        .filter_map(|d| {
+            matches!(d.kind, DiagnosticKind::InvalidTraitValue { .. })
+                .then_some(d.primary.source.as_str())
+        })
+        .collect::<Vec<_>>();
+    sources.sort_unstable();
+    assert_eq!(sources, ["early", "late"], "{report:?}");
+}
+
 #[test]
 fn validates_length_after_concatenating_applications() {
     let doc = parse_document(SCHEMA).unwrap();
@@ -269,48 +291,51 @@ fn reports_inherited_indexed_on_non_service_at_its_origin() {
     );
 }
 
-#[test_case("", "requires min or max"; "missing bounds")]
-#[test_case("(min: false)", "$.min: expected bigDecimal"; "malformed bound")]
-#[test_case("(min: false, max: 1)", "$.min: expected bigDecimal"; "malformed minimum with usable maximum")]
-#[test_case("(min: 1, max: \"NaN\")", "$.max: expected bigDecimal"; "malformed maximum with usable minimum")]
-fn reports_invalid_range_without_rejecting_nan_again(annotation: &str, expected: &str) {
-    let source = format!("{HEADER}@trait @range{annotation} double t\n@t(\"NaN\") string S");
+#[test_case("range", "double", "\"NaN\"", "requires min or max"; "missing bounds")]
+#[test_case("range(min: false)", "double", "\"NaN\"", "$.min: expected bigDecimal"; "malformed bound")]
+#[test_case("range(min: false, max: 1)", "double", "\"NaN\"", "$.min: expected bigDecimal"; "malformed minimum with usable maximum")]
+#[test_case("range(min: 1, max: \"NaN\")", "double", "\"NaN\"", "$.max: expected bigDecimal"; "malformed maximum with usable minimum")]
+#[test_case("length(min: false, max: 1)", "string", "\"wide\"", "$.min: expected long"; "malformed minimum suppresses maximum violation")]
+#[test_case("length(min: 2, max: 1.5)", "string", "\"x\"", "$.max: expected long"; "fractional maximum suppresses minimum violation")]
+#[test_case("length(max:-1)", "string", "\"x\"", "max must be nonnegative"; "negative length")]
+#[test_case("length(min:2,max:1)", "string", "\"x\"", "min 2 exceeds max 1"; "reversed length")]
+#[test_case("range(min:2,max:1)", "integer", "1", "min 2 exceeds max 1"; "reversed range")]
+#[test_case("range(min:128)", "byte", "1", "128 does not fit byte"; "out of type range")]
+#[test_case("range(min:2,max:128)", "byte", "1", "128 does not fit byte"; "invalid peer suppresses usable minimum")]
+fn invalid_bounds_report_only_the_definition(bounds: &str, kind: &str, wire: &str, reason: &str) {
+    let source =
+        format!("{HEADER}@t({wire}) string A\n@trait @{bounds} {kind} t\n@t({wire}) string Z");
     let doc = parse_document(&source).unwrap();
-    let report = assemble_with_diagnostics(&[("range", &doc)]);
+    let report = assemble_with_diagnostics(&[("bounds", &doc)]);
     let [finding] = report.diagnostics.as_slice() else {
         panic!("{:?}", report.diagnostics);
     };
-    assert_eq!(
-        &source[finding.primary.span.clone()],
-        format!("@range{annotation}")
-    );
+    assert_eq!(&source[finding.primary.span.clone()], format!("@{bounds}"));
+    let constraint = bounds.split_once('(').map_or(bounds, |(name, _)| name);
     assert!(
-        matches!(
-            &finding.kind,
-            DiagnosticKind::InvalidTraitValue { trait_id, reason, .. }
-                if trait_id == "smithy.api#range" && reason.contains(expected)
-        ),
+        matches!(&finding.kind, DiagnosticKind::InvalidTraitValue { trait_id, reason: actual, .. }
+            if trait_id == &format!("smithy.api#{constraint}") && actual.contains(reason)),
         "{finding:?}"
     );
 }
 
-#[test_case("(min: false, max: 1)", "\"wide\"", "$.min: expected long"; "malformed minimum suppresses maximum violation")]
-#[test_case("(min: 2, max: 1.5)", "\"x\"", "$.max: expected long"; "fractional maximum suppresses minimum violation")]
-fn reports_invalid_length_without_rejecting_trait_again(bounds: &str, wire: &str, expected: &str) {
-    let source = format!("{HEADER}@trait @length{bounds} string t\n@t({wire}) string S");
+#[test_case("range(min:2)", "1", "range min 2"; "valid bound checks both applications")]
+#[test_case("range(min:128)", "false", "expected byte"; "invalid bound preserves node type checks")]
+fn independent_application_errors_survive(bounds: &str, wire: &str, reason: &str) {
+    let source =
+        format!("{HEADER}@t({wire}) string A\n@trait @{bounds} byte t\n@t({wire}) string Z");
     let doc = parse_document(&source).unwrap();
-    let report = assemble_with_diagnostics(&[("length", &doc)]);
-    let [finding] = report.diagnostics.as_slice() else {
-        panic!("{:?}", report.diagnostics);
-    };
+    let report = assemble_with_diagnostics(&[("bounds", &doc)]);
     assert_eq!(
-        &source[finding.primary.span.clone()],
-        format!("@length{bounds}")
-    );
-    assert!(
-        matches!(&finding.kind, DiagnosticKind::InvalidTraitValue { trait_id, reason, .. }
-            if trait_id == "smithy.api#length" && reason.starts_with(expected)),
-        "{finding:?}"
+        report
+            .diagnostics
+            .iter()
+            .filter(|finding| matches!(&finding.kind,
+        DiagnosticKind::InvalidTraitValue { reason: actual, .. } if actual.contains(reason)))
+            .count(),
+        2,
+        "{:?}",
+        report.diagnostics
     );
 }
 
@@ -772,11 +797,15 @@ fn constructed_open_nodes_share_wire_depth_limit(
     }
 }
 
-#[test_case("document t", "$[1][0]"; "open root array")]
+#[test_case("document t", "$[0][0]"; "open root array")]
 #[test_case("list t { member: Document }", "$[1][0]"; "typed root array")]
 fn locates_constructed_open_node_in_merged_application(schema: &str, path: &str) {
-    let definition =
-        parse_document(&format!("{HEADER}@trait {schema}\n@t([[1]]) string S")).unwrap();
+    let first = if schema == "document t" {
+        ""
+    } else {
+        "@t([[1]])"
+    };
+    let definition = parse_document(&format!("{HEADER}@trait {schema}\n{first} string S")).unwrap();
     let application = format!("{HEADER}apply S @t([[2]])");
     let mut doc = parse_document(&application).unwrap();
     let StatementKind::Apply { traits, .. } = &mut doc.statements.last_mut().unwrap().kind else {
@@ -938,7 +967,10 @@ fn rejects_malformed_numbers_during_trait_coalescing(
 #[test_case("1.0", "1e0", true; "equal decimals coalesce")]
 fn merges_numeric_metadata_lexemes(left: &str, right: &str, merged: bool) {
     let mut retained = MetadataValue::Number(left.into());
-    assert_eq!(retained.merge(MetadataValue::Number(right.into())), merged);
+    assert_eq!(
+        retained.merge_trait(MetadataValue::Number(right.into()), Some("document")),
+        merged
+    );
     assert_eq!(retained, MetadataValue::Number(left.into()));
 }
 
@@ -1242,7 +1274,7 @@ fn interchange_checks_constraints(id: &str, valid: &str, invalid: &str, reason: 
         "example.schema#b":{{"type":"blob","traits":{{"smithy.api#trait":{{}}}}}},
         "example.schema#f":{{"type":"float","traits":{{"smithy.api#trait":{{}},"smithy.api#range":{{"max":1}}}}}},
         "example.schema#p":{{"type":"string","traits":{{"smithy.api#trait":{{}},"smithy.api#pattern":"^ok$"}}}},
-        "example.schema#S":{{"type":"service","version":"1","traits":{{"{id}":VALUE}}}}
+        "example.schema#S":{{"type":"string","traits":{{"{id}":VALUE}}}}
         }}}}"#
     );
     let model = from_json_ast(&json.replace("VALUE", valid)).unwrap();
