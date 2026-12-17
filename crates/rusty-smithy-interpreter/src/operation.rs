@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rusty_smithy_ast::{
     OperationIo, OperationProperty, OperationPropertyKind as Property, Shape, ShapeKind,
@@ -6,7 +6,9 @@ use rusty_smithy_ast::{
 
 use crate::{
     Diagnostic, DiagnosticKind, FileResolver, Model, ResolvedShape, RootKind, SourceRange, Traits,
-    UNIT, is_indexed_declaration, mixins::MIXIN, prelude, shape_id,
+    UNIT, is_indexed_declaration,
+    mixins::{MIXIN, is_private_from},
+    prelude, shape_id,
 };
 
 const INPUT: &str = "smithy.api#input";
@@ -19,8 +21,8 @@ pub struct ResolvedOperation {
     pub input: String,
     /// Response structure, defaulting to `smithy.api#Unit`.
     pub output: String,
-    /// Unique error structures.
-    pub errors: BTreeSet<String>,
+    /// Unique error structures in effective model order.
+    pub errors: Vec<String>,
 }
 
 impl Default for ResolvedOperation {
@@ -28,7 +30,7 @@ impl Default for ResolvedOperation {
         Self {
             input: UNIT.into(),
             output: UNIT.into(),
-            errors: BTreeSet::new(),
+            errors: Vec::new(),
         }
     }
 }
@@ -74,13 +76,12 @@ fn validate_target(
     target: &str,
     namespace: &str,
     structure: Option<bool>,
-    has_trait: impl Fn(&str) -> bool,
+    traits: Option<&Traits>,
 ) -> Result<(), DiagnosticKind> {
-    if has_trait("smithy.api#private")
-        && target.split_once('#').map(|(ns, _)| ns) != Some(namespace)
-    {
+    if is_private_from(traits, target, namespace) {
         return Err(DiagnosticKind::UnknownTarget(target.into()));
     }
+    let has_trait = |id: &str| traits.is_some_and(|values| values.contains_key(id));
     let Some(is_structure) = structure.or_else(|| {
         prelude::lookup(target).and_then(|s| {
             s.root_kind_from(namespace)
@@ -132,7 +133,7 @@ impl Model {
                     .shapes
                     .get(target)
                     .map(|s| matches!(s, ResolvedShape::Structure(_)));
-                validate_target(property, target, namespace, structure, has_trait)?;
+                validate_target(property, target, namespace, structure, traits)?;
                 if is_io(has_trait) && !used.insert(target) {
                     return Err(DiagnosticKind::ReusedOperationIo(target.clone()));
                 }
@@ -151,6 +152,15 @@ impl Model {
 }
 
 impl ResolvedOperation {
+    /// Set error targets, retaining the first occurrence of each absolute ID.
+    pub fn set_errors(&mut self, errors: impl IntoIterator<Item = String>) {
+        let mut seen = HashSet::new();
+        self.errors = errors
+            .into_iter()
+            .filter(|id| seen.insert(id.clone()))
+            .collect();
+    }
+
     pub(super) fn validate_mixin_io(
         &self,
         id: &str,
@@ -199,9 +209,11 @@ pub(super) fn resolve<'d>(
                 return None;
             }
             let structure = definition.map(|d| matches!(d.shape.kind, ShapeKind::Structure { .. }));
-            let has_trait = |trait_id: &str| file.has_trait(&id, trait_id);
+            let traits = file.traits.get(&id);
+            let has_trait =
+                |trait_id: &str| traits.is_some_and(|values| values.contains_key(trait_id));
             let location = || SourceRange::new(file.source, &text.span);
-            if let Err(kind) = validate_target(role, &id, file.namespace, structure, has_trait) {
+            if let Err(kind) = validate_target(role, &id, file.namespace, structure, traits) {
                 diagnostics.push(Diagnostic {
                     kind,
                     primary: location(),
@@ -232,9 +244,7 @@ pub(super) fn resolve<'d>(
             Property::Input(target) => (target, &mut operation.input),
             Property::Output(target) => (target, &mut operation.output),
             Property::Errors(errors) => {
-                operation
-                    .errors
-                    .extend(errors.iter().filter_map(|error| resolve(error, None)));
+                operation.set_errors(errors.iter().filter_map(|error| resolve(error, None)));
                 continue;
             }
         };

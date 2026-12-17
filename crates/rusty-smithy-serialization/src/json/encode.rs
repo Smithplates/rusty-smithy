@@ -55,8 +55,10 @@ impl Serialize for JsonShape<'_> {
             shape.serialize_entry("input", &reference(&operation.input))?;
             shape.serialize_entry("output", &reference(&operation.output))?;
             if !operation.errors.is_empty() {
-                let errors: Vec<_> = crate::sorted_errors(operation)
-                    .into_iter()
+                let errors: Vec<_> = operation
+                    .errors
+                    .iter()
+                    .map(String::as_str)
                     .map(reference)
                     .collect();
                 shape.serialize_entry("errors", &errors)?;

@@ -14,6 +14,7 @@ use crate::{
 pub(super) struct Applications {
     values: BTreeMap<String, BTreeMap<String, (Value, SourceRange)>>,
     failed_values: HashMap<&'static str, HashSet<String>>,
+    mixin_locations: BTreeMap<String, (usize, SourceRange)>,
 }
 
 pub(super) struct Application {
@@ -119,6 +120,7 @@ impl Applications {
 
     pub(super) fn merge(
         &mut self,
+        file_index: usize,
         applications: Vec<Application>,
         trait_definitions: &HashSet<String>,
         declarations: &Declarations<'_>,
@@ -171,6 +173,12 @@ impl Applications {
             }
             match self.values.entry(target.clone()).or_default().entry(id) {
                 Entry::Vacant(entry) => {
+                    if entry.key() == MIXIN {
+                        drop(
+                            self.mixin_locations
+                                .insert(target, (file_index, location.clone())),
+                        );
+                    }
                     let _ = entry.insert((value, location));
                 }
                 Entry::Occupied(mut entry) => {
@@ -192,7 +200,7 @@ impl Applications {
     pub(super) fn finish(
         mut self,
         enum_values: &mut BTreeMap<String, SourceRange>,
-        mixin_locations: &mut BTreeMap<String, SourceRange>,
+        mixin_locations: &mut BTreeMap<String, (usize, SourceRange)>,
     ) -> (BTreeMap<String, Traits>, defaults::Sources) {
         let mut defaults = defaults::Sources {
             locations: BTreeMap::new(),
@@ -207,7 +215,6 @@ impl Applications {
                 for (id, spans) in [
                     (defaults::ID, &mut defaults.locations),
                     (ENUM_VALUE, &mut *enum_values),
-                    (MIXIN, &mut *mixin_locations),
                 ] {
                     if let Some((_, location)) = values.get(id) {
                         drop(spans.insert(target.clone(), location.clone()));
@@ -222,6 +229,7 @@ impl Applications {
                 )
             })
             .collect();
+        *mixin_locations = self.mixin_locations;
         (traits, defaults)
     }
 }

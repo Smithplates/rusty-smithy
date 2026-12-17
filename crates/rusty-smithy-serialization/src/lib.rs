@@ -8,8 +8,7 @@ use std::collections::HashSet;
 
 use rusty_smithy_ast::is_valid_absolute_root_id;
 use rusty_smithy_interpreter::{
-    DiagnosticKind, ENUM_VALUE, EnumValues, MetadataValue, Model, ResolvedOperation, ResolvedShape,
-    prelude,
+    DiagnosticKind, ENUM_VALUE, EnumValues, MetadataValue, Model, ResolvedShape, prelude,
 };
 use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 
@@ -22,12 +21,6 @@ fn compare_ids(left: &str, right: &str) -> std::cmp::Ordering {
         .map(|b| b.to_ascii_lowercase())
         .cmp(right.bytes().map(|b| b.to_ascii_lowercase()))
         .then_with(|| left.cmp(right))
-}
-
-fn sorted_errors(operation: &ResolvedOperation) -> Vec<&str> {
-    let mut errors: Vec<_> = operation.errors.iter().map(String::as_str).collect();
-    errors.sort_unstable_by(|left, right| compare_ids(left, right));
-    errors
 }
 
 fn validate_for_write(model: &Model) -> Result<(), String> {
@@ -77,8 +70,9 @@ fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String>
                     member.target, member.name
                 ));
             }
-            if !model.shapes.contains_key(&member.target)
-                && !prelude::is_member_target_from(&member.target, namespace)
+            if model.is_target_private_from(&member.target, namespace)
+                || !model.shapes.contains_key(&member.target)
+                    && !prelude::is_member_target_from(&member.target, namespace)
             {
                 return Err(format!(
                     "unknown target {} for {id}${}",

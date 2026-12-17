@@ -142,7 +142,7 @@ fn errors_use_effective_traits_and_absolute_identity() {
     let ResolvedShape::Operation(operation) = &model.shapes["ns#O"] else {
         panic!()
     };
-    assert_eq!(operation.errors, ["ns#E".to_owned()].into());
+    assert_eq!(operation.errors, ["ns#E"]);
 }
 
 #[test]

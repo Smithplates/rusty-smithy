@@ -13,6 +13,175 @@ use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
 
+#[test_case(false, "example", false; "member crosses namespace")]
+#[test_case(true, "example", false; "operation error crosses namespace")]
+#[test_case(false, "other", false; "member in defining namespace")]
+#[test_case(true, "other", false; "operation error in defining namespace")]
+#[test_case(false, "example", true; "local privacy does not reach member target")]
+#[test_case(true, "example", true; "local privacy does not reach operation error")]
+fn direct_targets_respect_effective_privacy(operation: bool, namespace: &str, local: bool) {
+    let marker = if local {
+        "(localTraits: [private])"
+    } else {
+        ""
+    };
+    let base = parse_document(&format!(
+        "namespace other\n@mixin{marker} @private @error(\"client\") structure Marker {{}}\n\
+         structure Hidden with [Marker] {{}}"
+    ))
+    .unwrap();
+    let (body, fields) = if operation {
+        (
+            "operation Use { errors: [Hidden] }",
+            r#""type":"operation","errors":[{"target":"other#Hidden"}]"#,
+        )
+    } else {
+        (
+            "structure Use { field: Hidden }",
+            r#""type":"structure","members":{"field":{"target":"other#Hidden"}}"#,
+        )
+    };
+    let import = if namespace == "other" {
+        ""
+    } else {
+        "use other#Hidden\n"
+    };
+    let source = format!("namespace {namespace}\n{import}{body}");
+    let doc = parse_document(&source).unwrap();
+    let config = if local {
+        r#"{"localTraits":["smithy.api#private"]}"#
+    } else {
+        "{}"
+    };
+    let json = format!(
+        r#"{{"smithy":"2","shapes":{{
+            "{namespace}#Use":{{{fields}}},
+            "other#Hidden":{{"type":"structure","mixins":[{{"target":"other#Marker"}}]}},
+            "other#Marker":{{"type":"structure","traits":{{
+                "smithy.api#mixin":{config},"smithy.api#private":{{}},"smithy.api#error":"client"}}}}
+        }}}}"#
+    );
+    let report = assemble_with_diagnostics(&[("consumer", &doc), ("types", &base)]);
+    if local || namespace == "other" {
+        assert_eq!(report.model.unwrap(), from_json_ast(&json).unwrap());
+    } else {
+        assert!(report.model.is_none());
+        let [diagnostic] = report.diagnostics.as_slice() else {
+            panic!("expected one finding: {:?}", report.diagnostics);
+        };
+        assert_eq!(diagnostic.kind, Kind::UnknownTarget("other#Hidden".into()));
+        assert_eq!(&source[diagnostic.primary.span.clone()], "Hidden");
+        assert_eq!(
+            &source[diagnostic.related.as_ref().unwrap().span.clone()],
+            "other#Hidden"
+        );
+        assert!(
+            from_json_ast(&json)
+                .unwrap_err()
+                .starts_with("unknown target other#Hidden")
+        );
+    }
+}
+
+#[test_case("@mixin @default(1) integer N\n@mixin structure M { x: N }", "N", &Kind::MixinTarget("example#N".into()); "default through intermediate mixin")]
+#[test_case("@mixin structure M { @required x: GetInput }\noperation Get { input := { @required back: S } }", "GetInput", &Kind::InvalidMemberTarget("example#GetInput".into()); "cycle through intermediate mixin")]
+#[test_case("@mixin structure M { x: Missing }\nstructure Local with [M] { x: String }", "Missing", &Kind::UnknownTarget("example#Missing".into()); "rejected edge has no conflicting target")]
+fn inherited_rejected_edges_keep_only_the_original_diagnostic(
+    body: &str,
+    token: &str,
+    kind: &Kind,
+) {
+    let source = format!(
+        "{HEADER}{body}\n@mixin structure Middle with [M] {{}}\nstructure S with [Middle] {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    assert!(report.model.is_none());
+    let [diagnostic] = report.diagnostics.as_slice() else {
+        panic!("expected one finding: {:?}", report.diagnostics);
+    };
+    assert_eq!(&diagnostic.kind, kind);
+    assert_eq!(&source[diagnostic.primary.span.clone()], token);
+}
+
+#[test_case(false; "idl entry")]
+#[test_case(true; "json entry")]
+fn operation_errors_keep_first_seen_mixin_order(json: bool) {
+    let model = if json {
+        from_json_ast(r#"{"smithy":"2","shapes":{
+            "example#A":{"type":"structure","traits":{"smithy.api#error":"client"}},
+            "example#B":{"type":"structure","traits":{"smithy.api#error":"client"}},
+            "example#M":{"type":"structure","traits":{"smithy.api#error":"client"}},
+            "example#Z":{"type":"structure","traits":{"smithy.api#error":"client"}},
+            "example#First":{"type":"operation","traits":{"smithy.api#mixin":{}},
+                "errors":[{"target":"example#Z"},{"target":"example#M"}]},
+            "example#Second":{"type":"operation","traits":{"smithy.api#mixin":{}},
+                "errors":[{"target":"example#B"},{"target":"example#Z"}]},
+            "example#Get":{"type":"operation","mixins":[{"target":"example#First"},{"target":"example#Second"}],
+                "errors":[{"target":"example#A"},{"target":"example#Z"}]}
+        }}"#).unwrap()
+    } else {
+        let doc = parse_document(&format!(
+            "{HEADER}@error(\"client\") structure A {{}}\n@error(\"client\") structure B {{}}\n\
+             @error(\"client\") structure M {{}}\n@error(\"client\") structure Z {{}}\n\
+             @mixin operation First {{ errors: [Z, M] }}\n\
+             @mixin operation Second {{ errors: [B, Z] }}\n\
+             operation Get with [First, Second] {{ errors: [A, Z] }}"
+        ))
+        .unwrap();
+        assemble(&[("source", &doc)]).unwrap()
+    };
+    let output = to_json_ast(&model).unwrap();
+    assert!(output.contains(r#""errors":[{"target":"example#Z"},{"target":"example#M"},{"target":"example#B"},{"target":"example#A"}]"#));
+    assert_eq!(from_json_ast(&output).unwrap(), model);
+    let idl = to_idl(&model).unwrap();
+    let doc = parse_document(&idl["example.smithy"]).unwrap();
+    assert_eq!(assemble(&[("roundtrip", &doc)]).unwrap(), model);
+}
+
+#[test_case(false; "inline marker after earlier errors")]
+#[test_case(true; "external marker in later file with same source name")]
+fn malformed_mixin_markers_follow_file_diagnostic_order(external: bool) {
+    let marker = "@mixin(localTraits: \"x\")";
+    let mut source = format!("{HEADER}use other#Missing\nstructure S {{ x: Missing }}\n");
+    if !external {
+        source.push_str(marker);
+    }
+    source.push_str("\nstring M");
+    let first = parse_document(&source).unwrap();
+    let apply = format!("{HEADER}apply M {marker}");
+    let second = parse_document(&apply).unwrap();
+    let all = [("input", &first), ("input", &second)];
+    let files = if external { &all[..] } else { &all[..1] };
+    let report = assemble_with_diagnostics(files);
+    let [import, target, config] = report.diagnostics.as_slice() else {
+        panic!("expected three findings: {:?}", report.diagnostics);
+    };
+    assert_eq!(import.kind, Kind::UnknownImport("other#Missing".into()));
+    assert_eq!(target.kind, Kind::UnknownTarget("other#Missing".into()));
+    assert!(matches!(config.kind, Kind::InvalidMixinTrait { .. }));
+    let marker_source = if external { &apply } else { &source };
+    assert_eq!(&marker_source[config.primary.span.clone()], marker);
+    assert_eq!(assemble(files).unwrap_err().span, import.primary.span);
+}
+
+#[test_case("[]", true; "empty mixin list matches omitted field")]
+#[test_case("[{}]", false; "malformed reference still rejected")]
+fn empty_json_mixin_list_has_no_edges(field: &str, valid: bool) {
+    let json = format!(
+        r#"{{"smithy":"2","shapes":{{"example#S":{{"type":"string","mixins":{field}}}}}}}"#
+    );
+    if valid {
+        let absent = json.replace(r#","mixins":[]"#, "");
+        assert_eq!(
+            from_json_ast(&json).unwrap(),
+            from_json_ast(&absent).unwrap()
+        );
+    } else {
+        assert!(from_json_ast(&json).unwrap_err().contains("target"));
+    }
+}
+
 #[test_case("list", "member: String", r#""member":{"target":"smithy.api#String"}"#; "list")]
 #[test_case("map", "key: String value: Integer", r#""key":{"target":"smithy.api#String"},"value":{"target":"smithy.api#Integer"}"#; "map")]
 fn json_expands_collection_mixins(kind: &str, members: &str, fields: &str) {
@@ -68,7 +237,7 @@ fn checks_inherited_operation_error_visibility(namespace: &str) {
         let ResolvedShape::Operation(operation) = &model.shapes[&consumer] else {
             panic!("expected operation");
         };
-        assert_eq!(operation.errors, ["other#Hidden".into()].into());
+        assert_eq!(operation.errors, ["other#Hidden"]);
     } else {
         assert!(report.model.is_none());
         let [diagnostic] = report.diagnostics.as_slice() else {
@@ -195,7 +364,7 @@ fn operation_inherits_errors_and_inline_input_members() {
     let ResolvedShape::Operation(get) = &model.shapes["example#Get"] else {
         panic!("expected operation")
     };
-    assert!(get.errors.contains("example#Problem"));
+    assert_eq!(get.errors, ["example#Problem"]);
     assert_eq!(model.shapes[&get.input].members()[0].name, "name");
 }
 

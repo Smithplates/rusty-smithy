@@ -510,8 +510,9 @@ fn collect_applications<'d>(
             let _ = trait_definitions.insert(id.to_owned());
         }
     }
-    for (state, applications) in file_state.iter_mut().zip(applications) {
+    for (file_index, (state, applications)) in file_state.iter_mut().zip(applications).enumerate() {
         effective.merge(
+            file_index,
             applications,
             &trait_definitions,
             declarations,
@@ -535,13 +536,17 @@ fn assemble_model<'d, E>(
     let mut enum_values = BTreeMap::new();
     let mut mixin_locations = BTreeMap::new();
     let (mut traits, defaults) = effective.finish(&mut enum_values, &mut mixin_locations);
-    let exclusions = mixins::mixin_exclusions(&traits, |id, kind| {
-        emit(Diagnostic {
+    let Ok(exclusions) = mixins::mixin_exclusions(&traits, |id, kind| {
+        let (file_index, primary) = mixin_locations
+            .remove(id)
+            .expect("indexed mixin application");
+        file_state[file_index].diagnostics.push(Diagnostic {
             kind,
-            primary: mixin_locations[id].clone(),
+            primary,
             related: None,
-        })
-    })?;
+        });
+        Ok::<_, Infallible>(())
+    });
     mixins::inherit_shape_traits(&mut traits, &order, &parents, &exclusions, |id| {
         declarations.get(id).map(|d| d.shape.kind.keyword())
     });
@@ -694,6 +699,11 @@ impl FileResolver<'_, '_> {
             resolve_relative_root(&text.value, self.namespace, self.imports, self.declarations)
         };
         let kind = match root.filter(|_| !target.contains('$')) {
+            Some(_)
+                if mixins::is_private_from(self.traits.get(&target), &target, self.namespace) =>
+            {
+                DiagnosticKind::UnknownTarget(target)
+            }
             Some(RootKind::Trait) => DiagnosticKind::TraitTarget(target),
             Some(_) if self.has_trait(&target, TRAIT_ID) => DiagnosticKind::TraitTarget(target),
             Some(_) if self.has_trait(&target, mixins::MIXIN) => {

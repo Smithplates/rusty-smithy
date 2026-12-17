@@ -171,10 +171,9 @@ fn local_traits(config: &Value, applied: &Traits) -> Result<HashSet<String>, Str
         .collect()
 }
 
-fn is_private_from(traits: &Traits, target: &str, consumer: &str) -> bool {
-    traits.contains_key("smithy.api#private")
-        && target.split_once('#').map(|(namespace, _)| namespace)
-            != consumer.split_once('#').map(|(namespace, _)| namespace)
+pub(super) fn is_private_from(traits: Option<&Traits>, target: &str, namespace: &str) -> bool {
+    traits.is_some_and(|values| values.contains_key("smithy.api#private"))
+        && target.split_once('#').map(|(ns, _)| ns) != Some(namespace)
 }
 
 fn check_parent<'a>(
@@ -190,7 +189,7 @@ fn check_parent<'a>(
     if parent_keyword != keyword {
         return Err(Kind::MixinKind(parent.into()));
     }
-    if is_private_from(traits, parent, id) {
+    if is_private_from(Some(traits), parent, namespace(id)) {
         return Err(Kind::PrivateMixin(parent.into()));
     }
     Ok(traits)
@@ -308,8 +307,8 @@ impl Model {
 
     fn check_inherited_target(&self, id: &str, field: &ResolvedMember) -> Result<(), Kind> {
         let target = &field.target;
-        let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
-        if self.is_target_private_from(target, id)
+        let namespace = namespace(id);
+        if self.is_target_private_from(target, namespace)
             || (prelude::is_member_target_from(target, "smithy.api")
                 && !prelude::is_member_target_from(target, namespace))
         {
@@ -321,26 +320,26 @@ impl Model {
         Ok(())
     }
 
-    fn is_target_private_from(&self, target: &str, consumer: &str) -> bool {
-        self.traits
-            .get(target)
-            .is_some_and(|traits| is_private_from(traits, target, consumer))
+    /// Whether a user shape's effective `@private` excludes this namespace.
+    #[must_use]
+    pub fn is_target_private_from(&self, target: &str, namespace: &str) -> bool {
+        is_private_from(self.traits.get(target), target, namespace)
     }
 
     fn inherit_operation_errors(
         &self,
         operation: &str,
-        parent_errors: &BTreeSet<String>,
-        errors: &mut BTreeSet<String>,
+        parent_errors: &[String],
+        errors: &mut Vec<String>,
     ) -> Result<(), Kind> {
         for target in parent_errors {
-            if self.is_target_private_from(target, operation) {
+            if self.is_target_private_from(target, namespace(operation)) {
                 return Err(Kind::PrivateInheritedOperationError {
                     operation: operation.into(),
                     target: target.clone(),
                 });
             }
-            let _ = errors.insert(target.clone());
+            errors.push(target.clone());
         }
         Ok(())
     }
@@ -352,7 +351,7 @@ impl Model {
             .ok_or_else(|| (0, Kind::UnknownTarget(id.into())))?;
         let mut member_traits = BTreeMap::<String, Traits>::new();
         let mut fields = Vec::<ResolvedMember>::new();
-        let mut errors = BTreeSet::new();
+        let mut errors = Vec::new();
         let mut slots = HashMap::<&str, (usize, usize)>::new();
         for (position, &Parent { id: parent, .. }) in parents.iter().enumerate() {
             let Some(base) = self.shapes.get(parent) else {
@@ -372,7 +371,7 @@ impl Model {
             }
             for field in base.members() {
                 if let Some(&(slot, _)) = slots.get(field.name.as_str()) {
-                    if fields[slot].target != field.target {
+                    if has_conflicting_target(&fields[slot], field) {
                         return Err((
                             position,
                             Kind::MixinConflict(format!("{id}${}", field.name)),
@@ -411,7 +410,7 @@ impl Model {
         }
         for field in local.members() {
             if let Some(&(slot, position)) = slots.get(field.name.as_str()) {
-                if fields[slot].target != field.target {
+                if has_conflicting_target(&fields[slot], field) {
                     return Err((
                         position,
                         Kind::MixinConflict(format!("{id}${}", field.name)),
@@ -422,7 +421,8 @@ impl Model {
             }
         }
         if let Some(ResolvedShape::Operation(operation)) = self.shapes.get_mut(id) {
-            operation.errors.append(&mut errors);
+            errors.append(&mut operation.errors);
+            operation.set_errors(errors);
         } else if let Some(
             ResolvedShape::Structure(members)
             | ResolvedShape::Enum(_, members)
@@ -441,4 +441,13 @@ impl Model {
         }
         Ok(())
     }
+}
+
+fn namespace(id: &str) -> &str {
+    id.split_once('#').map_or("", |(namespace, _)| namespace)
+}
+
+fn has_conflicting_target(first: &ResolvedMember, next: &ResolvedMember) -> bool {
+    // A rejected spelling supplies neither a graph edge nor a comparable target.
+    !first.target.is_empty() && !next.target.is_empty() && first.target != next.target
 }

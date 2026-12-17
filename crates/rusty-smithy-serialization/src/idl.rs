@@ -126,7 +126,7 @@ impl<'a> ModelVisitor<'a> for IdlWriter<'a> {
         .expect("writing to a String cannot fail");
         if !operation.errors.is_empty() {
             declaration.push_str("    errors: [\n");
-            for error in crate::sorted_errors(operation) {
+            for error in &operation.errors {
                 writeln!(declaration, "        {error}").expect("writing to a String cannot fail");
             }
             declaration.push_str("    ]\n");

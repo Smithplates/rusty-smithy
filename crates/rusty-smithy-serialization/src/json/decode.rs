@@ -64,7 +64,9 @@ fn read_entry(
         }
         return Ok(());
     }
-    if let Some(references) = shape.field::<Vec<InputObject<'_>>>("mixins")? {
+    if let Some(references) = shape.field::<Vec<InputObject<'_>>>("mixins")?
+        && !references.is_empty()
+    {
         let targets = references
             .iter()
             .map(InputObject::reference)
@@ -93,10 +95,11 @@ fn read_shape(
                 operation.output = output.reference()?;
             }
             if let Some(errors) = shape.field::<Vec<InputObject<'_>>>("errors")? {
-                operation.errors = errors
+                let targets = errors
                     .iter()
                     .map(InputObject::reference)
-                    .collect::<Result<_, _>>()?;
+                    .collect::<Result<Vec<_>, _>>()?;
+                operation.set_errors(targets);
             }
             return Ok(ResolvedShape::Operation(operation));
         }
