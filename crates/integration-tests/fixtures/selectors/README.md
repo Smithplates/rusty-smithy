@@ -117,6 +117,10 @@ resolved values. Rust evaluates local prefixes with the same choice until
 traversal. For example, `[trait|error=client] < operation` and
 `[trait|error=server] < operation` together always reach the declaring
 operation. Coverage is checked separately for each missing error.
+Java `4a9450b` accepts `operation:test(:is(-[error]-> [trait|error=client],
+-[error]-> [trait|error=server]))` and rejects its `:not` counterpart
+for both resolved values. Rust also combines these traversals when they
+reach the same unresolved error.
 For `:is([trait|error=client], [trait|error=server] < operation)`, the
 suffix `:is(< operation, operation)` reaches the operation for either value.
 Java `4a9450b` accepts both resolved values with and without `:in`. Replacing
@@ -221,6 +225,11 @@ Java accepts `>= '0.0'` as a numeric comparison but rejects `= '0.0'`
 as a text comparison on a length. A second `(length)` before `(first)`
 counts digits and raises the lower bound to one.
 
+After `trait|(keys)|(first)`, the ID's `name` and `namespace` have positive
+length when present. Rust retains this bound for unresolved errors because
+`@error` guarantees a key. An unresolved input may have no trait keys, so a
+positive length comparison is not guaranteed.
+
 An [ID name](https://smithy.io/2.0/spec/selectors.html#id-attribute) or
 [service version](https://smithy.io/2.0/spec/selectors.html#service-attribute)
 is text, not a projection. Both implementations match `[id|name|(first) ?= false]`
@@ -254,20 +263,28 @@ Java rejected `@{}` and a dangling `&&` while creating the trait. Rust
 reports `InvalidTraitSelector` once per malformed definition.
 
 Java `4a9450b` accepts `[trait]` and `[@trait: x = x]` on inputs with or
-without traits. Rust also keeps the trait map present during recovery,
-with optional entries. For errors, Java accepts the negations of scoped
+without traits. It also accepts `[@: @{trait} = '']`. Rust keeps the trait
+map present with empty text during recovery, even when its entries are unknown.
+For errors, Java accepts the negations of scoped
 `1 > @{trait|(length)}` and `0 = @{trait|(length)}`, and accepts
 `@{trait|(keys)|name} != @{trait|(length)}`, with one or two traits.
 Rust establishes the same results when the error is unresolved, even when
 the impossible count equality has an absent operand as another alternative.
-Java reports only unresolved references when the targets are missing.
+Java accepts a positive length for the first trait key's name and namespace
+on resolved errors. Rust preserves that bound on unresolved errors, which
+require at least one trait. An unresolved input may have no first trait key.
+Java rejects `@{trait|extra} != @{id|member}` on resolved root errors and
+accepts its negation even when the trait exists. Rust also treats the missing
+member as a definite inequality miss during recovery. Java reports only
+unresolved references when the targets are missing.
 
 Scalar comparisons test any pair of projected values. Set operators compare
 whole projections: `{<}` subset, `{<<}` proper subset, `{=}` equality,
 `{!=}` negated equality. Java accepted `["x","x"]` as a proper subset of
 `["x","y"]` and equal to `["X"]` with `i`. An empty projection is a subset;
 a missing field is not. Scalars never satisfy set equality, so `a {!=} a`
-matches in both implementations.
+matches in both implementations. Rust preserves this when the scalar text
+or the other operand's projected values are unknown.
 
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
