@@ -13,10 +13,7 @@ impl Model {
     pub fn validate_defaults(&self) -> Result<(), Kind> {
         let mut cache = schema::ValidationCache::default();
         for root in self.shapes.keys() {
-            self.visit_defaults(root, &mut cache, |_, _, kind| match kind {
-                Kind::InvalidBlobEncoding(_) | Kind::ZeroDefaultOutOfRange(..) => Ok(()),
-                _ => Err(kind),
-            })?;
+            self.visit_defaults(root, &mut cache, false, |_, _, kind| Err(kind))?;
         }
         Ok(())
     }
@@ -33,7 +30,7 @@ impl Model {
             let Origin::Named(shape) = origin else {
                 continue;
             };
-            self.visit_defaults(root, &mut cache, |index, id, kind| {
+            self.visit_defaults(root, &mut cache, true, |index, id, kind| {
                 let primary = location(id).unwrap_or_else(|| {
                     let span = index
                         .and_then(|i| origin.local_member(&self.shapes[root], i))
@@ -59,11 +56,12 @@ impl Model {
         &'a self,
         root: &str,
         cache: &mut schema::ValidationCache<'a>,
+        include_warnings: bool,
         mut report: impl FnMut(Option<usize>, &str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let shape = &self.shapes[root];
         if let Some(value) = self.default_value(root)
-            && let Some(kind) = self.default_finding(root, root, value, cache)
+            && let Some(kind) = self.default_finding(root, root, value, cache, include_warnings)
         {
             report(None, root, kind)?;
         }
@@ -72,7 +70,7 @@ impl Model {
             let value = self.default_value(&id);
             let target = &member.target;
             let error = if matches!(shape, ResolvedShape::Structure(_)) {
-                self.member_default_error(&id, target, value, cache)
+                self.member_default_error(&id, target, value, cache, include_warnings)
             } else {
                 value.map(|_| Kind::InvalidDefaultTarget(id.clone()))
             };
@@ -93,8 +91,10 @@ impl Model {
         target: &str,
         value: Option<&Value>,
         cache: &mut schema::ValidationCache<'a>,
+        include_warnings: bool,
     ) -> Option<Kind> {
-        let finding = value.and_then(|value| self.default_finding(id, target, value, cache));
+        let finding = value
+            .and_then(|value| self.default_finding(id, target, value, cache, include_warnings));
         if matches!(value, Some(Value::Null))
             || matches!(
                 finding,
@@ -121,6 +121,7 @@ impl Model {
         target: &str,
         value: &Value,
         cache: &mut schema::ValidationCache<'a>,
+        include_warnings: bool,
     ) -> Option<Kind> {
         let shape = self.shapes.get(target);
         let keyword = shape
@@ -143,25 +144,24 @@ impl Model {
             return Some(Kind::InvalidDefaultValue(id.to_owned()));
         }
         let member = (id != target).then(|| self.schema_traits(id));
-        let reason = match schema::constraint_error(
+        let error = schema::constraint_error(
             self,
             cache,
             keyword,
             value,
             self.schema_traits(target),
             member,
-        )? {
-            schema::ConstraintError::InvalidBlobEncoding => {
-                return Some(Kind::InvalidBlobEncoding(id.to_owned()));
-            }
-            schema::ConstraintError::Violation(reason) => reason,
-        };
-        Some(match value {
+        )?;
+        if matches!(error, schema::ConstraintError::InvalidBlobEncoding) {
+            return include_warnings.then(|| Kind::InvalidBlobEncoding(id.to_owned()));
+        }
+        match value {
             Value::Number(number) if metadata::compare_numbers(number, "0").is_eq() => {
-                Kind::ZeroDefaultOutOfRange(id.to_owned(), reason)
+                include_warnings
+                    .then(|| Kind::ZeroDefaultOutOfRange(id.to_owned(), error.into_reason()))
             }
-            _ => Kind::DefaultConstraint(id.to_owned(), reason),
-        })
+            _ => Some(Kind::DefaultConstraint(id.to_owned(), error.into_reason())),
+        }
     }
 }
 

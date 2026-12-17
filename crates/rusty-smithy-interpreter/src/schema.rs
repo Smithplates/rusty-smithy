@@ -1,5 +1,6 @@
 //! Validate effective trait nodes against user definitions and the private prelude graph.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -282,10 +283,7 @@ impl<'model, E> Visitor<'model, '_, E> {
             shape.traits,
             member,
         ) {
-            let reason = match error {
-                ConstraintError::InvalidBlobEncoding => "invalid Base64 blob".into(),
-                ConstraintError::Violation(reason) => reason,
-            };
+            let reason = error.into_reason();
             self.invalid(format!("{path}: {reason}"))?;
         }
         match value {
@@ -406,19 +404,40 @@ impl<'model, E> Visitor<'model, '_, E> {
     }
 }
 
-pub(super) enum ConstraintError {
+pub(super) enum ConstraintError<'a> {
     InvalidBlobEncoding,
     Violation(String),
+    Bound {
+        constraint: &'static str,
+        name: &'static str,
+        limit: &'a str,
+        actual: Cow<'a, str>,
+    },
 }
 
-pub(super) fn constraint_error<'a>(
+impl ConstraintError<'_> {
+    pub(super) fn into_reason(self) -> String {
+        match self {
+            Self::InvalidBlobEncoding => "invalid Base64 blob".into(),
+            Self::Violation(reason) => reason,
+            Self::Bound {
+                constraint,
+                name,
+                limit,
+                actual,
+            } => format!("{constraint} {name} {limit}, found {actual}"),
+        }
+    }
+}
+
+pub(super) fn constraint_error<'a: 'value, 'value>(
     model: &'a Model,
     cache: &mut ValidationCache<'a>,
     kind: &str,
-    value: &Value,
+    value: &'value Value,
     target: &'a Traits,
     member: Option<&'a Traits>,
-) -> Option<ConstraintError> {
+) -> Option<ConstraintError<'value>> {
     let effective = |id: &str| {
         member
             .and_then(|traits| traits.get(id))
@@ -464,7 +483,7 @@ pub(super) fn constraint_error<'a>(
         _ => None,
     };
     if let Some(length) = length {
-        return cache.bound_error(LENGTH, effective(LENGTH)?, &length.to_string());
+        return cache.bound_error(LENGTH, effective(LENGTH)?, length.to_string().into());
     }
     let bounds = effective(RANGE)?;
     if !matches!(
@@ -481,7 +500,7 @@ pub(super) fn constraint_error<'a>(
     ) {
         return None;
     }
-    cache.bound_error(RANGE, bounds, node_text(value)?)
+    cache.bound_error(RANGE, bounds, node_text(value)?.into())
 }
 
 // The Java decoder allows omitted padding but rejects partial or extra padding.
@@ -572,12 +591,15 @@ impl<'a> ValidationCache<'a> {
         None
     }
 
-    fn bound_error(
+    fn bound_error<'value>(
         &mut self,
         constraint: &'static str,
         definition: &'a Value,
-        actual: &str,
-    ) -> Option<ConstraintError> {
+        actual: Cow<'value, str>,
+    ) -> Option<ConstraintError<'value>>
+    where
+        'a: 'value,
+    {
         let bounds = self
             .bounds
             .entry((constraint, std::ptr::from_ref(definition)))
@@ -591,7 +613,7 @@ impl<'a> ValidationCache<'a> {
             let Some(limit) = limit else {
                 continue;
             };
-            if match actual {
+            if match actual.as_ref() {
                 "NaN" => {
                     return Some(ConstraintError::Violation(format!(
                         "{constraint} requires an ordered number, found NaN"
@@ -601,15 +623,17 @@ impl<'a> ValidationCache<'a> {
                 "-Infinity" => invalid == Ordering::Less,
                 _ => {
                     number
-                        .get_or_insert_with(|| NumberParts::split(actual))
+                        .get_or_insert_with(|| NumberParts::split(&actual))
                         .compare(&limit.number)
                         == invalid
                 }
             } {
-                return Some(ConstraintError::Violation(format!(
-                    "{constraint} {name} {}, found {actual}",
-                    limit.text
-                )));
+                return Some(ConstraintError::Bound {
+                    constraint,
+                    name,
+                    limit: limit.text,
+                    actual,
+                });
             }
         }
         None
