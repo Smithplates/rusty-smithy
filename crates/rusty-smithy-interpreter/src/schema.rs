@@ -4,7 +4,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
-use rusty_smithy_parser::is_valid_number;
+use chrono::Datelike as _;
+use rusty_smithy_parser::{is_valid_number, parse_rfc3339_timestamp};
 
 mod equality;
 
@@ -77,6 +78,10 @@ fn decode(text: &str) -> Traits {
     fields.into_iter().map(|(k, v)| (k, node(v))).collect()
 }
 
+pub(super) fn prelude_traits(id: &str) -> Option<&'static Traits> {
+    CATALOG.traits.get(id)
+}
+
 struct Schema<'a> {
     id: &'a str,
     kind: &'static str,
@@ -89,7 +94,7 @@ impl Model {
         static EMPTY: Traits = Traits::new();
         self.traits
             .get(id)
-            .or_else(|| CATALOG.traits.get(id))
+            .or_else(|| prelude_traits(id))
             .unwrap_or(&EMPTY)
     }
 
@@ -266,6 +271,13 @@ impl<'model, E> Visitor<'model, '_, E> {
             ("map" | "structure" | "union", _) => matches!(value, Value::Object(_)),
             ("enum" | "intEnum", _) => self.model.matches_enum(id, shape.members, value),
             ("document", _) => return Ok(()),
+            ("timestamp", Value::String(text)) => parse_timestamp(text).is_some(),
+            ("timestamp", Value::Number(text)) => {
+                // From 0001-01-01 inclusive to 10000-01-01 exclusive.
+                is_valid_number(text)
+                    && !metadata::compare_numbers(text, "-62135596800").is_lt()
+                    && metadata::compare_numbers(text, "253402300800").is_lt()
+            }
             ("bigInteger" | "bigDecimal", Value::String(text)) => {
                 is_valid_number(text)
                     && (shape.kind == "bigDecimal" || !text.contains(['.', 'e', 'E']))
@@ -402,6 +414,13 @@ impl<'model, E> Visitor<'model, '_, E> {
     }
 }
 
+fn parse_timestamp(text: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    if !text.ends_with(['Z', 'z']) {
+        return None;
+    }
+    parse_rfc3339_timestamp(text).filter(|date| (1..=9999).contains(&date.year()))
+}
+
 fn constraint_error<'a>(
     model: &Model,
     patterns: &mut Patterns<'a>,
@@ -414,13 +433,14 @@ fn constraint_error<'a>(
             Some(length) => Some(length),
             None => return Some("invalid Base64 blob".into()),
         },
-        ("string", Value::String(text)) => {
+        ("string" | "enum", Value::String(text)) => {
             if let Some(Value::Object(config)) = effective(ID_REF)
                 && let Some(reason) = id_ref_error(model, text, config)
             {
                 return Some(reason);
             }
-            if let Some(Value::Array(variants)) = effective(ENUM)
+            if kind == "string"
+                && let Some(Value::Array(variants)) = effective(ENUM)
                 && !variants.iter().any(|variant| {
                     matches!(variant, Value::Object(fields) if fields.get("value") == Some(value))
                 })

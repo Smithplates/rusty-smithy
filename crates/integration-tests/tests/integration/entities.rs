@@ -255,24 +255,32 @@ fn follows_recursive_data_in_service_closure(left: &str, right: &str, valid: boo
     }
 }
 
-#[test_case("integer", "0", "", true; "matching pinned prelude traits")]
-#[test_case("integer", "1", "", false; "different default")]
-#[test_case("long", "0", "", false; "different scalar kind")]
-#[test_case("integer", "0", r#"rename: {"ns#PrimitiveInteger": "primitiveInteger"}"#, false; "explicit case change still collides")]
+#[test_case("PrimitiveInteger", "integer", "@default(0)", "", true; "matching pinned prelude traits")]
+#[test_case("PrimitiveInteger", "integer", "@default(-0)", "", true; "equal numeric default with different spelling")]
+#[test_case("PrimitiveBoolean", "boolean", "@default(false)", "", true; "matching boolean default")]
+#[test_case("PrimitiveInteger", "integer", "@default(1)", "", false; "different default")]
+#[test_case("PrimitiveInteger", "integer", "", "", false; "missing primitive default")]
+#[test_case("PrimitiveInteger", "integer", "@default(0) @sensitive", "", false; "extra local trait on primitive")]
+#[test_case("String", "string", "", "", true; "empty trait sets")]
+#[test_case("String", "string", "@sensitive", "", false; "extra local trait on string")]
+#[test_case("PrimitiveInteger", "long", "@default(0)", "", false; "different scalar kind")]
+#[test_case("PrimitiveInteger", "integer", "@default(0)", r#"rename: {"ns#PrimitiveInteger": "primitiveInteger"}"#, false; "explicit case change still collides")]
 fn compares_prelude_traits_in_service_closure(
+    name: &str,
     kind: &str,
-    default: &str,
+    traits: &str,
     rename: &str,
     valid: bool,
 ) {
     let source = format!(
-        "{HEADER}service S {{operations: [Get] {rename}}}
+        "{HEADER}service S {{resources: [R] {rename}}}
+resource R {{operations: [Get]}}
 operation Get {{output := {{
-    prelude: smithy.api#PrimitiveInteger = null
-    local: ns#PrimitiveInteger = null
+    prelude: smithy.api#{name} = null
+    local: ns#{name} = null
 }}}}
-@default({default})
-{kind} PrimitiveInteger"
+{traits}
+{kind} {name}"
     );
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("api", &doc)]);

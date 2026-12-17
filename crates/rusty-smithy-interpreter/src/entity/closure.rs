@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusty_smithy_ast::SimpleType;
 
 use super::{Report, ResolvedService};
-use crate::{DiagnosticKind, Model, ResolvedShape, UNIT, defaults, metadata, prelude};
+use crate::{DiagnosticKind, Model, ResolvedShape, UNIT, metadata, prelude, schema};
 
 impl Model {
     // Enter/leave frames keep deep containment independent of the call stack.
@@ -215,23 +215,25 @@ impl Model {
     }
 
     fn matches_prelude_simple(&self, local: &str, builtin: &str, kind: &str) -> bool {
-        let Some(shape) = prelude::lookup(builtin)
-            .filter(|shape| shape.is_public && !shape.is_trait && shape.kind == kind)
-        else {
+        if !prelude::lookup(builtin)
+            .is_some_and(|shape| shape.is_public && !shape.is_trait && shape.kind == kind)
+        {
+            return false;
+        }
+        let Some(expected) = schema::prelude_traits(builtin) else {
             return false;
         };
-        let traits = self.traits.get(local);
-        if shape.traits == "{}" {
-            return traits.is_none_or(BTreeMap::is_empty);
-        }
-        traits.is_some_and(|traits| {
-            traits.len() == 1
-                && traits.get(defaults::ID).is_some_and(|actual| {
-                    shape
-                        .primitive_default()
-                        .is_some_and(|expected| metadata::are_equal(actual, &expected))
-                })
-        })
+        self.traits.get(local).map_or_else(
+            || expected.is_empty(),
+            |actual| {
+                actual.len() == expected.len()
+                    && expected.iter().all(|(id, value)| {
+                        actual
+                            .get(id)
+                            .is_some_and(|other| metadata::are_equal(other, value))
+                    })
+            },
+        )
     }
 }
 

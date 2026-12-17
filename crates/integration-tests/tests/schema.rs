@@ -363,6 +363,18 @@ fn validates_bound_definition(
 
 #[test_case("@trait @enum([{value:\"yes\", name:\"YES\"}]) string t", "\"yes\"", "\"YES\"", MetadataValue::String("YES".into()), "is not a member"; "legacy enum uses wire values")]
 #[test_case("@range(min:2) intEnum E { ONE = 1\nTWO = 2\n}\n@trait structure t { v: E }", r#"{"v":2}"#, r#"{"v":1}"#, MetadataValue::Object(BTreeMap::from([("v".into(), MetadataValue::Number("1".into()))])), "$.v: smithy.api#range min 2"; "intEnum membership must also satisfy range")]
+#[test_case("@trait @pattern(\"^ok$\") enum t { YES = \"ok\"\nNO = \"no\"\n}", "\"ok\"", "\"no\"", MetadataValue::String("no".into()), "does not match pattern"; "root string enum pattern")]
+#[test_case("@trait @length(min:2) enum t { LONG = \"ok\"\nSHORT = \"a\"\n}", "\"ok\"", "\"a\"", MetadataValue::String("a".into()), "$: smithy.api#length min 2"; "root string enum length")]
+#[test_case("@length(min:3) enum E { LONG = \"ok\"\nSHORT = \"a\"\n}\n@trait structure t { @length(min:2) v: E }", r#"{"v":"ok"}"#, r#"{"v":"a"}"#, MetadataValue::Object(BTreeMap::from([("v".into(), MetadataValue::String("a".into()))])), "$.v: smithy.api#length min 2"; "member length replaces string enum length")]
+#[test_case("@trait @idRef(failWhenMissing: true) enum t { FOUND = \"example.schema#S\"\nRELATIVE = \"Relative\"\n}", "\"example.schema#S\"", "\"Relative\"", MetadataValue::String("Relative".into()), "expected absolute shape ID"; "string enum idRef syntax")]
+#[test_case("@trait @idRef(failWhenMissing: true) enum t { FOUND = \"example.schema#S\"\nMISSING = \"example.schema#Missing\"\n}", "\"example.schema#S\"", "\"example.schema#Missing\"", MetadataValue::String("example.schema#Missing".into()), "does not exist"; "string enum idRef existence")]
+#[test_case("@trait @enum([{value:\"legacy\", name:\"LEGACY\"}]) enum t { CURRENT = \"current\"\n}", "\"current\"", "\"legacy\"", MetadataValue::String("legacy".into()), "expected enum value"; "deprecated enum does not replace native enum")]
+#[test_case("@trait timestamp t", "\"0001-01-01T00:00:00Z\"", "\"0000-12-31T23:59:59Z\"", MetadataValue::String("0000-12-31T23:59:59Z".into()), "expected timestamp"; "timestamp calendar minimum")]
+#[test_case("@trait timestamp t", "\"9999-12-31T23:59:59.999z\"", "\"9999-12-31T23:59:59+00:00\"", MetadataValue::String("9999-12-31T23:59:59+00:00".into()), "expected timestamp"; "timestamp lowercase UTC without offset")]
+#[test_case("@trait timestamp t", "-62135596800", "-62135596800.0000000001", MetadataValue::Number("-62135596800.0000000001".into()), "expected timestamp"; "timestamp epoch minimum is inclusive")]
+#[test_case("@trait timestamp t", "253402300799.9999999999", "2.534023008e11", MetadataValue::Number("2.534023008e11".into()), "expected timestamp"; "timestamp epoch upper cutoff is exclusive")]
+#[test_case("@trait @uniqueItems list t { member: Timestamp }", r#"[-0.5,"1969-12-31T23:59:59.501z"]"#, r#"[-0.5,"1969-12-31t23:59:59.500z"]"#, MetadataValue::Array(vec![MetadataValue::Number("-0.5".into()), MetadataValue::String("1969-12-31t23:59:59.500z".into())]), "$[1]: duplicate item"; "lowercase timestamp equals exact epoch")]
+#[test_case("@trait @uniqueItems list t { member: Timestamp }", r#"["2016-12-31T23:59:60.1000000001Z","2016-12-31T23:59:60.1z"]"#, r#"["2016-12-31T23:59:60.1Z","2016-12-31T23:59:60.100z"]"#, MetadataValue::Array(vec![MetadataValue::String("2016-12-31T23:59:60.1Z".into()), MetadataValue::String("2016-12-31T23:59:60.100z".into())]), "$[1]: duplicate item"; "lowercase leap second keeps exact equality")]
 #[test_case("@trait timestamp t", "\"2016-12-31T23:59:60Z\"", "\"2016-12-31T12:34:60Z\"", MetadataValue::String("2016-12-31T12:34:60Z".into()), "expected timestamp"; "leap second outside last UTC minute")]
 #[test_case("@trait timestamp t", "\"2016-12-31T23:59:60Z\"", "\"2020-01-01T23:59:60Z\"", MetadataValue::String("2020-01-01T23:59:60Z".into()), "expected timestamp"; "leap second on wrong UTC date")]
 #[test_case("@trait timestamp t", "\"2016-12-31T23:59:60Z\"", "\"2020-12-31T23:59:60Z\"", MetadataValue::String("2020-12-31T23:59:60Z".into()), "expected timestamp"; "leap second on unrecorded UTC date")]
@@ -379,13 +391,14 @@ fn rejects_invalid_values_across_interchange(
     let json = to_json_ast(&model).unwrap();
     assert_eq!(from_json_ast(&json).unwrap(), model);
     assert!(to_idl(&model).is_ok());
-    let traits = model.traits.get_mut("example.schema#S").unwrap();
-    drop(traits.insert("example.schema#t".into(), invalid_node));
     let invalid_json = json.replace(
         &format!("\"example.schema#t\":{valid}"),
         &format!("\"example.schema#t\":{invalid}"),
     );
+    assert_ne!(invalid_json, json);
     assert!(from_json_ast(&invalid_json).unwrap_err().contains(reason));
+    let traits = model.traits.get_mut("example.schema#S").unwrap();
+    drop(traits.insert("example.schema#t".into(), invalid_node));
     assert!(to_json_ast(&model).unwrap_err().contains(reason));
     assert!(to_idl(&model).unwrap_err().contains(reason));
 }

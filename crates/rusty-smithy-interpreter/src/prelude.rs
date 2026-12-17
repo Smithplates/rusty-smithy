@@ -1,7 +1,5 @@
 //! Offline Smithy 2.0 prelude. See `prelude/README.md` for provenance.
 
-use crate::MetadataValue;
-
 /// A root definition, including private schema dependencies.
 #[derive(Clone, Copy, Debug)]
 pub struct Shape {
@@ -20,15 +18,6 @@ pub struct Shape {
 }
 
 impl Shape {
-    // These are the only nonempty trait sets on public prelude scalars.
-    pub(super) fn primitive_default(self) -> Option<MetadataValue> {
-        match self.traits {
-            r#"{"smithy.api#default":false}"# => Some(MetadataValue::Boolean(false)),
-            r#"{"smithy.api#default":0}"# => Some(MetadataValue::Number("0".into())),
-            _ => None,
-        }
-    }
-
     pub(super) fn is_visible_from(&self, namespace: &str) -> bool {
         self.is_public || namespace == "smithy.api"
     }

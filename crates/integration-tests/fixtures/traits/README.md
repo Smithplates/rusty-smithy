@@ -104,6 +104,17 @@ membership by wire value and enforce range on `intEnum` trait nodes. For
 `@range(min:1)` on a member targeting an `intEnum` with `@range(min:2)`,
 Rust accepts the member value `1` when declared by the enum; Java rejects it.
 
+[String enums](https://smithy.io/2.0/spec/simple-types.html#enum-is-a-specialization-of-string)
+must satisfy wire membership and effective `length`, `pattern`, and `idRef`
+value checks. Java accepts declared enum wire values that violate those checks.
+
+Java accepts `0000-01-01T00:00:00Z` and epoch `253402300800` as trait timestamps.
+Rust enforces the [timestamp range](https://smithy.io/2.0/spec/simple-types.html#timestamp),
+years 0001–9999, and compares epoch bounds exactly. Rust accepts lowercase `z`
+per [RFC 3339 §5.6](https://www.rfc-editor.org/rfc/rfc3339#section-5.6) and
+treats it as `Z` for equality. Java rejects it. Trait timestamps still reject
+numeric UTC offsets.
+
 With the same probe header, `@mixin structure Fields { @required label: String }`,
 `@trait structure note with [Fields] {}` and `@note service Api { version: "1" }`
 produce a missing `label` error. Moving `@trait` to `Fields` gives the same
