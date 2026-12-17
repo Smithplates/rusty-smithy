@@ -29,13 +29,55 @@ fn union_outputs(outputs: impl Iterator<Item = Rc<Matches>>) -> Rc<Matches> {
 
 // Each :root has a unique source position and a single continuation in
 // each enclosing selector. Caches belong to one parse on one graph.
-type Fixed = BTreeMap<usize, Rc<Matches>>;
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Seed {
+    Root(usize),
+    Intersection(usize, usize),
+}
+
+type Fixed = BTreeMap<Seed, Rc<Matches>>;
 type Cache = RefCell<Fixed>;
+
+#[derive(Default)]
+struct ErrorCache {
+    position: usize,
+    roots: Fixed,
+    intersections: BTreeMap<(Seed, Seed), (Seed, Rc<Matches>)>,
+}
+
+impl ErrorCache {
+    fn intersect(
+        &mut self,
+        left: Seed,
+        a: &Matches,
+        right: Seed,
+        b: &Matches,
+    ) -> Option<(Seed, Rc<Matches>)> {
+        let key = (left.min(right), left.max(right));
+        let index = self.intersections.len();
+        // Bound graph-sized results per selector. Keep stable identities
+        // for downstream continuations even when the cache fills.
+        if index >= 8 {
+            return self.intersections.get(&key).cloned();
+        }
+        Some(
+            self.intersections
+                .entry(key)
+                .or_insert_with(|| {
+                    (
+                        Seed::Intersection(self.position, index),
+                        Rc::new(a.intersection(b).copied().collect()),
+                    )
+                })
+                .clone(),
+        )
+    }
+}
 
 struct Selector<'a> {
     steps: Vec<Step<'a>>,
     continuations: Cache,
-    error_continuations: Cache,
+    error_continuations: RefCell<ErrorCache>,
 }
 
 #[derive(Clone, Default)]
@@ -56,7 +98,7 @@ impl Output {
 
     // Factor out common roots before intersecting the remaining paths.
     // A local witness in one arm can also belong to a root in the other.
-    fn common(mut self, mut other: Self, goal: Goal) -> Self {
+    fn common(mut self, mut other: Self, goal: Goal, cache: &mut ErrorCache) -> Self {
         if matches!(goal, Goal::Exists) {
             return if goal.satisfied(&other) {
                 self
@@ -73,11 +115,27 @@ impl Output {
                 true
             }
         });
-        if !self.fixed.is_empty() && other.fixed.is_empty() {
-            std::mem::swap(&mut self, &mut other);
+        for (&left, a) in &self.fixed {
+            for (&right, b) in &other.fixed {
+                let Some((key, shared)) = cache.intersect(left, a, right, b) else {
+                    let mut local = self.collect();
+                    Rc::make_mut(&mut local).retain(|&i| Goal::Contains(i).satisfied(&other));
+                    return Self { local, fixed };
+                };
+                if !shared.is_empty() {
+                    drop(fixed.insert(key, shared));
+                }
+            }
         }
-        let mut local = self.collect();
+        let mut local = std::mem::take(&mut self.local);
         Rc::make_mut(&mut local).retain(|&i| Goal::Contains(i).satisfied(&other));
+        Rc::make_mut(&mut local).extend(
+            other
+                .local
+                .iter()
+                .copied()
+                .filter(|&i| Goal::Contains(i).satisfied(&self)),
+        );
         Self { local, fixed }
     }
 
@@ -231,11 +289,11 @@ enum Layer {
     Paths(Vec<(ErrorState, Vec<ErrorState>)>),
     Choices(States, Evidence),
     Union(Vec<Vec<Self>>),
-    Root(usize, States, States),
+    Root(Seed, States, States),
 }
 
 impl Layer {
-    fn resolve(layers: &[Self], suffix: &Results, goal: Goal, cache: &mut Fixed) -> Results {
+    fn resolve(layers: &[Self], suffix: &Results, goal: Goal, cache: &mut ErrorCache) -> Results {
         let mut resolved = None;
         for layer in layers.iter().rev() {
             let outputs = resolved.as_ref().unwrap_or(suffix);
@@ -250,7 +308,7 @@ impl Layer {
                     })
                     .collect(),
                 Self::Root(root, inputs, seeds) => {
-                    let shared = cache.entry(*root).or_insert_with(|| {
+                    let shared = cache.roots.entry(*root).or_insert_with(|| {
                         Output::union(seeds.iter().map(|state| outputs[state].clone())).collect()
                     });
                     let fixed = Fixed::from([(*root, Rc::clone(shared))]);
@@ -286,7 +344,7 @@ impl Layer {
                         let client = outputs[&(state.0, Some("client"))].clone();
                         let server = outputs[&(state.0, Some("server"))].clone();
                         let output = match evidence {
-                            Evidence::Definite => client.common(server, goal),
+                            Evidence::Definite => client.common(server, goal, cache),
                             Evidence::Possible => Output::union([client, server].into_iter()),
                         };
                         (state, output)
@@ -303,7 +361,8 @@ impl Layer {
 struct Predicate<'a> {
     steps: Selector<'a>,
     results: RefCell<BTreeMap<ErrorState, Option<bool>>>,
-    possible_continuations: Cache,
+    ordinary: RefCell<BTreeMap<usize, bool>>,
+    possible_continuations: RefCell<ErrorCache>,
 }
 
 impl<'a> Predicate<'a> {
@@ -311,7 +370,8 @@ impl<'a> Predicate<'a> {
         Self {
             steps,
             results: RefCell::default(),
-            possible_continuations: Cache::default(),
+            ordinary: RefCell::default(),
+            possible_continuations: RefCell::default(),
         }
     }
 
@@ -321,24 +381,19 @@ impl<'a> Predicate<'a> {
         } else {
             Goal::Exists
         };
-        self.check(graph, (i, None), goal) == Some(true)
+        *self.ordinary.borrow_mut().entry(i).or_insert_with(|| {
+            goal.satisfied(&graph.evaluate(&self.steps, Rc::new(Matches::from([i])), goal))
+        })
     }
 
     fn check(&self, graph: &Graph<'_>, state: ErrorState, goal: Goal) -> Option<bool> {
         *self.results.borrow_mut().entry(state).or_insert_with(|| {
-            if state.1.is_none() {
-                return Some(goal.satisfied(&graph.evaluate(
-                    &self.steps,
-                    Rc::new(Matches::from([state.0])),
-                    goal,
-                )));
-            }
             if let [step] = self.steps.steps.as_slice()
                 && step.is_filter()
             {
                 return graph.error_filter(state, step);
             }
-            let matches = |evidence, cache: &Cache| {
+            let matches = |evidence, cache: &RefCell<ErrorCache>| {
                 goal.satisfied(&graph.resolve_errors(
                     States::from([state]),
                     &self.steps.steps,
@@ -638,7 +693,7 @@ impl Graph<'_> {
         selector: Option<&Selector<'_>>,
     ) -> Output {
         let mut cache = selector.map(|s| s.error_continuations.borrow_mut());
-        let mut temporary = Fixed::new();
+        let mut temporary = ErrorCache::default();
         let cache = cache.as_deref_mut().unwrap_or(&mut temporary);
         let states = starts.iter().map(|&i| (i, None)).collect();
         self.resolve_errors(states, steps, goal, Evidence::Definite, cache)
@@ -650,9 +705,9 @@ impl Graph<'_> {
         steps: &[Step<'_>],
         goal: Goal,
         evidence: Evidence,
-        cache: &mut Fixed,
+        cache: &mut ErrorCache,
     ) -> Output {
-        let layers = self.error_layers(&mut states, steps, evidence, cache);
+        let layers = self.error_layers(&mut states, steps, evidence, &cache.roots, goal);
         let outputs = states
             .into_iter()
             .map(|state| {
@@ -674,24 +729,42 @@ impl Graph<'_> {
         steps: &[Step<'_>],
         evidence: Evidence,
         fixed: &Fixed,
+        goal: Goal,
     ) -> Vec<Layer> {
         let mut layers = Vec::new();
-        for step in steps {
+        for (index, step) in steps.iter().enumerate() {
             if states.is_empty() {
                 break;
             }
+            let goal = if index + 1 == steps.len() {
+                goal
+            } else {
+                Goal::Set
+            };
+            // A positive closure has a witness iff its first step does.
+            // Keep each choice's witness and shared roots in the same layers.
+            if let Step::Recursive(arg, _) = step
+                && matches!(goal, Goal::Exists)
+            {
+                layers.extend(self.error_layers(states, &arg.steps, evidence, fixed, goal));
+                continue;
+            }
             if let Step::Root(root, arg, cache) = step {
+                let root = Seed::Root(*root);
                 let inputs = std::mem::take(states);
-                if fixed.contains_key(root) {
-                    layers.push(Layer::Root(*root, inputs, States::new()));
-                } else if evidence == Evidence::Possible || arg.error_flow().branches {
+                if fixed.contains_key(&root) {
+                    layers.push(Layer::Root(root, inputs, States::new()));
+                } else if evidence == Evidence::Possible
+                    || arg.error_flow().branches
+                    || matches!(goal, Goal::Exists)
+                {
                     states.extend((0..self.root_count).map(|i| (i, None)));
-                    layers.push(Layer::Root(*root, inputs, states.clone()));
-                    layers.extend(self.error_layers(states, &arg.steps, evidence, fixed));
+                    layers.push(Layer::Root(root, inputs, states.clone()));
+                    layers.extend(self.error_layers(states, &arg.steps, evidence, fixed, goal));
                 } else {
                     let seeds = cache.get_or_init(|| self.all(arg));
                     states.extend(seeds.iter().map(|&i| (i, None)));
-                    layers.push(Layer::Root(*root, inputs, states.clone()));
+                    layers.push(Layer::Root(root, inputs, states.clone()));
                 }
                 continue;
             }
@@ -716,38 +789,59 @@ impl Graph<'_> {
                 let mut arms = Vec::new();
                 for arg in args {
                     let mut arm = inputs.clone();
-                    arms.push(self.error_layers(&mut arm, &arg.steps, evidence, fixed));
+                    arms.push(self.error_layers(&mut arm, &arg.steps, evidence, fixed, goal));
                     states.append(&mut arm);
                 }
                 layers.push(Layer::Union(arms));
             } else {
-                let mut paths = Vec::new();
-                for state in inputs {
-                    let path = self.error_path(state, step, evidence);
-                    states.extend(path.iter().copied());
-                    paths.push((state, path));
-                }
-                layers.push(Layer::Paths(paths));
+                layers.push(self.error_paths(inputs, states, step, evidence, fixed));
             }
         }
         layers
     }
 
-    fn error_path(
+    fn error_paths(
         &self,
-        state: ErrorState,
+        inputs: States,
+        states: &mut States,
         step: &Step<'_>,
         evidence: Evidence,
-    ) -> Vec<ErrorState> {
-        if state.1.is_some() && step.is_filter() {
-            let matched = self
-                .error_filter(state, step)
-                .unwrap_or(evidence == Evidence::Possible);
-            return matched.then_some(state).into_iter().collect();
+        fixed: &Fixed,
+    ) -> Layer {
+        let mut paths = Vec::new();
+        let mut roots = BTreeMap::new();
+        for state in inputs {
+            let path: Vec<_> = if step.is_filter() {
+                let matched = self
+                    .error_filter(state, step)
+                    .unwrap_or(evidence == Evidence::Possible);
+                matched.then_some(state).into_iter().collect()
+            } else {
+                // Traversal starts a fresh choice. Group recursive fixed
+                // outputs by seed so each suffix runs once, not per input.
+                let output = self.advance_graph(step, Rc::new(Matches::from([state.0])), Goal::Set);
+                for (root, seed) in output.fixed {
+                    let (sources, _) = roots.entry(root).or_insert_with(|| (States::new(), seed));
+                    let _ = sources.insert(state);
+                }
+                output.local.iter().map(|&j| (j, None)).collect()
+            };
+            states.extend(path.iter().copied());
+            paths.push((state, path));
         }
-        // Traversal starts a new independent choice, even on a return edge.
-        let output = self.advance_graph(step, Rc::new(Matches::from([state.0])), Goal::Set);
-        output.collect().iter().map(|&j| (j, None)).collect()
+        if roots.is_empty() {
+            return Layer::Paths(paths);
+        }
+        let mut arms = vec![vec![Layer::Paths(paths)]];
+        for (root, (sources, seed)) in roots {
+            let mut seeds = States::new();
+            if !fixed.contains_key(&root) {
+                seeds.extend(seed.iter().map(|&i| (i, None)));
+                states.extend(seeds.iter().copied());
+            }
+            arms.push(vec![Layer::Root(root, sources, seeds)]);
+        }
+        Layer::Union(arms)
     }
 
     fn error_filter(&self, state: ErrorState, step: &Step<'_>) -> Option<bool> {
@@ -852,7 +946,7 @@ impl Graph<'_> {
             Step::Root(root, arg, cache) => {
                 let seed = cache.get_or_init(|| self.all(arg));
                 if !seed.is_empty() {
-                    drop(fixed.insert(*root, Rc::clone(seed)));
+                    drop(fixed.insert(Seed::Root(*root), Rc::clone(seed)));
                 }
                 current = Rc::default();
             }
