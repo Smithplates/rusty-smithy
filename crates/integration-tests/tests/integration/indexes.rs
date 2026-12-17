@@ -353,6 +353,8 @@ fn failed_index_preserves_sibling_errors(source: &str, expected: &DiagnosticKind
 #[test_case(true, "1"; "apply before declaration")]
 #[test_case(false, "0"; "discarded zero")]
 #[test_case(true, "0"; "retained zero")]
+#[test_case(false, "1.0"; "discarded exact decimal")]
+#[test_case(true, "1.0"; "retained exact decimal")]
 #[test_case(false, "\"bad\""; "discarded non numeric value")]
 #[test_case(true, "\"bad\""; "retained non numeric value")]
 fn conflicting_index_is_unknown_for_continuity(apply_first: bool, value: &str) {
@@ -406,6 +408,53 @@ fn conflicting_policy_defers_activation(apply_first: bool, service: &str) {
     let body = format!("{service}\noperation Read {{ input: R }}\nstructure R {{ y: String }}");
     let rest = conflicting_protocol_applications(apply_first, &body, "Api", "indexed", "7");
     assert!(rest.is_empty(), "{rest:?}");
+}
+
+#[test_case(false, ""; "unknown field with declaration first")]
+#[test_case(true, ""; "unknown field with apply first")]
+#[test_case(false, "flag: Boolean"; "invalid field with declaration first")]
+#[test_case(true, "flag: Boolean"; "invalid field with apply first")]
+fn conflicting_policy_checks_schema(apply_first: bool, members: &str) {
+    let declaration = parse_document(&format!(
+        "namespace smithy.protocols\n@trait(selector: \"service\") structure indexed {{ {members} }}\n\
+         @indexed service S {{ version: \"1\", operations: [Read] }}\n\
+         operation Read {{ input: R }}\nstructure R {{ field: String }}"
+    ))
+    .unwrap();
+    let source = "namespace smithy.protocols\napply S @indexed(flag: 7)";
+    let apply = parse_document(source).unwrap();
+    let mut files = [("declaration", &declaration), ("apply", &apply)];
+    if apply_first {
+        files.swap(0, 1);
+    }
+
+    let report = assemble_with_diagnostics(&files);
+    let [conflict, finding] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    let target = "smithy.protocols#S";
+    let trait_id = "smithy.protocols#indexed";
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::TraitConflict {
+            target: target.into(),
+            trait_id: trait_id.into(),
+        }
+    );
+    assert_eq!(conflict.primary.source, files[1].0);
+    assert_eq!(conflict.related.as_ref().unwrap().source, files[0].0);
+    let expected = if members.is_empty() {
+        DiagnosticKind::UnknownTraitField(target.into(), trait_id.into(), "$.flag".into())
+    } else {
+        DiagnosticKind::InvalidTraitValue {
+            target: target.into(),
+            trait_id: trait_id.into(),
+            reason: "$.flag: expected boolean value for smithy.api#Boolean".into(),
+        }
+    };
+    assert_eq!(finding.kind, expected);
+    assert_eq!(finding.primary.source, "apply");
+    assert_eq!(&source[finding.primary.span.clone()], "@indexed(flag: 7)");
 }
 
 #[test_case(false; "list declaration first")]
@@ -487,16 +536,16 @@ fn disputed_exemption_defers_only_affected_member(name: &str, inherited: bool, a
         "namespace example\nuse smithy.protocols#idx\n{shapes} @idx(1) y: String, z: String }}"
     );
     let apply = format!("namespace example\napply {target} @{name}(7)");
-    let mut errors = protocol_diagnostics(apply_first, &declaration, &apply);
-    if apply_first {
-        let malformed = errors.pop().unwrap();
-        assert_eq!(malformed.kind, malformed_exemption(target, name));
-        assert_eq!(malformed.primary.source, "apply");
-        assert_eq!(&apply[malformed.primary.span], format!("@{name}(7)"));
-    }
-    let [conflict, missing] = errors.as_slice() else {
+    let errors = protocol_diagnostics(apply_first, &declaration, &apply);
+    let [conflict, missing, malformed] = errors.as_slice() else {
         panic!("{errors:?}")
     };
+    assert_eq!(malformed.kind, malformed_exemption(target, name));
+    assert_eq!(malformed.primary.source, "apply");
+    assert_eq!(
+        &apply[malformed.primary.span.clone()],
+        format!("@{name}(7)")
+    );
     assert_eq!(
         conflict.kind,
         DiagnosticKind::TraitConflict {

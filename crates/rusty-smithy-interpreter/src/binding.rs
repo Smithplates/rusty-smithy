@@ -20,6 +20,8 @@ pub(super) enum Elision {
     Failed,
 }
 
+pub(super) type Candidates<'a> = HashSet<(&'a str, &'a str, &'a str)>;
+
 #[derive(Default)]
 pub(super) struct MarkerRounds<'a> {
     round: usize,
@@ -27,6 +29,7 @@ pub(super) struct MarkerRounds<'a> {
     varying: HashSet<(&'a str, &'a str)>,
     checkpoint_elisions: HashSet<(&'a str, &'a str)>,
     varying_elisions: HashSet<(&'a str, &'a str)>,
+    candidates: Candidates<'a>,
 }
 
 pub(super) enum MarkerStep {
@@ -43,6 +46,7 @@ impl<'a> MarkerRounds<'a> {
         parents: &mut mixins::Parents<'a>,
         expansion: &mixins::Expansion<'a>,
         model: &Model,
+        candidates: Candidates<'a>,
     ) -> MarkerStep {
         let mut changed = false;
         for (&id, edges) in &mut *parents {
@@ -72,9 +76,20 @@ impl<'a> MarkerRounds<'a> {
         self.round += 1;
         // Independent cycles need not synchronize within a practical period.
         // Allow a full dependency chain to settle before the fallback window.
-        if self.checkpoint == expansion.conflicts
-            || (self.round.is_power_of_two() && self.round / 2 > parents.len())
-        {
+        let unstable = self.checkpoint == expansion.conflicts
+            || (self.round.is_power_of_two() && self.round / 2 > parents.len());
+        if !unstable && self.round.is_power_of_two() {
+            self.checkpoint.clone_from(&expansion.conflicts);
+            self.varying.clear();
+            self.checkpoint_elisions
+                .clone_from(&expansion.conflicting_elisions);
+            self.varying_elisions.clear();
+            self.candidates.clear();
+        }
+        // Eligibility can oscillate. Keep every participating target since
+        // the checkpoint, even if it is ineligible in the repeating round.
+        self.candidates.extend(candidates);
+        if unstable {
             // Suppress every oscillating contribution for the diagnostic pass,
             // regardless of which phase repeated.
             for (&id, edges) in parents {
@@ -84,46 +99,19 @@ impl<'a> MarkerRounds<'a> {
             }
             return MarkerStep::Unstable;
         }
-        if self.round.is_power_of_two() {
-            self.checkpoint.clone_from(&expansion.conflicts);
-            self.varying.clear();
-            self.checkpoint_elisions
-                .clone_from(&expansion.conflicting_elisions);
-            self.varying_elisions.clear();
-        }
         MarkerStep::Retry
     }
 
     // Follow providers to consumers. Ordinary member references do not decide
     // whether a resource field can supply an elided target.
-    pub(super) fn unstable_root(
-        &self,
-        expansion: &mixins::Expansion<'a>,
-        declarations: &crate::Declarations<'_>,
-        states: &[crate::FileState<'_>],
-        model: &Model,
-    ) -> &'a str {
+    pub(super) fn unstable_root(&self, expansion: &mixins::Expansion<'a>) -> &'a str {
         let changed: BTreeSet<_> = self.varying.iter().map(|&(id, _)| id).collect();
         let mut consumers = expansion.inheritance_consumers();
-        for &(id, name) in &self.varying_elisions {
-            let declaration = &declarations[id];
-            let Some(binding) = &declaration.shape.resource else {
-                continue;
-            };
-            let scope = states[declaration.file_index].scope();
-            let resource = shape_id::resolve(&binding.target.value, scope, declarations).0;
-            let Some(ResolvedShape::Resource(resource)) = model.shapes.get(&resource) else {
-                continue;
-            };
-            for target in resource
-                .identifiers
-                .get(name)
-                .into_iter()
-                .chain(resource.properties.get(name))
+        for &(id, name, target) in &self.candidates {
+            if self.varying_elisions.contains(&(id, name))
+                && let Some(dependents) = consumers.get_mut(target)
             {
-                if let Some(dependents) = consumers.get_mut(target.as_str()) {
-                    dependents.push(id);
-                }
+                dependents.push(id);
             }
         }
         let mut downstream = HashSet::new();
@@ -220,9 +208,9 @@ impl FileResolver<'_, '_> {
         &self,
         binding: &Binding<'_>,
         model: &Model,
-        name: &str,
-        span: &Range<usize>,
+        (name, span): (&str, &Range<usize>),
         inherited: bool,
+        mut participate: impl FnMut(&str),
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Elision {
         let mut related = None;
@@ -254,6 +242,8 @@ impl FileResolver<'_, '_> {
                     property.filter(|t| self.eligible_field(id, t, false)),
                 ) {
                     (Some(a), Some(b)) if a != b => {
+                        participate(a);
+                        participate(b);
                         return report(
                             Kind::ConflictingElision {
                                 member: name.into(),
@@ -267,6 +257,7 @@ impl FileResolver<'_, '_> {
                         if self.is_private_from(target, self.namespace) {
                             return report(Kind::PrivateTarget(target.clone()), related);
                         }
+                        participate(target);
                         return Elision::Resolved(target.clone());
                     }
                     // Invalid fields are diagnosed at the resource declaration.
