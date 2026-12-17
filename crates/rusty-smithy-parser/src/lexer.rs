@@ -339,6 +339,13 @@ mod tests {
         ]);
     }
 
+    #[test_case("//\u{10fff}"; "U+10FFF at ABNF limit")]
+    #[test_case("//\u{11000}"; "U+11000 above ABNF limit")]
+    fn accepts_line_comment_first_scalar(comment: &str) {
+        let source = format!("{comment}\n");
+        assert_tokens(&[(&source, Kind::Comment, comment)]);
+    }
+
     #[test]
     fn quoted_boundaries() {
         assert_tokens(&[
