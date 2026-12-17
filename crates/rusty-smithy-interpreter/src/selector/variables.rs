@@ -1,13 +1,14 @@
 //! Captures belong to one starting shape. Finish each path before visiting
 //! its siblings: merging intermediate vertices would lose their bindings.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use super::{
     ErrorCache, Evidence, Goal, Graph, Matches, Predicate, Selector, Shapes, Step, Walk,
-    attribute::{Arm, Coverage, Scope, alternatives},
+    attribute::{Arm, Coverage, alternatives, choices},
     graph::Vertex,
     is_kind,
 };
@@ -29,7 +30,13 @@ impl Step<'_> {
     }
 }
 
-type Bindings<'a> = BTreeMap<&'a str, Rc<Matches>>;
+type Choices = Rc<BTreeMap<*const (), &'static str>>;
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Bindings<'a> {
+    captures: BTreeMap<&'a str, Rc<Matches>>,
+    choices: Choices,
+}
 
 #[derive(Clone, Copy)]
 enum Check {
@@ -45,7 +52,8 @@ impl Hash for Snapshot<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         // Avoid scanning the shared fanout on every lookup. Equality still
         // checks all members when these summaries collide.
-        for (name, values) in self.0.iter() {
+        self.0.choices.hash(state);
+        for (name, values) in &self.0.captures {
             (name, values.len(), values.first(), values.last()).hash(state);
         }
     }
@@ -76,7 +84,8 @@ impl<'a> Effects<'a> {
         }
         self.size += 1;
         for state in [&before, after] {
-            for set in state.values() {
+            self.size += state.choices.len();
+            for set in state.captures.values() {
                 if self.sets.insert(Rc::as_ptr(set)) {
                     self.size += set.len();
                 }
@@ -105,7 +114,8 @@ impl<'a> Effects<'a> {
 
 pub(super) struct Context<'a> {
     graph: &'a Graph<'a>,
-    assumption: Option<&'static str>,
+    probe: Option<Evidence>,
+    anchor: Option<(OnceCell<*const ()>, &'static str)>,
     bindings: Rc<Bindings<'a>>,
     writes: usize,
     // Predicate addresses are stable for the lifetime of the borrowed selector.
@@ -122,6 +132,7 @@ struct Path<'a> {
 
 struct Frame<'a> {
     source: Source<'a>,
+    choices: Choices,
     tail: Path<'a>,
     before_read: Option<(Rc<Bindings<'a>>, usize)>,
     reads: BTreeMap<usize, Effects<'a>>,
@@ -234,10 +245,11 @@ impl<'a> ErrorUnion<'a> {
 }
 
 impl<'a> Frame<'a> {
-    fn new(source: Source<'a>, tail: Path<'a>) -> Self {
+    fn new(source: Source<'a>, tail: Path<'a>, bindings: &Bindings<'a>) -> Self {
         Self {
             source,
             tail,
+            choices: Rc::clone(&bindings.choices),
             before_read: None,
             reads: BTreeMap::new(),
             received: 0,
@@ -268,6 +280,10 @@ impl<'a> Frame<'a> {
     }
 
     fn resume(&mut self, context: &mut Context<'a>, index: usize) -> Option<(usize, Path<'a>)> {
+        // Backtrack assumptions, not stores, when resuming a sibling path.
+        if !Rc::ptr_eq(&self.choices, &context.bindings.choices) {
+            Rc::make_mut(&mut context.bindings).choices = Rc::clone(&self.choices);
+        }
         let receiver = Some(index);
         match &mut self.source {
             Source::Shapes(values) => Some((values.next()?, self.tail)),
@@ -282,7 +298,7 @@ impl<'a> Frame<'a> {
                 let node = &context.graph.nodes[*i];
                 let arg = loop {
                     let arg = args.next()?;
-                    if context.assumption.is_some()
+                    if context.probe.is_some()
                         || !context.graph.has_missing_errors
                         || !arg.is_local()
                     {
@@ -354,10 +370,16 @@ impl<'a> Frame<'a> {
     }
 }
 
-pub(super) fn evaluate(graph: &Graph<'_>, steps: &[Step<'_>], starts: &Matches) -> Matches {
+pub(super) fn evaluate(
+    graph: &Graph<'_>,
+    steps: &[Step<'_>],
+    starts: &Matches,
+    probe: Option<Evidence>,
+) -> Matches {
     let mut context = Context {
         graph,
-        assumption: None,
+        probe,
+        anchor: None,
         bindings: Rc::default(),
         writes: 0,
         predicates: BTreeMap::new(),
@@ -365,7 +387,7 @@ pub(super) fn evaluate(graph: &Graph<'_>, steps: &[Step<'_>], starts: &Matches) 
     let mut result = Matches::new();
     for &start in starts {
         context.predicates.clear();
-        Rc::make_mut(&mut context.bindings).clear();
+        Rc::make_mut(&mut context.bindings).captures.clear();
         context.writes += 1;
         context.collect(start, steps, &mut result);
         if matches!(steps.first(), Some(Step::Root(..))) {
@@ -376,15 +398,51 @@ pub(super) fn evaluate(graph: &Graph<'_>, steps: &[Step<'_>], starts: &Matches) 
 }
 
 impl<'a> Context<'a> {
+    pub(super) fn choice(&self, identity: *const ()) -> Option<&'static str> {
+        if let Some((endpoint, value)) = &self.anchor
+            && *endpoint.get_or_init(|| identity) == identity
+        {
+            return Some(value);
+        }
+        self.bindings.choices.get(&identity).copied()
+    }
+
+    // Keep one concrete endpoint across captures and nested negations.
+    // Other endpoints narrow independently on each path, so the number
+    // of replays never grows with the number of missing errors.
+    fn possible(&self, i: usize, steps: &'a [Step<'a>], before: &Rc<Bindings<'a>>) -> bool {
+        for value in ["client", "server"] {
+            let mut probe = Self {
+                graph: self.graph,
+                probe: Some(Evidence::Possible),
+                anchor: Some((OnceCell::new(), value)),
+                bindings: Rc::clone(before),
+                writes: 0,
+                predicates: BTreeMap::new(),
+            };
+            if probe.run(i, steps, &mut |_| true) {
+                return true;
+            }
+            if probe
+                .anchor
+                .is_none_or(|(endpoint, _)| endpoint.get().is_none())
+            {
+                break;
+            }
+        }
+        false
+    }
+
     pub(super) fn shapes(&self, name: &str) -> impl Iterator<Item = &Vertex<'_>> {
         self.bindings
+            .captures
             .get(name)
             .into_iter()
             .flat_map(|values| values.iter().map(|&i| &self.graph.nodes[i]))
     }
 
     fn capture(&mut self, i: usize, selector: &'a Selector<'a>) -> Rc<Matches> {
-        if self.assumption.is_some() {
+        if self.probe.is_some() {
             let mut output = Matches::new();
             self.collect(i, &selector.steps, &mut output);
             return Rc::new(output);
@@ -410,18 +468,19 @@ impl<'a> Context<'a> {
 
     fn test(&mut self, i: usize, arg: &'a Predicate<'a>, check: Check) -> bool {
         let membership = matches!(check, Check::Membership);
-        if self.assumption.is_none() && arg.selector.stream_len == 0 {
+        if self.probe.is_none() && arg.selector.stream_len == 0 {
             return arg.test(self.graph, i, membership);
         }
         let goal = Goal::predicate(i, membership);
         if let [Step::Get(name)] = arg.selector.steps.as_slice() {
             return self
                 .bindings
+                .captures
                 .get(name)
                 .is_some_and(|values| goal.accepts(values));
         }
         let generation = self.writes;
-        let speculative = self.assumption.is_some();
+        let speculative = self.probe.is_some();
         let mut evaluate = || {
             let key = std::ptr::from_ref(arg);
             if let Some(effects) = self.predicates.get(&key)
@@ -432,8 +491,17 @@ impl<'a> Context<'a> {
             let before = Rc::clone(&self.bindings);
             let graph = self.graph;
             let selector = &arg.selector;
-            if speculative {
+            if let Some(evidence) = self.probe {
+                // A possible negation needs only the absence of a definite
+                // witness. A definite negation must exclude even possible ones.
+                if matches!(check, Check::Negated) {
+                    self.probe = Some(match evidence {
+                        Evidence::Possible => Evidence::Definite,
+                        Evidence::Definite => Evidence::Possible,
+                    });
+                }
                 let matched = self.run(i, &selector.steps, &mut |j| !membership || i == j);
+                self.probe = Some(evidence);
                 self.predicates.entry(key).or_default().remember(
                     i,
                     before,
@@ -478,19 +546,8 @@ impl<'a> Context<'a> {
             // Only definite paths may change the caller's bindings. Replay
             // from the original snapshot so speculative stores are visible
             // to subsequent reads and nested predicates on that path alone.
-            let matched = matched
-                || possible
-                || (negated
-                    && ["client", "server"].into_iter().any(|error| {
-                        let mut probe = Self {
-                            graph,
-                            assumption: Some(error),
-                            bindings: Rc::clone(&before),
-                            writes: 0,
-                            predicates: BTreeMap::new(),
-                        };
-                        probe.run(i, &selector.steps, &mut |_| true)
-                    }));
+            let matched =
+                matched || possible || (negated && self.possible(i, &selector.steps, &before));
             if self.writes != generation {
                 let effects = self.predicates.entry(key).or_default();
                 effects.remember(i, before, &self.bindings, matched, graph.nodes.len());
@@ -508,15 +565,34 @@ impl<'a> Context<'a> {
     fn filter(&mut self, i: usize, step: &'a Step<'a>) -> bool {
         let graph = self.graph;
         let node = &graph.nodes[i];
-        if let Some(error) = self.assumption {
+        if let Some(evidence) = self.probe {
             if step.is_local() {
-                let endpoint = std::cell::OnceCell::new();
-                return step.local_match(node, Scope::assumed(self, &endpoint, error))
-                    != Some(false);
+                let endpoint = OnceCell::new();
+                let [client, server] =
+                    choices(Some(self), &endpoint, |scope| step.local_match(node, scope))
+                        .map(|hit| hit.unwrap_or(evidence == Evidence::Possible));
+                if client == server {
+                    return client;
+                }
+                if evidence == Evidence::Definite {
+                    return false;
+                }
+                // Pin only the endpoint constrained by this filter. Other
+                // errors stay independent without a product of assignments.
+                if let Some(identity) = endpoint.into_inner() {
+                    let error = if client { "client" } else { "server" };
+                    let bindings = Rc::make_mut(&mut self.bindings);
+                    let _ = Rc::make_mut(&mut bindings.choices).insert(identity, error);
+                }
+                return true;
             }
             if step.is_single_filter() {
-                let choice = node.required_trait.is_some().then_some(error);
-                return graph.error_filter((i, choice), step) != Some(false);
+                let choice = node
+                    .required_trait
+                    .and_then(|_| self.choice(std::ptr::from_ref(node).cast()));
+                return graph
+                    .error_filter((i, choice), step)
+                    .unwrap_or(evidence == Evidence::Possible);
             }
         }
         match step {
@@ -528,10 +604,7 @@ impl<'a> Context<'a> {
             Step::Test(args) => {
                 let mut coverage = Coverage::default();
                 args.iter().any(|arg| {
-                    if self.assumption.is_none()
-                        && graph.has_missing_errors
-                        && arg.selector.is_local()
-                    {
+                    if self.probe.is_none() && graph.has_missing_errors && arg.selector.is_local() {
                         coverage.include(self, node, &arg.selector) != Arm::Miss
                     } else {
                         self.test(i, arg, Check::Exists)
@@ -544,7 +617,7 @@ impl<'a> Context<'a> {
                 alternatives(Some(self), |scope| step.local_match(node, scope)) == Some(true)
             }
             Step::Not(arg) => {
-                let possible = self.assumption.is_none()
+                let possible = self.probe.is_none()
                     && graph.has_missing_errors
                     && alternatives(Some(self), |scope| arg.selector.local_match(node, scope))
                         != Some(false);
@@ -569,6 +642,7 @@ impl<'a> Context<'a> {
                 steps,
                 receiver: None,
             },
+            &self.bindings,
         )];
         while !pending.is_empty() {
             let index = pending.len() - 1;
@@ -595,8 +669,12 @@ impl<'a> Context<'a> {
                     Step::Store(name, arg) => {
                         let values = self.capture(i, arg);
                         // Nested captures may have changed the binding during evaluation.
-                        if self.bindings.get(name) != Some(&values) {
-                            drop(Rc::make_mut(&mut self.bindings).insert(name, values));
+                        if self.bindings.captures.get(name) != Some(&values) {
+                            drop(
+                                Rc::make_mut(&mut self.bindings)
+                                    .captures
+                                    .insert(name, values),
+                            );
                             self.writes += 1;
                         }
                         true
@@ -622,7 +700,7 @@ impl<'a> Context<'a> {
                         if owner.should_expand(self.writes, step, tail.len(), i)
                             && let Some(source) = self.source(i, step, &mut path, &pending)
                         {
-                            let mut frame = Frame::new(source, path);
+                            let mut frame = Frame::new(source, path, &self.bindings);
                             frame.before_read = read.then(|| (Rc::clone(&self.bindings), received));
                             pending.push(frame);
                         }
@@ -648,11 +726,11 @@ impl<'a> Context<'a> {
         Some(match step {
             Step::Get(name) => {
                 // A later store may replace this binding during iteration.
-                let values = Rc::clone(self.bindings.get(name)?);
+                let values = Rc::clone(self.bindings.captures.get(name)?);
                 Source::Shapes(Box::new(shared_shapes(values)))
             }
             Step::Union(args)
-                if self.assumption.is_none()
+                if self.probe.is_none()
                     && graph.nodes[i].required_trait.is_some()
                     && !step.uses_variables()
                     && !step.is_local() =>
@@ -663,7 +741,7 @@ impl<'a> Context<'a> {
             // A receiver or a downstream write can observe discovery order.
             // Only split the seed from the frontier for a read-only tail.
             Step::Recursive(arg, cache)
-                if self.assumption.is_none()
+                if self.probe.is_none()
                     && path.receiver.is_none()
                     && arg.stream_len == 0
                     && path.steps.iter().all(Step::is_simple_filter) =>
@@ -705,11 +783,12 @@ impl<'a> Context<'a> {
                 let count = path
                     .steps
                     .iter()
-                    .take_while(|step| self.assumption.is_none() && step.is_single_filter())
+                    .take_while(|step| self.probe.is_none() && step.is_single_filter())
                     .count();
                 let (filters, tail) = path.steps.split_at(count);
                 path.steps = tail;
-                let seeds = results.seeds.get_or_init(|| graph.all(arg));
+                let seeds =
+                    graph.root_seeds(arg, results, self.probe.unwrap_or(Evidence::Definite));
                 let values = if filters.is_empty() {
                     seeds
                 } else {

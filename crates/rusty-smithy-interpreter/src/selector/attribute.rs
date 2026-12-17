@@ -92,7 +92,7 @@ pub(super) fn alternatives(
     client.filter(|result| Some(*result) == server)
 }
 
-fn choices(
+pub(super) fn choices(
     context: Option<&Context<'_>>,
     endpoint: &OnceCell<*const ()>,
     check: impl Fn(Scope<'_>) -> Option<bool>,
@@ -115,23 +115,13 @@ fn choices(
 }
 
 impl<'a> Scope<'a> {
-    pub(super) fn assumed(
-        context: &'a Context<'a>,
-        endpoint: &'a OnceCell<*const ()>,
-        error: &'static str,
-    ) -> Self {
-        Self {
-            context: Some(context),
-            endpoint,
-            error,
-        }
-    }
-
     fn error_value(self, vertex: &'a Vertex<'a>) -> Part<'a> {
         // Only aliases of the same endpoint share a choice. Retain
         // guaranteed lengths for other errors without branching again.
         let identity = std::ptr::from_ref(vertex).cast();
-        if *self.endpoint.get_or_init(|| identity) == identity {
+        if let Some(error) = self.context.and_then(|ctx| ctx.choice(identity)) {
+            Part::Text(error)
+        } else if *self.endpoint.get_or_init(|| identity) == identity {
             Part::Text(self.error)
         } else {
             Part::UnknownText(Some(self.error.len()))
@@ -513,10 +503,19 @@ impl Operand<'_> {
 
 impl Comparison<'_> {
     fn result(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> Option<bool> {
-        if self.matches(lhs, scope) {
+        // A known witness wins even if another operand is unavailable.
+        let mut uncertain = lhs.incomplete;
+        let values = self.values.iter().filter_map(|value| {
+            let rhs = value.resolve(scope);
+            uncertain |= rhs
+                .as_ref()
+                .is_none_or(|rhs| rhs.incomplete || rhs.parts.iter().any(Part::is_unknown));
+            rhs
+        });
+        if self.matches(lhs, values) {
             return Some(true);
         }
-        if lhs.incomplete {
+        if uncertain {
             return None;
         }
         if let [Part::PositiveLength] = lhs.parts.as_slice() {
@@ -541,8 +540,11 @@ impl Comparison<'_> {
         (!lhs.parts.iter().any(Part::is_unknown)).then_some(false)
     }
 
-    fn matches(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> bool {
-        let mut values = self.values.iter().filter_map(|value| value.resolve(scope));
+    fn matches<'a>(
+        &self,
+        lhs: &Resolved<'_>,
+        mut values: impl Iterator<Item = Resolved<'a>>,
+    ) -> bool {
         if self.operator == "!=" {
             let has_required_value = lhs.parts.iter().any(|part| {
                 matches!(

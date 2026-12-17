@@ -274,6 +274,19 @@ argument in `:test`, still rejects the target in Rust. Speculative writes
 are visible only within the probe. Java `4a9450b` reports only the
 unresolved reference for the `$x(*)` case.
 
+Java `4a9450b` also reports only `Target.UnresolvedShape` for these
+selectors on `@mark operation S { errors: [Missing] }`. Rust additionally
+reports `InvalidTraitTarget` because the negated path remains possible:
+
+- `operation :not(:root(operation -[error]-> [trait|error=client]) $x(*))`
+- `operation $e(-[error]->) :not(:not(${e} [trait|documentation=foo]) $x(*))`
+- `operation $e(-[error]->) :not([@: S = @{var|e|trait|documentation}])`
+
+With `errors: [A, B]`, Java reports two unresolved references for
+`operation $a(-[error]-> [id|name=A]) $b(-[error]-> [id|name=B]) :not([var|a|trait|error=client] [var|b|trait|error=server] $x(*))`.
+Rust also rejects the target: A and B can differ. Capturing A twice
+instead rules out the mixed choice.
+
 The [named probes](../../tests/integration/selectors.rs) use this body
 under `$version: "2.0"` and `namespace example`:
 

@@ -387,6 +387,9 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure $s(*) :test(> member > dataType [var|s|id|name=S])", "@mark structure S with [Missing] {}", false; "anonymous inherited target can read captured owner")]
 #[test_case("structure:test(> member > operation)", "@mark structure S with [Missing] {}", true; "failed aggregate mixin cannot supply an operation target")]
 #[test_case("enum:test(> member >)", "@mark enum S with [Missing] { X }", true; "failed enum mixin cannot supply a member target")]
+#[test_case("operation :not(:root(operation -[error]-> [trait|error=client]) $x(*))", MISSING_ERROR, true; "possible root seed reaches store")]
+#[test_case("operation :not(:root(operation $e(-[error]->) ${e} [trait|error=client]) $x(*))", MISSING_ERROR, true; "isolated root can read a possible seed")]
+#[test_case("operation :not(:root(operation -[error]-> [trait|error=other]) $x(*))", MISSING_ERROR, false; "impossible root seed cannot reach store")]
 fn incomplete_relationship_preserves_independent_errors(
     selector: &str,
     body: &str,
@@ -408,6 +411,36 @@ fn mixed_target_projection(assertion: &str, rejected: bool) {
     );
 }
 
+#[test_case("B", true; "distinct errors allow mixed choices")]
+#[test_case("A", false; "aliases cannot disagree")]
+fn streaming_error_choices(second: &str, rejected: bool) {
+    let selector = format!(
+        "operation $a(-[error]-> [id|name=A]) $b(-[error]-> [id|name={second}]) :not([var|a|trait|error=client] [var|b|trait|error=server] $x(*))"
+    );
+    let text = marked_selector_source(&selector, "@mark operation S { errors: [A, B] }");
+    let document = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &document)]);
+    let [a, b, rest @ ..] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert!(matches!(&a.kind, DiagnosticKind::UnknownTarget(id) if id == "example#A"));
+    assert!(matches!(&b.kind, DiagnosticKind::UnknownTarget(id) if id == "example#B"));
+    assert_eq!(rest.len(), usize::from(rejected), "{report:?}");
+    if let Some(error) = rest.first() {
+        assert!(matches!(
+            error.kind,
+            DiagnosticKind::InvalidTraitTarget { .. }
+        ));
+    }
+}
+
+#[test_case(":not(:not(${e} [trait|documentation=foo]) $x(*))", true; "inner possible hit cannot prove outer negation")]
+#[test_case(":not(:not(:not(${e} [trait|documentation=foo]) $y(*)) $x(*))", true; "successive negations alternate evidence")]
+#[test_case(":not(:not(${e} [trait|error]) $x(*))", false; "inner definite hit proves outer negation")]
+#[test_case(":not([@: S = @{var|e|trait|documentation}])", true; "unavailable right operand defeats negation")]
+#[test_case(":not([@: S = @{var|e|trait|(values)}])", true; "incomplete right projection defeats negation")]
+#[test_case("[@: S = @{var|e|trait|documentation}, S]", false; "known right witness survives unavailable alternative")]
+#[test_case(":not([@: S = @{var|unset|trait|documentation}])", false; "absent right operand permits negation")]
 #[test_case(":not(${e} [trait|error=client])", true; "possible captured client defeats negation")]
 #[test_case(":not(${e} [trait|error=client] $x(*))", true; "possible witness survives a store")]
 #[test_case(":not(${e} [trait|error=client] ${e})", true; "possible witness survives a read")]
@@ -415,6 +448,8 @@ fn mixed_target_projection(assertion: &str, rejected: bool) {
 #[test_case(":not(${e} [trait|error=client] $x(*) ${x})", true; "possible path can read its own write")]
 #[test_case(":not(${e} [trait|error=client] $x(*) integer) [var|x ?= false]", false; "speculative writes do not escape")]
 #[test_case(":not(${e} [trait|error=client] $x(*) [trait|error=server])", false; "store preserves the error choice")]
+#[test_case(":not($x(${e} [trait|error=client]) ${x} [trait|error=server])", false; "filtered speculative capture retains its choice")]
+#[test_case(":not(:not(${e} [trait|error=client]) [var|e|trait|error=client] $x(*))", false; "inner negation and outer alias agree")]
 #[test_case(":not(:test(${e} [trait|error=other]))", false; "nested impossible witness permits negation")]
 #[test_case(":not([var|e|trait|error=client])", true; "possible projected client defeats negation")]
 #[test_case(":not(${e} [trait|error=server] < operation)", true; "possible captured server reaches operation")]
