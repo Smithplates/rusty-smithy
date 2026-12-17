@@ -100,11 +100,12 @@ impl Model {
         &'a self,
         mut pending: Vec<&'a str>,
         case_conflicts: Option<&MemberCaseConflicts<'_>>,
+        is_unproven: impl Fn(&str) -> bool,
     ) -> BTreeSet<&'a str> {
         let check_targets = case_conflicts.is_some();
         let mut seen = BTreeSet::new();
         while let Some(id) = pending.pop() {
-            if id.is_empty() || !seen.insert(id) {
+            if id.is_empty() || is_unproven(id) || !seen.insert(id) {
                 continue;
             }
             let Some(shape) = self.shapes.get(id) else {
@@ -160,7 +161,7 @@ impl Model {
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
         // Keep rejected edges when collecting the remaining entity diagnostics.
-        let seen = self.service_closure(vec![root], None);
+        let seen = self.service_closure(vec![root], None, |_| false);
         let mut bindings = BTreeMap::new();
         let mut names = BTreeMap::new();
         let mut truncated = false;
