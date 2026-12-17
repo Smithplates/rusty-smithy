@@ -130,9 +130,13 @@ impl Witness {
                 if let Some(pins) = combine_pins(left, right) {
                     combined.insert(pins);
                 }
-                if combined.terms.len() > MIXED_LIMIT {
-                    if mode == Evidence::Possible && required(self) {
-                        return self.clone();
+                if combined.terms.len() > MIXED_LIMIT && combined.prune_terms() {
+                    if mode == Evidence::Possible {
+                        return if required(self) {
+                            self.clone()
+                        } else {
+                            Self::Pass
+                        };
                     }
                     return combined.finish(mode);
                 }
@@ -208,11 +212,7 @@ impl Alternatives {
             [pin] => {
                 let _ = self.singles.insert(*pin);
             }
-            _ => {
-                if !self.terms.iter().any(|term| **term == pins) {
-                    self.terms.push(Rc::new(pins));
-                }
-            }
+            _ => self.terms.push(Rc::new(pins)),
         }
     }
 
@@ -247,22 +247,21 @@ impl Alternatives {
                     self.terms.push(term);
                 }
             }
-            self.terms.sort_unstable();
-            self.terms.dedup();
-            if self.terms.len() > MIXED_LIMIT {
-                // The lower bound keeps proven paths. The upper bound cannot
-                // rule out an assignment based on dropped alternatives.
-                if mode == Evidence::Possible {
-                    return Witness::Pass;
-                }
-                self.terms.truncate(MIXED_LIMIT);
+            if self.prune_terms() && mode == Evidence::Possible {
+                // The upper bound cannot rule out an assignment based on
+                // dropped alternatives.
+                return Witness::Pass;
             }
             self.reduce_terms();
             if count == self.singles.len() && !self.pass {
                 break;
             }
         }
+        if Self::covers_all(&self.terms) {
+            return Witness::Pass;
+        }
         self.terms.sort_unstable();
+        self.terms.dedup();
         let singles: Vec<_> = self.singles.into_iter().collect();
         match (singles.as_slice(), self.terms.as_slice()) {
             ([], []) => Witness::Fail,
@@ -274,6 +273,63 @@ impl Alternatives {
                 terms: self.terms,
             })),
         }
+    }
+
+    fn prune_terms(&mut self) -> bool {
+        let mut candidates = std::mem::take(&mut self.terms);
+        // A shorter term can cover a narrower one even if it arrived late.
+        // Compare with at most MIXED_LIMIT retained terms per candidate.
+        candidates.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        for term in candidates {
+            if self
+                .terms
+                .iter()
+                .any(|shorter| shorter.iter().all(|pin| term.binary_search(pin).is_ok()))
+            {
+                continue;
+            }
+            if self.terms.len() == MIXED_LIMIT {
+                return true;
+            }
+            self.terms.push(term);
+        }
+        false
+    }
+
+    fn covers_all(terms: &[Pins]) -> bool {
+        if terms.iter().any(|term| term.is_empty()) {
+            return true;
+        }
+        if terms.len() < 2 {
+            return false;
+        }
+        // Split only on a conflicting endpoint. Each branch removes at
+        // least one term, so coverage is bounded by the mixed term count.
+        let mut seen = BTreeSet::new();
+        let Some((id, _)) = terms
+            .iter()
+            .flat_map(|term| term.iter().copied())
+            .find(|&pin| {
+                let has_opposite = seen.contains(&opposite(pin));
+                let _ = seen.insert(pin);
+                has_opposite
+            })
+        else {
+            return false;
+        };
+        [0, 1].into_iter().all(|value| {
+            let remaining: Vec<_> = terms
+                .iter()
+                .filter_map(|term| match term.binary_search_by_key(&id, |pin| pin.0) {
+                    Ok(index) if term[index].1 == value => Some(Rc::new(
+                        term.iter().copied().filter(|pin| pin.0 != id).collect(),
+                    )),
+                    Ok(_) => None,
+                    Err(_) => Some(Rc::clone(term)),
+                })
+                .collect();
+            Self::covers_all(&remaining)
+        })
     }
 
     fn reduce_terms(&mut self) {

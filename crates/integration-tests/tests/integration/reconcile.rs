@@ -109,6 +109,151 @@ fn external_member_default_selects_target_before_validation(
     );
 }
 
+#[test_case([0, 1, 2]; "owner application competitor")]
+#[test_case([0, 2, 1]; "owner competitor application")]
+#[test_case([1, 0, 2]; "application owner competitor")]
+#[test_case([1, 2, 0]; "application competitor owner")]
+#[test_case([2, 0, 1]; "competitor owner application")]
+#[test_case([2, 1, 0]; "competitor application owner")]
+fn external_default_uses_targets_beside_owner(order: [usize; 3]) {
+    compare_default_with_conflict(
+        &[
+            ("owner", "integer K\nstructure S {x: K}"),
+            ("applied", "apply S$x @default(1)"),
+            ("other", "string K"),
+        ],
+        &order,
+        2,
+        "example#K",
+        None,
+    );
+    compare_default_with_conflict(
+        &[
+            ("owner", "enum K {A}\nstructure S {x: K}"),
+            ("applied", "apply S$x @default(\"B\")"),
+            ("other", "enum K {A B}"),
+        ],
+        &order,
+        2,
+        "example#K",
+        Some(&Kind::InvalidDefaultValue("example#S$x".into())),
+    );
+}
+
+#[test_case(false, "integer K", "x: K = 1\n", "@default(\"s\") string K", "example#K", None; "matching integer first")]
+#[test_case(true, "integer K", "x: K = 1\n", "@default(\"s\") string K", "example#K", None; "matching integer last")]
+#[test_case(false, "@default(1) integer K", "x: K", "structure S {x: String}", "example#S", Some(Kind::DefaultMismatch); "missing member default first")]
+#[test_case(true, "@default(1) integer K", "x: K", "structure S {x: String}", "example#S", Some(Kind::DefaultMismatch); "missing member default last")]
+#[test_case(false, "@mixin @default(1) integer Base\ninteger K with [Base]", "x: K", "string K", "example#K", Some(Kind::DefaultMismatch); "inherited root default first")]
+#[test_case(true, "@mixin @default(1) integer Base\ninteger K with [Base]", "x: K", "string K", "example#K", Some(Kind::DefaultMismatch); "inherited root default last")]
+#[test_case(false, "@default(1) integer K", "x: K = null\n", "structure S {x: String}", "example#S", None; "explicit null first")]
+#[test_case(true, "@default(1) integer K", "x: K = null\n", "structure S {x: String}", "example#S", None; "explicit null last")]
+fn member_uses_selected_root_default(
+    reverse: bool,
+    target: &str,
+    member: &str,
+    other: &str,
+    conflict: &str,
+    expected: Option<fn(String) -> Kind>,
+) {
+    let owner = format!("{target}\nstructure S {{{member}}}");
+    compare_default_with_conflict(
+        &[("owner", &owner), ("other", other)],
+        if reverse { &[1, 0] } else { &[0, 1] },
+        1,
+        conflict,
+        expected.map(|kind| kind("example#S$x".into())).as_ref(),
+    );
+}
+
+#[test_case(false; "unresolved inheritance first")]
+#[test_case(true; "unresolved inheritance last")]
+fn unresolved_root_default_does_not_use_competing_requirement(reverse: bool) {
+    compare_default_with_conflict(
+        &[
+            (
+                "owner",
+                "@mixin @default(Missing) integer Base\ninteger K with [Base]\nstructure S {x: K}",
+            ),
+            ("other", "@default(\"s\") string K"),
+        ],
+        if reverse { &[1, 0] } else { &[0, 1] },
+        1,
+        "example#K",
+        Some(&Kind::UnknownTraitValueTarget("example#Missing".into())),
+    );
+}
+
+#[test_case(false; "owner first")]
+#[test_case(true; "owner last")]
+fn inherited_member_default_meets_its_local_target_requirement(reverse: bool) {
+    compare_default_with_conflict(
+        &[
+            (
+                "owner",
+                "@default(1) integer K\n@mixin structure M {x: K = 1\n}\nstructure S with [M] {}",
+            ),
+            ("other", "string K"),
+        ],
+        if reverse { &[1, 0] } else { &[0, 1] },
+        1,
+        "example#K",
+        None,
+    );
+}
+
+#[test_case(false, false; "union first then applications in source order")]
+#[test_case(false, true; "union first then applications in reverse order")]
+#[test_case(true, false; "union last with applications in source order")]
+#[test_case(true, true; "union last with applications in reverse order")]
+fn validates_both_conflicting_default_applications(reverse: bool, reverse_applications: bool) {
+    let union = parse_document(&format!("{HEADER}union S {{x: String}}")).unwrap();
+    let structure = parse_document(&format!("{HEADER}structure S {{x: String}}")).unwrap();
+    let mut applications = ["one", "two"].map(|value| format!("apply S$x @default(\"{value}\")"));
+    if reverse_applications {
+        applications.reverse();
+    }
+    let body = format!("{HEADER}union S {{x: String}}\n{}", applications.join("\n"));
+    let applied = parse_document(&body).unwrap();
+    let mut files = [("owner", &applied), ("other", &structure)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let defaults: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.kind == Kind::InvalidDefaultTarget("example#S$x".into()))
+        .collect();
+    assert_eq!(report.diagnostics.len(), 4, "{report:?}");
+    assert_eq!(defaults.len(), 2, "{report:?}");
+    assert!(matches!(
+        report.diagnostics[0].kind,
+        Kind::TraitConflict { .. }
+    ));
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == Kind::IncompatibleShape("example#S".into()))
+    );
+    for (diagnostic, application) in defaults.into_iter().zip(applications) {
+        let control_text = format!("{HEADER}{application}");
+        let control = parse_document(&control_text).unwrap();
+        let report = assemble_with_diagnostics(&[("owner", &union), ("app", &control)]);
+        let [expected] = report.diagnostics.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert_eq!(diagnostic.primary, expected.primary);
+        let related = diagnostic.related.as_ref().unwrap();
+        assert_eq!(related.source, "owner");
+        assert_eq!(
+            &body[related.span.clone()],
+            &control_text[expected.related.as_ref().unwrap().span.clone()]
+        );
+    }
+}
+
 #[test_case(false, "structure", "\"x\""; "valid structure default first")]
 #[test_case(true, "structure", "\"x\""; "valid structure default last")]
 #[test_case(false, "structure", "true"; "invalid structure default first")]

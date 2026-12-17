@@ -21,6 +21,12 @@ const REVERSED_GATE: &str =
 const INDEPENDENT_GATE: &str = "operation:not(:not(-[error]-> [id|name=A][trait|error=client]) :test(-[error]-> [id|name=B][trait|error=client]))";
 const TOPDOWN_EXCLUSION: &str =
     "operation:topdown(:not(-[error]-> [trait|error=client]), -[error]-> [trait|error=server])";
+const SPLIT_TOPDOWN: &str = "operation:topdown(:is([id|name=A] -[error]-> [trait|error=client], [id|name=B] -[error]-> [trait|error=server]))";
+const SPLIT_TEST: &str = "operation:test(:is([id|name=A] -[error]-> [trait|error=client], [id|name=B] -[error]-> [trait|error=server]))";
+const SPLIT_IN: &str = "operation:in(:is([id|name=A] -[error]-> [trait|error=client] <-[error]- [id|name=A], [id|name=B] -[error]-> [trait|error=server] <-[error]- [id|name=B]))";
+const SPLIT_ROOT: &str = " :root([id|name=Z])";
+const SHARED_ERROR: &str =
+    "operation A { errors: [E] }\noperation B { errors: [E] }\n@mark string Z";
 const INHERITED_EXCLUSION: &str = "service:test(:topdown(:test(-[error]-> [trait|error=client]), operation :root(service -[error]-> [trait|error=client])) operation, -[error]-> [trait|error=server])";
 const MISSING_PUT: &str = "@mark resource S { put: Missing }";
 const FRONTIER_TEST: &str = "operation:test(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :not(structure))";
@@ -502,6 +508,10 @@ fn incomplete_relationship_preserves_independent_errors(
 #[test_case("enum [trait|enum|(values)|name ?= true]", false; "enum entry requires a name")]
 #[test_case("enum [trait|enum|(values)|value ?= true]", false; "enum entry requires a wire value")]
 #[test_case("enum [trait|enum|(values)|value != '']", false; "enum entry wire value cannot be empty")]
+#[test_case("enum [trait|enum|(values)|value ^= '']", false; "enum wire value starts with empty text")]
+#[test_case("enum [trait|enum|(values)|value $= '']", false; "enum wire value ends with empty text")]
+#[test_case("enum [trait|enum|(values)|value *= '']", false; "enum wire value contains empty text")]
+#[test_case("enum [trait|enum|(values)|value *= 'wire']", true; "enum wire value may lack a nonempty fragment")]
 #[test_case("enum [trait|enum|(values)|name|x ?= false]", false; "enum name has no child field")]
 #[test_case("enum [trait|enum|(values)|value = '']", true; "enum entry cannot match empty wire value")]
 #[test_case("enum [trait|enum|(values)|documentation ?= false]", true; "enum entry may have documentation")]
@@ -622,6 +632,120 @@ fn possible_gated_exclusions(selector: &str) {
 #[test_case("service:test(:topdown(:test(-[error]-> [trait|error=client], operation :root(service -[error]-> [trait|error=server]))) operation)", "@mark service S { operations: [O], errors: [Missing] }\noperation O {}", false; "local admission complements inherited inclusion")]
 fn incomplete_conditional_filters(selector: &str, body: &str, rejected: bool) {
     check_incomplete_relationship(selector, body, None, rejected);
+}
+
+#[test_case(" :root([id|name=Z])", "operation A { errors: [E] }\noperation B { errors: [E] }\n@mark string Z", None; "split topdown starts converge on the same output")]
+#[test_case("", "@mark operation A { errors: [E] }\noperation B { errors: [E] }", Some("example#A"); "split topdown starts emit distinct outputs")]
+#[test_case(" :root([id|name=Z])", "operation A { errors: [E] }\noperation B { errors: [F] }\n@mark string Z", Some("example#Z"); "independent topdown starts can both miss the shared output")]
+fn split_topdown_outputs(suffix: &str, body: &str, rejected: Option<&str>) {
+    check_guarded_selection(&format!("{SPLIT_TOPDOWN}{suffix}"), body, 2, rejected);
+}
+
+#[test_case(&format!("{SPLIT_TEST}{SPLIT_ROOT}"), SHARED_ERROR, None; "test guards converge at a shared root")]
+#[test_case(&format!("{SPLIT_IN}{SPLIT_ROOT}"), SHARED_ERROR, None; "membership guards converge at a shared root")]
+#[test_case(&format!(":is({SPLIT_TEST}, blob){SPLIT_ROOT}"), SHARED_ERROR, None; "union arm retains test guards through its suffix")]
+#[test_case(&format!("string:not(:root({SPLIT_TEST}{SPLIT_ROOT}))"), SHARED_ERROR, Some("example#Z"); "negation sees the guaranteed shared root")]
+#[test_case(SPLIT_TEST, "@mark operation A { errors: [E] }\noperation B { errors: [E] }", Some("example#A"); "test guards do not qualify distinct outputs")]
+#[test_case(&format!("{SPLIT_TEST}{SPLIT_ROOT}"), "operation A { errors: [E] }\noperation B { errors: [F] }\n@mark string Z", Some("example#Z"); "independent test guards can both miss the shared root")]
+fn split_predicate_outputs(selector: &str, body: &str, rejected: Option<&str>) {
+    check_guarded_selection(selector, body, 2, rejected);
+}
+
+#[test_case(6, None; "matching pairs cover all three error choices")]
+#[test_case(5, Some("example#S"); "omitting BC servers leaves a gap")]
+fn mixed_error_coverage(arms: usize, rejected: Option<&str>) {
+    let arms = [("A", "B"), ("A", "C"), ("B", "C")]
+        .into_iter()
+        .flat_map(|(first, second)| {
+            ["client", "server"].map(|value| {
+                format!(
+                    ":test(-[error]-> [id|name={first}][trait|error={value}]) \
+                     :test(-[error]-> [id|name={second}][trait|error={value}])"
+                )
+            })
+        })
+        .take(arms)
+        .collect::<Vec<_>>()
+        .join(", ");
+    check_guarded_selection(
+        &format!("operation:is({arms})"),
+        "@mark operation S { errors: [A, B, C] }",
+        3,
+        rejected,
+    );
+}
+
+#[test_case(true, None; "narrower copies do not exhaust the mixed budget")]
+#[test_case(false, Some("example#S"); "narrower copies cannot fill the absent pair")]
+fn subsumed_error_guards(include_last_pair: bool, rejected: Option<&str>) {
+    let test = |name, value| format!(":test(-[error]-> [id|name={name}][trait|error={value}])");
+    let pairs = [("D", "E"), ("D", "F"), ("E", "F")];
+    let mut arms: Vec<_> = pairs
+        .into_iter()
+        .flat_map(|(first, second)| {
+            ["client", "server"]
+                .map(|value| format!("{} {}", test(first, value), test(second, value)))
+        })
+        .collect();
+    arms.extend(
+        (0..3)
+            .map(|i| format!("{} {}", test("A", "client"), arms[i]))
+            .collect::<Vec<_>>(),
+    );
+    if !include_last_pair {
+        drop(arms.remove(5));
+    }
+    check_guarded_selection(
+        &format!("operation:is({})", arms.join(", ")),
+        "@mark operation S { errors: [A, D, E, F] }",
+        4,
+        rejected,
+    );
+}
+
+#[test_case(1024; "1024 distinct guarded operations")]
+#[test_case(4096; "4096 distinct guarded operations")]
+fn distinct_mixed_topdown_outputs(count: usize) {
+    let mut body = String::from("@mark ");
+    for index in 0..count {
+        writeln!(
+            body,
+            "operation S{index} {{ errors: [A{index}, B{index}] }}"
+        )
+        .unwrap();
+    }
+    check_guarded_selection(
+        "operation:topdown(:not(-[error]-> [trait|error=client]))",
+        &body,
+        2 * count,
+        Some("example#S0"),
+    );
+}
+
+fn check_guarded_selection(selector: &str, body: &str, unresolved: usize, rejected: Option<&str>) {
+    let text = marked_selector_source(selector, body);
+    let document = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &document)]);
+    let Some((unknown, rest)) = report.diagnostics.split_at_checked(unresolved) else {
+        panic!("{report:?}");
+    };
+    assert!(
+        unknown
+            .iter()
+            .all(|d| matches!(d.kind, DiagnosticKind::UnknownTarget(_))),
+        "{report:?}"
+    );
+    if let Some(expected) = rejected {
+        let [error] = rest else { panic!("{report:?}") };
+        assert!(
+            matches!(&error.kind, DiagnosticKind::InvalidTraitTarget { target, trait_id, .. }
+                if target == expected && trait_id == "example#mark"),
+            "{report:?}"
+        );
+        assert_eq!(&text[error.primary.span.clone()], "@mark");
+    } else {
+        assert!(rest.is_empty(), "{report:?}");
+    }
 }
 
 #[test_case(GATED_EXCLUSION, "client", "client", Some("example#S"); "gated exclusion rejects two clients")]
@@ -1272,6 +1396,7 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("operation:test(-[error]-> [trait|error|(length)=6] [trait|(values)|(length)=6])", "@mark operation S { errors: [E] }\n@error(\"server\") structure E {}", None; "server error lengths")]
 #[test_case("map:test(> [id|member=key] > string)", "@mark map S { key: Key, value: String }\nenum Key { K }", None; "resolved string enum map key matches string")]
 #[test_case("map:test(> [id|member=key] > enum [trait|enum|(values)|value != ''])", "@mark map S { key: Key, value: String }\nenum Key { K }", None; "resolved enum map key has nonempty wire value")]
+#[test_case("map:test(> [id|member=key] > enum [trait|enum|(values)|value ^= ''][trait|enum|(values)|value $= ''][trait|enum|(values)|value *= ''])", "@mark map S { key: Key, value: String }\nenum Key { K }", None; "resolved enum map key matches empty fragments")]
 #[test_case("map:test(> [id|member=key] > enum [trait|enum|(values)|name|x ?= false])", "@mark map S { key: Key, value: String }\nenum Key { K }", None; "resolved enum map key name has no child field")]
 #[test_case(TOPDOWN_EXCLUSION, "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", Some("example#S"); "resolved client fails topdown inclusion")]
 #[test_case(TOPDOWN_EXCLUSION, "@mark operation S { errors: [E] }\n@error(\"server\") structure E {}", Some("example#S"); "resolved server triggers topdown exclusion")]
@@ -1526,16 +1651,7 @@ fn check_distinct_errors(count: usize, selector: &str) {
 }
 
 fn check_unknown_targets(selector: &str, body: &str, count: usize) {
-    let text = marked_selector_source(selector, body);
-    let document = parse_document(&text).unwrap();
-    let report = assemble_with_diagnostics(&[("test", &document)]);
-    assert_eq!(report.diagnostics.len(), count);
-    assert!(
-        report
-            .diagnostics
-            .iter()
-            .all(|d| matches!(d.kind, DiagnosticKind::UnknownTarget(_)))
-    );
+    check_guarded_selection(selector, body, count, None);
 }
 
 #[test_case(1024, "member:in(> < *)"; "wildcard 1024")]
