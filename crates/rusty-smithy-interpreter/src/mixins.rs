@@ -10,7 +10,7 @@ use crate::{
     Model, ResolvedMember, ResolvedService, ResolvedShape, SourceRange, Traits, ValidationSources,
     defaults,
     indexes::{IDX, is_constructible_trait},
-    prelude,
+    operation, prelude,
     traits::{Origin, Relationships},
 };
 
@@ -31,7 +31,7 @@ pub(super) struct Parent<'a> {
     pub(super) id: &'a str,
     pub(super) position: usize,
     cyclic: bool,
-    pub(super) blocked: bool,
+    pub(super) blocks_markers: bool,
 }
 
 pub(super) fn unique_parents(raw: &BTreeMap<String, Vec<String>>) -> Parents<'_> {
@@ -46,7 +46,7 @@ pub(super) fn unique_parents(raw: &BTreeMap<String, Vec<String>>) -> Parents<'_>
                         id: parent,
                         position,
                         cyclic: false,
-                        blocked: false,
+                        blocks_markers: false,
                     })
                 })
                 .collect();
@@ -563,9 +563,11 @@ pub(super) fn inherit_shape_traits(
             continue;
         };
         let mut inherited = InheritedTraits::new();
-        for &Parent { id: parent, .. } in parents[id]
-            .iter()
-            .filter(|edge| !edge.cyclic && !edge.blocked)
+        for &Parent {
+            id: parent,
+            blocks_markers,
+            ..
+        } in parents[id].iter().filter(|edge| !edge.cyclic)
         {
             if let Some(Some(local)) = exclusions.get(parent)
                 && let Some(parent_kind) = keyword(parent)
@@ -573,7 +575,9 @@ pub(super) fn inherit_shape_traits(
                     check_parent(id, local_kind, parent, parent_kind, traits.get(parent))
             {
                 merge_candidates(&mut inherited, Some(values), parent, sources, |id| {
-                    include(id) && !local.contains(id)
+                    include(id)
+                        && !local.contains(id)
+                        && (!blocks_markers || !operation::is_relationship_trait(id))
                 });
                 if include(defaults::ID)
                     && sources.defaults.unresolved.contains(parent)
