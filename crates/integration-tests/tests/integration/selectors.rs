@@ -278,6 +278,15 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case(&format!("operation:test(-[error]-> {}:is([trait|error=client], [trait|error=server]){})", ":test(".repeat(55), ")".repeat(55)), "@mark operation S { errors: [Missing] }", false; "deep local tests share one error choice")]
 #[test_case("operation:not(-[error]-> :is([trait|error=client], [trait|error=server]))", "@mark operation S { errors: [Missing] }", true; "cannot negate exhaustive error union")]
 #[test_case("operation:test(:is(-[error]-> [trait|error=client], -[error]-> [trait|error=server]))", MISSING_ERROR, false; "parallel traversals cover one error")]
+#[test_case("operation:test(-[error]-> [trait|error=client], -[error]-> [trait|error=server])", MISSING_ERROR, false; "variadic test covers one error")]
+#[test_case("operation:not(:test(-[error]-> [trait|error=client], -[error]-> [trait|error=server]))", MISSING_ERROR, true; "cannot negate exhaustive variadic test")]
+#[test_case("operation:test(-[error]-> [trait|error=client], -[error]-> [trait|error=client])", MISSING_ERROR, true; "variadic client alone remains conditional")]
+#[test_case("operation:in(:is(:recursive(-[error]-> [trait|error=client]) < operation, -[error]-> [trait|error=server] < operation))", MISSING_ERROR, false; "recursive client completes membership")]
+#[test_case("operation:in(:is(:recursive(-[error]-> [trait|error=client]) < operation, -[error]-> [trait|error=server]))", MISSING_ERROR, true; "recursive membership needs common witness")]
+#[test_case("operation:in(:is(:recursive(:is(operation, -[error]-> [trait|error=client])) < operation, -[error]-> [trait|error=server] < operation))", MISSING_ERROR, false; "cyclic recursive client completes membership")]
+#[test_case("operation:in(-[error]-> :is([trait|error=server] < operation, [trait|error=client] < operation -[input]-> :is(:recursive(:is(< operation, operation -[error]-> [trait|error=client])) < operation, < operation -[error]-> [trait|error=server] < operation)))", "structure I {}\n@mark operation S { input: I, errors: [Missing] }", false; "pending witness propagates through recursive cycle")]
+#[test_case("operation:test(:is(:root(operation -[error]-> [trait|error=client]), :root(operation -[error]-> [trait|error=server])))", MISSING_ERROR, false; "root alternatives cover one error")]
+#[test_case("operation:test(:is(:root(operation -[error]-> [trait|error=client]), :root(operation -[error]-> [trait|error=client])))", MISSING_ERROR, true; "root client alone remains conditional")]
 #[test_case("operation:not(:is(-[error]-> [trait|error=client], -[error]-> [trait|error=server]))", MISSING_ERROR, true; "cannot negate exhaustive parallel traversals")]
 #[test_case("operation:test(:is(-[error]-> [trait|error=client], > [trait|error=server] < operation))", MISSING_ERROR, false; "parallel traversals have different witnesses")]
 #[test_case("operation:in(:is(-[error]-> [trait|error=client], > [trait|error=server] < operation))", MISSING_ERROR, true; "parallel membership needs common witness")]
@@ -382,6 +391,9 @@ fn incomplete_relationship_preserves_independent_errors(
 
 #[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server]))"; "local arms")]
 #[test_case("operation:test(:is(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server]))"; "parallel traversals need same error")]
+#[test_case("operation:test(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server])"; "variadic test needs same error")]
+#[test_case("operation:in(:is(:recursive(-[error]-> [id|name=A][trait|error=client]) < operation, -[error]-> [id|name=B][trait|error=server] < operation))"; "recursive membership needs same error")]
+#[test_case("operation:test(:is(:root(operation -[error]-> [id|name=A][trait|error=client]), :root(operation -[error]-> [id|name=B][trait|error=server])))"; "root alternatives need same error")]
 #[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client] < operation, [id|name=B][trait|error=server] < operation))"; "distinct prefixes reach same operation")]
 #[test_case("operation:in(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server] < operation) :is(< operation, operation))"; "membership suffix cannot combine independent errors")]
 fn separate_errors_cannot_complete_each_others_union(selector: &str) {
@@ -1021,6 +1033,7 @@ fn cached_root_membership_across_many_applications(selector: &str) {
 #[test_case(512, ":is(:is(:root(string), blob), integer)"; "error root unrelated 512")]
 #[test_case(2048, ":is(:is(:root(string), blob), integer)"; "error root unrelated 2048")]
 #[test_case(2048, &format!("{ERROR_ROOT} :is(< operation, operation) :root(string)"); "error root shared continuation")]
+#[test_case(512, ":is(:root(operation -[error]-> [trait|error=client] :root(string)), :root(operation -[error]-> [trait|error=server] :root(string)))"; "replayed roots retain conditional membership")]
 #[test_case(512, ":root(:is(string, :root(blob)) :recursive(:is(string, operation -[error]-> [trait|error=client])) string)"; "cached rooted union retains first emissions")]
 fn membership_with_missing_error(count: usize, selector: &str) {
     let mut body = String::from("operation O { errors: [Missing] }\n");

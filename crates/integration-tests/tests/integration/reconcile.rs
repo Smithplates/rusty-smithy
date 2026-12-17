@@ -51,6 +51,170 @@ const INDIRECT_ERROR: &str = "@mixin operation A { errors:[Missing] }\n@mixin op
 const EXPLICIT_MEMBER: &str = "structure S with [M] {x:example#Missing}";
 const EXPLICIT_ERROR: &str = "operation S with [M] { errors:[example#Missing] }";
 
+#[test_case(false, false; "split cycle forward")]
+#[test_case(true, false; "split cycle reverse")]
+#[test_case(false, true; "cycle in alternate file last")]
+#[test_case(true, true; "cycle in alternate file first")]
+fn recursion_requires_a_compatible_selection(reverse: bool, cycle: bool) {
+    let doc = |body: &str| parse_document(&format!("{HEADER}{body}")).unwrap();
+    let (a, b) = if cycle {
+        (
+            "list A {member: String}\nlist C {member: String}",
+            "list A {member: B}\nlist B {member: A}\nlist C {member: Integer}",
+        )
+    } else {
+        (
+            "list A {member: B}\nlist C {member: String}",
+            "list B {member: A}\nlist C {member: Integer}",
+        )
+    };
+    let (a, b) = (doc(a), doc(b));
+    if cycle {
+        assert!(assemble(&[("a", &a)]).is_ok());
+        assert!(matches!(
+            assemble_with_diagnostics(&[("b", &b)]).diagnostics[0].kind,
+            Kind::InvalidRecursion(_)
+        ));
+    } else {
+        let stub_b = doc("list B {member: String}");
+        let stub_a = doc("list A {member: String}");
+        assert!(assemble(&[("a", &a), ("stub", &stub_b)]).is_ok());
+        assert!(assemble(&[("b", &b), ("stub", &stub_a)]).is_ok());
+    }
+    let mut files = [("a", &a), ("b", &b)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let mut cycles = Vec::new();
+    let mut conflicts = Vec::new();
+    for diagnostic in &report.diagnostics {
+        match &diagnostic.kind {
+            Kind::InvalidRecursion(id) => {
+                assert_eq!(diagnostic.primary.source, "b");
+                cycles.push(id.as_str());
+            }
+            Kind::IncompatibleShape(id) => conflicts.push(id.as_str()),
+            _ => panic!("{report:?}"),
+        }
+    }
+    if cycle {
+        assert_eq!(cycles, ["example#A", "example#B"]);
+        assert_eq!(conflicts, ["example#A", "example#C"]);
+    } else {
+        assert_eq!(cycles, Vec::<&str>::new());
+        assert_eq!(conflicts, ["example#C"]);
+    }
+}
+
+#[test_case(false; "read resource first")]
+#[test_case(true; "read resource last")]
+fn resource_witness_uses_the_selected_elision_provider(reverse: bool) {
+    let doc = |body: &str| parse_document(&format!("{HEADER}{body}")).unwrap();
+    let read =
+        doc("resource R {identifiers: {id: String}, read: O}\n@readonly operation O {input: S}");
+    let input = "string Key\nstructure S for R {@required $id}";
+    let other = doc(&format!("resource R {{identifiers: {{id: Key}}}}\n{input}"));
+    let support = doc(input);
+    assert!(assemble(&[("read", &read), ("support", &support)]).is_ok());
+    assert!(assemble(&[("other", &other)]).is_ok());
+    let mut files = [("read", &read), ("other", &other)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(conflict.kind, Kind::IncompatibleShape("example#R".into()));
+}
+
+#[test_case(false, "map M {key: Key, value: String}", "string Key", "operation Key {}", &Kind::InvalidMemberTarget("example#Key".into()); "map with operation last")]
+#[test_case(true, "map M {key: Key, value: String}", "string Key", "operation Key {}", &Kind::InvalidMemberTarget("example#Key".into()); "map with operation first")]
+#[test_case(false, "resource R {identifiers: {id: Key}}", "string Key", "operation Key {}", &Kind::InvalidRelationship { property: "identifiers", target: "example#Key".into() }; "resource with operation last")]
+#[test_case(true, "resource R {identifiers: {id: Key}}", "string Key", "operation Key {}", &Kind::InvalidRelationship { property: "identifiers", target: "example#Key".into() }; "resource with operation first")]
+#[test_case(false, "operation O {input: Key}", "structure Key {}", "string Key", &Kind::InvalidOperationTarget { property: "input", target: "example#Key".into() }; "operation with string last")]
+#[test_case(true, "operation O {input: Key}", "structure Key {}", "string Key", &Kind::InvalidOperationTarget { property: "input", target: "example#Key".into() }; "operation with string first")]
+fn repeated_reference_uses_the_local_target_kind(
+    reverse: bool,
+    owner: &str,
+    valid_target: &str,
+    invalid_target: &str,
+    expected: &Kind,
+) {
+    let valid = parse_document(&format!("{HEADER}{valid_target}\n{owner}")).unwrap();
+    let source = format!("{HEADER}{invalid_target}\n{owner}");
+    let invalid = parse_document(&source).unwrap();
+    let mut files = [("valid", &valid), ("invalid", &invalid)];
+    assert!(assemble(&files[..1]).is_ok());
+    let invalid_alone = assemble_with_diagnostics(&files[1..]);
+    assert_eq!(&invalid_alone.diagnostics[0].kind, expected);
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert_eq!(report.diagnostics.len(), 2, "{report:?}");
+    let invalid = report
+        .diagnostics
+        .iter()
+        .find(|d| &d.kind == expected)
+        .unwrap_or_else(|| panic!("{report:?}"));
+    assert_eq!(invalid.primary.source, "invalid");
+    assert_eq!(&source[invalid.primary.span.clone()], "Key");
+    if !matches!(expected, Kind::InvalidMemberTarget(_)) {
+        let related = invalid.related.as_ref().unwrap();
+        assert_eq!(related.source, "invalid");
+        assert_eq!(&source[related.span.clone()], "Key");
+    }
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == Kind::IncompatibleShape("example#Key".into()))
+    );
+}
+
+#[test_case(false; "resource and mixin first")]
+#[test_case(true; "mixin only first")]
+fn reports_private_elisions_in_each_repeat(reverse: bool) {
+    let data = parse_document(
+        "namespace data\n@private string Key\nresource R {identifiers: {x: Key}}\n\
+         @mixin structure Fields for R {$x}",
+    )
+    .unwrap();
+    let bound_source = format!("{HEADER}structure S for data#R with [data#Fields] {{$x}}");
+    let bound = parse_document(&bound_source).unwrap();
+    let mixed_source = format!("{HEADER}structure S with [data#Fields] {{$x}}");
+    let mixed = parse_document(&mixed_source).unwrap();
+    let mut files = [("bound", &bound), ("mixed", &mixed), ("data", &data)];
+    for (site, doc) in &files[..2] {
+        let control = assemble_with_diagnostics(&[(*site, *doc), files[2]]);
+        assert_eq!(control.diagnostics.len(), 1, "{control:?}");
+        assert_eq!(
+            control.diagnostics[0].kind,
+            Kind::PrivateTarget("data#Key".into())
+        );
+    }
+    if reverse {
+        files.swap(0, 1);
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert_eq!(report.diagnostics.len(), 2, "{report:?}");
+    for (site, source) in [("bound", &bound_source), ("mixed", &mixed_source)] {
+        let error = report
+            .diagnostics
+            .iter()
+            .find(|d| d.primary.source == site)
+            .unwrap_or_else(|| panic!("{report:?}"));
+        assert_eq!(error.kind, Kind::PrivateTarget("data#Key".into()));
+        assert_eq!(&source[error.primary.span.clone()], "$x");
+        assert_eq!(
+            error.related.as_ref().unwrap().source,
+            if site == "bound" { "bound" } else { "data" }
+        );
+    }
+}
+
 #[test_case(false, ""; "private provider first")]
 #[test_case(true, ""; "private provider last")]
 #[test_case(false, "@input structure I {}\noperation X {input:I}\noperation Y {input:I}"; "independent reuse forward")]
@@ -631,12 +795,13 @@ fn rejected_inherited_elision_identity(reverse: bool, target: &str) {
     let mut expected = vec![
         Kind::UnknownTarget(format!("b#{target}")),
         Kind::PrivateTarget("b#Key".into()),
-    ];
-    if reverse {
-        expected[1] = Kind::PrivateInheritedTarget {
+        Kind::PrivateInheritedTarget {
             member: "example#S$id".into(),
             target: "b#Key".into(),
-        };
+        },
+    ];
+    if reverse {
+        expected.swap(1, 2);
     }
     if target != "Key" {
         expected.push(Kind::IncompatibleShape("example#S".into()));
