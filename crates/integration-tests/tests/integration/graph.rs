@@ -587,6 +587,66 @@ structure Input for R {{ @mark $id }}
     }
 }
 
+#[test_case("First", "Read", "number", true; "a rejected property cannot loosen the identifier role")]
+#[test_case("First", "Read", "[id=example#First] string", false; "a rejected property leaves the unresolved identifier")]
+#[test_case("First", "Read", "[id=example#Read] string", true; "a known invalid property cannot supply its identity")]
+#[test_case("Read", "First", "[id=example#First] number", false; "a rejected identifier leaves a data property")]
+#[test_case("Read", "First", "[id=example#Read] number", true; "a known invalid identifier cannot supply its identity")]
+#[test_case("First", "Second", "number", false; "distinct unresolved suppliers retain the possible property role")]
+#[test_case("First", "First", "[id=example#First] string", false; "the same unresolved supplier retains its identity")]
+#[test_case("First", "First", "number", true; "the same unresolved supplier retains its string restriction")]
+fn declared_operation_evidence_filters_elision_suppliers(
+    identifier: &str,
+    property: &str,
+    endpoint: &str,
+    rejected: bool,
+) {
+    let selector = format!(
+        "service{MISSING_OPERATION_TEST} -[operation]-> operation -[input]-> structure > member:test(> {endpoint})"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing, Read] }}
+operation Read {{ input: Input }}
+resource R {{ identifiers: {{ id: {identifier} }}, properties: {{ id: {property} }} }}
+structure Input for R {{ @mark $id }}
+"#
+    );
+    let mut errors = vec![missing_operation()];
+    errors.extend(
+        [("identifiers", identifier), ("properties", property)]
+            .into_iter()
+            .map(|(role, target)| {
+                let id = format!("example#{target}");
+                let kind = if target == "Read" {
+                    Kind::InvalidRelationship {
+                        property: role,
+                        target: id,
+                    }
+                } else {
+                    Kind::UnknownTarget(id)
+                };
+                (kind, target)
+            }),
+    );
+    // The property overlaps an identifier and has no operation binding.
+    let invalid_property = (Kind::InvalidResourceField("id".into()), property);
+    errors.extend([invalid_property.clone(), invalid_property]);
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#Input$id".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
 #[test_case("foo: Integer, Foo: Text", "> member[id|member=Foo] > string", true; "case conflict cannot support the target")]
 #[test_case("foo: Text, Foo: Text", "> member[id|member=foo] > string", false; "accepted spelling keeps the shared target")]
 #[test_case("foo: Integer, Foo: Text, other: Text", "> member[id|member=other] > string", false; "valid sibling keeps the shared target")]

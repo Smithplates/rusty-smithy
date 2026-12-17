@@ -153,9 +153,11 @@ before diagnostics are grouped, and excluded edges remain visible under
 negation.
 
 An invalid resource field cannot supply an elided member endpoint during
-recovery. A later case-conflicting member cannot support a positive path;
-eligible siblings still support paths to the same target. Pinned Java
-`4a9450b5` reports only relationship events while an operation is missing.
+recovery. A lone unresolved supplier retains its identity and role even
+when the other field is rejected. A later case-conflicting member cannot
+support a positive path; eligible siblings still support paths to the same
+target. Pinned Java `4a9450b5` reports only relationship events while an
+operation is missing.
 With that operation defined, it reports `ShapeIdConflict` for the member
 collision and `TraitTarget` for a numeric selector on a repaired string elision.
 

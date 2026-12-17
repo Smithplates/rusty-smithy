@@ -296,22 +296,21 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         (failure, diagnostic): (Option<MemberTargetFailure>, Option<&Diagnostic>),
         rejected_fields: &[String],
     ) {
-        let is_known = |provider: &str| {
-            self.declarations.contains_key(provider) || crate::is_prelude_id(provider)
-        };
         let failure = failure.or_else(|| {
             match (&member.target, rejected_fields, diagnostic.map(|d| &d.kind)) {
-                // Elision errors are reported at the resource. A single distinct,
-                // undeclared provider can still identify the member's endpoint.
-                (Target::Elided(_), [provider, others @ ..], _)
-                    if others.iter().all(|other| other == provider) && !is_known(provider) =>
-                {
-                    Some(MemberTargetFailure::Unresolved(provider.clone()))
-                }
-                (Target::Elided(_), fields @ [_, ..], _)
-                    if fields.iter().all(|provider| is_known(provider)) =>
-                {
-                    Some(MemberTargetFailure::Rejected)
+                (Target::Elided(_), fields @ [_, ..], _) => {
+                    // Only undeclared suppliers can still provide the endpoint.
+                    let mut unresolved = fields.iter().filter(|provider| {
+                        !self.declarations.contains_key(provider.as_str())
+                            && !crate::is_prelude_id(provider)
+                    });
+                    match unresolved.next() {
+                        None => Some(MemberTargetFailure::Rejected),
+                        Some(provider) if unresolved.all(|other| other == provider) => {
+                            Some(MemberTargetFailure::Unresolved(provider.clone()))
+                        }
+                        Some(_) => None,
+                    }
                 }
                 (_, _, Some(DiagnosticKind::UnknownTarget(missing))) => {
                     Some(MemberTargetFailure::Unresolved(missing.clone()))
