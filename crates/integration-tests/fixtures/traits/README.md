@@ -152,6 +152,14 @@ With `@range(min:false,max:1)` and `@t("NaN")` on a `double` trait, or
 `@length(min:false,max:1)` and `@t("wide")` on a `string` trait, Java reports
 one model error on the definition. Rust reports the invalid `$.min` at the
 constraint annotation and skips the dependent comparison.
+With `@range(min:Missing,max:128)` on `byte` or `@length(min:Missing,max:-1)`
+on `string`, pinned Java reports the unresolved ID and fails to construct the
+trait from a string. Rust reports the unresolved ID and invalid maximum at
+the definition, deferring comparisons at applications.
+
+With `@range(min:2)` and `apply t @range(min:1)` on an integer trait,
+pinned Java reports only the conflict in either order. Rust also checks
+independent payload types, deferring comparisons against the disputed range.
 
 With `@t("x")` on two shapes and `@trait @length(max:-1) string t`, pinned
 Java instead reports `TraitValue` on both applications. Reversed length
@@ -183,6 +191,30 @@ Rust points at the application contributing the first excess item.
 The same applies when some or all list applications fail to resolve: both count
 `[Missing]`, `["a"]`, and `["b"]` as three items. Rust points at the `["a"]`
 application when `[Missing]` comes first.
+Both still check resolved siblings: `[Missing, 42]` fails both the maximum
+and the string type check at index 1, including when the list is nested in
+a structure. Rust leaves unresolved elements unvalidated and uses the first
+application to order findings, even when the first excess is in a later apply.
+Both skip the target's length check when a member has `@length(max:Missing)`.
+Java also reports an error constructing the member constraint from a string;
+Rust reports the unresolved ID without treating it as a string.
+
+With `@mixin @range(min:1) integer M`, `@trait integer t with [M, Missing]`,
+and `@t(-1) string S`, both report the missing mixin and skip the range
+check. Java still reports only the missing mixin if `M` follows `Missing`
+or `t` declares its own range. Rust checks the settled constraint in those cases.
+An unresolved `@mixin(localTraits:[Missing])` on a second parent also defers
+the range check in Rust, for roots and members. Pinned Java reports the
+unresolved ID and an invalid `localTraits` entry.
+If the marker instead excludes `range` and that direct annotation has an
+unresolved bound, Rust still excludes it and enforces the earlier parent's
+range. Java reports the unresolved ID and fails to construct `@range`.
+
+For `@trait list t with [Missing] { member: String }` applied as `@t([null,42])`,
+pinned Java reports only the missing mixin. Rust defers the null error and
+reports the wrong type at index 1. Rust does the same for lists and maps with
+unresolved `@sparse(Missing)`; Java reports the unresolved ID and fails to
+construct `@sparse` from a string.
 
 Both enforce range on `intEnum` trait nodes. For
 `@range(min:1)` on a member targeting an `intEnum` with `@range(min:2)`,
@@ -241,6 +273,13 @@ directed pairs and the later application linked to the earlier one.
 Both retain known conflicts when a syntactic ID in `conflicts` is missing
 and report the missing reference. Rust omits pairs involving an application
 rejected because the trait definition is a mixin; Java also reports the conflict.
+
+With mixins `A { x: String }` and `B { x: Integer }`, `structure Child with
+[A B] {}` followed by `apply Child$x { @required @recommended }` produces
+only `Model` in pinned Java and only `MixinConflict` in Rust. With
+`structure Child with [A] { x: Integer }`, Java still reports only `Model`;
+Rust also checks the applied traits on the retained `String` member. Both
+report the trait conflict with `structure Child with [A] {}`.
 
 For an inline operation shape that inherits its own IO marker from a mixin,
 Java reports only `Model` if the inherited marker is a string. Rust also
