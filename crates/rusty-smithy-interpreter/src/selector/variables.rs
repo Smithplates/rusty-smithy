@@ -616,7 +616,7 @@ impl<'a> Frame<'a> {
             Source::Union(i, args, coverage) => {
                 self.seen.clear();
                 self.reads.clear();
-                let node = &context.graph.nodes[*i];
+                let node = context.graph.vertex(*i);
                 let arg = loop {
                     let arg = args.next()?;
                     if context.probe.is_some() || !context.graph.has_missing_errors || !arg.is_local
@@ -878,7 +878,7 @@ impl<'a> Context<'a> {
                     None => Box::new(definite.iter().copied()),
                 };
                 indices.filter_map(move |i| {
-                    let node = &self.graph.nodes[i];
+                    let node = self.graph.vertex(i);
                     if let Some(values) = &capture.possible
                         && !definite.contains(&i)
                     {
@@ -924,7 +924,7 @@ impl<'a> Context<'a> {
         evidence: Evidence,
     ) -> Rc<Candidates> {
         let graph = self.graph;
-        let evidence = if graph.uncertain_edges.is_empty() && !evidence.probes_mixins() {
+        let evidence = if !graph.has_excluded_edges() && !evidence.probes_mixins() {
             Evidence::POSSIBLE
         } else {
             evidence
@@ -965,7 +965,7 @@ impl<'a> Context<'a> {
             }
             return Capture::from_candidates(values);
         }
-        let possible = if (self.graph.has_required_traits || !self.graph.uncertain_edges.is_empty())
+        let possible = if (self.graph.has_required_traits || self.graph.has_excluded_edges())
             && (arg.stream_len != 0 || arg.reads_error_value())
         {
             let mut probe = self.probe(&self.bindings, None);
@@ -1101,7 +1101,7 @@ impl<'a> Context<'a> {
             // Keep the entire pure suffix together: a captured error must
             // satisfy every local filter under the same assumption.
             let negated = matches!(check, Check::Negated)
-                && (graph.has_required_traits || !graph.uncertain_edges.is_empty());
+                && (graph.has_required_traits || graph.has_excluded_edges());
             let mut end = selector.stream_len;
             if negated {
                 while end > 0 && !selector.steps[end - 1].uses_variables() {
@@ -1302,7 +1302,7 @@ impl<'a> Context<'a> {
 
     fn filter(&mut self, i: usize, step: &'a Step<'a>) -> bool {
         let graph = self.graph;
-        let node = &graph.nodes[i];
+        let node = graph.vertex(i);
         if let Some(evidence) = self.probe
             && step.is_local()
         {
@@ -1499,7 +1499,7 @@ impl<'a> Context<'a> {
             Step::Union(args)
                 if self.probe.is_none()
                     && graph.has_missing_errors
-                    && (graph.nodes[i].requires_error() || step.reads_error_value())
+                    && (graph.vertex(i).requires_error() || step.reads_error_value())
                     && !step.uses_variables()
                     && !step.is_local() =>
             {

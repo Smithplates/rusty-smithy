@@ -182,7 +182,7 @@ impl Vertex<'_> {
 
 #[derive(Clone, Default)]
 pub(super) struct Graph<'a> {
-    pub nodes: Vec<Vertex<'a>>,
+    pub nodes: Rc<Vec<Vertex<'a>>>,
     pub ids: BTreeMap<String, usize>,
     independent: OnceCell<Vec<bool>>,
     pub root_count: usize,
@@ -195,11 +195,41 @@ pub(super) struct Graph<'a> {
     declared_operations: Vec<(usize, usize)>,
     rejected_member_edges: Vec<(usize, usize)>,
     missing: Vec<MissingEdge<'a>>,
-    resource_views: BTreeMap<usize, Range<usize>>,
-    resource_origins: Vec<usize>,
+    service_scopes: BTreeMap<usize, usize>,
+    scope_rejections: Vec<BTreeSet<Edge>>,
 }
 
 type Edge = (usize, &'static str, usize);
+
+#[derive(Clone, Copy)]
+pub(super) struct VertexLayout {
+    vertices: usize,
+    scopes: usize,
+}
+
+impl VertexLayout {
+    fn position(self, index: usize) -> (usize, usize) {
+        if index < self.vertices {
+            (index, 0)
+        } else {
+            let offset = index - self.vertices;
+            (offset / self.scopes, offset % self.scopes + 1)
+        }
+    }
+
+    pub(super) fn origin(self, index: usize) -> usize {
+        self.position(index).0
+    }
+
+    pub(super) fn span(self) -> usize {
+        self.views(self.vertices).start
+    }
+
+    fn views(self, origin: usize) -> Range<usize> {
+        let start = self.vertices + origin * self.scopes;
+        start..start + self.scopes
+    }
+}
 
 impl<'a> Graph<'a> {
     // A subtree can be skipped on a later walk only if none of its
@@ -290,7 +320,7 @@ impl<'a> Graph<'a> {
             {
                 let mut view = traits.clone();
                 drop(view.insert(SYNTHETIC_ENUM.into(), Value::Array(items)));
-                graph.nodes[index].traits = Some(Cow::Owned(view));
+                graph.nodes_mut()[index].traits = Some(Cow::Owned(view));
             }
         }
         if let Some(recovery) = recovery {
@@ -324,7 +354,7 @@ impl<'a> Graph<'a> {
     fn open_traits(&mut self, recovery: Option<&'a super::Recovery<'_>>) {
         for (id, settled) in recovery.into_iter().flat_map(|r| r.settled_traits) {
             if let Some(&i) = self.ids.get(id) {
-                self.nodes[i].settled_traits = Some(settled);
+                self.nodes_mut()[i].settled_traits = Some(settled);
                 self.open_trait_sources.push(i);
             }
         }
@@ -365,7 +395,7 @@ impl<'a> Graph<'a> {
         for (indices, traits) in groups.into_values() {
             let traits = Rc::new(traits);
             for i in indices {
-                self.nodes[i].eligible_traits = Some(Rc::clone(&traits));
+                self.nodes_mut()[i].eligible_traits = Some(Rc::clone(&traits));
             }
         }
     }
@@ -450,7 +480,7 @@ impl<'a> Graph<'a> {
             .unwrap_or(self)
             .binding_scopes(model, order.as_ref());
         let mut valid = valid.or_else(|| (!scopes.is_empty()).then(|| self.clone()))?;
-        valid.scope_resource_paths(scopes);
+        valid.install_scopes(scopes);
         valid.independent = OnceCell::new();
         let mut independent = self.clone();
         independent.independent = OnceCell::new();
@@ -460,6 +490,32 @@ impl<'a> Graph<'a> {
                 .map(|&(owner, dest)| (owner, "operation", dest)),
         );
         Some([independent, valid])
+    }
+
+    fn install_scopes(&mut self, scopes: Vec<(usize, BTreeSet<Edge>)>) {
+        let mut equivalent = BTreeMap::new();
+        for (service, mut rejected) in scopes {
+            rejected.retain(|&edge| {
+                if edge.0 == service {
+                    let _ = self.uncertain_edges.insert(edge);
+                    false
+                } else {
+                    true
+                }
+            });
+            if !rejected.is_empty() {
+                let next = equivalent.len() + 1;
+                let scope = *equivalent.entry(rejected).or_insert(next);
+                let _ = self.service_scopes.insert(service, scope);
+            }
+        }
+        // Equal exclusions have identical traversal behavior. Joining their
+        // frontiers avoids walking a shared endpoint once per service.
+        self.scope_rejections
+            .resize_with(equivalent.len(), BTreeSet::new);
+        for (rejected, scope) in equivalent {
+            self.scope_rejections[scope - 1] = rejected;
+        }
     }
 
     fn containment_evidence(
@@ -536,152 +592,6 @@ impl<'a> Graph<'a> {
                 }
             }
         }
-    }
-
-    fn scope_resource_paths(&mut self, scopes: Vec<(usize, BTreeSet<Edge>)>) {
-        let mut variants = BTreeMap::<_, Vec<_>>::new();
-        let mut paths = Vec::new();
-        for (service, rejected) in scopes {
-            let mut affected: Vec<_> = rejected
-                .iter()
-                .map(|&(owner, _, _)| owner)
-                .filter(|&owner| owner != service)
-                .collect();
-            if !affected.is_empty() {
-                let mut reachable = BTreeSet::new();
-                let mut pending = vec![service];
-                while let Some(owner) = pending.pop() {
-                    if owner < self.root_count && reachable.insert(owner) {
-                        pending.extend(self.neighbors(
-                            owner,
-                            false,
-                            &["resource"],
-                            Evidence::ORDINARY,
-                        ));
-                    }
-                }
-                let mut component = BTreeSet::new();
-                while let Some(resource) = affected.pop() {
-                    if resource != service
-                        && reachable.contains(&resource)
-                        && component.insert(resource)
-                    {
-                        affected.extend(self.neighbors(
-                            resource,
-                            true,
-                            &["resource"],
-                            Evidence::ORDINARY,
-                        ));
-                        affected.extend(self.neighbors(
-                            resource,
-                            false,
-                            &["resource"],
-                            Evidence::ORDINARY,
-                        ));
-                    }
-                }
-                for resource in component {
-                    variants.entry(resource).or_default().push(service);
-                }
-            }
-            paths.push((service, rejected));
-        }
-        // Keep both directions of resource traversal in the affected part
-        // of the closure. Other resources and operation targets stay shared.
-        let mut resources_by_service = BTreeMap::<_, BTreeMap<_, _>>::new();
-        for (resource, services) in variants {
-            let start = self.nodes.len();
-            for service in services {
-                let mut vertex = self.nodes[resource].clone();
-                vertex.forward.clear();
-                vertex.reverse.clear();
-                let _ = resources_by_service
-                    .entry(service)
-                    .or_default()
-                    .insert(resource, self.nodes.len());
-                self.nodes.push(vertex);
-                self.resource_origins.push(resource);
-            }
-            let _ = self
-                .resource_views
-                .insert(resource, start..self.nodes.len());
-        }
-        for (service, rejected) in paths {
-            let resources = resources_by_service.remove(&service).unwrap_or_default();
-            self.link_scoped_paths(service, &resources, &rejected);
-        }
-    }
-
-    fn link_scoped_paths(
-        &mut self,
-        service: usize,
-        resources: &BTreeMap<usize, usize>,
-        rejected: &BTreeSet<Edge>,
-    ) {
-        for (&original, &scoped) in resources {
-            for (label, dest) in self.nodes[original].forward.clone() {
-                let target = if label == "resource" {
-                    resources.get(&dest).copied().unwrap_or(dest)
-                } else {
-                    dest
-                };
-                self.link(scoped, label, target);
-                if rejected.contains(&(original, label, dest))
-                    || self.uncertain_edges.contains(&(original, label, dest))
-                {
-                    let _ = self.uncertain_edges.insert((scoped, label, target));
-                }
-            }
-        }
-        self.uncertain_edges.extend(
-            rejected
-                .iter()
-                .copied()
-                .filter(|&(owner, _, _)| owner == service),
-        );
-        for (label, dest) in self.nodes[service].forward.clone() {
-            if label == "resource"
-                && let Some(&scoped) = resources.get(&dest)
-            {
-                self.nodes[service]
-                    .forward
-                    .retain(|&edge| edge != (label, dest));
-                self.nodes[dest]
-                    .reverse
-                    .retain(|&edge| edge != (label, service));
-                self.link(service, label, scoped);
-                if self.uncertain_edges.contains(&(service, label, dest)) {
-                    let _ = self.uncertain_edges.insert((service, label, scoped));
-                }
-            }
-        }
-    }
-
-    pub(super) fn resource_origin(&self, index: usize) -> usize {
-        let start = self.scoped_vertices().start;
-        index
-            .checked_sub(start)
-            .and_then(|offset| self.resource_origins.get(offset).copied())
-            .unwrap_or(index)
-    }
-
-    pub(super) fn root_starts(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..self.root_count).chain(self.scoped_vertices())
-    }
-
-    pub(super) fn resource_views(&self, index: usize) -> Option<Range<usize>> {
-        self.resource_views
-            .get(&self.resource_origin(index))
-            .cloned()
-    }
-
-    pub(super) fn scoped_vertices(&self) -> Range<usize> {
-        let start = self
-            .resource_views
-            .values()
-            .next()
-            .map_or(0, |views| views.start);
-        start..start + self.resource_origins.len()
     }
 
     fn rejected_operation_bindings(
@@ -772,28 +682,47 @@ impl<'a> Graph<'a> {
         labels: &'b [&str],
         evidence: Evidence,
     ) -> impl Iterator<Item = usize> + 'b {
-        let node = &self.nodes[index];
-        // `bound` follows incoming resource bindings in either direction.
+        let layout = self.vertex_layout();
+        let (origin, mut scope) = layout.position(index);
+        if self.nodes[origin].kind == "service" {
+            scope = self.service_scopes.get(&origin).copied().unwrap_or(0);
+        }
+        let node = &self.nodes[origin];
+        let scoped_rejections = scope.checked_sub(1).map(|i| &self.scope_rejections[i]);
+        let allows = move |label, next, reverse| {
+            let edge = if reverse {
+                (next, label, origin)
+            } else {
+                (origin, label, next)
+            };
+            self.edge_is_evidence(origin, label, next, reverse, evidence)
+                && (evidence.include_excluded_edges
+                    || scoped_rejections.is_none_or(|set| !set.contains(&edge)))
+        };
         let owners = (node.kind == "resource" && labels.contains(&"bound"))
             .then_some(&node.reverse)
             .into_iter()
             .flatten()
-            .filter(move |&&(label, next)| {
-                label == "resource" && self.edge_is_evidence(index, label, next, true, evidence)
-            });
+            .filter(move |&&(label, next)| label == "resource" && allows(label, next, true));
         let additional_traits = (labels.contains(&"trait") && evidence.allows_inherited_traits())
-            .then(|| self.possible_traits(index, reverse))
+            .then(|| self.possible_traits(origin, reverse))
             .into_iter()
             .flatten();
         node.edges(reverse)
             .iter()
             .filter(move |&&(label, next)| {
-                is_selected_label(node.kind, label, labels)
-                    && self.edge_is_evidence(index, label, next, reverse, evidence)
+                is_selected_label(node.kind, label, labels) && allows(label, next, reverse)
             })
             .chain(owners)
             .map(|&(_, next)| next)
             .chain(additional_traits)
+            .map(move |next| {
+                if scope == 0 || self.nodes[next].kind == "service" {
+                    next
+                } else {
+                    layout.views(next).start + scope - 1
+                }
+            })
     }
 
     pub(super) fn edge_is_evidence(
@@ -829,6 +758,43 @@ impl<'a> Graph<'a> {
         })
     }
 
+    // Scoped vertices share their original shape and adjacency. The context
+    // survives both directions of traversal and resets on reaching a service.
+    pub(super) fn vertex_layout(&self) -> VertexLayout {
+        VertexLayout {
+            vertices: self.nodes.len(),
+            scopes: self.scope_rejections.len(),
+        }
+    }
+
+    pub(super) fn origin(&self, index: usize) -> usize {
+        self.vertex_layout().origin(index)
+    }
+
+    pub(super) fn vertex(&self, index: usize) -> &Vertex<'a> {
+        &self.nodes[self.origin(index)]
+    }
+
+    pub(super) fn nodes_mut(&mut self) -> &mut Vec<Vertex<'a>> {
+        Rc::make_mut(&mut self.nodes)
+    }
+
+    pub(super) fn has_scopes(&self) -> bool {
+        !self.scope_rejections.is_empty()
+    }
+
+    pub(super) fn has_excluded_edges(&self) -> bool {
+        !self.uncertain_edges.is_empty() || self.has_scopes()
+    }
+
+    pub(super) fn root_starts(&self) -> Range<usize> {
+        0..self.root_count
+    }
+
+    pub(super) fn scope_views(&self, origin: usize) -> Range<usize> {
+        self.vertex_layout().views(origin)
+    }
+
     fn add(&mut self, id: &str, kind: &'static str, model: &'a Model) {
         let _ = self.ids.insert(id.to_owned(), self.nodes.len());
         self.push(
@@ -839,7 +805,7 @@ impl<'a> Graph<'a> {
     }
 
     fn push(&mut self, id: VertexId, kind: &'static str, traits: Option<&'a Traits>) {
-        self.nodes.push(Vertex {
+        self.nodes_mut().push(Vertex {
             id,
             kind,
             traits: traits.map(Cow::Borrowed),
@@ -862,8 +828,9 @@ impl<'a> Graph<'a> {
     }
 
     fn link(&mut self, source: usize, label: &'static str, dest: usize) {
-        self.nodes[source].forward.push((label, dest));
-        self.nodes[dest].reverse.push((label, source));
+        let nodes = self.nodes_mut();
+        nodes[source].forward.push((label, dest));
+        nodes[dest].reverse.push((label, source));
     }
 
     fn relationship(
@@ -985,7 +952,7 @@ impl<'a> Graph<'a> {
 
     fn require_trait(&mut self, index: usize, id: &'static str) {
         self.has_required_traits = true;
-        self.nodes[index].required_trait = Some(id);
+        self.nodes_mut()[index].required_trait = Some(id);
         let _ = self.edge(index, "trait", id);
     }
 
@@ -1021,7 +988,7 @@ impl<'a> Graph<'a> {
                 target_kind("")
             };
             self.relationship(index, "", target, kind);
-            self.nodes[index].unresolved_member = self.nodes[index].forward.is_empty();
+            self.nodes_mut()[index].unresolved_member = self.nodes[index].forward.is_empty();
         }
     }
 
@@ -1029,7 +996,8 @@ impl<'a> Graph<'a> {
         let source = self.ids[id];
         if let Some(entity) = shape.entity() {
             if let EntityRef::Service(service) = entity {
-                self.nodes[source].version = Some(service.version.as_deref().unwrap_or_default());
+                self.nodes_mut()[source].version =
+                    Some(service.version.as_deref().unwrap_or_default());
             }
             for edge in entity.relationships() {
                 let label = relationship_label(edge.role);
