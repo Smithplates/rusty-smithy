@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, btree_map::Entry};
 
@@ -191,6 +192,45 @@ pub(super) fn compare_numbers(left: &str, right: &str) -> Ordering {
     NumberParts::split(left).compare(&NumberParts::split(right))
 }
 
+/// Render a valid Smithy number for string comparisons without changing its value.
+pub(super) fn number_text(number: &str) -> Cow<'_, str> {
+    if !number.contains(['.', 'e', 'E']) {
+        return Cow::Borrowed(if number == "-0" { "0" } else { number });
+    }
+
+    let parts = NumberParts::split(number);
+    let digits = parts.coefficient.trim_matches('0');
+    if digits.is_empty() {
+        return Cow::Borrowed("0.0");
+    }
+
+    let sign = if parts.is_negative { "-" } else { "" };
+    let exponent = offset_exponent(
+        parts.exponent,
+        parts.power_offset + digits.len() as i128 - 1,
+    );
+    let text = if let Ok(adjusted @ -3..=6) = exponent.parse::<isize>() {
+        let point = adjusted + 1;
+        if point <= 0 {
+            format!("{sign}0.{}{digits}", "0".repeat(point.unsigned_abs()))
+        } else {
+            let point = point.unsigned_abs();
+            if point >= digits.len() {
+                format!("{sign}{digits}{}.0", "0".repeat(point - digits.len()))
+            } else {
+                let (whole, fraction) = digits.split_at(point);
+                format!("{sign}{whole}.{fraction}")
+            }
+        }
+    } else {
+        let (first, rest) = digits.split_at(1);
+        let decimal_point = if rest.is_empty() { "" } else { "." };
+        let exponent_sign = if exponent.starts_with('-') { "" } else { "+" };
+        format!("{sign}{first}{decimal_point}{rest}E{exponent_sign}{exponent}")
+    };
+    Cow::Owned(text)
+}
+
 impl NumberParts<'_> {
     fn compare(&self, other: &Self) -> Ordering {
         let left = self.coefficient.trim_matches('0');
@@ -219,6 +259,30 @@ impl NumberParts<'_> {
         } else {
             magnitude
         }
+    }
+}
+
+fn offset_exponent(exponent: &str, offset: i128) -> String {
+    // The input exponent can exceed every fixed-width integer type.
+    let negative = compare_powers(exponent, "", offset).is_lt();
+    let sign = if negative { -1 } else { 1 };
+    let mut carry = sign * offset;
+    let mut reversed = String::new();
+    for (index, digit) in exponent_digits(exponent).enumerate() {
+        if index >= exponent.len() && carry == 0 {
+            break;
+        }
+        carry += sign * digit;
+        let remainder = u8::try_from(carry.rem_euclid(10)).expect("remainder is a decimal digit");
+        reversed.push(char::from(b'0' + remainder));
+        carry = carry.div_euclid(10);
+    }
+    let digits = reversed.trim_end_matches('0');
+    if digits.is_empty() {
+        "0".into()
+    } else {
+        let prefix = negative.then_some('-');
+        prefix.into_iter().chain(digits.chars().rev()).collect()
     }
 }
 
