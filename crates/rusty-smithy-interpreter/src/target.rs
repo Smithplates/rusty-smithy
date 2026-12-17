@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::ops::Range;
 
-use rusty_smithy_ast::{MAX_INLINE_DEPTH, Shape, ShapeKind, Target};
+use rusty_smithy_ast::{MAX_INLINE_DEPTH, Member, Shape, ShapeKind, Target};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, FileResolver, MetadataValue, Model, ResolvedMember,
@@ -286,21 +286,31 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
     fn record_missing_member(
         &mut self,
         id: &str,
-        name: &str,
-        target: &Target,
+        member: &Member,
         diagnostic: Option<&Diagnostic>,
+        rejected_fields: &[String],
     ) {
-        if !matches!(target, Target::List { .. } | Target::Map { .. })
-            && let Some(Diagnostic {
-                kind: DiagnosticKind::UnknownTarget(missing),
-                ..
-            }) = diagnostic
-        {
-            let _ = self
-                .missing_members
-                .entry(format!("{id}${name}"))
-                .or_insert_with(|| missing.clone());
-        }
+        let missing = match (&member.target, rejected_fields, diagnostic.map(|d| &d.kind)) {
+            // Failed elisions are diagnosed at the resource, not the member.
+            // Only one distinct, undeclared provider can identify the edge.
+            (Target::Elided(_), [provider, others @ ..], _)
+                if others.iter().all(|other| other == provider)
+                    && !self.declarations.contains_key(provider)
+                    && !crate::is_prelude_id(provider) =>
+            {
+                provider
+            }
+            (
+                Target::Relative(_) | Target::Absolute(_),
+                _,
+                Some(DiagnosticKind::UnknownTarget(missing)),
+            ) => missing,
+            _ => return,
+        };
+        let _ = self
+            .missing_members
+            .entry(format!("{id}${}", member.name.value))
+            .or_insert_with(|| missing.clone());
     }
 
     fn resolve_members(
@@ -379,8 +389,8 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 }
                 (target, rejected, inline)
             };
-            if parents.is_none() {
-                self.record_missing_member(id, name, &member.target, diagnostics.get(start));
+            if parents.is_none() && !local_names.contains_key(name) {
+                self.record_missing_member(id, member, diagnostics.get(start), &rejected_fields);
             }
             aggregate.add_inline(index, inline);
             // A caller-edited AST may repeat a local declaration. Diagnose it
