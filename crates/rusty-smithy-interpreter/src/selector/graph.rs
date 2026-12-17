@@ -150,17 +150,21 @@ impl<'a> Graph<'a> {
     pub(super) fn independent_subtrees(&self) -> &[bool] {
         self.independent.get_or_init(|| {
             const EDGES: &[&str] = &["resource", "operation"];
+            let evidence = Evidence {
+                include_excluded_edges: true,
+                ..Evidence::ORDINARY
+            };
             let mut leaves = Vec::new();
             let mut remaining = Vec::with_capacity(self.nodes.len());
             for i in 0..self.nodes.len() {
-                let count = self.neighbors(i, false, EDGES, Evidence::Possible).count();
+                let count = self.neighbors(i, false, EDGES, evidence).count();
                 remaining.push(count);
                 if count == 0 {
                     leaves.push(i);
                 }
             }
             while let Some(child) = leaves.pop() {
-                let mut parents = self.neighbors(child, true, EDGES, Evidence::Possible);
+                let mut parents = self.neighbors(child, true, EDGES, evidence);
                 if let (Some(parent), None) = (parents.next(), parents.next()) {
                     remaining[parent] -= 1;
                     if remaining[parent] == 0 {
@@ -219,7 +223,7 @@ impl<'a> Graph<'a> {
             // effective members all have string values. It has no model edge.
             if graph.nodes[index].kind == "enum"
                 && let Some(items) = graph
-                    .neighbors(index, false, &["member"], Evidence::Definite)
+                    .neighbors(index, false, &["member"], Evidence::ORDINARY)
                     .map(|i| enum_definition(&graph.nodes[i]))
                     .collect::<Option<Vec<_>>>()
             {
@@ -272,32 +276,63 @@ impl<'a> Graph<'a> {
         }
         let mut valid = None;
         for (id, shape) in &model.shapes {
-            let mut strip = |role, target: &str| {
-                if let Some(&dest) = self.ids.get(target) {
+            let mut mark_uncertain = |source, label, dest| {
+                if let Some(dest) = dest {
                     let _ = valid
                         .get_or_insert_with(|| self.clone())
                         .uncertain_edges
-                        .insert((self.ids[id], relationship_label(role), dest));
+                        .insert((source, label, dest));
                 }
             };
+            let namespace = crate::mixins::namespace(id);
             if let Some(entity) = shape.entity() {
+                if model.forbids_entity_relationships(id, entity) {
+                    let source = self.ids[id];
+                    for &(label, dest) in self.nodes[source].edges(false) {
+                        if label != "trait" {
+                            mark_uncertain(source, label, Some(dest));
+                        }
+                    }
+                    continue;
+                }
                 for edge in entity.relationships() {
                     if model
                         .check_relationship(id, edge.role, edge.target, None)
                         .is_err()
                     {
-                        strip(edge.role, edge.target);
+                        mark_uncertain(
+                            self.ids[id],
+                            relationship_label(edge.role),
+                            self.ids.get(edge.target).copied(),
+                        );
                     }
                 }
             } else if let ResolvedShape::Operation(op) = shape {
-                let namespace = crate::mixins::namespace(id);
                 let is_mixin = model.is_mixin(id);
                 for (role, target) in op.relationships() {
                     if model
                         .check_operation_target(namespace, role, target, is_mixin, None)
                         .is_err()
                     {
-                        strip(role, target);
+                        mark_uncertain(
+                            self.ids[id],
+                            relationship_label(role),
+                            self.ids.get(target).copied(),
+                        );
+                    }
+                }
+            } else if let ResolvedShape::Map(members) = shape {
+                for member in members {
+                    if shape.is_map_key(&member.name)
+                        && model
+                            .eligible_member_target_kind(id, shape, member)
+                            .is_none()
+                    {
+                        mark_uncertain(
+                            self.ids[&format!("{id}${}", member.name)],
+                            "",
+                            self.ids.get(&member.target).copied(),
+                        );
                     }
                 }
             }
@@ -358,7 +393,7 @@ impl<'a> Graph<'a> {
         reverse: bool,
         evidence: Evidence,
     ) -> bool {
-        evidence.is_possible()
+        evidence.include_excluded_edges
             || self.uncertain_edges.is_empty()
             || !self.uncertain_edges.contains(&if reverse {
                 (next, label, index)

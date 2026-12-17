@@ -87,7 +87,7 @@ struct Selector<'a> {
     // distribute over sets and can share rooted continuations.
     stream_len: usize,
     continuations: Box<[Cache; Evidence::COUNT]>,
-    error_continuations: RefCell<ErrorCache>,
+    error_continuations: [RefCell<ErrorCache>; 2],
 }
 
 // Parse at the definition. Only build a graph if a reference actually
@@ -134,7 +134,7 @@ impl<'a> References<'a> {
             .pending
             .remove(text)
             .unwrap_or_else(|| parser::parse(text))?;
-        let outputs = graph.all(&selector, Evidence::Ordinary);
+        let outputs = graph.all(&selector, Evidence::ORDINARY);
         if self.retained + outputs.len() > 4 * graph.nodes.len() {
             self.outputs.clear();
             self.retained = 0;
@@ -150,16 +150,61 @@ impl<'a> References<'a> {
 struct Output {
     local: Rc<Matches>,
     fixed: Fixed,
+    // Single-pin witnesses can complete a sibling traversal of the same
+    // vertex. Never promote a witness that still needs another assumption.
+    pending: Option<Rc<BTreeMap<usize, [Self; 2]>>>,
 }
 
 impl Output {
     fn union(outputs: impl Iterator<Item = Self>) -> Self {
         let mut fixed = Fixed::new();
+        let mut pending = None;
         let local = union_outputs(outputs.map(|output| {
+            if let Some(paths) = output.pending {
+                if let Some(previous) = &mut pending {
+                    let combined: &mut BTreeMap<_, _> = Rc::make_mut(previous);
+                    for (&id, pair) in paths.iter() {
+                        let entry: &mut [Self; 2] = combined.entry(id).or_default();
+                        for (old, new) in entry.iter_mut().zip(pair) {
+                            *old = Self::union([std::mem::take(old), new.clone()].into_iter());
+                        }
+                    }
+                } else {
+                    pending = Some(paths);
+                }
+            }
             fixed.extend(output.fixed);
             output.local
         }));
-        Self { local, fixed }
+        Self {
+            local,
+            fixed,
+            pending,
+        }
+    }
+
+    fn complete(self, goal: Goal, cache: &mut ErrorCache) -> Self {
+        let Some(paths) = &self.pending else {
+            return self;
+        };
+        let shared = Self::union(
+            paths
+                .values()
+                .map(|[client, server]| client.clone().common(server.clone(), goal, cache)),
+        );
+        Self::union([self, shared].into_iter())
+    }
+
+    fn choose(id: usize, mut pair: [Self; 2], goal: Goal, cache: &mut ErrorCache) -> Self {
+        for branch in &mut pair {
+            branch.pending = None;
+        }
+        let [client, server] = &pair;
+        let mut shared = client.clone().common(server.clone(), goal, cache);
+        if client != server {
+            shared.pending = Some(Rc::new(BTreeMap::from([(id, pair)])));
+        }
+        shared
     }
 
     // Factor out common roots before intersecting the remaining paths.
@@ -199,7 +244,11 @@ impl Output {
                 .copied()
                 .filter(|&i| Goal::Contains(i).satisfied(&self)),
         );
-        Self { local, fixed }
+        Self {
+            local,
+            fixed,
+            pending: None,
+        }
     }
 
     fn collect(self) -> Rc<Matches> {
@@ -211,14 +260,9 @@ impl Output {
 struct RecursiveCache {
     filtered: Cache,
     ordinary: [FrontierCache; Evidence::COUNT],
-    layered: FrontierCache,
-    layered_possible: FrontierCache,
-    layered_possible_steps: RefCell<ErrorCache>,
-    definite: FrontierCache,
-    definite_steps: RefCell<ErrorCache>,
-    possible: FrontierCache,
-    possible_steps: RefCell<ErrorCache>,
-    mixins: [FrontierCache; 2],
+    layered: [FrontierCache; Evidence::COUNT],
+    definite_steps: [RefCell<ErrorCache>; 2],
+    possible_steps: [RefCell<ErrorCache>; 2],
     mixin_steps: [RefCell<ErrorCache>; 2],
 }
 
@@ -349,7 +393,7 @@ fn local_result(results: impl Iterator<Item = Option<bool>>, decisive: bool) -> 
 impl Step<'_> {
     fn needs_error_layers(&self) -> bool {
         match self {
-            Self::Union(args) => args.iter().any(|arg| arg.error_flow().branches),
+            Self::Union(args) => ErrorFlow::union(args).branches,
             Self::Root(_, arg, _) => arg.error_flow().branches,
             Self::Recursive(arg, _) => arg.needs_recursive_choices(false),
             _ => false,
@@ -450,6 +494,21 @@ struct ErrorFlow {
     branches: bool,
 }
 
+impl ErrorFlow {
+    fn union(args: &[Selector<'_>]) -> Self {
+        let mut flow = Self::default();
+        let mut parallel = false;
+        for arg in args {
+            let arm = arg.error_flow();
+            parallel |= flow.reaches_error && arm.reaches_error;
+            flow.branches |= arm.branches;
+            flow.reaches_error |= arm.reaches_error;
+        }
+        flow.branches |= parallel && args.iter().any(Selector::reads_error_value);
+        flow
+    }
+}
+
 impl Selector<'_> {
     fn any_step(&self, test: fn(&Step<'_>) -> bool) -> bool {
         self.steps.iter().any(|step| {
@@ -499,12 +558,9 @@ impl Selector<'_> {
                 }
                 Step::Root(_, arg, _) => flow = arg.error_flow(),
                 Step::Union(args) => {
-                    flow.branches = flow.reaches_error;
-                    for arg in args {
-                        let arm = arg.error_flow();
-                        flow.branches |= arm.branches;
-                        flow.reaches_error |= arm.reaches_error;
-                    }
+                    let arms = ErrorFlow::union(args);
+                    flow.branches = flow.reaches_error || arms.branches;
+                    flow.reaches_error |= arms.reaches_error;
                 }
                 _ => {}
             }
@@ -517,61 +573,80 @@ impl Selector<'_> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Evidence {
-    // Ordinary filters retain their meaning even when negation probes
-    // excluded edges or layering introduces choices for missing errors.
+enum ErrorEvidence {
     Ordinary,
-    OrdinaryPossible,
     // Probe optional traits on reached suppliers, retaining ordinary
     // client/server convergence on independent error paths.
     MixinPossible,
-    MixinPossibleWithEdges,
-    // Predicates on missing errors also probe unknown attributes.
     Definite,
     Possible,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Evidence {
+    errors: ErrorEvidence,
+    // Negation flips the edge bound without changing how errors are resolved.
+    include_excluded_edges: bool,
+}
+
 impl Evidence {
-    const COUNT: usize = Self::Possible as usize + 1;
+    const COUNT: usize = (ErrorEvidence::Possible as usize + 1) * 2;
+
+    const ORDINARY: Self = Self {
+        errors: ErrorEvidence::Ordinary,
+        include_excluded_edges: false,
+    };
+
+    const POSSIBLE: Self = Self {
+        errors: ErrorEvidence::Possible,
+        ..Self::ORDINARY
+    };
 
     fn is_ordinary(self) -> bool {
-        !matches!(self, Self::Definite | Self::Possible)
-    }
-
-    fn is_possible(self) -> bool {
-        matches!(
-            self,
-            Self::OrdinaryPossible | Self::MixinPossibleWithEdges | Self::Possible
+        !matches!(
+            self.errors,
+            ErrorEvidence::Definite | ErrorEvidence::Possible
         )
     }
 
+    fn allows_unknown_errors(self) -> bool {
+        self.errors == ErrorEvidence::Possible
+    }
+
     fn probes_mixins(self) -> bool {
-        self == Self::MixinPossible || self == Self::MixinPossibleWithEdges
+        matches!(self.errors, ErrorEvidence::MixinPossible)
     }
 
     fn allows_inherited_traits(self) -> bool {
-        self == Self::Possible || self.probes_mixins()
+        self.allows_unknown_errors() || self.probes_mixins()
     }
 
-    fn with_mixin_probe(self, probe: bool) -> Self {
-        match (self, probe) {
-            (Self::Ordinary, true) => Self::MixinPossible,
-            (Self::OrdinaryPossible, true) => Self::MixinPossibleWithEdges,
-            (Self::MixinPossible, false) => Self::Ordinary,
-            (Self::MixinPossibleWithEdges, false) => Self::OrdinaryPossible,
-            _ => self,
+    fn with_mixin_probe(mut self, probe: bool) -> Self {
+        if self.is_ordinary() {
+            self.errors = if probe {
+                ErrorEvidence::MixinPossible
+            } else {
+                ErrorEvidence::Ordinary
+            };
         }
+        self
     }
 
-    fn opposite(self) -> Self {
-        match self {
-            Self::Ordinary => Self::OrdinaryPossible,
-            Self::OrdinaryPossible => Self::Ordinary,
-            Self::MixinPossible => Self::MixinPossibleWithEdges,
-            Self::MixinPossibleWithEdges => Self::MixinPossible,
-            Self::Definite => Self::Possible,
-            Self::Possible => Self::Definite,
-        }
+    fn negate_errors(mut self) -> Self {
+        self.errors = match self.errors {
+            ErrorEvidence::Definite => ErrorEvidence::Possible,
+            ErrorEvidence::Possible => ErrorEvidence::Definite,
+            other => other,
+        };
+        self
+    }
+
+    fn edge_index(self) -> usize {
+        usize::from(self.include_excluded_edges)
+    }
+
+    fn index(self) -> usize {
+        self.errors as usize * 2 + self.edge_index()
     }
 }
 
@@ -597,7 +672,7 @@ enum Layer {
     Choices(States, Evidence, usize),
     Union(Vec<Vec<Self>>),
     Root(Seed, States, States),
-    Recursive(Rc<Recursion>),
+    Recursive(Rc<Recursion>, OnceCell<States>),
 }
 
 // One forward construction per selector position and starting frontier.
@@ -622,7 +697,7 @@ impl Recursion {
         if let Some((_, result)) = recent.iter().find(|(key, _)| *key == exits) {
             return result.clone();
         }
-        let result = self.closure(&exits, goal, &self.inputs, false);
+        let result = self.closure(&exits, goal, &States::new());
         if recent.len() == 2 {
             drop(recent.remove(0));
         }
@@ -637,22 +712,31 @@ impl Recursion {
         // Every unconditionally reached state can continue independently.
         // Collect its one-step answers directly instead of copying an entire
         // chain's suffix back to each predecessor.
-        let mut starts = (*self.inputs).clone();
+        Output::union(self.closure(suffix, goal, &self.inputs).into_values())
+    }
+
+    fn independent_exits(&self, inputs: &States) -> States {
+        let mut starts = inputs.clone();
+        let mut ends = States::new();
         for round in &self.rounds {
-            let next = Layer::unconditional(round, &starts);
-            starts.extend(next);
+            let next = Layer::unconditional(round, &starts, None);
+            starts.extend(&next);
+            ends.extend(next);
         }
-        let exits = self.ends.iter().map(|&s| (s, suffix[&s].clone())).collect();
-        Output::union(self.closure(&exits, goal, &starts, true).into_values())
+        ends
     }
 
     // A path can stop after any positive number of iterations. Feed the
     // suffix and already proven longer paths through each one-step relation
     // before intersecting client/server outcomes. Cycles add no witnesses
     // until some exit succeeds.
-    fn closure(&self, suffix: &Results, goal: Goal, starts: &States, aggregate: bool) -> Results {
+    fn closure(&self, suffix: &Results, goal: Goal, independent: &States) -> Results {
+        let mut stops = independent.clone();
+        if !independent.is_empty() {
+            stops.extend(self.independent_exits(independent));
+        }
         let mut reached = Results::new();
-        let mut exits = suffix.clone();
+        let mut exits: Results = self.ends.iter().map(|&s| (s, suffix[&s].clone())).collect();
         loop {
             let mut changed = false;
             for round in self.rounds.iter().rev() {
@@ -665,7 +749,7 @@ impl Recursion {
                         continue;
                     }
                     previous.local = set;
-                    if !(aggregate && starts.contains(&state))
+                    if !stops.contains(&state)
                         && let Some(exit) = exits.get_mut(&state)
                     {
                         *exit =
@@ -675,7 +759,16 @@ impl Recursion {
                 }
             }
             if !changed {
-                reached.retain(|state, _| starts.contains(state));
+                // These starts are guaranteed to be unioned at the caller.
+                // Route their collective answer through one such start.
+                if let Some(&first) = independent.first() {
+                    let shared = Output::union(stops.iter().filter_map(|s| reached.remove(s)));
+                    drop(reached.insert(first, shared));
+                }
+                reached.retain(|state, _| self.inputs.contains(state));
+                for &state in &*self.inputs {
+                    let _ = reached.entry(state).or_default();
+                }
                 return reached;
             }
         }
@@ -685,7 +778,7 @@ impl Recursion {
 impl Layer {
     // Follow only paths that introduce no assumptions. A split replaces a
     // fresh state with two pinned states; neither is independently reachable.
-    fn unconditional(layers: &[Self], starts: &States) -> States {
+    fn unconditional(layers: &[Self], starts: &States, aggregate: Option<&ErrorCache>) -> States {
         let mut current = None;
         for layer in layers {
             let inputs = current.as_ref().unwrap_or(starts);
@@ -696,18 +789,46 @@ impl Layer {
                     .flat_map(|(_, path)| path.iter().copied())
                     .collect(),
                 Self::Choices(..) => continue,
-                Self::Union(arms) => arms
-                    .iter()
-                    .flat_map(|arm| Self::unconditional(arm, inputs))
-                    .collect(),
+                Self::Union(arms) => {
+                    let ends = arms
+                        .iter()
+                        .flat_map(|arm| Self::unconditional(arm, inputs, aggregate))
+                        .collect();
+                    // A cached root must get its own exact continuation,
+                    // even when a sibling also reaches some of its exits.
+                    if aggregate.is_some_and(|cache| !cache.transient)
+                        && arms.iter().flatten().any(Self::has_root)
+                    {
+                        return States::new();
+                    }
+                    ends
+                }
                 Self::Root(_, sources, seeds) if !sources.is_disjoint(inputs) => seeds.clone(),
-                Self::Recursive(plan) if !plan.has_choices && plan.inputs.is_subset(inputs) => {
+                Self::Recursive(plan, independent)
+                    if !plan.has_choices && plan.inputs.is_subset(inputs) =>
+                {
+                    if aggregate.is_some() {
+                        drop(independent.set((*plan.inputs).clone()));
+                    }
                     plan.ends.clone()
                 }
-                Self::Root(..) | Self::Recursive(_) => States::new(),
+                Self::Recursive(plan, independent) if aggregate.is_some() => {
+                    let known = independent
+                        .get_or_init(|| plan.inputs.intersection(inputs).copied().collect());
+                    plan.independent_exits(known)
+                }
+                Self::Root(..) | Self::Recursive(..) => States::new(),
             });
         }
         current.unwrap_or_default()
+    }
+
+    fn has_root(&self) -> bool {
+        match self {
+            Self::Root(..) => true,
+            Self::Union(arms) => arms.iter().flatten().any(Self::has_root),
+            _ => false,
+        }
     }
 
     // The forward frontier already includes every uncached root's exits.
@@ -716,7 +837,7 @@ impl Layer {
     fn can_fold(&self, fold_roots: bool) -> bool {
         match self {
             Self::Paths(_) => true,
-            Self::Recursive(plan) => !plan.has_choices,
+            Self::Recursive(plan, _) => !plan.has_choices,
             Self::Union(arms) => arms
                 .iter()
                 .flatten()
@@ -748,7 +869,7 @@ impl Layer {
             layers = tail;
         }
         let output = match layers {
-            [Self::Recursive(plan), tail @ ..] => {
+            [Self::Recursive(plan, _), tail @ ..] => {
                 let resolved = (!tail.is_empty()).then(|| Self::resolve(tail, suffix, goal, cache));
                 plan.aggregate(resolved.as_ref().unwrap_or(suffix), goal)
             }
@@ -759,6 +880,7 @@ impl Layer {
                     arms.iter()
                         .map(|arm| Self::aggregate(arm, outputs, goal, cache)),
                 )
+                .complete(goal, cache)
             }
             _ => Output::union(Self::resolve(layers, suffix, goal, cache).into_values()),
         };
@@ -767,6 +889,7 @@ impl Layer {
             Output {
                 local: Rc::default(),
                 fixed: Fixed::from([(root, Rc::clone(shared))]),
+                pending: None,
             }
         } else {
             output
@@ -777,7 +900,7 @@ impl Layer {
         match self {
             Self::Choices(..) => true,
             Self::Union(arms) => arms.iter().flatten().any(Self::has_choices),
-            Self::Recursive(plan) => plan.has_choices,
+            Self::Recursive(plan, _) => plan.has_choices,
             Self::Paths(_) | Self::Root(..) => false,
         }
     }
@@ -787,7 +910,10 @@ impl Layer {
         for layer in layers.iter().rev() {
             let outputs = resolved.as_ref().unwrap_or(suffix);
             resolved = Some(match layer {
-                Self::Recursive(plan) => plan.resolve(outputs, goal),
+                Self::Recursive(plan, independent) => match independent.get() {
+                    Some(starts) if !starts.is_empty() => plan.closure(outputs, goal, starts),
+                    _ => plan.resolve(outputs, goal),
+                },
                 Self::Paths(paths) => paths
                     .iter()
                     .map(|(state, path)| {
@@ -810,6 +936,7 @@ impl Layer {
                                 Output {
                                     local: Rc::default(),
                                     fixed: fixed.clone(),
+                                    pending: None,
                                 },
                             )
                         })
@@ -822,6 +949,9 @@ impl Layer {
                             let previous = combined.entry(state).or_default();
                             *previous = Output::union([std::mem::take(previous), set].into_iter());
                         }
+                    }
+                    for output in combined.values_mut() {
+                        *output = std::mem::take(output).complete(goal, cache);
                     }
                     combined
                 }
@@ -837,7 +967,8 @@ impl Layer {
                             // Discharge only the assumption introduced here.
                             // A fresh traversal can return to the same vertex.
                             let assumed = frontier_index(*vertices, choice);
-                            if !evidence.is_possible() && output.local.contains(&assumed) {
+                            if !evidence.allows_unknown_errors() && output.local.contains(&assumed)
+                            {
                                 let local = Rc::make_mut(&mut output.local);
                                 let _ = local.remove(&assumed);
                                 let _ = local.insert(state.0);
@@ -846,10 +977,10 @@ impl Layer {
                         };
                         let client = branch("client");
                         let server = branch("server");
-                        let output = if evidence.is_possible() {
+                        let output = if evidence.allows_unknown_errors() {
                             Output::union([client, server].into_iter())
                         } else {
-                            client.common(server, goal, cache)
+                            Output::choose(state.0, [client, server], goal, cache)
                         };
                         (state, output)
                     })
@@ -864,13 +995,13 @@ impl Layer {
 // only the answer per assumption; root continuations are shared by all.
 struct Predicate<'a> {
     selector: Selector<'a>,
-    results: RefCell<BTreeMap<ErrorState, Option<bool>>>,
+    results: RefCell<BTreeMap<(ErrorState, bool), Option<bool>>>,
     // Keep only the latest binding generation for each input.
     binding_results: RefCell<BTreeMap<usize, (usize, bool)>>,
     ordinary: RefCell<BTreeMap<(usize, usize), bool>>,
     mixin_continuations: [RefCell<ErrorCache>; 2],
-    definite_continuations: RefCell<ErrorCache>,
-    possible_continuations: RefCell<ErrorCache>,
+    definite_continuations: [RefCell<ErrorCache>; 2],
+    possible_continuations: [RefCell<ErrorCache>; 2],
 }
 
 impl<'a> Predicate<'a> {
@@ -881,8 +1012,8 @@ impl<'a> Predicate<'a> {
             binding_results: RefCell::default(),
             ordinary: RefCell::default(),
             mixin_continuations: Default::default(),
-            definite_continuations: RefCell::default(),
-            possible_continuations: RefCell::default(),
+            definite_continuations: Default::default(),
+            possible_continuations: Default::default(),
         }
     }
 
@@ -891,7 +1022,7 @@ impl<'a> Predicate<'a> {
         *self
             .ordinary
             .borrow_mut()
-            .entry((i, evidence as usize))
+            .entry((i, evidence.index()))
             .or_insert_with(|| {
                 if evidence.probes_mixins() {
                     return goal.satisfied(&graph.resolve_errors(
@@ -899,7 +1030,7 @@ impl<'a> Predicate<'a> {
                         &self.selector.steps,
                         goal,
                         evidence,
-                        Some(&self.mixin_continuations[usize::from(evidence.is_possible())]),
+                        Some(&self.mixin_continuations[evidence.edge_index()]),
                     ));
                 }
                 goal.satisfied(&graph.evaluate(
@@ -912,37 +1043,51 @@ impl<'a> Predicate<'a> {
     }
 
     fn excludes(&self, graph: &Graph<'_>, i: usize, evidence: Evidence) -> bool {
+        !self.test(graph, i, false, self.negated_mode(graph, evidence))
+    }
+
+    fn negated_mode(&self, graph: &Graph<'_>, evidence: Evidence) -> Evidence {
         let probe = !evidence.probes_mixins()
             && graph.has_incomplete_mixins
             && self.selector.reads_traits();
-        let mode = graph.negated_evidence(evidence).with_mixin_probe(probe);
-        !self.test(graph, i, false, mode)
+        graph.negated_evidence(evidence).with_mixin_probe(probe)
     }
 
-    fn check(&self, graph: &Graph<'_>, state: ErrorState, goal: Goal) -> Option<bool> {
-        *self.results.borrow_mut().entry(state).or_insert_with(|| {
-            if let [step] = self.selector.steps.as_slice()
-                && step.is_single_filter()
-            {
-                return graph.error_filter(state, step);
-            }
-            let matches = |evidence, cache: &RefCell<ErrorCache>| {
-                goal.satisfied(&graph.resolve_errors(
-                    States::from([state]),
-                    &self.selector.steps,
-                    goal,
-                    evidence,
-                    Some(cache),
-                ))
-            };
-            if matches(Evidence::Definite, &self.definite_continuations) {
-                Some(true)
-            } else if matches(Evidence::Possible, &self.possible_continuations) {
-                None
-            } else {
-                Some(false)
-            }
-        })
+    fn check(
+        &self,
+        graph: &Graph<'_>,
+        state: ErrorState,
+        goal: Goal,
+        evidence: Evidence,
+    ) -> Option<bool> {
+        let edge = evidence.edge_index();
+        *self
+            .results
+            .borrow_mut()
+            .entry((state, evidence.include_excluded_edges))
+            .or_insert_with(|| {
+                if let [step] = self.selector.steps.as_slice()
+                    && step.is_single_filter()
+                {
+                    return graph.error_filter(state, step, evidence);
+                }
+                let matches = |errors, cache: &RefCell<ErrorCache>| {
+                    goal.satisfied(&graph.resolve_errors(
+                        States::from([state]),
+                        &self.selector.steps,
+                        goal,
+                        Evidence { errors, ..evidence },
+                        Some(cache),
+                    ))
+                };
+                if matches(ErrorEvidence::Definite, &self.definite_continuations[edge]) {
+                    Some(true)
+                } else if matches(ErrorEvidence::Possible, &self.possible_continuations[edge]) {
+                    None
+                } else {
+                    Some(false)
+                }
+            })
     }
 
     fn cached_binding(
@@ -1004,7 +1149,7 @@ impl Graph<'_> {
     ) -> Rc<Matches> {
         let (stream, tail) = selector.steps.split_at(selector.stream_len);
         if !stream.is_empty() {
-            let probe = (evidence != Evidence::Ordinary).then_some(evidence);
+            let probe = (evidence != Evidence::ORDINARY).then_some(evidence);
             current = Rc::new(variables::evaluate(self, stream, &current, probe));
         }
         self.apply_steps(tail, current, evidence)
@@ -1085,7 +1230,7 @@ impl Graph<'_> {
             };
             current = output.local;
             for (root, seed) in output.fixed {
-                let mut cache = selector.continuations[evidence as usize].borrow_mut();
+                let mut cache = selector.continuations[evidence.index()].borrow_mut();
                 let result = cache.entry(root).or_insert_with(|| {
                     // Existence allows different witnesses. Membership needs
                     // the full set because the requested vertex can vary.
@@ -1102,6 +1247,7 @@ impl Graph<'_> {
                         return Output {
                             local: Rc::default(),
                             fixed,
+                            pending: None,
                         };
                     }
                 }
@@ -1112,6 +1258,7 @@ impl Graph<'_> {
                 Output {
                     local: current,
                     fixed,
+                    pending: None,
                 },
                 recovered,
             ]
@@ -1127,9 +1274,9 @@ impl Graph<'_> {
                 .iter()
                 .filter_map(|&(target, _)| self.ids.get(target).copied())
                 .collect();
-            self.select(selector, Rc::new(candidates), Evidence::Ordinary)
+            self.select(selector, Rc::new(candidates), Evidence::ORDINARY)
         } else {
-            self.all(selector, Evidence::Ordinary)
+            self.all(selector, Evidence::ORDINARY)
         }
     }
 
@@ -1269,6 +1416,7 @@ impl Graph<'_> {
                             return Output {
                                 local: current,
                                 fixed,
+                                pending: None,
                             };
                         }
                     } else {
@@ -1288,6 +1436,7 @@ impl Graph<'_> {
         Output {
             local: Rc::new(visited),
             fixed,
+            pending: None,
         }
     }
 
@@ -1318,8 +1467,8 @@ impl Graph<'_> {
             goal,
             evidence,
             selector
-                .filter(|_| evidence == Evidence::Ordinary)
-                .map(|s| &s.error_continuations),
+                .filter(|_| evidence.errors == ErrorEvidence::Ordinary)
+                .map(|s| &s.error_continuations[evidence.edge_index()]),
         )
     }
 
@@ -1337,14 +1486,15 @@ impl Graph<'_> {
             ..ErrorCache::default()
         };
         let cache = cache.as_deref_mut().unwrap_or(&mut temporary);
-        let layers = self.error_layers(
-            &mut states,
-            steps,
-            evidence,
-            &cache.roots,
-            goal,
-            &mut Plans::new(),
-        );
+        let starts = states.clone();
+        let mut plans = Plans::new();
+        let layers =
+            self.error_layers(&mut states, steps, evidence, &cache.roots, goal, &mut plans);
+        // Track guaranteed inputs through the shared suffix once. A later
+        // split or nested union must not turn them into per-choice queries.
+        if !plans.is_empty() {
+            drop(Layer::unconditional(&layers, &starts, Some(cache)));
+        }
         Self::union_states(states, &layers, goal, cache, |state| state.0)
     }
 
@@ -1359,6 +1509,7 @@ impl Graph<'_> {
             return Output {
                 local: Rc::new(states.into_iter().map(index).collect()),
                 fixed: Fixed::new(),
+                pending: None,
             };
         }
         Layer::aggregate(layers, &Self::state_outputs(states, index), goal, cache)
@@ -1373,6 +1524,7 @@ impl Graph<'_> {
                     Output {
                         local: Rc::new(Matches::from([index(state)])),
                         fixed: Fixed::new(),
+                        pending: None,
                     },
                 )
             })
@@ -1406,7 +1558,9 @@ impl Graph<'_> {
     ) -> Rc<Recursion> {
         let inputs = Rc::new(inputs);
         let key = (
-            arg.error_continuations.borrow().position,
+            arg.error_continuations[evidence.edge_index()]
+                .borrow()
+                .position,
             Rc::clone(&inputs),
         );
         if let Some(plan) = plans.get(&key) {
@@ -1446,22 +1600,7 @@ impl Graph<'_> {
         steps: &[Step<'_>],
         evidence: Evidence,
         fixed: &Fixed,
-        goal: Goal,
-        plans: &mut Plans,
-    ) -> Vec<Layer> {
-        let recursion = steps
-            .iter()
-            .rposition(|step| matches!(step, Step::Recursive(..)));
-        self.build_layers(states, steps, evidence, fixed, (goal, recursion), plans)
-    }
-
-    fn build_layers(
-        &self,
-        states: &mut States,
-        steps: &[Step<'_>],
-        evidence: Evidence,
-        fixed: &Fixed,
-        (final_goal, recursion): (Goal, Option<usize>),
+        final_goal: Goal,
         plans: &mut Plans,
     ) -> Vec<Layer> {
         let mut layers = Vec::new();
@@ -1503,43 +1642,15 @@ impl Graph<'_> {
                 }
                 continue;
             }
-            // Keep independent starts out of per-endpoint resolution. Both
-            // frontiers own the full continuation, even when they converge.
-            // Partition once per sequence to bound duplicated suffix work.
-            if recursion.is_some_and(|last| index <= last)
-                && states.iter().any(|&s| self.is_fresh_error(s))
-                && states.iter().any(|&s| !self.is_fresh_error(s))
-            {
-                let (mut choices, mut unchanged): (States, States) = std::mem::take(states)
-                    .into_iter()
-                    .partition(|&s| self.is_fresh_error(s));
-                let mut resume = |inputs: &mut States| {
-                    self.build_layers(
-                        inputs,
-                        &steps[index..],
-                        evidence,
-                        fixed,
-                        (final_goal, None),
-                        plans,
-                    )
-                };
-                layers.push(Layer::Union(vec![
-                    resume(&mut unchanged),
-                    resume(&mut choices),
-                ]));
-                states.append(&mut unchanged);
-                states.append(&mut choices);
-                break;
-            }
             self.split_errors(states, evidence, &mut layers);
             let inputs = std::mem::take(states);
             if let Step::Recursive(arg, _) = step
-                && !evidence.is_possible()
+                && !evidence.allows_unknown_errors()
                 && arg.needs_recursive_choices(false)
             {
                 let plan = self.recursive_plan(inputs, arg, evidence, plans);
                 states.extend(plan.ends.iter().copied());
-                layers.push(Layer::Recursive(plan));
+                layers.push(Layer::Recursive(plan, OnceCell::new()));
             } else if let Step::Union(args) = step
                 && !args.is_empty()
             {
@@ -1574,8 +1685,8 @@ impl Graph<'_> {
                 let matched = if evidence.is_ordinary() && state.1.is_none() {
                     self.matches_filter(step, state.0, evidence)
                 } else {
-                    self.error_filter(state, step)
-                        .unwrap_or(evidence.is_possible())
+                    self.error_filter(state, step, evidence)
+                        .unwrap_or(evidence.allows_unknown_errors())
                 };
                 matched.then_some(state).into_iter().collect()
             } else if let Step::TopDown(args) = step {
@@ -1591,8 +1702,13 @@ impl Graph<'_> {
                                 arg.test(self, i, false, evidence)
                             };
                         }
-                        arg.check(self, (i, None), Goal::Exists)
-                            .unwrap_or(evidence.is_possible() != exclude)
+                        let mode = if exclude {
+                            self.negated_evidence(evidence)
+                        } else {
+                            evidence
+                        };
+                        arg.check(self, (i, None), Goal::Exists, mode)
+                            .unwrap_or(evidence.allows_unknown_errors() != exclude)
                     },
                 )
                 .into_iter()
@@ -1649,15 +1765,12 @@ impl Graph<'_> {
         start: ErrorState,
         evidence: Evidence,
     ) -> Output {
-        let (frontier, steps) = match evidence {
-            Evidence::Ordinary => (&cache.layered, &arg.error_continuations),
-            Evidence::OrdinaryPossible => (&cache.layered_possible, &cache.layered_possible_steps),
-            Evidence::MixinPossible | Evidence::MixinPossibleWithEdges => {
-                let i = usize::from(evidence.is_possible());
-                (&cache.mixins[i], &cache.mixin_steps[i])
-            }
-            Evidence::Definite => (&cache.definite, &cache.definite_steps),
-            Evidence::Possible => (&cache.possible, &cache.possible_steps),
+        let edge = evidence.edge_index();
+        let steps = match evidence.errors {
+            ErrorEvidence::Ordinary => &arg.error_continuations[edge],
+            ErrorEvidence::MixinPossible => &cache.mixin_steps[edge],
+            ErrorEvidence::Definite => &cache.definite_steps[edge],
+            ErrorEvidence::Possible => &cache.possible_steps[edge],
         };
         let advance = |current: Rc<Matches>, goal| {
             let mut states = current.iter().map(|&i| self.frontier_state(i)).collect();
@@ -1674,7 +1787,7 @@ impl Graph<'_> {
                 frontier_index(self.nodes.len(), state)
             })
         };
-        frontier.search(
+        cache.layered[evidence.index()].search(
             Rc::new(Matches::from([frontier_index(self.nodes.len(), start)])),
             Goal::Set,
             self.nodes.len(),
@@ -1682,7 +1795,7 @@ impl Graph<'_> {
         )
     }
 
-    fn error_filter(&self, state: ErrorState, step: &Step<'_>) -> Option<bool> {
+    fn error_filter(&self, state: ErrorState, step: &Step<'_>, evidence: Evidence) -> Option<bool> {
         let node = &self.nodes[state.0];
         match step {
             Step::Type(name) => Some(is_kind(node.kind, name)),
@@ -1691,29 +1804,29 @@ impl Graph<'_> {
                 None => attribute::alternatives(None, |scope| attr.matches_shape(node, scope)),
             },
             Step::Test(args) => local_result(
-                args.iter().map(|arg| arg.check(self, state, Goal::Exists)),
+                args.iter()
+                    .map(|arg| arg.check(self, state, Goal::Exists, evidence)),
                 true,
             ),
-            Step::Not(arg) => arg.check(self, state, Goal::Exists).map(|value| !value),
-            Step::In(arg) => arg.check(self, state, Goal::Contains(state.0)),
+            Step::Not(arg) => arg
+                .check(self, state, Goal::Exists, self.negated_evidence(evidence))
+                .map(|value| !value),
+            Step::In(arg) => arg.check(self, state, Goal::Contains(state.0), evidence),
             _ => None,
         }
     }
 
-    fn negated_evidence(&self, evidence: Evidence) -> Evidence {
-        if self.uncertain_edges.is_empty() {
-            evidence
-        } else {
-            evidence.opposite()
-        }
+    fn negated_evidence(&self, mut evidence: Evidence) -> Evidence {
+        evidence.include_excluded_edges ^= !self.uncertain_edges.is_empty();
+        evidence
     }
 
     fn matches_filter(&self, step: &Step<'_>, i: usize, evidence: Evidence) -> bool {
         if self.nodes[i].requires_error() {
             let mut choices = ["client", "server"]
                 .into_iter()
-                .map(|value| self.error_filter((i, Some(value)), step));
-            return if evidence.is_possible() {
+                .map(|value| self.error_filter((i, Some(value)), step, evidence));
+            return if evidence.allows_unknown_errors() {
                 choices.any(|choice| choice != Some(false))
             } else {
                 choices.all(|choice| choice == Some(true))
@@ -1722,7 +1835,7 @@ impl Graph<'_> {
         match step {
             Step::Type(name) => is_kind(self.nodes[i].kind, name),
             Step::Attribute(_) if self.nodes[i].requires_trait(MIXIN) => self
-                .error_filter((i, None), step)
+                .error_filter((i, None), step, evidence)
                 .unwrap_or(evidence.allows_inherited_traits()),
             Step::Attribute(attr) => attr.matches(&self.nodes[i], None),
             Step::Test(args) => args.iter().any(|arg| arg.test(self, i, false, evidence)),
@@ -1837,7 +1950,7 @@ impl Graph<'_> {
                 current = Rc::default();
             }
             Step::Recursive(arg, cache) => {
-                return cache.ordinary[evidence as usize].search(
+                return cache.ordinary[evidence.index()].search(
                     current,
                     goal,
                     self.nodes.len(),
@@ -1857,6 +1970,7 @@ impl Graph<'_> {
         Output {
             local: current,
             fixed,
+            pending: None,
         }
     }
 
@@ -1866,7 +1980,7 @@ impl Graph<'_> {
         cache: &'a RootCache,
         evidence: Evidence,
     ) -> &'a Rc<Matches> {
-        cache.seeds[evidence as usize].get_or_init(|| {
+        cache.seeds[evidence.index()].get_or_init(|| {
             if evidence.is_ordinary() && !evidence.probes_mixins() {
                 return self.all(arg, evidence);
             }
@@ -2303,7 +2417,7 @@ mod tests {
             if let Some(selector) = node.traits.as_deref().and_then(constraint) {
                 let steps = parser::parse(selector)
                     .unwrap_or_else(|at| panic!("{:?}: {selector} at {at}", node.id));
-                drop(graph.all(&steps, Evidence::Ordinary));
+                drop(graph.all(&steps, Evidence::ORDINARY));
             }
         }
     }

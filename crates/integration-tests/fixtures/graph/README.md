@@ -50,9 +50,16 @@ A declared unresolved operation satisfies
 `service:test(-[operation]-> operation)` and defeats its negation even
 when other errors block concrete repair. The placeholder cannot supply
 an operation's input or output. A target that needs the declared service
-operation must still match without invalid entity or operation relationships.
+operation must still match without invalid entity, operation, or map-key
+relationships. For a selector from `Api` through `Read` to a marked integer
+map key, pinned Java reports `TraitTarget` after the map key is changed to
+`String` and the missing operation is defined.
+An illegal `Unit` map key and relationships declared on a resource mixin
+also cannot supply this evidence.
 Targets that match without declared service operations keep their original
 result, even for another application of the same selector.
+Probing excluded edges under negation does not change the choices for an
+unresolved error's `@error` value.
 Excluded edges can still defeat negation during evidence checks. For
 `service:is(:test(-[operation]-> operation):test(-[resource]-> string), :not(-[operation]-> operation))`,
 an unresolved operation and a string in `resources` cannot make either
@@ -72,8 +79,9 @@ match `operation:not(<-[operation]- service)` during recovery.
 Assembly retries selectors against a concrete operation only when the broken direct service
 operation is the sole non-selector `Error` or `Danger`, including deferred
 graph and metadata findings.
-The binding must be authored locally, absent from all inherited operation
-sets and not shared with mixin consumers. The service must have no other
+The binding must have exactly one authored reference, including across
+repeated service declarations, and be absent from inherited operation sets
+and mixin consumers. The service must have no other
 effective operation, and exactly one operation
 must be an eligible target. Assembly copies the model, replaces the invalid
 edge and checks the corrected model's service, resource and operation

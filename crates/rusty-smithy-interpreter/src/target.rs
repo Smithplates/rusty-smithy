@@ -351,7 +351,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
             if (is_mixed || parents.is_some())
                 && let Some(previous) = local_names.insert(name, &member.name.span)
             {
-                let member_id = format!("{id}${}", member.name.value);
+                let member_id = format!("{id}${name}");
                 diagnostics.push(Diagnostic {
                     kind: DiagnosticKind::MemberCaseConflict(member_id.clone(), member_id),
                     primary: SourceRange::new(file.source, &member.name.span),
@@ -365,9 +365,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 rejections.record_member(name, &member.target, file, rejected_fields);
             }
             if rejected && inherited && parents.is_none() {
-                let _ = self
-                    .rejected_overrides
-                    .insert(format!("{id}${}", member.name.value));
+                let _ = self.rejected_overrides.insert(format!("{id}${name}"));
             }
             fields.push(ResolvedMember {
                 name: member.name.value.clone(),

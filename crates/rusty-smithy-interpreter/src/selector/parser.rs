@@ -152,11 +152,13 @@ impl<'a> Parser<'a> {
             }),
             steps,
             continuations: Box::default(),
-            error_continuations: super::ErrorCache {
-                position,
-                ..super::ErrorCache::default()
-            }
-            .into(),
+            error_continuations: [position; 2].map(|position| {
+                super::ErrorCache {
+                    position,
+                    ..super::ErrorCache::default()
+                }
+                .into()
+            }),
         }
     }
 

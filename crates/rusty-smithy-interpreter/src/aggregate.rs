@@ -190,7 +190,7 @@ impl ResolvedShape {
         target == UNIT && !matches!(self, Self::Union(_) | Self::Enum(..))
     }
 
-    fn is_map_key(&self, name: &str) -> bool {
+    pub(super) fn is_map_key(&self, name: &str) -> bool {
         matches!(self, Self::Map(_)) && name == "key"
     }
 }
