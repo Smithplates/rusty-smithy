@@ -10,10 +10,12 @@ use rusty_smithy_ast::{
 };
 
 mod aggregate;
+mod conflicts;
 mod defaults;
 mod diagnostic;
 mod entity;
 mod enums;
+mod graph;
 mod indexes;
 mod metadata;
 mod mixins;
@@ -151,6 +153,10 @@ impl Model {
     #[must_use]
     pub fn is_trait(&self, id: &str) -> bool {
         self.trait_kind(id).is_some()
+    }
+
+    fn is_applicable_trait(&self, id: &str) -> bool {
+        self.is_trait(id) && !self.is_mixin(id)
     }
 
     /// The Smithy type keyword of a public prelude trait or an effective user trait.
@@ -324,7 +330,7 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 /// Findings follow declaration indexing and mixin cycle checks, then each
 /// file's imports and source-ordered syntax diagnostics. Mixin expansion
 /// precedes enum values, aggregate constraints, defaults, the entity graph,
-/// indexes, trait values, resource bindings and metadata.
+/// indexes, trait values, resource bindings, declared trait conflicts and metadata.
 /// Default checks skip rejected member targets and
 /// suppress missing defaults when an explicit default failed to resolve.
 #[must_use]
@@ -618,10 +624,11 @@ struct ValidationSources {
     incomplete_traits: HashMap<String, HashSet<String>>,
     evidence: Vec<(String, String, traits::TraitEvidence)>,
     provisional_constraints: HashMap<String, HashSet<&'static str>>,
+    uncertain_member_suppliers: HashSet<String>,
     uncertain_exports: HashMap<String, HashSet<&'static str>>,
     defaults: defaults::Sources,
     enum_values: BTreeMap<String, SourceRange>,
-    indexes: indexes::IndexLocations,
+    io_uses: operation::IoUses,
     disputed: HashMap<String, HashSet<&'static str>>,
     conflicting_indexes: indexes::Conflicts,
     conflicting_policies: indexes::Conflicts,
@@ -768,8 +775,8 @@ fn assemble_model<'d, E>(
     let mut declarations = index_declarations(files, &mut folded_ids, emit)?;
     let mut raw_mixins = BTreeMap::new();
     let file_state = collect_file_state(files, &declarations, &mut raw_mixins, emit)?;
-    let parents = mixins::unique_parents(&raw_mixins);
-    let order = mixins::index(&parents, &mut declarations, emit)?;
+    let mut parents = mixins::unique_parents(&raw_mixins);
+    let order = mixins::index(&mut parents, &mut declarations, emit)?;
     let relationships = traits::Relationships::index(files, &file_state, &declarations);
     let early = relationships.early_roots(&parents, &declarations);
     let PreparedRoots {
@@ -788,12 +795,11 @@ fn assemble_model<'d, E>(
         &parents,
     );
     let mut resolver = target::Resolver::new(&declarations, folded_ids);
-    let mut io_uses = operation::IoUses::default();
     for (file_index, ((&(source, document), state), findings)) in
         files.iter().zip(&file_state).zip(&mut syntax).enumerate()
     {
         let file = state.resolver(file_index, source, &declarations, &traits, &relationships);
-        file.resolve_shapes(document, &mut resolver, &mut io_uses, findings);
+        file.resolve_shapes(document, &mut resolver, &mut sources.io_uses, findings);
     }
     // Target conflicts can reject annotations in any file. Settle the slots
     // before merging those annotations with independent member applies.
@@ -880,18 +886,15 @@ fn validate_relationships<'a, E>(
         |report| model.check_entity_graph(report),
         emit,
     )?;
-    model.check_indexes(
-        |id| expansion.target_range(id, declarations, rejected),
-        sources,
-        &checks.case_conflicts,
-        emit,
-    )?;
+    let location = |id: &str| expansion.target_range(id, declarations, rejected);
+    model.check_indexes(location, sources, &checks.case_conflicts, emit)?;
     model.check_trait_values(sources, checks.enums, emit)?;
     entities.check(
         declarations,
         |report| model.check_resource_bindings(report),
         emit,
-    )
+    )?;
+    model.check_conflicts(location, sources, emit)
 }
 
 fn validate_expansion<'a, E>(

@@ -303,3 +303,58 @@ For `@trait string note`, `@note(1) @mixin service Base {}` and
 value at the same position on both services. Rust reports the application
 once on `Base`. The [protocol index pass](../protocol-index) owns `idx`
 type and range diagnostics.
+
+## Declared conflicts
+
+`../assembly/Diagnostics.java conflicts.smithy` against the same pin reports
+`ERROR TraitConflict` at 13:16, 16:23 and 19:28. Java anchors the target.
+Rust reports one finding per target in absolute ID order, with sorted
+directed pairs and the later application linked to the earlier one. For
+`conflicts: [a, b]` on `a` and `@a @b` on a target, both retain the self-pair
+and the distinct pair. Java anchors the target; Rust uses the first sorted
+pair with distinct sites and falls back to the self-pair when it stands alone.
+
+For `@trait(conflicts: [enumValue]) structure custom {}` and
+`enum E { @custom A }`, pinned Java reports `TraitConflict` at `A`.
+Rust links `@custom` to `A`, including the original mixin member name
+when the value is inferred on an inherited member.
+With an incompatible `@mixin structure Bad {}` in the parent list, Java
+(`4a9450b5`) reports only `Model`. Rust reports `MixinKind` and retains
+the conflict for a local `A` or one supplied by a valid sibling mixin.
+An unresolved assignment or possible inherited override blocks inference.
+Java reports model errors for either ordering of a missing mixin and a valid
+enum mixin. Rust retains the inferred conflict for `[Missing, Base]`, where
+`Base` settles the value, and suppresses it for `[Base, Missing]`. Both let
+a later mixin's inferred value override an earlier explicit value.
+If a later mixin lacks the member, Rust keeps the conflict when its ancestor
+was rejected for kind or privacy. An unresolved ancestor reached through
+eligible mixins can still block inference. Java reports model errors for
+the rejected-kind and unresolved-ancestor examples. Both retain the conflict
+when the inaccessible ancestor has an unresolved `@mixin(localTraits: ...)`.
+Java also reports model errors when an enum mixes in prelude `String`. Rust
+keeps the invalid edge diagnostic and the settled conflict: a known prelude
+shape cannot supply an enum member. An unknown `smithy.api` ID still leaves
+the member uncertain, and a local enum mixin named `String` takes precedence.
+
+With `@custom @values(["valid"]) string S` and `apply S @values([Missing])`,
+Java reports the unresolved reference and a `TraitConflict` at `S`. Rust
+reports the conflict at `@values(["valid"])`, linked to `@custom`, and checks
+the combined list evidence once.
+
+Both retain known conflicts when a syntactic ID in `conflicts` is missing
+and report the missing reference. Rust omits pairs involving an application
+rejected because the trait definition is a mixin; Java also reports the conflict.
+
+With mixins `A { x: String }` and `B { x: Integer }`, `structure Child with
+[A B] {}` followed by `apply Child$x { @required @recommended }` produces
+only `Model` in pinned Java and only `MixinConflict` in Rust. With
+`structure Child with [A] { x: Integer }`, Java still reports only `Model`;
+Rust also checks the applied traits on the retained `String` member. Both
+report the trait conflict with `structure Child with [A] {}`.
+
+For an inline operation shape that inherits its own IO marker from a mixin,
+Java reports only `Model` if the inherited marker is a string. Rust also
+reports an invalid operation target if the opposite marker is present.
+It retains the inline role as the site for a custom conflict with the
+synthesized marker. Both report an unknown-member warning on the mixin
+if the inherited marker is an object with an unknown field.

@@ -12,7 +12,7 @@ use crate::{
     indexes::{IDX, is_constructible_trait},
     prelude,
     schema::{CONSTRAINTS, GapNodes},
-    traits::Relationships,
+    traits::{Origin, Relationships},
 };
 
 pub(super) const MIXIN: &str = "smithy.api#mixin";
@@ -29,13 +29,14 @@ type InheritedTraits<'a> = BTreeMap<&'a str, Option<Candidate<'a>>>;
 
 struct Candidate<'a> {
     value: Option<&'a Value>,
-    location: Option<&'a SourceRange>,
+    location: Option<&'a Origin>,
     incomplete: bool,
 }
 
 pub(super) struct Parent<'a> {
     pub(super) id: &'a str,
     position: usize,
+    cyclic: bool,
 }
 
 pub(super) fn unique_parents(raw: &BTreeMap<String, Vec<String>>) -> Parents<'_> {
@@ -49,6 +50,7 @@ pub(super) fn unique_parents(raw: &BTreeMap<String, Vec<String>>) -> Parents<'_>
                     seen.insert(parent).then_some(Parent {
                         id: parent,
                         position,
+                        cyclic: false,
                     })
                 })
                 .collect();
@@ -58,12 +60,12 @@ pub(super) fn unique_parents(raw: &BTreeMap<String, Vec<String>>) -> Parents<'_>
 }
 
 fn order<'a, E>(
-    parents: &Parents<'a>,
+    parents: &mut Parents<'a>,
     mut cycle: impl FnMut(&str, &Parent<'_>) -> Result<(), E>,
 ) -> Result<Vec<&'a str>, E> {
     let mut complete = BTreeSet::new();
     let mut visiting = BTreeSet::new();
-    let mut blocked = BTreeSet::new();
+    let mut has_cycle = false;
     let mut ordered = Vec::new();
     for &start in parents.keys() {
         if complete.contains(start) {
@@ -79,26 +81,42 @@ fn order<'a, E>(
                         stack.push((parent.id, 0));
                     } else {
                         cycle(id, parent)?;
-                        let _ = blocked.insert(*id);
+                        has_cycle = true;
                     }
                 }
             } else {
                 let _ = visiting.remove(*id);
                 let _ = complete.insert(*id);
-                if blocked.contains(id) || parents[*id].iter().any(|p| blocked.contains(p.id)) {
-                    let _ = blocked.insert(*id);
-                } else {
-                    ordered.push(*id);
-                }
+                ordered.push(*id);
                 let _ = stack.pop();
             }
+        }
+    }
+    if has_cycle {
+        let mut reverse = HashMap::<_, Vec<_>>::new();
+        for (&child, bases) in parents.iter() {
+            for parent in bases {
+                reverse.entry(parent.id).or_default().push(child);
+            }
+        }
+        let mut cyclic = HashSet::new();
+        crate::graph::add_cyclic_nodes(
+            &ordered,
+            &reverse,
+            ordered.iter().copied().collect(),
+            &mut cyclic,
+            |_| true,
+        );
+        // Skip cyclic parents, but keep independent parents of cyclic owners.
+        for parent in parents.values_mut().flatten() {
+            parent.cyclic = cyclic.contains(parent.id);
         }
     }
     Ok(ordered)
 }
 
 pub(super) fn index<'a, E>(
-    parents: &Parents<'a>,
+    parents: &mut Parents<'a>,
     declarations: &mut Declarations<'_>,
     emit: &mut Emit<'_, E>,
 ) -> Result<Vec<&'a str>, E> {
@@ -130,7 +148,8 @@ fn index_members(
     for &id in ordered {
         let mut names = HashSet::new();
         for parent in &parents[id] {
-            if accepted(id, parent.id)
+            if !parent.cyclic
+                && accepted(id, parent.id)
                 && let Some(base) = declarations.get(parent.id)
             {
                 names.extend(base.inherited.iter().copied());
@@ -322,7 +341,7 @@ pub(super) fn expand<'a>(
     relationships: &Relationships<'_>,
     rejected: &mut HashSet<String>,
 ) -> Expansion<'a> {
-    // Cycles are absent from `ordered`; failed parents also leave consumers incomplete.
+    // Cyclic and failed parents leave consumers incomplete.
     let mut incomplete: HashSet<_> = parents.keys().copied().collect();
     let mut members = Vec::new();
     let mut diagnostics = Vec::new();
@@ -554,7 +573,7 @@ pub(super) fn inherit_shape_traits(
         };
         let mut inherited = InheritedTraits::new();
         let mut constraints = ProvisionalConstraints::default();
-        for &Parent { id: parent, .. } in &parents[id] {
+        for &Parent { id: parent, .. } in parents[id].iter().filter(|edge| !edge.cyclic) {
             let Some(parent_kind) = keyword(parent) else {
                 constraints.missing(&include);
                 continue;
@@ -569,7 +588,7 @@ pub(super) fn inherit_shape_traits(
             {
                 let exports = |id: &str| include(id) && !local.contains(id);
                 merge_candidates(&mut inherited, Some(values), parent, sources, exports);
-                constraints.inherit(parent, Some(values), sources, exports);
+                constraints.inherit(parent, sources, exports, |id| values.contains_key(id));
                 if let Some(uncertain) = sources.uncertain_exports.get(parent) {
                     constraints.missing(|id| {
                         include(id)
@@ -643,8 +662,8 @@ impl Model {
         &mut self,
         parents: &BTreeMap<String, Vec<String>>,
     ) -> Result<(), Kind> {
-        let parents = unique_parents(parents);
-        let ordered = order(&parents, |_, parent| {
+        let mut parents = unique_parents(parents);
+        let ordered = order(&mut parents, |_, parent| {
             Err(Kind::MixinCycle(parent.id.into()))
         })?;
         let mut sources = ValidationSources::default();
@@ -768,9 +787,12 @@ impl Model {
         let is_private = |target: &str, namespace: &str| {
             self.is_target_private_from(target, namespace) || is_directly_private(target, namespace)
         };
-        for (position, &Parent { id: parent, .. }) in parents.iter().enumerate() {
+        for (position, edge) in parents.iter().enumerate().filter(|(_, edge)| !edge.cyclic) {
+            let parent = edge.id;
             let Some(base) = self.shapes.get(parent) else {
-                inheritance.last_missing_parent = Some(inheritance.parents.len());
+                if !crate::is_prelude_id(parent) {
+                    inheritance.last_missing_parent = Some(inheritance.parents.len());
+                }
                 report(position, Kind::UnknownTarget(parent.into()))?;
                 continue;
             };
@@ -778,7 +800,7 @@ impl Model {
             match exclusions.get(parent) {
                 Some(MixinMarker::Invalid) => continue,
                 Some(MixinMarker::Unresolved) => {
-                    if base.keyword() == local.keyword() {
+                    if base.keyword() == local.keyword() && !is_private(parent, namespace(id)) {
                         inheritance.last_missing_parent = Some(inheritance.parents.len());
                     }
                     continue;
@@ -863,8 +885,15 @@ impl Model {
         inheritance: &Inheritance<'_>,
         sources: &mut ValidationSources,
     ) {
-        if sources.defaults.incomplete_mixins.contains(id) {
+        // Only eligible edges can pass on uncertainty about additional members.
+        if inheritance.last_missing_parent.is_some()
+            || inheritance
+                .parents
+                .iter()
+                .any(|&parent| sources.uncertain_member_suppliers.contains(parent))
+        {
             inheritance.record_provisional_member_constraints(self, id, sources);
+            let _ = sources.uncertain_member_suppliers.insert(id.into());
         }
         let mut member_traits = BTreeMap::<String, InheritedTraits<'_>>::new();
         for parent in &inheritance.parents {
@@ -925,7 +954,7 @@ fn apply_inherited_fields(
 #[derive(Default)]
 struct InheritedApplications {
     values: Traits,
-    locations: Vec<(String, SourceRange)>,
+    locations: BTreeMap<String, Origin>,
     incomplete: HashSet<String>,
     failures: Vec<String>,
 }
@@ -937,12 +966,23 @@ impl InheritedApplications {
         traits: &mut BTreeMap<String, Traits>,
         sources: &mut ValidationSources,
     ) {
-        if self.values.is_empty() && self.failures.is_empty() && self.incomplete.is_empty() {
+        if self.values.is_empty()
+            && self.locations.is_empty()
+            && self.failures.is_empty()
+            && self.incomplete.is_empty()
+        {
             return;
         }
         let target = target.into();
         for id in self.failures {
             sources.record_failure(&id, target.clone());
+        }
+        if !self.locations.is_empty() {
+            sources
+                .origins
+                .entry(target.clone())
+                .or_default()
+                .extend(self.locations);
         }
         if !self.incomplete.is_empty() {
             sources
@@ -953,15 +993,6 @@ impl InheritedApplications {
         }
         if self.values.is_empty() {
             return;
-        }
-        for (id, location) in self.locations {
-            drop(
-                sources
-                    .indexes
-                    .entry(id)
-                    .or_default()
-                    .insert(target.clone(), location),
-            );
         }
         traits.entry(target).or_default().extend(self.values);
     }
@@ -985,6 +1016,7 @@ impl Inheritance<'_> {
         let Some(shape) = model.shapes.get(id) else {
             return;
         };
+        let is_string_enum = matches!(shape, ResolvedShape::Enum(EnumKind::String, _));
         let parents: Vec<_> = self
             .parents
             .iter()
@@ -1006,13 +1038,18 @@ impl Inheritance<'_> {
                 }
                 if fields.contains(member.name.as_str()) {
                     let parent_member = format!("{parent}${}", member.name);
+                    let values = model.traits.get(&parent_member);
                     constraints.inherit(
                         &parent_member,
-                        model.traits.get(&parent_member),
                         sources,
                         |_| true,
+                        // String enum members supply a value even before inference.
+                        |id| {
+                            (id == ENUM_VALUE && is_string_enum)
+                                || values.is_some_and(|values| values.contains_key(id))
+                        },
                     );
-                } else if sources.defaults.incomplete_mixins.contains(*parent) {
+                } else if sources.uncertain_member_suppliers.contains(*parent) {
                     constraints.missing(|_| true);
                 }
             }
@@ -1042,17 +1079,16 @@ impl ProvisionalConstraints {
     fn inherit(
         &mut self,
         parent: &str,
-        values: Option<&Traits>,
         sources: &ValidationSources,
         include: impl Fn(&str) -> bool,
+        is_applied: impl Fn(&str) -> bool,
     ) {
         let status = sources.constraint_status(parent);
         let provisional = sources.provisional_constraints.get(parent);
         for id in inherited_constraints().filter(|id| include(id)) {
             if provisional.is_some_and(|traits| traits.contains(id)) {
                 let _ = self.0.insert(id);
-            } else if status.has_failed(id) || values.is_some_and(|values| values.contains_key(id))
-            {
+            } else if status.has_failed(id) || is_applied(id) {
                 let _ = self.0.remove(id);
             }
         }
@@ -1084,31 +1120,48 @@ fn resolve_inherited_traits(
     }
     let mut applications = InheritedApplications::default();
     for (id, candidate) in inherited {
-        if local.is_some_and(|local| local.contains_key(id))
-            || sources.is_disputed(target, id)
-            || sources.constraint_status(target).has_failed(id)
-        {
+        if sources.is_disputed(target, id) || sources.constraint_status(target).has_failed(id) {
             continue;
         }
-        if let Some(Candidate {
+        let has_local = local.is_some_and(|local| local.contains_key(id));
+        let Some(Candidate {
             value,
             location,
             incomplete,
         }) = candidate
-        {
+        else {
+            if !has_local {
+                applications.failures.push(id.to_owned());
+            }
+            continue;
+        };
+        if has_local {
+            // Keep the seeded IO value. Only an inherited marker object can
+            // replace its site; unknown fields still warn on the mixin.
+            if !matches!(value, Some(Value::Object(_)))
+                || location.is_none_or(|site| site.is_synthetic)
+                || !sources
+                    .origins
+                    .get(target)
+                    .and_then(|values| values.get(id))
+                    .is_some_and(|site| site.is_synthetic)
+            {
+                continue;
+            }
+        } else {
             if let Some(value) = value {
                 drop(applications.values.insert(id.to_owned(), value.clone()));
             }
             if incomplete {
                 let _ = applications.incomplete.insert(id.to_owned());
             }
-            if let Some(location) = location {
+        }
+        if let Some(location) = location {
+            drop(
                 applications
                     .locations
-                    .push((id.to_owned(), location.clone()));
-            }
-        } else {
-            applications.failures.push(id.to_owned());
+                    .insert(id.to_owned(), location.inherited()),
+            );
         }
     }
     applications
@@ -1125,9 +1178,9 @@ fn merge_candidates<'a>(
     for (id, value) in values.into_iter().flatten() {
         if id != MIXIN && include(id) {
             let location = sources
-                .indexes
-                .get(id)
-                .and_then(|ranges| ranges.get(parent));
+                .origins
+                .get(parent)
+                .and_then(|values| values.get(id));
             let candidate = is_constructible_trait(id, value).then_some(Candidate {
                 value: Some(value),
                 location,

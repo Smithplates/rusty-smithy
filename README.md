@@ -24,8 +24,8 @@ documentation groups produce warnings.
 Assembly and interchange check merged trait values against user definitions
 and the generated prelude, including required fields, enum values, unions,
 sparse collections, length and range. Unknown structure fields warn;
-unknown union members fail. Selectors, trait conflicts between different
-traits and specialized validators are separate work.
+unknown union members fail. Declared trait conflicts are checked after mixin
+expansion. Selectors and specialized validators are separate work.
 See the [trait value comparison](crates/integration-tests/fixtures/traits#trait-values).
 `@pattern` uses a backtracking ECMAScript engine without a match-time limit.
 When processing untrusted models, run validation in a process with a time limit.

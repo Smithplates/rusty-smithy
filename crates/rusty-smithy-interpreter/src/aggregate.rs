@@ -615,28 +615,7 @@ fn add_cycles<'a>(
             }
         }
     }
-    let mut component = Vec::new();
-    for root in finished.into_iter().rev() {
-        if !visited.remove(root) {
-            continue;
-        }
-        component.clear();
-        component.push(root);
-        let mut cursor = 0;
-        while let Some(&id) = component.get(cursor) {
-            cursor += 1;
-            if let Some(parents) = reverse.get(id) {
-                for &parent in parents {
-                    if visited.remove(parent) {
-                        component.push(parent);
-                    }
-                }
-            }
-        }
-        if component.len() > 1 || edges.get(root).is_some_and(|next| next.contains(&root)) {
-            invalid.extend(component.iter().copied().filter(|id| should_report(id)));
-        }
-    }
+    crate::graph::add_cyclic_nodes(&finished, &reverse, visited, invalid, should_report);
 }
 
 fn is_required(traits: Option<&Traits>) -> bool {

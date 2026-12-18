@@ -65,7 +65,15 @@ pub(super) fn assemble_metadata<E>(
             let StatementKind::Metadata { key, value } = &statement.kind else {
                 continue;
             };
-            let Some(resolved) = resolve_node(source, value, Scope::Metadata, shapes, emit)? else {
+            let Some(resolved) = resolve_node(
+                source,
+                value,
+                Scope::Metadata,
+                shapes,
+                IdContext::Required,
+                emit,
+            )?
+            else {
                 // An invalid value cannot establish a definition or cause a conflict.
                 continue;
             };
@@ -168,14 +176,43 @@ impl MetadataValue {
     }
 }
 
+// Lazy relationship lookup and full lowering must agree on whether a missing
+// reference invalidates its application. Only direct conflict IDs are optional.
+#[derive(Clone, Copy)]
+pub(super) enum IdContext {
+    Required,
+    TraitDefinition,
+    Conflicts,
+    ConflictId,
+}
+
+impl IdContext {
+    pub(super) fn for_trait(id: &str) -> Self {
+        if id == crate::TRAIT_ID {
+            Self::TraitDefinition
+        } else {
+            Self::Required
+        }
+    }
+
+    fn descend(self, field: Option<&str>) -> Self {
+        match (self, field) {
+            (Self::TraitDefinition, Some("conflicts")) => Self::Conflicts,
+            (Self::Conflicts, None) => Self::ConflictId,
+            _ => Self::Required,
+        }
+    }
+}
+
 pub(super) fn resolve_node<E>(
     source: &str,
     node: &Node,
     scope: Scope<'_>,
     shapes: &Declarations<'_>,
+    context: IdContext,
     emit: &mut Emit<'_, E>,
 ) -> Result<Option<MetadataValue>, E> {
-    let node = lower_node(source, node, scope, shapes, emit)?;
+    let node = lower_node(source, node, scope, shapes, context, emit)?;
     Ok((node.gaps.is_empty() && !node.malformed).then_some(node.value))
 }
 
@@ -184,12 +221,14 @@ pub(super) fn lower_node<E>(
     node: &Node,
     scope: Scope<'_>,
     shapes: &Declarations<'_>,
+    context: IdContext,
     emit: &mut Emit<'_, E>,
 ) -> Result<LoweredNode, E> {
     let mut resolver = NodeResolver {
         source,
         scope,
         shapes,
+        context,
         emit,
         malformed: false,
         gaps: Vec::new(),
@@ -206,6 +245,7 @@ struct NodeResolver<'a, 'e, E> {
     source: &'a str,
     scope: Scope<'a>,
     shapes: &'a Declarations<'a>,
+    context: IdContext,
     emit: &'a mut Emit<'e, E>,
     malformed: bool,
     gaps: Vec<Vec<GapStep>>,
@@ -255,13 +295,21 @@ impl<E> NodeResolver<'_, '_, E> {
     ) -> Result<MetadataValue, E> {
         let (id, exists, import) = shape_id::resolve(value, self.scope, self.shapes);
         if !exists {
+            let context = path.iter().fold(self.context, |context, step| {
+                context.descend(match step {
+                    GapStep::Field(name) => Some(name),
+                    GapStep::Index(_) => None,
+                })
+            });
             let kind = match self.scope {
-                Scope::Metadata => DiagnosticKind::UnknownMetadataTarget(id),
-                Scope::File { .. } => DiagnosticKind::UnknownTraitValueTarget(id),
+                Scope::Metadata => DiagnosticKind::UnknownMetadataTarget(id.clone()),
+                Scope::File { .. } => DiagnosticKind::UnknownTraitValueTarget(id.clone()),
             };
             self.reject(kind, &node.span, import.map(|target| &target.span))?;
-            self.gaps.push(path.to_vec());
-            return Ok(MetadataValue::Null);
+            if !matches!(context, IdContext::ConflictId) {
+                self.gaps.push(path.to_vec());
+                return Ok(MetadataValue::Null);
+            }
         }
         Ok(MetadataValue::String(id))
     }
@@ -328,19 +376,28 @@ pub(super) fn can_lower_trait_node(
     node: &Node,
     scope: Scope<'_>,
     shapes: &Declarations<'_>,
+    context: IdContext,
     depth: usize,
 ) -> bool {
     match &node.kind {
         _ if exceeds_node_depth(node, depth) => false,
-        NodeKind::ShapeId(value) => shape_id::resolve(value, scope, shapes).1,
-        NodeKind::Array(values) => values
-            .iter()
-            .all(|value| can_lower_trait_node(value, scope, shapes, depth + 1)),
+        NodeKind::ShapeId(value) => {
+            matches!(context, IdContext::ConflictId) || shape_id::resolve(value, scope, shapes).1
+        }
+        NodeKind::Array(values) => values.iter().all(|value| {
+            can_lower_trait_node(value, scope, shapes, context.descend(None), depth + 1)
+        }),
         NodeKind::Object(entries) => {
             let mut first_keys = BTreeMap::new();
             entries.iter().all(|(key, value)| {
                 (entries.len() == 1 || duplicate_key(&mut first_keys, key).is_none())
-                    && can_lower_trait_node(value, scope, shapes, depth + 1)
+                    && can_lower_trait_node(
+                        value,
+                        scope,
+                        shapes,
+                        context.descend(Some(&key.value)),
+                        depth + 1,
+                    )
             })
         }
         _ => true,
@@ -583,6 +640,7 @@ mod tests {
             value,
             Scope::Metadata,
             &Declarations::new(),
+            super::IdContext::Required,
             &mut |_| Ok::<_, ()>(()),
         )
         .unwrap();

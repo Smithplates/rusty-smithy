@@ -313,7 +313,7 @@ fn incomplete_array_preserves_max_and_type(first: &str, second: &str, index: usi
 )]
 #[test_case(
     "@trait @sparse @uniqueItems list t { member: String }",
-    "[Missing,null]", &[];
+    "[Missing,null]", &["smithy.api#uniqueItems conflicts with smithy.api#sparse"];
     "unresolved item is not a duplicate of null"
 )]
 #[test_case(

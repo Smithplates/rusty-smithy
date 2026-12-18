@@ -307,7 +307,39 @@ impl ResolvedOperation {
     }
 }
 
-pub(super) type IoUses = BTreeMap<String, SourceRange>;
+#[derive(Default)]
+pub(super) struct IoUses {
+    first: BTreeMap<String, SourceRange>,
+    rejected_inline: BTreeMap<String, &'static str>,
+}
+
+impl IoUses {
+    pub(super) fn covers_conflict(
+        &self,
+        target: &str,
+        left: &str,
+        right: &str,
+        origins: &crate::traits::Origins,
+    ) -> bool {
+        let Some(&marker) = self.rejected_inline.get(target) else {
+            return false;
+        };
+        let other = if left == marker {
+            right
+        } else if right == marker {
+            left
+        } else {
+            return false;
+        };
+        matches!(
+            (marker, other),
+            (INPUT, OUTPUT | ERROR) | (OUTPUT, INPUT | ERROR)
+        ) && origins
+            .get(target)
+            .and_then(|values| values.get(marker))
+            .is_some_and(|origin| origin.is_synthetic)
+    }
+}
 
 pub(super) fn resolve<'d>(
     operation_id: &str,
@@ -346,6 +378,10 @@ pub(super) fn resolve<'d>(
             if let Err(kind) =
                 validate_target(role, &id, file.namespace, is_mixin, structure, trait_value)
             {
+                if inline.is_some() {
+                    let marker = if role == "input" { INPUT } else { OUTPUT };
+                    let _ = used.rejected_inline.insert(id.clone(), marker);
+                }
                 diagnostics.push(Diagnostic {
                     kind,
                     primary: location(),
@@ -357,14 +393,14 @@ pub(super) fn resolve<'d>(
                     return None;
                 }
             } else if is_io(|id| trait_value(id).is_some()) {
-                if let Some(first) = used.get(&id) {
+                if let Some(first) = used.first.get(&id) {
                     diagnostics.push(Diagnostic {
                         kind: DiagnosticKind::ReusedOperationIo(id.clone()),
                         primary: location(),
                         related: Some(first.clone()),
                     });
                 } else {
-                    drop(used.insert(id.clone(), location()));
+                    drop(used.first.insert(id.clone(), location()));
                 }
             }
             if let Some(shape) = inline {

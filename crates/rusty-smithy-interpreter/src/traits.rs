@@ -11,8 +11,8 @@ use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, FileState,
     MetadataValue as Value, Scope, SourceRange, TRAIT_ID, Traits, ValidationSources, defaults,
     enums,
-    indexes::{IDX, INDEXED},
-    metadata::{self, GapStep, LoweredNode},
+    indexes::IDX,
+    metadata::{self, GapStep, IdContext, LoweredNode},
     mixins::{MIXIN, Parents},
     operation, prelude,
     schema::{CONSTRAINTS, GapNodes},
@@ -72,7 +72,7 @@ impl TraitEvidence {
                 gaps: Vec::new(),
                 malformed: false,
             },
-            origin: Origin::new(location, file_index),
+            origin: Origin::new(location, file_index, false),
         }
     }
 }
@@ -190,6 +190,9 @@ impl ArrayEvidence {
 pub(super) struct Origin {
     pub first: SourceRange,
     pub order: (usize, usize),
+    pub is_synthetic: bool,
+    // Inherited values and values covered by combined evidence keep their sites.
+    pub check_retained_value: bool,
     // Starting element of each subsequent array application.
     appended: Vec<(usize, SourceRange)>,
 }
@@ -206,11 +209,23 @@ impl Origin {
         }
     }
 
-    fn new(first: SourceRange, file_index: usize) -> Self {
+    fn new(first: SourceRange, file_index: usize, is_synthetic: bool) -> Self {
         let order = (file_index, first.span.start);
         Self {
             first,
             order,
+            is_synthetic,
+            check_retained_value: true,
+            appended: Vec::new(),
+        }
+    }
+
+    pub(super) fn inherited(&self) -> Self {
+        Self {
+            first: self.first.clone(),
+            order: self.order,
+            check_retained_value: false,
+            is_synthetic: self.is_synthetic,
             appended: Vec::new(),
         }
     }
@@ -399,7 +414,13 @@ impl<'a> Relationships<'a> {
             .find_map(|(annotation, scope)| {
                 let node = annotation.value.as_ref();
                 if node.is_some_and(|node| {
-                    !metadata::can_lower_trait_node(node, scope, declarations, 0)
+                    !metadata::can_lower_trait_node(
+                        node,
+                        scope,
+                        declarations,
+                        IdContext::for_trait(id),
+                        0,
+                    )
                 }) {
                     return None;
                 }
@@ -481,6 +502,14 @@ fn check_before_merge(
 }
 
 impl Applications {
+    fn incomplete_evidence(&mut self, target: String, id: String) -> &mut PartialEvidence {
+        self.incomplete
+            .entry(target)
+            .or_default()
+            .entry(id)
+            .or_default()
+    }
+
     fn partial_conflict(&mut self, application: &Application) -> Option<&Origin> {
         let Application {
             target,
@@ -618,7 +647,7 @@ impl Applications {
                 .entry(id.clone())
                 .or_insert_with(|| ArrayEvidence {
                     length: 0,
-                    origin: Origin::new(location.clone(), file_index),
+                    origin: Origin::new(location.clone(), file_index, false),
                     supplemental: Vec::new(),
                 });
             if len != 0 {
@@ -633,16 +662,11 @@ impl Applications {
             }
             array.length += len;
         } else if let Some(node) = partial {
-            let evidence = self
-                .incomplete
-                .entry(target.clone())
-                .or_default()
-                .entry(id.clone())
-                .or_default();
+            let evidence = self.incomplete_evidence(target.clone(), id.clone());
             if !node.malformed {
                 evidence.applications.push(TraitEvidence {
                     node,
-                    origin: Origin::new(location.clone(), file_index),
+                    origin: Origin::new(location.clone(), file_index, false),
                 });
             }
         }
@@ -669,7 +693,7 @@ impl Applications {
                     marker.into(),
                     (
                         Value::Object(BTreeMap::new()),
-                        Origin::new(declaration.name_range(), declaration.file_index),
+                        Origin::new(declaration.name_range(), declaration.file_index, true),
                     ),
                 ));
             }
@@ -796,12 +820,7 @@ impl Applications {
                 // complete wire cannot settle them or displace a valid assignment.
                 if matches!(application.value, ApplicationValue::Complete(_)) {
                     if application.id == ENUM_VALUE {
-                        let _ = self
-                            .incomplete
-                            .entry(application.target)
-                            .or_default()
-                            .entry(application.id)
-                            .or_default();
+                        let _ = self.incomplete_evidence(application.target, application.id);
                     } else {
                         sources.record_failure(&application.id, application.target);
                     }
@@ -838,11 +857,13 @@ impl Applications {
                                 .insert(target, (file_index, location.clone())),
                         );
                     }
-                    let _ = entry.insert((value, Origin::new(location, file_index)));
+                    let _ = entry.insert((value, Origin::new(location, file_index, false)));
                 }
                 Entry::Occupied(mut entry) => {
                     let (previous, origin) = entry.get_mut();
-                    if let Err(value) = origin.merge(previous, value, &location, kind) {
+                    if origin.is_synthetic && *previous == value {
+                        *origin = Origin::new(location, file_index, false);
+                    } else if let Err(value) = origin.merge(previous, value, &location, kind) {
                         if entry.key() == MIXIN {
                             sources.dispute_exports(&target, Some((&entry.get().0, &value)));
                         }
@@ -888,7 +909,6 @@ impl Applications {
         let ValidationSources {
             defaults,
             enum_values,
-            indexes,
             origins,
             ..
         } = sources;
@@ -903,16 +923,6 @@ impl Applications {
                 ] {
                     if let Some((_, location)) = values.get(id) {
                         drop(spans.insert(target.clone(), location.first.clone()));
-                    }
-                }
-                for id in [IDX, INDEXED] {
-                    if let Some((_, location)) = values.get(id) {
-                        drop(
-                            indexes
-                                .entry(id.into())
-                                .or_default()
-                                .insert(target.clone(), location.first.clone()),
-                        );
                     }
                 }
                 let tracked = origins.entry(target.clone()).or_default();
@@ -933,11 +943,12 @@ impl Applications {
             for (id, array) in arrays {
                 let retained = traits.get(&target).and_then(|ids| ids.get(&id));
                 if let Some(evidence) = array.finish(retained) {
-                    // The merged list includes every complete contribution.
+                    // The combined evidence already covers the retained array.
                     if matches!(retained, Some(Value::Array(_)))
-                        && let Some(local) = origins.get_mut(&target)
+                        && let Some(origin) =
+                            origins.get_mut(&target).and_then(|ids| ids.get_mut(&id))
                     {
-                        drop(local.remove(&id));
+                        origin.check_retained_value = false;
                     }
                     let _ = sources
                         .incomplete_traits
@@ -1022,6 +1033,7 @@ impl File<'_> {
     fn trait_value(
         &self,
         node: Option<&Node>,
+        id: &str,
         kind: &str,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> ApplicationValue {
@@ -1032,11 +1044,17 @@ impl File<'_> {
                 _ => Value::Null,
             });
         };
-        let Ok(value) =
-            metadata::lower_node(self.source, node, self.scope, self.declarations, &mut |d| {
+        let Ok(value) = metadata::lower_node(
+            self.source,
+            node,
+            self.scope,
+            self.declarations,
+            IdContext::for_trait(id),
+            &mut |d| {
                 diagnostics.push(d);
                 Ok::<_, Infallible>(())
-            });
+            },
+        );
         if value.gaps.is_empty() && !value.malformed {
             ApplicationValue::Complete(value.value)
         } else {
@@ -1114,7 +1132,7 @@ impl File<'_> {
                 });
                 continue;
             }
-            let value = self.trait_value(annotation.value.as_ref(), kind, diagnostics);
+            let value = self.trait_value(annotation.value.as_ref(), &id, kind, diagnostics);
             applications.push(Application {
                 is_apply: false,
                 target: target.to_owned(),
@@ -1154,7 +1172,7 @@ impl File<'_> {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         let kind = "document";
-        let value = self.trait_value(Some(node), kind, diagnostics);
+        let value = self.trait_value(Some(node), id, kind, diagnostics);
         applications.push(Application {
             is_apply: false,
             target: target.to_owned(),

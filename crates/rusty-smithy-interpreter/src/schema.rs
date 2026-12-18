@@ -287,10 +287,10 @@ impl<'a> ValidationCache<'a> {
         text: &str,
         config: &BTreeMap<String, Value>,
     ) -> Option<String> {
-        let id = ShapeId::split(text);
-        if !is_valid_absolute_root_id(id.root) || !id.member.is_none_or(is_valid_identifier) {
-            return Some(format!("expected absolute shape ID, found {text:?}"));
-        }
+        let id = match absolute_id(text) {
+            Ok(id) => id,
+            Err(reason) => return Some(reason),
+        };
         if config.get("failWhenMissing") == Some(&Value::Boolean(true))
             && !model.schema(id.root).is_some_and(|shape| {
                 self.has_incomplete_members(shape.id)
@@ -455,9 +455,8 @@ impl Model {
         let mut ordered = Vec::new();
         for (target, traits) in &sources.origins {
             for (id, origin) in traits {
-                // Resolution and mixin expansion report their own findings.
-                if self.is_trait(id)
-                    && !self.is_mixin(id)
+                if origin.check_retained_value
+                    && self.is_applicable_trait(id)
                     && let Some(value) = self.schema_traits(target).get(id)
                 {
                     ordered.push((target, id, origin, value, &[][..]));
@@ -465,7 +464,7 @@ impl Model {
             }
         }
         for (target, id, evidence) in &sources.evidence {
-            if self.is_trait(id) && !self.is_mixin(id) {
+            if self.is_applicable_trait(id) {
                 ordered.push((
                     target,
                     id,
@@ -539,6 +538,18 @@ impl Model {
             visitor.invalid(reason)?;
         }
         visitor.visit(id, value, "$", 0, None)?;
+        if id == crate::TRAIT_ID
+            && let Value::Object(definition) = value
+            && let Some(Value::Array(conflicts)) = definition.get("conflicts")
+        {
+            for (index, item) in conflicts.iter().enumerate() {
+                if let Value::String(text) = item
+                    && let Err(reason) = absolute_id(text)
+                {
+                    visitor.invalid(format!("$.conflicts[{index}]: {reason}"))?;
+                }
+            }
+        }
         if id == ENUM
             && let Some(index) = visitor.cache.legacy_enum(value)
         {
@@ -941,6 +952,15 @@ impl ConstraintError<'_> {
                 actual,
             } => format!("{constraint} {name} {limit}, found {actual}"),
         }
+    }
+}
+
+fn absolute_id(text: &str) -> Result<ShapeId<'_>, String> {
+    let id = ShapeId::split(text);
+    if is_valid_absolute_root_id(id.root) && id.member.is_none_or(is_valid_identifier) {
+        Ok(id)
+    } else {
+        Err(format!("expected absolute shape ID, found {text:?}"))
     }
 }
 

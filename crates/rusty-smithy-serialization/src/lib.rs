@@ -193,6 +193,7 @@ fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String>
         .validate_defaults()
         .and_then(|()| model.validate_indexes())
         .and_then(|()| model.validate_trait_values())
+        .and_then(|()| model.validate_trait_conflicts())
         .map_err(|error| error.to_string())?;
     model
         .metadata

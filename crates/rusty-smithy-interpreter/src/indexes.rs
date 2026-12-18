@@ -16,8 +16,6 @@ const HEADER: &str = "smithy.api#eventHeader";
 const PAYLOAD: &str = "smithy.api#eventPayload";
 const STREAMING: &str = "smithy.api#streaming";
 pub(super) const TRACKED: [&str; 5] = [IDX, INDEXED, HEADER, PAYLOAD, STREAMING];
-// Trait ID, then target ID.
-pub(super) type IndexLocations = BTreeMap<String, BTreeMap<String, SourceRange>>;
 // Only constructible discarded applications need a selector check after mixin expansion.
 pub(super) type Conflicts = BTreeMap<String, Vec<SourceRange>>;
 
@@ -175,17 +173,15 @@ impl Model {
         case_conflicts: &MemberCaseConflicts<'_>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        let locations = &sources.indexes;
         self.visit_index_errors(case_conflicts, sources, &mut |id, kind| {
-            let locations = match kind {
-                Kind::IndexedTarget(_) | Kind::InvalidIndexedValue(_) => locations.get(INDEXED),
+            let marker = match kind {
+                Kind::IndexedTarget(_) | Kind::InvalidIndexedValue(_) => Some(INDEXED),
                 Kind::MissingIndex(_) => None,
-                _ => locations.get(IDX),
+                _ => Some(IDX),
             };
-            let primary = locations
-                .and_then(|ranges| ranges.get(id))
-                .cloned()
-                .unwrap_or_else(|| location(id));
+            let primary = marker
+                .and_then(|marker| sources.origins.get(id)?.get(marker))
+                .map_or_else(|| location(id), |origin| origin.first.clone());
             emit(Diagnostic {
                 kind,
                 primary,

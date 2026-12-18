@@ -29,11 +29,10 @@ fn integer_value(id: &str, value: Option<&MetadataValue>) -> Result<i32, Diagnos
 impl Model {
     pub(super) fn infer_enum_values(&mut self, sources: &ValidationSources) {
         for (root, shape) in &self.shapes {
-            if let ResolvedShape::Enum(EnumKind::String, members) = shape
-                && !sources.defaults.incomplete_mixins.contains(root)
-            {
+            if let ResolvedShape::Enum(EnumKind::String, members) = shape {
                 for member in members {
                     let id = format!("{root}${}", member.name);
+                    // A rejected mixin need not leave this member's value uncertain.
                     if !sources.constraint_status(&id).is_unavailable(ENUM_VALUE) {
                         let _ = self
                             .traits
@@ -78,7 +77,7 @@ impl Model {
                     continue;
                 }
                 let id = format!("{root}${}", member.name);
-                // An incomplete expansion cannot establish a value without a local assignment.
+                // Keep wire-value checks conservative even when trait presence is settled.
                 if member.target != UNIT
                     || sources.constraint_status(&id).is_unavailable(ENUM_VALUE)
                     || (!is_complete && !locations.contains_key(&id))
