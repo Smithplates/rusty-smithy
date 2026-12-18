@@ -657,7 +657,6 @@ fn rejects_invalid_applications(body: &str, expected: &str, kind: DiagnosticKind
 }
 
 #[test_case("tags", "[]", ""; "list")]
-#[test_case("externalDocumentation", "{}", ""; "map")]
 #[test_case("notes", "[]", "@trait list notes { member: String }"; "custom list")]
 #[test_case("attrs", "{}", "@trait map attrs { key: String value: String }"; "custom map")]
 #[test_case("note", "{}", "structure note {}\napply note @trait"; "structure")]
@@ -1052,7 +1051,7 @@ fn incompatible_non_traits_report_each_use_without_conflicts(
 #[test_case("use smithy.api#trait\napply Data @trait"; "imported marker")]
 #[test_case("string trait\napply Data @smithy.api#trait"; "absolute marker bypasses local shadow")]
 fn later_marker_resolves_in_its_own_file(body: &str) {
-    let caller = parse_document(&format!("{HEADER}@Data string S\nstring Data")).unwrap();
+    let caller = parse_document(&format!("{HEADER}@Data(\"ok\") string S\nstring Data")).unwrap();
     let marker =
         parse_document(&format!("namespace other\nuse example.traits#Data\n{body}")).unwrap();
     let model = assemble(&[("caller", &caller), ("marker", &marker)]).unwrap();
@@ -1090,7 +1089,7 @@ fn ineffective_later_marker_preserves_file_diagnostic_order(body: &str, last: &D
 #[test_case("1.0", false; "later marker enables equal applications")]
 #[test_case("2", true; "later marker enables real conflicts")]
 fn later_external_trait_marker_enables_merge(value: &str, conflicts: bool) {
-    let first = format!("{HEADER}apply S @Data(1e0)\nstring S\ninteger Data");
+    let first = format!("{HEADER}apply S @Data(1e0)\nstring S\nbigDecimal Data");
     let last = format!("{HEADER}apply S @Data({value})\napply Data @trait");
     let caller = parse_document(&first).unwrap();
     let marker = parse_document(&last).unwrap();
@@ -1363,7 +1362,7 @@ fn relationship_presence_requires_resolvable_trait_values(marker: &str, has_late
     let report = assemble_with_diagnostics(&files);
     let kinds: Vec<_> = report.diagnostics.iter().map(|d| d.kind.clone()).collect();
     let unresolved = DiagnosticKind::UnknownTraitValueTarget("example.traits#Missing".into());
-    let expected = match marker {
+    let mut expected = match marker {
         "output" => vec![
             DiagnosticKind::InvalidMemberTarget("example.traits#T".into()),
             unresolved,
@@ -1374,6 +1373,18 @@ fn relationship_presence_requires_resolvable_trait_values(marker: &str, has_late
         ],
         _ => vec![unresolved],
     };
+    let trait_id = format!("smithy.api#{marker}");
+    if has_later_marker {
+        expected.push(DiagnosticKind::TraitConflict {
+            target: "example.traits#T".into(),
+            trait_id: trait_id.clone(),
+        });
+    }
+    expected.push(DiagnosticKind::UnknownTraitField(
+        "example.traits#T".into(),
+        trait_id,
+        "$.extra".into(),
+    ));
     assert_eq!(kinds, expected);
     assert_eq!(
         assemble(&files).unwrap_err(),

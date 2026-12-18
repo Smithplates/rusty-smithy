@@ -30,13 +30,13 @@ pub(super) enum Scope<'a> {
     },
 }
 
-struct ShapeId<'a> {
-    root: &'a str,
-    member: Option<&'a str>,
+pub(super) struct ShapeId<'a> {
+    pub(super) root: &'a str,
+    pub(super) member: Option<&'a str>,
 }
 
 impl<'a> ShapeId<'a> {
-    fn split(id: &'a str) -> Self {
+    pub(super) fn split(id: &'a str) -> Self {
         let (root, member) = id
             .split_once('$')
             .map_or((id, None), |(root, name)| (root, Some(name)));

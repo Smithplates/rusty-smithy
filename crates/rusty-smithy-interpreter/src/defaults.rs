@@ -1,13 +1,13 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rusty_smithy_ast::timestamp;
 use rusty_smithy_parser::is_valid_number;
 
 use crate::{
-    CheckedEnums, Diagnostic, DiagnosticKind as Kind, Emit, EnumValues, MetadataValue as Value,
-    Model, ResolvedShape, SourceRange,
+    CheckedEnums, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
+    MetadataValue as Value, Model, ResolvedShape, SourceRange, ValidationSources,
     aggregate::{Aggregate, Origin},
-    metadata, prelude,
+    metadata, mixins, prelude,
 };
 
 pub(super) const ID: &str = "smithy.api#default";
@@ -16,7 +16,6 @@ pub(super) const ID: &str = "smithy.api#default";
 pub(super) struct Sources {
     pub(super) locations: BTreeMap<String, SourceRange>,
     pub(super) unresolved: HashSet<String>,
-    pub(super) failed_enum_values: HashSet<String>,
     pub(super) incomplete_mixins: HashSet<String>,
 }
 
@@ -49,14 +48,62 @@ impl Model {
     pub(super) fn check_defaults<E>(
         &self,
         ordered: &[(&str, Aggregate<'_>)],
-        defaults: &Sources,
+        sources: &ValidationSources,
         enum_values: &BTreeMap<&str, EnumValues<usize>>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
+        let defaults = &sources.defaults;
+        let mut discarded = HashMap::new();
+        for (id, key, evidence) in &sources.evidence {
+            if key == ID {
+                let root = id.split_once('$').map_or(id.as_str(), |(root, _)| root);
+                discarded
+                    .entry(root)
+                    .or_insert_with(Vec::new)
+                    .push((id, evidence));
+            }
+        }
         for (source, aggregate) in ordered {
             let Some((root, Origin::Named(origin))) = &aggregate.definition else {
                 continue;
             };
+            if let Some(mut values) = discarded.remove(root.as_str()) {
+                let shape = &self.shapes[root];
+                let members: HashMap<_, _> = shape
+                    .members()
+                    .iter()
+                    .map(|member| (member.name.as_str(), member.target.as_str()))
+                    .collect();
+                values.sort_unstable_by_key(|(_, evidence)| evidence.origin.order);
+                for (id, evidence) in values {
+                    let member = if let Some((_, name)) = id.split_once('$') {
+                        let Some(&target) = members.get(name) else {
+                            continue;
+                        };
+                        Some(target)
+                    } else {
+                        None
+                    };
+                    if let Some(kind) = self
+                        .forbids_aggregate_default(shape, mixins::namespace(root), member)
+                        .then(|| Kind::InvalidDefaultTarget(id.clone()))
+                        .or_else(|| {
+                            self.default_finding(
+                                id,
+                                member.unwrap_or(root),
+                                evidence.node.known_root(),
+                                enum_values,
+                            )
+                        })
+                    {
+                        emit(Diagnostic {
+                            kind,
+                            primary: evidence.origin.first.clone(),
+                            related: None,
+                        })?;
+                    }
+                }
+            }
             self.visit_defaults(root, defaults, enum_values, |index, id, kind| {
                 let primary = defaults.locations.get(id).cloned().unwrap_or_else(|| {
                     let span = origin.member_name_span(&self.shapes[root], index);
@@ -91,17 +138,17 @@ impl Model {
     ) -> Result<(), E> {
         let shape = &self.shapes[root];
         // Aggregate validation owns forbidden aggregate and member locations.
-        if !matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
+        let namespace = mixins::namespace(root);
+        if !self.forbids_aggregate_default(shape, namespace, None)
             && let Some(value) = self.default_value(root)
             && sources.is_default_known(root, root)
-            && let Some(kind) = self.default_finding(root, root, value, enum_values)
+            && let Some(kind) = self.default_finding(root, root, Some(value), enum_values)
         {
             report(None, root, kind)?;
         }
         let ResolvedShape::Structure(members) = shape else {
             return Ok(());
         };
-        let namespace = root.split_once('#').map_or("", |(namespace, _)| namespace);
         let mut names = HashSet::new();
         for (i, member) in members.iter().enumerate() {
             if !names.insert(member.name.to_ascii_lowercase())
@@ -115,8 +162,8 @@ impl Model {
                 continue;
             }
             let value = self.default_value(&id);
-            if let Some(kind) = value
-                .and_then(|value| self.default_finding(&id, &member.target, value, enum_values))
+            if value.is_some()
+                && let Some(kind) = self.default_finding(&id, &member.target, value, enum_values)
             {
                 let is_warning = matches!(kind, Kind::InvalidBlobEncoding(_));
                 report(Some(i), &id, kind)?;
@@ -134,7 +181,7 @@ impl Model {
     }
 
     fn default_value(&self, id: &str) -> Option<&Value> {
-        self.traits.get(id)?.get(ID)
+        self.schema_traits(id).get(ID)
     }
 
     fn member_default_mismatch(
@@ -146,8 +193,7 @@ impl Model {
         if matches!(value, Some(Value::Null)) {
             return None;
         }
-        let primitive = prelude::lookup(target).and_then(|shape| shape.primitive_default());
-        if let Some(required) = self.default_value(target).or(primitive.as_ref())
+        if let Some(required) = self.default_value(target)
             && !value.is_some_and(|v| metadata::are_equal(v, required))
         {
             return Some(Kind::DefaultMismatch(id.to_owned()));
@@ -159,7 +205,7 @@ impl Model {
         &self,
         id: &str,
         target: &str,
-        value: &Value,
+        value: Option<&Value>,
         enum_values: &BTreeMap<&str, EnumValues<T>>,
     ) -> Option<Kind> {
         let shape = self.shapes.get(target);
@@ -170,6 +216,7 @@ impl Model {
         if matches!(keyword, "operation" | "service" | "resource") {
             return Some(Kind::InvalidDefaultTarget(id.to_owned()));
         }
+        let value = value?;
         if let Some(kind) = check_number(id, value) {
             return Some(kind);
         }
@@ -177,41 +224,18 @@ impl Model {
             (Value::Null, _) => id != target,
             (_, Some(ResolvedShape::Enum(..))) => enum_values
                 .get(target)
-                .is_some_and(|values| values.allows_default(id, value)),
+                .is_some_and(|values| values.allows_value(id, value)),
             (Value::Array(items), _) => items.is_empty() && matches!(keyword, "list" | "document"),
             (Value::Object(items), _) => items.is_empty() && matches!(keyword, "map" | "document"),
-            (Value::Boolean(_), _) => matches!(keyword, "boolean" | "document"),
-            (Value::String(text), _) => match keyword {
-                // Pinned catalog enum members carry one unescaped string trait.
-                "enum" => catalog?.members.iter().any(|member| {
-                    member
-                        .traits
-                        .strip_prefix(r#"{"smithy.api#enumValue":""#)
-                        .and_then(|value| value.strip_suffix(r#""}"#))
-                        == Some(text)
-                }),
-                "blob" if !is_base64(text) => {
-                    return Some(Kind::InvalidBlobEncoding(id.to_owned()));
-                }
-                "string" | "blob" | "document" => true,
-                "timestamp" => is_timestamp_string(text),
-                "float" | "double" => matches!(text.as_str(), "Infinity" | "-Infinity" | "NaN"),
-                _ => false,
-            },
-            (Value::Number(text), _) => match keyword {
-                "byte" => text.parse::<i8>().is_ok(),
-                "short" => text.parse::<i16>().is_ok(),
-                "integer" => text.parse::<i32>().is_ok(),
-                "long" => text.parse::<i64>().is_ok(),
-                "bigInteger" => !text.contains(['.', 'e', 'E']),
-                "float" => text.parse::<f32>().is_ok_and(f32::is_finite),
-                "double" => text.parse::<f64>().is_ok_and(f64::is_finite),
-                "timestamp" => {
-                    metadata::is_number_within_bounds(text, "-62135596800", "253402300799.999")
-                }
-                "bigDecimal" | "document" => true,
-                _ => false,
-            },
+            (Value::String(_), _) if keyword == "enum" => catalog?.members.iter().any(|member| {
+                self.schema_traits(&format!("{target}${}", member.name))
+                    .get(ENUM_VALUE)
+                    == Some(value)
+            }),
+            (Value::String(text), _) if keyword == "blob" && base64_len(text).is_none() => {
+                return Some(Kind::InvalidBlobEncoding(id.to_owned()));
+            }
+            _ => is_scalar_value(keyword, value),
         };
         (!valid).then(|| Kind::InvalidDefaultValue(id.to_owned()))
     }
@@ -254,12 +278,47 @@ fn is_timestamp_string(text: &str) -> bool {
     }
 }
 
+pub(super) fn is_scalar_value(keyword: &str, value: &Value) -> bool {
+    match value {
+        Value::Boolean(_) => matches!(keyword, "boolean" | "document"),
+        Value::String(text) => match keyword {
+            "string" | "blob" | "document" => true,
+            "timestamp" => is_timestamp_string(text),
+            "float" | "double" => matches!(text.as_str(), "Infinity" | "-Infinity" | "NaN"),
+            _ => false,
+        },
+        Value::Number(text) => match keyword {
+            "float" => text.parse::<f32>().is_ok_and(f32::is_finite),
+            "double" => text.parse::<f64>().is_ok_and(f64::is_finite),
+            "timestamp" => {
+                !metadata::compare_numbers(text, "-62135596800").is_lt()
+                    && !metadata::compare_numbers(text, "253402300799.999").is_gt()
+            }
+            "bigDecimal" | "document" => true,
+            _ => is_integer_value(keyword, text),
+        },
+        _ => keyword == "document",
+    }
+}
+
+pub(super) fn is_integer_value(keyword: &str, text: &str) -> bool {
+    match keyword {
+        "byte" => text.parse::<i8>().is_ok(),
+        "short" => text.parse::<i16>().is_ok(),
+        "integer" => text.parse::<i32>().is_ok(),
+        "long" => text.parse::<i64>().is_ok(),
+        "bigInteger" => !text.contains(['.', 'e', 'E']),
+        _ => false,
+    }
+}
+
 // The Java decoder allows omitted padding but rejects partial or extra padding.
-fn is_base64(text: &str) -> bool {
+pub(super) fn base64_len(text: &str) -> Option<usize> {
     let data = text.trim_end_matches('=');
     let padding = text.len() - data.len();
-    matches!((data.len() % 4, padding), (0, 0) | (2, 0 | 2) | (3, 0 | 1))
+    (matches!((data.len() % 4, padding), (0, 0) | (2, 0 | 2) | (3, 0 | 1))
         && data
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')))
+    .then(|| data.len() / 4 * 3 + data.len() % 4 * 3 / 4)
 }

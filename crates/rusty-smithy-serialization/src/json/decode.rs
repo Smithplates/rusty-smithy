@@ -195,15 +195,10 @@ fn merge_applications(
     // Definitions can follow their applications. Replay the explicit values in
     // input order before inheriting traits.
     for (target, values) in applications {
-        let mut existing = match model.traits.entry(target) {
-            Entry::Vacant(entry) => {
-                let _ = entry.insert(values);
-                continue;
-            }
-            Entry::Occupied(entry) => entry,
-        };
+        let existing = model.traits.entry(target.clone()).or_default();
         for (id, value) in values {
-            match existing.get_mut().entry(id) {
+            let value = rusty_smithy_interpreter::normalize_trait_value(&id, value);
+            match existing.entry(id) {
                 Entry::Vacant(entry) => {
                     let _ = entry.insert(value);
                 }
@@ -215,11 +210,7 @@ fn merge_applications(
                         .or_else(|| prelude::lookup(entry.key()).map(|shape| shape.kind));
                     if !entry.get_mut().merge_trait(value, kind) {
                         let trait_id = entry.key().clone();
-                        return Err(DiagnosticKind::TraitConflict {
-                            target: existing.key().clone(),
-                            trait_id,
-                        }
-                        .to_string());
+                        return Err(DiagnosticKind::TraitConflict { target, trait_id }.to_string());
                     }
                 }
             }

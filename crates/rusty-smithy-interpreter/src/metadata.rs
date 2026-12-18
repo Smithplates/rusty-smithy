@@ -1,6 +1,9 @@
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, btree_map::Entry};
+use std::sync::Arc;
 
-use rusty_smithy_ast::{Document, Node, NodeKind, StatementKind};
+use rusty_smithy_ast::{Document, MAX_NODE_DEPTH, Node, NodeKind, SpannedText, StatementKind};
+use rusty_smithy_parser::is_valid_number;
 
 use crate::{Declarations, Diagnostic, DiagnosticKind, Emit, Scope, SourceRange, shape_id};
 
@@ -19,6 +22,36 @@ pub enum MetadataValue {
     Array(Vec<Self>),
     /// Values keyed by literal name.
     Object(BTreeMap<String, Self>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum NodeIssue<'a> {
+    Depth,
+    Number(&'a str),
+}
+
+pub(super) enum NodeStep<'a> {
+    Field(&'a str),
+    Index(usize),
+}
+
+#[derive(Clone)]
+pub(super) enum GapStep {
+    Field(Arc<str>),
+    Index(usize),
+}
+
+pub(super) struct LoweredNode {
+    pub value: MetadataValue,
+    // Null placeholders at these paths are for traversal only.
+    pub gaps: Vec<Vec<GapStep>>,
+    pub malformed: bool,
+}
+
+impl LoweredNode {
+    pub(super) fn known_root(&self) -> Option<&MetadataValue> {
+        (!self.malformed && !self.gaps.iter().any(Vec::is_empty)).then_some(&self.value)
+    }
 }
 
 pub(super) fn assemble_metadata<E>(
@@ -42,7 +75,7 @@ pub(super) fn assemble_metadata<E>(
                 }
                 Entry::Occupied(mut entry) => {
                     let (previous, first_source, first_span) = entry.get_mut();
-                    if !previous.merge(resolved, true) {
+                    if previous.merge(resolved, true).is_err() {
                         emit(Diagnostic {
                             kind: DiagnosticKind::MetadataConflict(key.value.clone()),
                             primary: SourceRange::new(source, &value.span),
@@ -60,6 +93,58 @@ pub(super) fn assemble_metadata<E>(
 }
 
 impl MetadataValue {
+    /// Validate number spellings and container nesting throughout a resolved node.
+    ///
+    /// # Errors
+    /// Returns the first invalid number or container beyond the nesting limit.
+    pub fn validate_node(&self) -> Result<(), String> {
+        self.visit_node_issues(0, &mut Vec::new(), &mut |_, issue| {
+            Err(match issue {
+                NodeIssue::Depth => DiagnosticKind::NodeDepthExceeded.to_string(),
+                NodeIssue::Number(text) => format!("invalid node number: {text}"),
+            })
+        })
+    }
+
+    pub(super) fn node_issue(&self, depth: usize) -> Option<NodeIssue<'_>> {
+        match self {
+            Self::Array(_) | Self::Object(_) if depth >= MAX_NODE_DEPTH => Some(NodeIssue::Depth),
+            Self::Number(text) if !is_valid_number(text) => Some(NodeIssue::Number(text)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn visit_node_issues<'a, E>(
+        &'a self,
+        depth: usize,
+        path: &mut Vec<NodeStep<'a>>,
+        report: &mut impl FnMut(&[NodeStep<'a>], NodeIssue<'a>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if let Some(issue) = self.node_issue(depth) {
+            return report(path, issue);
+        }
+        let mut visit_child = |step, child: &'a Self| {
+            path.push(step);
+            let result = child.visit_node_issues(depth + 1, path, report);
+            let _ = path.pop();
+            result
+        };
+        match self {
+            Self::Array(items) => {
+                for (index, child) in items.iter().enumerate() {
+                    visit_child(NodeStep::Index(index), child)?;
+                }
+            }
+            Self::Object(fields) => {
+                for (name, child) in fields {
+                    visit_child(NodeStep::Field(name), child)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Merge applications of the same trait using its Smithy type keyword.
     ///
     /// Concatenate list and set arrays. For other values, retain the original
@@ -67,16 +152,18 @@ impl MetadataValue {
     #[must_use]
     pub fn merge_trait(&mut self, other: Self, kind: Option<&str>) -> bool {
         self.merge(other, matches!(kind, Some("list" | "set")))
+            .is_ok()
     }
 
     /// Concatenate arrays when allowed, otherwise retain equal values. Leave conflicts unchanged.
-    pub(super) fn merge(&mut self, other: Self, concatenate_arrays: bool) -> bool {
+    pub(super) fn merge(&mut self, other: Self, concatenate_arrays: bool) -> Result<(), Self> {
         match (self, other) {
             (Self::Array(previous), Self::Array(values)) if concatenate_arrays => {
                 previous.extend(values);
-                true
+                Ok(())
             }
-            (previous, value) => are_equal(previous, &value),
+            (previous, value) if are_equal(previous, &value) => Ok(()),
+            (_, value) => Err(value),
         }
     }
 }
@@ -88,166 +175,275 @@ pub(super) fn resolve_node<E>(
     shapes: &Declarations<'_>,
     emit: &mut Emit<'_, E>,
 ) -> Result<Option<MetadataValue>, E> {
-    let mut valid = true;
-    let value = lower_node(node, &mut |value, span| {
-        let (id, exists, import) = shape_id::resolve(value, scope, shapes);
-        if !exists {
-            valid = false;
-            let kind = match scope {
-                Scope::Metadata => DiagnosticKind::UnknownMetadataTarget(id.clone()),
-                Scope::File { .. } => DiagnosticKind::UnknownTraitValueTarget(id.clone()),
-            };
-            emit(Diagnostic {
-                kind,
-                primary: SourceRange::new(source, span),
-                related: import.map(|target| SourceRange::new(source, &target.span)),
-            })?;
-        }
-        Ok::<_, E>(id)
-    })?;
-    Ok(valid.then_some(value))
+    let node = lower_node(source, node, scope, shapes, emit)?;
+    Ok((node.gaps.is_empty() && !node.malformed).then_some(node.value))
 }
 
-pub(super) fn has_resolved_ids(node: &Node, scope: Scope<'_>, shapes: &Declarations<'_>) -> bool {
+pub(super) fn lower_node<E>(
+    source: &str,
+    node: &Node,
+    scope: Scope<'_>,
+    shapes: &Declarations<'_>,
+    emit: &mut Emit<'_, E>,
+) -> Result<LoweredNode, E> {
+    let mut resolver = NodeResolver {
+        source,
+        scope,
+        shapes,
+        emit,
+        malformed: false,
+        gaps: Vec::new(),
+    };
+    let value = resolver.lower_node(node, &mut Vec::new())?;
+    Ok(LoweredNode {
+        value,
+        gaps: resolver.gaps,
+        malformed: resolver.malformed,
+    })
+}
+
+struct NodeResolver<'a, 'e, E> {
+    source: &'a str,
+    scope: Scope<'a>,
+    shapes: &'a Declarations<'a>,
+    emit: &'a mut Emit<'e, E>,
+    malformed: bool,
+    gaps: Vec<Vec<GapStep>>,
+}
+
+impl<E> NodeResolver<'_, '_, E> {
+    fn lower_node(&mut self, node: &Node, path: &mut Vec<GapStep>) -> Result<MetadataValue, E> {
+        Ok(match &node.kind {
+            _ if exceeds_node_depth(node, path.len()) => {
+                self.malformed = true;
+                self.reject(DiagnosticKind::NodeDepthExceeded, &node.span, None)?;
+                MetadataValue::Null
+            }
+            NodeKind::String(value) => MetadataValue::String(value.clone()),
+            NodeKind::Number(value) => MetadataValue::Number(value.clone()),
+            NodeKind::Boolean(value) => MetadataValue::Boolean(*value),
+            NodeKind::Null => MetadataValue::Null,
+            NodeKind::ShapeId(value) => self.resolve_id(value, node, path)?,
+            NodeKind::Array(values) => MetadataValue::Array(
+                values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, value)| self.lower_child(value, GapStep::Index(i), path))
+                    .collect::<Result<_, _>>()?,
+            ),
+            NodeKind::Object(entries) => MetadataValue::Object(self.lower_object(entries, path)?),
+        })
+    }
+
+    fn lower_child(
+        &mut self,
+        child: &Node,
+        step: GapStep,
+        path: &mut Vec<GapStep>,
+    ) -> Result<MetadataValue, E> {
+        path.push(step);
+        let result = self.lower_node(child, path);
+        drop(path.pop());
+        result
+    }
+
+    fn resolve_id(
+        &mut self,
+        value: &str,
+        node: &Node,
+        path: &[GapStep],
+    ) -> Result<MetadataValue, E> {
+        let (id, exists, import) = shape_id::resolve(value, self.scope, self.shapes);
+        if !exists {
+            let kind = match self.scope {
+                Scope::Metadata => DiagnosticKind::UnknownMetadataTarget(id),
+                Scope::File { .. } => DiagnosticKind::UnknownTraitValueTarget(id),
+            };
+            self.reject(kind, &node.span, import.map(|target| &target.span))?;
+            self.gaps.push(path.to_vec());
+            return Ok(MetadataValue::Null);
+        }
+        Ok(MetadataValue::String(id))
+    }
+
+    fn lower_object(
+        &mut self,
+        entries: &[(SpannedText, Node)],
+        path: &mut Vec<GapStep>,
+    ) -> Result<BTreeMap<String, MetadataValue>, E> {
+        let mut first_keys = BTreeMap::new();
+        let mut fields = BTreeMap::new();
+        for (key, value) in entries {
+            if matches!(self.scope, Scope::File { .. })
+                && entries.len() > 1
+                && let Some(first) = duplicate_key(&mut first_keys, key)
+            {
+                self.malformed = true;
+                self.reject(
+                    DiagnosticKind::DuplicateTraitObjectKey(key.value.clone()),
+                    &key.span,
+                    Some(&first.span),
+                )?;
+                continue;
+            }
+            let step = GapStep::Field(Arc::from(key.value.as_str()));
+            let value = self.lower_child(value, step, path)?;
+            drop(fields.insert(key.value.clone(), value));
+        }
+        Ok(fields)
+    }
+
+    fn reject(
+        &mut self,
+        kind: DiagnosticKind,
+        span: &std::ops::Range<usize>,
+        first: Option<&std::ops::Range<usize>>,
+    ) -> Result<(), E> {
+        (self.emit)(Diagnostic {
+            kind,
+            primary: SourceRange::new(self.source, span),
+            related: first.map(|span| SourceRange::new(self.source, span)),
+        })
+    }
+}
+
+fn exceeds_node_depth(node: &Node, depth: usize) -> bool {
+    depth >= MAX_NODE_DEPTH && matches!(node.kind, NodeKind::Array(_) | NodeKind::Object(_))
+}
+
+fn duplicate_key<'a>(
+    first_keys: &mut BTreeMap<&'a str, &'a SpannedText>,
+    key: &'a SpannedText,
+) -> Option<&'a SpannedText> {
+    match first_keys.entry(&key.value) {
+        Entry::Vacant(first) => {
+            let _ = first.insert(key);
+            None
+        }
+        Entry::Occupied(first) => Some(*first.get()),
+    }
+}
+
+pub(super) fn can_lower_trait_node(
+    node: &Node,
+    scope: Scope<'_>,
+    shapes: &Declarations<'_>,
+    depth: usize,
+) -> bool {
     match &node.kind {
+        _ if exceeds_node_depth(node, depth) => false,
         NodeKind::ShapeId(value) => shape_id::resolve(value, scope, shapes).1,
         NodeKind::Array(values) => values
             .iter()
-            .all(|value| has_resolved_ids(value, scope, shapes)),
-        NodeKind::Object(entries) => entries
-            .iter()
-            .all(|(_, value)| has_resolved_ids(value, scope, shapes)),
+            .all(|value| can_lower_trait_node(value, scope, shapes, depth + 1)),
+        NodeKind::Object(entries) => {
+            let mut first_keys = BTreeMap::new();
+            entries.iter().all(|(key, value)| {
+                (entries.len() == 1 || duplicate_key(&mut first_keys, key).is_none())
+                    && can_lower_trait_node(value, scope, shapes, depth + 1)
+            })
+        }
         _ => true,
     }
 }
 
-fn lower_node<E>(
-    node: &Node,
-    resolve: &mut impl FnMut(&str, &std::ops::Range<usize>) -> Result<String, E>,
-) -> Result<MetadataValue, E> {
-    Ok(match &node.kind {
-        NodeKind::String(value) => MetadataValue::String(value.clone()),
-        NodeKind::Number(value) => MetadataValue::Number(value.clone()),
-        NodeKind::Boolean(value) => MetadataValue::Boolean(*value),
-        NodeKind::Null => MetadataValue::Null,
-        NodeKind::ShapeId(value) => MetadataValue::String(resolve(value, &node.span)?),
-        NodeKind::Array(values) => MetadataValue::Array(
-            values
-                .iter()
-                .map(|value| lower_node(value, resolve))
-                .collect::<Result<_, _>>()?,
-        ),
-        NodeKind::Object(entries) => MetadataValue::Object(
-            entries
-                .iter()
-                .map(|(key, value)| Ok((key.value.clone(), lower_node(value, resolve)?)))
-                .collect::<Result<_, E>>()?,
-        ),
-    })
+pub(super) fn are_equal(left: &MetadataValue, right: &MetadataValue) -> bool {
+    compare_values(left, right).is_eq()
 }
 
-pub(super) fn are_equal(left: &MetadataValue, right: &MetadataValue) -> bool {
+pub(super) fn compare_values(left: &MetadataValue, right: &MetadataValue) -> Ordering {
+    use MetadataValue::{Array, Boolean, Null, Number, Object, String};
+
     match (left, right) {
-        (MetadataValue::Number(left), MetadataValue::Number(right)) => {
-            are_numbers_equal(left, right)
+        (Number(left), Number(right)) => compare_number_nodes(left, right),
+        (Array(left), Array(right)) => left
+            .iter()
+            .zip(right)
+            .map(|(left, right)| compare_values(left, right))
+            .find(|order| !order.is_eq())
+            .unwrap_or_else(|| left.len().cmp(&right.len())),
+        (Object(left), Object(right)) => compare_objects(left, right),
+        (String(left), String(right)) => left.cmp(right),
+        (Boolean(left), Boolean(right)) => left.cmp(right),
+        _ => {
+            let kind = |value: &MetadataValue| match value {
+                Null => 0,
+                Boolean(_) => 1,
+                Number(_) => 2,
+                String(_) => 3,
+                Array(_) => 4,
+                Object(_) => 5,
+            };
+            kind(left).cmp(&kind(right))
         }
-        (MetadataValue::Array(left), MetadataValue::Array(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(left, right)| are_equal(left, right))
-        }
-        (MetadataValue::Object(left), MetadataValue::Object(right)) => objects_equal(left, right),
-        _ => left == right,
     }
 }
 
-pub(super) fn objects_equal(
+pub(super) fn compare_objects(
     left: &BTreeMap<String, MetadataValue>,
     right: &BTreeMap<String, MetadataValue>,
-) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .all(|((left_key, left), (right_key, right))| {
-                left_key == right_key && are_equal(left, right)
-            })
+) -> Ordering {
+    left.iter()
+        .zip(right)
+        .map(|((left_key, left), (right_key, right))| {
+            left_key
+                .cmp(right_key)
+                .then_with(|| compare_values(left, right))
+        })
+        .find(|order| !order.is_eq())
+        .unwrap_or_else(|| left.len().cmp(&right.len()))
 }
 
 #[derive(Debug)]
-struct NumberParts<'a> {
+pub(super) struct NumberParts<'a> {
     is_decimal: bool,
     is_negative: bool,
-    coefficient: String,
+    digits: String,
     exponent: &'a str,
+    exponent_sign: i8,
     power_offset: i128,
 }
 
 impl<'a> NumberParts<'a> {
-    fn split(number: &'a str) -> Self {
+    pub(super) fn split(number: &'a str) -> Self {
         let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, ""));
         let is_decimal = !exponent.is_empty() || mantissa.contains('.');
+        let exponent_digits = exponent
+            .strip_prefix(['+', '-'])
+            .unwrap_or(exponent)
+            .trim_start_matches('0');
         let unsigned = mantissa.strip_prefix('-').unwrap_or(mantissa);
         let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-        let coefficient = [whole, fraction].concat();
-        let without_trailing_zeros = coefficient.trim_end_matches('0');
-        let trailing_zeros = coefficient.len() - without_trailing_zeros.len();
+        let mut digits = [whole, fraction].concat();
+        let trimmed_len = digits.trim_end_matches('0').len();
+        let trailing_zeros = digits.len() - trimmed_len;
+        digits.truncate(trimmed_len);
+        let leading_zeros = digits.len() - digits.trim_start_matches('0').len();
+        drop(digits.drain(..leading_zeros));
         Self {
             is_decimal,
             is_negative: mantissa.starts_with('-'),
-            coefficient,
-            exponent,
+            digits,
+            exponent: exponent_digits,
+            exponent_sign: if exponent.starts_with('-') { -1 } else { 1 },
             power_offset: trailing_zeros as i128 - fraction.len() as i128,
         }
     }
-
-    fn magnitude(&self) -> (i128, &str) {
-        let digits = self.coefficient.trim_matches('0');
-        if digits.is_empty() {
-            return (i128::MIN, digits);
-        }
-        let exponent = if self.exponent.is_empty() {
-            0
-        } else {
-            self.exponent.parse::<i128>().unwrap_or_else(|_| {
-                // An exponent this large cannot be offset by the coefficient.
-                if self.exponent.starts_with('-') {
-                    i128::MIN
-                } else {
-                    i128::MAX
-                }
-            })
-        };
-        // Compare the decimal point position first, then the significant digits.
-        (
-            exponent.saturating_add(self.power_offset + digits.len() as i128),
-            digits,
-        )
-    }
-}
-
-// The lower bound is negative and the upper bound is positive.
-pub(super) fn is_number_within_bounds(number: &str, lower: &str, upper: &str) -> bool {
-    let number = NumberParts::split(number);
-    let bound = NumberParts::split(if number.is_negative { lower } else { upper });
-    number.magnitude() <= bound.magnitude()
 }
 
 pub(super) fn parse_exact_decimal_i32(number: &str) -> Option<i32> {
     let parts = NumberParts::split(number);
-    let digits = parts.coefficient.trim_matches('0');
-    if digits.is_empty() {
+    if parts.digits.is_empty() {
         return Some(0);
     }
     let exponent = if parts.exponent.is_empty() {
         0
     } else {
-        parts.exponent.parse::<i128>().ok()?
+        parts.exponent.parse::<i128>().ok()? * i128::from(parts.exponent_sign)
     };
     let power = u32::try_from(exponent.checked_add(parts.power_offset)?).ok()?;
-    let magnitude = digits
+    let magnitude = parts
+        .digits
         .parse::<u32>()
         .ok()?
         .checked_mul(10_u32.checked_pow(power)?)?;
@@ -260,55 +456,141 @@ pub(super) fn parse_exact_decimal_i32(number: &str) -> Option<i32> {
     .ok()
 }
 
-fn are_numbers_equal(left: &str, right: &str) -> bool {
+fn compare_number_nodes(left: &str, right: &str) -> Ordering {
     if left == right {
-        return true;
+        return Ordering::Equal;
+    }
+    // Only valid lexemes can coalesce by numeric value.
+    match (is_valid_number(left), is_valid_number(right)) {
+        (false, false) => return left.cmp(right),
+        (false, true) => return Ordering::Less,
+        (true, false) => return Ordering::Greater,
+        (true, true) => {}
     }
     let left = NumberParts::split(left);
     let right = NumberParts::split(right);
-    let digits = left.coefficient.trim_matches('0');
-    if left.is_decimal != right.is_decimal || digits != right.coefficient.trim_matches('0') {
-        return false;
-    }
-    digits.is_empty()
-        || (left.is_negative == right.is_negative
-            && is_exponent_difference_zero(
-                left.exponent,
-                right.exponent,
-                left.power_offset - right.power_offset,
-            ))
+    left.is_decimal
+        .cmp(&right.is_decimal)
+        .then_with(|| left.compare(&right))
 }
 
-fn is_exponent_difference_zero(left: &str, right: &str, offset: i128) -> bool {
-    // Compare powers digit by digit, without parsing or expanding the exponents.
-    let width = left.len().max(right.len());
-    let mut carry = offset;
-    for (left, right) in exponent_digits(left)
-        .zip(exponent_digits(right))
-        .take(width)
-    {
-        carry += left - right;
-        if carry % 10 != 0 {
-            return false;
+pub(super) fn compare_numbers(left: &str, right: &str) -> Ordering {
+    NumberParts::split(left).compare(&NumberParts::split(right))
+}
+
+impl NumberParts<'_> {
+    pub(super) fn compare(&self, other: &Self) -> Ordering {
+        let sign = |negative, zero| {
+            if zero {
+                0
+            } else if negative {
+                -1
+            } else {
+                1
+            }
+        };
+        let a = sign(self.is_negative, self.digits.is_empty());
+        let b = sign(other.is_negative, other.digits.is_empty());
+        if a != b || a == 0 {
+            return a.cmp(&b);
         }
-        carry /= 10;
+        let magnitude = self.compare_magnitude(other);
+        if self.is_negative {
+            magnitude.reverse()
+        } else {
+            magnitude
+        }
     }
-    carry == 0
-}
 
-fn exponent_digits(exponent: &str) -> impl Iterator<Item = i128> {
-    let sign = if exponent.starts_with('-') { -1 } else { 1 };
-    exponent
-        .trim_start_matches(['+', '-'])
-        .bytes()
-        .rev()
-        .map(move |digit| sign * (i128::from(digit) - i128::from(b'0')))
-        .chain(std::iter::repeat(0))
+    pub(super) fn compare_magnitude(&self, other: &Self) -> Ordering {
+        if self.digits.is_empty() || other.digits.is_empty() {
+            return other.digits.is_empty().cmp(&self.digits.is_empty());
+        }
+        // Compare decimal point positions, then significant digits.
+        let offset = self.power_offset + self.digits.len() as i128
+            - other.power_offset
+            - other.digits.len() as i128;
+        self.compare_powers(other, offset)
+            .then_with(|| self.digits.cmp(&other.digits))
+    }
+
+    fn compare_powers(&self, other: &Self, offset: i128) -> Ordering {
+        let left_width = self.exponent.len();
+        let right_width = other.exponent.len();
+        let width = left_width.max(right_width);
+        if left_width.abs_diff(right_width) >= 2 {
+            let offset_width = offset
+                .unsigned_abs()
+                .checked_ilog10()
+                .map_or(0, |log| log as usize + 1);
+            // The shorter exponent and offset each have magnitude below 10^(width - 2).
+            // Their sum cannot cancel the wider exponent, at least 10^(width - 1).
+            if width >= offset_width + 2 {
+                return if left_width > right_width {
+                    self.exponent_sign.cmp(&0)
+                } else {
+                    0.cmp(&other.exponent_sign)
+                };
+            }
+        }
+
+        // Compare powers digit by digit, without parsing or expanding the exponents.
+        let mut carry = offset;
+        let mut nonzero = false;
+        for (left, right) in self
+            .exponent_digits()
+            .zip(other.exponent_digits())
+            .take(width)
+        {
+            carry += left - right;
+            nonzero |= carry % 10 != 0;
+            carry = carry.div_euclid(10);
+        }
+        carry.cmp(&0).then(nonzero.cmp(&false))
+    }
+
+    fn exponent_digits(&self) -> impl Iterator<Item = i128> {
+        let sign = i128::from(self.exponent_sign);
+        self.exponent
+            .bytes()
+            .rev()
+            .map(move |digit| sign * (i128::from(digit) - i128::from(b'0')))
+            .chain(std::iter::repeat(0))
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::are_numbers_equal;
+    use super::{
+        Arc, Declarations, GapStep, Scope, StatementKind, compare_number_nodes, lower_node,
+    };
+
+    #[test]
+    fn sibling_gaps_share_ancestor_labels() {
+        let doc = rusty_smithy_parser::parse_document(
+            "$version: \"2.0\"\nmetadata test = { items: [example#A, example#B] }",
+        )
+        .unwrap();
+        let StatementKind::Metadata { value, .. } = &doc.statements[1].kind else {
+            panic!("expected metadata");
+        };
+        let node = lower_node(
+            "test",
+            value,
+            Scope::Metadata,
+            &Declarations::new(),
+            &mut |_| Ok::<_, ()>(()),
+        )
+        .unwrap();
+        let [first, second] = node.gaps.as_slice() else {
+            panic!("expected two gaps");
+        };
+        assert!(matches!(
+            (first.as_slice(), second.as_slice()),
+            ([GapStep::Field(a), GapStep::Index(0)], [GapStep::Field(b), GapStep::Index(1)])
+                if Arc::ptr_eq(a, b)
+        ));
+    }
 
     #[test]
     fn compares_numbers_exactly() {
@@ -341,8 +623,16 @@ mod tests {
                 false,
             ),
         ] {
-            assert_eq!(are_numbers_equal(left, right), equal, "{left} vs {right}");
-            assert_eq!(are_numbers_equal(right, left), equal, "{right} vs {left}");
+            assert_eq!(
+                compare_number_nodes(left, right).is_eq(),
+                equal,
+                "{left} vs {right}"
+            );
+            assert_eq!(
+                compare_number_nodes(right, left).is_eq(),
+                equal,
+                "{right} vs {left}"
+            );
         }
     }
 }

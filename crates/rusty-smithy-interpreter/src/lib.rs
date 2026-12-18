@@ -19,6 +19,7 @@ mod metadata;
 mod mixins;
 mod operation;
 pub mod prelude;
+mod schema;
 mod shape_id;
 mod target;
 mod traits;
@@ -29,6 +30,7 @@ pub use entity::{EntityRef, ResolvedResource, ResolvedService};
 pub use enums::{CheckedEnums, ENUM_VALUE, EnumValues, UNIT};
 pub use metadata::MetadataValue;
 pub use operation::ResolvedOperation;
+pub use schema::normalize_trait_value;
 
 /// Effective applications keyed by absolute trait ID.
 pub type Traits = BTreeMap<String, MetadataValue>;
@@ -321,7 +323,8 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 ///
 /// Findings follow declaration indexing and mixin cycle checks, then each
 /// file's imports and source-ordered syntax diagnostics. Mixin expansion
-/// precedes enum values, aggregate constraints, defaults, entities and metadata.
+/// precedes enum values, aggregate constraints, defaults, the entity graph,
+/// indexes, trait values, resource bindings and metadata.
 /// Default checks skip rejected member targets and
 /// suppress missing defaults when an explicit default failed to resolve.
 #[must_use]
@@ -549,33 +552,73 @@ impl FileState<'_> {
 
 fn check_mixin_markers(
     traits: &BTreeMap<String, Traits>,
-    defaults: &defaults::Sources,
+    sources: &mut ValidationSources,
     mut locations: traits::MixinLocations,
     files: &mut [Vec<Diagnostic>],
     declarations: &Declarations<'_>,
 ) -> mixins::Exclusions {
-    let Ok(mut exclusions) = mixins::mixin_exclusions(
-        traits,
-        &defaults.unresolved,
-        |id| operation::is_operation(id, declarations),
-        |id, kind| {
+    let is_incomplete = |target: &str, id: &str| {
+        (id == defaults::ID && sources.defaults.unresolved.contains(target))
+            || (schema::CONSTRAINTS.contains(&id)
+                && sources
+                    .incomplete_traits
+                    .get(target)
+                    .is_some_and(|ids| ids.contains(id)))
+    };
+    // Only the retained marker supplies exclusions.
+    let is_operation = |id: &str| operation::is_operation(id, declarations);
+    sources.evidence.retain(|(target, id, evidence)| {
+        if id == mixins::MIXIN
+            && let Some(config) = evidence.node.known_root()
+            && let Err(kind) = mixins::configuration(
+                target,
+                config,
+                &schema::GapNodes::new(config, &evidence.node.gaps),
+                |key| {
+                    key == mixins::MIXIN
+                        || has_trait(traits, target, key)
+                        || is_incomplete(target, key)
+                },
+                is_operation,
+            )
+        {
+            files[evidence.origin.order.0].push(Diagnostic {
+                kind,
+                primary: evidence.origin.first.clone(),
+                related: None,
+            });
+            return false;
+        }
+        true
+    });
+    let Ok(mut exclusions) =
+        mixins::mixin_exclusions(traits, is_incomplete, is_operation, |id, kind| {
             let (file_index, primary) = locations.remove(id).expect("indexed mixin application");
+            if let Some(origins) = sources.origins.get_mut(id) {
+                drop(origins.remove(mixins::MIXIN));
+            }
             files[file_index].push(Diagnostic {
                 kind,
                 primary,
                 related: None,
             });
             Ok::<_, Infallible>(())
-        },
-    );
+        });
     for target in locations.into_keys() {
-        let _ = exclusions.entry(target).or_insert(None);
+        let _ = exclusions
+            .entry(target)
+            .or_insert(mixins::MixinMarker::Unresolved);
     }
     exclusions
 }
 
 #[derive(Default)]
 struct ValidationSources {
+    origins: traits::Origins,
+    incomplete_traits: HashMap<String, HashSet<String>>,
+    evidence: Vec<(String, String, traits::TraitEvidence)>,
+    provisional_constraints: HashMap<String, HashSet<&'static str>>,
+    uncertain_exports: HashMap<String, HashSet<&'static str>>,
     defaults: defaults::Sources,
     enum_values: BTreeMap<String, SourceRange>,
     indexes: indexes::IndexLocations,
@@ -585,16 +628,25 @@ struct ValidationSources {
 }
 
 impl ValidationSources {
+    fn dispute_trait(&mut self, id: &str, target: String) {
+        if schema::CONSTRAINTS.contains(&id) {
+            // Retain the definition for diagnostics but mask its value in schema checks.
+            let _ = self
+                .incomplete_traits
+                .entry(target)
+                .or_default()
+                .insert(id.into());
+        } else {
+            self.dispute_index_trait(id, target);
+        }
+    }
+
     fn record_failure(&mut self, id: &str, target: String) {
-        let failed = match id {
-            defaults::ID => &mut self.defaults.unresolved,
-            ENUM_VALUE => &mut self.defaults.failed_enum_values,
-            _ => {
-                self.dispute_index_trait(id, target);
-                return;
-            }
-        };
-        let _ = failed.insert(target);
+        if id == defaults::ID {
+            let _ = self.defaults.unresolved.insert(target);
+        } else {
+            self.dispute_trait(id, target);
+        }
     }
 
     fn dispute_index_trait(&mut self, id: &str, target: String) {
@@ -669,7 +721,7 @@ fn prepare_mixin_roots(
         roots.traits = traits;
         roots.exclusions = check_mixin_markers(
             &roots.traits,
-            &roots.sources.defaults,
+            &mut roots.sources,
             locations,
             &mut roots.syntax,
             declarations,
@@ -795,17 +847,51 @@ fn assemble_model<'d, E>(
         |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
         |id| !operation::is_relationship_trait(id),
     );
-    let case_conflicts =
-        validate_expansion(&mut model, &mut ordered, &mut expansion, &mut sources, emit)?;
-    entities.check(&model, &declarations, emit)?;
-    model.check_indexes(
-        |id| expansion.target_range(id, &declarations, &rejected),
+    let checks = validate_expansion(&mut model, &mut ordered, &mut expansion, &mut sources, emit)?;
+    validate_relationships(
+        &model,
+        &declarations,
+        &entities,
         &sources,
-        &case_conflicts,
+        checks,
+        (&expansion, &rejected),
         emit,
     )?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)
+}
+
+struct ExpansionChecks<'a> {
+    case_conflicts: aggregate::MemberCaseConflicts<'a>,
+    enums: BTreeMap<&'a str, EnumValues<usize>>,
+}
+
+fn validate_relationships<'a, E>(
+    model: &Model,
+    declarations: &Declarations<'a>,
+    entities: &entity::Locations,
+    sources: &ValidationSources,
+    checks: ExpansionChecks<'_>,
+    (expansion, rejected): (&mixins::Expansion<'a>, &HashSet<String>),
+    emit: &mut Emit<'_, E>,
+) -> Result<(), E> {
+    entities.check(
+        declarations,
+        |report| model.check_entity_graph(report),
+        emit,
+    )?;
+    model.check_indexes(
+        |id| expansion.target_range(id, declarations, rejected),
+        sources,
+        &checks.case_conflicts,
+        emit,
+    )?;
+    model.check_trait_values(sources, checks.enums, emit)?;
+    entities.check(
+        declarations,
+        |report| model.check_resource_bindings(report),
+        emit,
+    )
 }
 
 fn validate_expansion<'a, E>(
@@ -814,7 +900,7 @@ fn validate_expansion<'a, E>(
     expansion: &mut mixins::Expansion<'_>,
     sources: &mut ValidationSources,
     emit: &mut Emit<'_, E>,
-) -> Result<aggregate::MemberCaseConflicts<'a>, E> {
+) -> Result<ExpansionChecks<'a>, E> {
     sources.defaults.incomplete_mixins = std::mem::take(&mut expansion.incomplete);
     for (id, inheritance) in expansion.members.drain(..) {
         model.inherit_member_traits(id, &inheritance, sources);
@@ -823,11 +909,14 @@ fn validate_expansion<'a, E>(
         aggregate.align_members(&model.shapes);
     }
     let defaults = &sources.defaults;
-    model.infer_enum_values(&defaults.failed_enum_values, &defaults.incomplete_mixins);
-    let checked = model.check_enums(ordered, &sources.enum_values, defaults, emit)?;
+    model.infer_enum_values(sources);
+    let checked = model.check_enums(ordered, sources, emit)?;
     let case_conflicts = model.check_aggregates(ordered, defaults, emit)?;
-    model.check_defaults(ordered, defaults, &checked, emit)?;
-    Ok(case_conflicts)
+    model.check_defaults(ordered, sources, &checked, emit)?;
+    Ok(ExpansionChecks {
+        case_conflicts,
+        enums: checked,
+    })
 }
 
 fn emit_file_diagnostics<E>(

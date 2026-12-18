@@ -6,6 +6,7 @@ use rusty_smithy_parser::is_valid_number;
 
 use crate::{
     Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, ResolvedShape, SourceRange,
+    ValidationSources,
     aggregate::{Aggregate, Origin},
 };
 
@@ -14,10 +15,7 @@ pub const ENUM_VALUE: &str = "smithy.api#enumValue";
 /// Implicit target of enum members.
 pub const UNIT: &str = "smithy.api#Unit";
 
-pub(super) fn integer_value(
-    id: &str,
-    value: Option<&MetadataValue>,
-) -> Result<i32, DiagnosticKind> {
+fn integer_value(id: &str, value: Option<&MetadataValue>) -> Result<i32, DiagnosticKind> {
     let invalid = || DiagnosticKind::InvalidEnumValue(id.into(), "signed 32-bit integer");
     let Some(MetadataValue::Number(text)) = value else {
         return Err(invalid());
@@ -29,18 +27,14 @@ pub(super) fn integer_value(
 }
 
 impl Model {
-    pub(super) fn infer_enum_values(
-        &mut self,
-        failed_values: &HashSet<String>,
-        incomplete_mixins: &HashSet<String>,
-    ) {
+    pub(super) fn infer_enum_values(&mut self, sources: &ValidationSources) {
         for (root, shape) in &self.shapes {
             if let ResolvedShape::Enum(EnumKind::String, members) = shape
-                && !incomplete_mixins.contains(root)
+                && !sources.defaults.incomplete_mixins.contains(root)
             {
                 for member in members {
                     let id = format!("{root}${}", member.name);
-                    if !failed_values.contains(&id) {
+                    if !sources.constraint_status(&id).is_unavailable(ENUM_VALUE) {
                         let _ = self
                             .traits
                             .entry(id)
@@ -56,10 +50,10 @@ impl Model {
     pub(super) fn check_enums<'a, E>(
         &self,
         ordered: &'a [(&str, Aggregate<'_>)],
-        locations: &BTreeMap<String, SourceRange>,
-        defaults: &crate::defaults::Sources,
+        sources: &ValidationSources,
         emit: &mut Emit<'_, E>,
     ) -> Result<BTreeMap<&'a str, EnumValues<usize>>, E> {
+        let locations = &sources.enum_values;
         let mut checked = BTreeMap::new();
         for (source, aggregate) in ordered {
             let Some((root, Origin::Named(origin))) = &aggregate.definition else {
@@ -69,7 +63,7 @@ impl Model {
             let ResolvedShape::Enum(kind, members) = resolved else {
                 continue;
             };
-            let is_complete = !defaults.incomplete_mixins.contains(root);
+            let is_complete = !sources.defaults.incomplete_mixins.contains(root);
             let locate = |index: usize| {
                 let id = format!("{root}${}", members[index].name);
                 locations.get(&id).cloned().unwrap_or_else(|| {
@@ -86,7 +80,7 @@ impl Model {
                 let id = format!("{root}${}", member.name);
                 // An incomplete expansion cannot establish a value without a local assignment.
                 if member.target != UNIT
-                    || defaults.failed_enum_values.contains(&id)
+                    || sources.constraint_status(&id).is_unavailable(ENUM_VALUE)
                     || (!is_complete && !locations.contains_key(&id))
                 {
                     values.incomplete = true;
@@ -98,9 +92,6 @@ impl Model {
                     .and_then(|traits| traits.get(ENUM_VALUE));
                 if let Err((kind, related)) = values.check(&id, value, i) {
                     let related = related.copied().map(locate);
-                    if matches!(kind, DiagnosticKind::InvalidEnumValue(..)) {
-                        values.incomplete = true;
-                    }
                     emit(Diagnostic {
                         kind,
                         primary: locate(i),
@@ -119,8 +110,8 @@ impl Model {
 pub struct EnumValues<T> {
     kind: EnumKind,
     seen: BTreeMap<String, T>,
-    // Assembly can still check default types when a member has no usable value.
-    pub(super) incomplete: bool,
+    // An unusable wire value prevents membership checks, but not type checks.
+    incomplete: bool,
 }
 
 impl<T> EnumValues<T> {
@@ -144,7 +135,10 @@ impl<T> EnumValues<T> {
         value: Option<&MetadataValue>,
         location: T,
     ) -> Result<(), (DiagnosticKind, Option<&T>)> {
-        let key = self.key(id, value).map_err(|kind| (kind, None))?;
+        let key = wire_key(self.kind, id, value).map_err(|kind| {
+            self.incomplete = true;
+            (kind, None)
+        })?;
         match self.seen.entry(key.into_owned()) {
             Entry::Vacant(entry) => {
                 let _ = entry.insert(location);
@@ -157,27 +151,27 @@ impl<T> EnumValues<T> {
         }
     }
 
-    pub(super) fn allows_default(&self, id: &str, value: &MetadataValue) -> bool {
-        self.key(id, Some(value))
+    pub(super) fn allows_value(&self, id: &str, value: &MetadataValue) -> bool {
+        wire_key(self.kind, id, Some(value))
             .is_ok_and(|key| self.incomplete || self.seen.contains_key(key.as_ref()))
     }
+}
 
-    fn key<'a>(
-        &self,
-        id: &str,
-        value: Option<&'a MetadataValue>,
-    ) -> Result<Cow<'a, str>, DiagnosticKind> {
-        match (self.kind, value) {
-            (EnumKind::String, Some(MetadataValue::String(text))) if !text.is_empty() => {
-                Ok(Cow::Borrowed(text))
-            }
-            (EnumKind::String, _) => Err(DiagnosticKind::InvalidEnumValue(
-                id.into(),
-                "nonempty string",
-            )),
-            (EnumKind::Integer, value) => {
-                integer_value(id, value).map(|number| Cow::Owned(number.to_string()))
-            }
+pub(super) fn wire_key<'a>(
+    kind: EnumKind,
+    id: &str,
+    value: Option<&'a MetadataValue>,
+) -> Result<Cow<'a, str>, DiagnosticKind> {
+    match (kind, value) {
+        (EnumKind::String, Some(MetadataValue::String(text))) if !text.is_empty() => {
+            Ok(Cow::Borrowed(text))
+        }
+        (EnumKind::String, _) => Err(DiagnosticKind::InvalidEnumValue(
+            id.into(),
+            "nonempty string",
+        )),
+        (EnumKind::Integer, value) => {
+            integer_value(id, value).map(|number| Cow::Owned(number.to_string()))
         }
     }
 }

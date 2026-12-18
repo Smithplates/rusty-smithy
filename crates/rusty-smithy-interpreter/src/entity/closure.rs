@@ -5,8 +5,8 @@ use rusty_smithy_ast::SimpleType;
 
 use super::{Relationship, Report, ResolvedService};
 use crate::{
-    DiagnosticKind, Model, ResolvedShape, UNIT, aggregate::MemberCaseConflicts, defaults, metadata,
-    prelude,
+    DiagnosticKind, Model, ResolvedShape, UNIT, aggregate::MemberCaseConflicts, metadata, prelude,
+    schema::prelude_traits,
 };
 
 impl Model {
@@ -264,30 +264,17 @@ impl Model {
     }
 
     fn has_equivalent_traits(&self, left: &str, right: &str) -> bool {
-        let empty = BTreeMap::new();
-        metadata::objects_equal(
-            self.traits.get(left).unwrap_or(&empty),
-            self.traits.get(right).unwrap_or(&empty),
-        )
+        metadata::compare_objects(self.schema_traits(left), self.schema_traits(right)).is_eq()
     }
 
     fn matches_prelude_simple(&self, local: &str, builtin: &str, kind: &str) -> bool {
-        let Some(shape) = prelude::lookup(builtin)
-            .filter(|shape| shape.is_public && !shape.is_trait && shape.kind == kind)
-        else {
+        if !prelude::lookup(builtin)
+            .is_some_and(|shape| shape.is_public && !shape.is_trait && shape.kind == kind)
+        {
             return false;
-        };
-        let traits = self.traits.get(local);
-        if shape.traits == "{}" {
-            return traits.is_none_or(BTreeMap::is_empty);
         }
-        traits.is_some_and(|traits| {
-            traits.len() == 1
-                && traits.get(defaults::ID).is_some_and(|actual| {
-                    shape
-                        .primitive_default()
-                        .is_some_and(|expected| metadata::are_equal(actual, &expected))
-                })
+        prelude_traits(builtin).is_some_and(|expected| {
+            metadata::compare_objects(self.schema_traits(local), expected).is_eq()
         })
     }
 }

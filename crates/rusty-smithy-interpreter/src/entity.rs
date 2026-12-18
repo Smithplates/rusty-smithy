@@ -75,7 +75,7 @@ impl ResolvedShape {
 }
 
 #[derive(Clone, Copy)]
-struct Relationship<'a> {
+pub(super) struct Relationship<'a> {
     role: &'static str,
     target: &'a str,
     // Resource fields can share a target. Locate them by name instead.
@@ -213,11 +213,11 @@ impl Locations {
 
     pub(super) fn check<E>(
         &self,
-        model: &Model,
         declarations: &Declarations<'_>,
+        validate: impl FnOnce(&mut Report<'_, E>) -> Result<(), E>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        model.check_entities(&mut |id, edge, kind| {
+        validate(&mut |id, edge, kind| {
             let declaration = &declarations[id];
             let primary = self
                 .0
@@ -252,10 +252,12 @@ impl Model {
     /// # Errors
     /// Returns the first invalid trait definition, relationship or closure.
     pub fn validate_entities(&self) -> Result<(), DiagnosticKind> {
-        self.check_entities(&mut |_, _, kind| Err(kind))
+        let report: &mut Report<'_, _> = &mut |_, _, kind| Err(kind);
+        self.check_entity_graph(report)?;
+        self.check_resource_bindings(report)
     }
 
-    fn check_entities<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
+    pub(super) fn check_entity_graph<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
         for (id, shape) in &self.shapes {
             if let Some(entity) = shape.entity() {
                 if has_trait_definition(&self.traits, id) {
@@ -283,19 +285,24 @@ impl Model {
                 }
             }
         }
-        self.check_explicit_identifiers(report)?;
         self.check_containment(report)?;
         let mut reported = BTreeSet::new();
+        for (id, shape) in &self.shapes {
+            if let ResolvedShape::Service(service) = shape {
+                self.check_service(id, service, &mut reported, report)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_resource_bindings<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
+        self.check_explicit_identifiers(report)?;
         let inherited = self.parent_identifiers();
         for (id, shape) in &self.shapes {
-            match shape {
-                ResolvedShape::Service(service) => {
-                    self.check_service(id, service, &mut reported, report)?;
-                }
-                ResolvedShape::Resource(resource) if !self.is_mixin(id) => {
-                    self.check_resource(id, resource, inherited.get(id.as_str()), report)?;
-                }
-                _ => {}
+            if let ResolvedShape::Resource(resource) = shape
+                && !self.is_mixin(id)
+            {
+                self.check_resource(id, resource, inherited.get(id.as_str()), report)?;
             }
         }
         Ok(())

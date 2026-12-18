@@ -6,12 +6,11 @@ mod json;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use rusty_smithy_ast::is_valid_absolute_root_id;
+use rusty_smithy_ast::{is_valid_absolute_root_id, is_valid_identifier};
 use rusty_smithy_interpreter::{
     DiagnosticKind, ENUM_VALUE, EntityRef, MetadataValue, Model, ResolvedOperation, ResolvedShape,
     prelude,
 };
-use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 
 pub use idl::to_idl;
 pub use json::{from_json_ast, from_json_reader, to_json_ast, to_json_writer};
@@ -134,9 +133,7 @@ fn validate_for_write(model: &Model) -> Result<(), String> {
 fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String> {
     model
         .validate_operation_targets()
-        .map_err(|error| error.to_string())?;
-    model
-        .validate_entities()
+        .and_then(|()| model.validate_entities())
         .map_err(|error| error.to_string())?;
     let mut member_ids = HashSet::new();
     for (id, shape) in &model.shapes {
@@ -195,11 +192,12 @@ fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String>
     enums
         .validate_defaults()
         .and_then(|()| model.validate_indexes())
+        .and_then(|()| model.validate_trait_values())
         .map_err(|error| error.to_string())?;
     model
         .metadata
         .values()
-        .try_for_each(|value| validate_value(value, 0))
+        .try_for_each(MetadataValue::validate_node)
 }
 
 fn validate_applications(
@@ -241,30 +239,10 @@ fn validate_applications(
             if model.is_mixin(id) {
                 return Err(DiagnosticKind::MixinTrait(id.clone()).to_string());
             }
-            validate_value(value, 0)?;
+            value.validate_node()?;
         }
     }
     Ok(())
-}
-
-fn validate_value(value: &MetadataValue, depth: usize) -> Result<(), String> {
-    match value {
-        MetadataValue::Object(_) | MetadataValue::Array(_)
-            if depth >= rusty_smithy_ast::MAX_NODE_DEPTH =>
-        {
-            Err("node nesting exceeds 64 containers".into())
-        }
-        MetadataValue::Object(entries) => entries
-            .values()
-            .try_for_each(|value| validate_value(value, depth + 1)),
-        MetadataValue::Array(items) => items
-            .iter()
-            .try_for_each(|value| validate_value(value, depth + 1)),
-        MetadataValue::Number(text) if !is_valid_number(text) => {
-            Err(format!("invalid node number: {text}"))
-        }
-        _ => Ok(()),
-    }
 }
 
 #[cfg(test)]

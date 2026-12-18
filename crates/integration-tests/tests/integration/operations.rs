@@ -216,9 +216,14 @@ fn relationship_conflict_preserves_file_and_syntax_diagnostic_order() {
     let later = parse_document(&later_source).unwrap();
     let files = [("api", &api), ("later", &later)];
     let report = assemble_with_diagnostics(&files);
-    let [target, import, annotation, conflict] = report.diagnostics.as_slice() else {
+    let [target, import, annotation, conflict, invalid] = report.diagnostics.as_slice() else {
         panic!("{report:?}");
     };
+    assert_eq!(invalid.primary, conflict.primary);
+    assert!(matches!(
+        invalid.kind,
+        DiagnosticKind::InvalidTraitValue { .. }
+    ));
     assert_eq!(
         target.kind,
         DiagnosticKind::UnknownTarget("ns#Missing".into())
@@ -361,9 +366,14 @@ fn later_malformed_mixin_conflicts_with_effective_object_marker() {
     let source = format!("{HEADER}apply O @mixin(\"bad\")");
     let applied = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("api", &api), ("apply", &applied)]);
-    let [finding] = report.diagnostics.as_slice() else {
+    let [finding, invalid] = report.diagnostics.as_slice() else {
         panic!("{report:?}");
     };
+    assert_eq!(invalid.primary, finding.primary);
+    assert_eq!(
+        invalid.kind,
+        DiagnosticKind::InvalidOperationMixin("ns#O".into())
+    );
     assert_eq!(
         finding.kind,
         DiagnosticKind::TraitConflict {
@@ -754,9 +764,14 @@ fn explicit_inline_marker_conflict_follows_unknown_trait() {
     let first = assemble(&files).unwrap_err();
     assert_eq!(&source[first.span], "Missing");
     let report = assemble_with_diagnostics(&files);
-    let [unknown, conflict] = report.diagnostics.as_slice() else {
+    let [unknown, conflict, invalid] = report.diagnostics.as_slice() else {
         panic!("{report:?}")
     };
+    assert_eq!(invalid.primary, conflict.primary);
+    assert!(matches!(
+        invalid.kind,
+        DiagnosticKind::InvalidTraitValue { .. }
+    ));
     assert_eq!(
         unknown.kind,
         DiagnosticKind::UnknownTrait("ns#Missing".into())
@@ -795,9 +810,13 @@ fn cross_file_inline_marker_conflict_points_to_apply(
     }
 
     let report = assemble_with_diagnostics(&files);
-    let [conflict] = report.diagnostics.as_slice() else {
+    let [conflict, invalid] = report.diagnostics.as_slice() else {
         panic!("{report:?}")
     };
+    assert_eq!(invalid.primary, conflict.primary);
+    assert!(
+        matches!(&invalid.kind, DiagnosticKind::InvalidTraitValue { reason, .. } if reason.contains("expected structure"))
+    );
     assert_eq!(
         conflict.kind,
         DiagnosticKind::TraitConflict {
@@ -995,7 +1014,9 @@ fn rejects_invalid_effective_operation_trait(
     let source =
         format!("{HEADER}operation O {{ {body} }}\n{annotations}structure T {{}}\napply T @{id}");
     let valid_doc = parse_document(&format!("{source}({valid})")).unwrap();
-    let mut model = assemble(&[("api", &valid_doc)]).unwrap();
+    let mut model = assemble_with_diagnostics(&[("api", &valid_doc)])
+        .model
+        .unwrap();
     let json = to_json_ast(&model).unwrap();
     assert_eq!(from_json_ast(&json).unwrap(), model);
     assert!(to_idl(&model).is_ok());
@@ -1013,9 +1034,12 @@ fn rejects_invalid_effective_operation_trait(
         property: role,
         target: "ns#T".into(),
     };
-    let [finding] = report.diagnostics.as_slice() else {
+    let [finding, schema] = report.diagnostics.as_slice() else {
         panic!("{report:?}")
     };
+    assert!(
+        matches!(&schema.kind, DiagnosticKind::InvalidTraitValue { trait_id, target, .. } if trait_id == &id && target=="ns#T")
+    );
     assert_eq!(finding.kind, expected);
     let target = source.find('T').unwrap();
     assert_eq!(finding.primary.span, target..target + 1);

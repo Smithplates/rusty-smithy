@@ -190,12 +190,8 @@ fn reports_relationship_at_target(body: &str, token: &str) {
 #[test_case("resource Parent {identifiers: {x: String} resources: [Child]}\nresource Child {identifiers: {x: String y: String} collectionOperations: [All]}\noperation All {}", "invalid collectionOperations"; "collection omits parent identifier")]
 #[test_case("resource R {properties: {k: String} operations: [O]}\noperation O {output := {k: Integer}}", "resource field k"; "wrong property target")]
 #[test_case("resource R {identifiers: {id: String} list: All}\n@readonly operation All {output := {@required @resourceIdentifier(\"id\") a: String @required @resourceIdentifier(\"id\") b: String}}", "resource field id"; "duplicate list output identifiers")]
-#[test_case("resource R {identifiers: {id: String} list: All}\n@readonly operation All {output := {@required @resourceIdentifier(42) id: String}}", "resource field id"; "malformed list output identifier")]
 #[test_case("resource R {identifiers: {id: String} collectionOperations: [All]}\noperation All {output := {@required @resourceIdentifier(\"id\") a: String @required @resourceIdentifier(\"id\") b: String}}", "resource field id"; "duplicate collection output identifiers")]
-#[test_case("resource R {identifiers: {id: String} read: Get}\n@readonly operation Get {input := {@required id: String} output := {@nestedProperties data: Data @required id: String}}\nstructure Data {}\napply GetOutput$id @resourceIdentifier(42)", "resource field id"; "nested properties cannot hide malformed output identifier")]
 #[test_case("resource R {identifiers: {id: String} put: O}\n@idempotent operation O {input := {@required @resourceIdentifier(\"id\") a: String @required @resourceIdentifier(\"id\") b: String}}", "resource field id"; "duplicate explicit identifiers")]
-#[test_case("resource R {identifiers: {id: String} operations: [O]}\noperation O {input := {@required @resourceIdentifier(42) id: String}}", "resource field id"; "malformed identifier trait cannot fall back")]
-#[test_case("resource R {identifiers: {id: String} operations: [O]}\noperation O {input := {@required id: String}}\napply OInput$id @resourceIdentifier(42)", "resource field id"; "malformed applied identifier trait cannot fall back")]
 #[test_case("resource R {identifiers: {id: String} put: O}\n@idempotent operation O {input := {@resourceIdentifier(\"id\") alias: String @required id: String}}", "resource field id"; "optional explicit identifier overrides required implicit one")]
 #[test_case("resource R {identifiers: {id: String} collectionOperations: [Batch]}\noperation Batch {input := {@resourceIdentifier(\"id\") alias: String}}", "resource field id"; "collection rejects optional explicit identifier")]
 #[test_case("resource R {identifiers: {id: String} collectionOperations: [Batch]}\noperation Batch {input := {@required @resourceIdentifier(\"id\") alias: Integer}}", "resource field id"; "collection rejects nonstring explicit identifier")]
@@ -203,7 +199,6 @@ fn reports_relationship_at_target(body: &str, token: &str) {
 #[test_case("resource R {identifiers: {id: String} properties: {title: String} read: O}\n@readonly operation O {input := {@required id: String} output := {@property(name: \"id\") label: String title: String}}", "resource field id"; "property alias cannot name identifier")]
 #[test_case("resource R {identifiers: {id: String} properties: {title: String} read: O}\n@readonly operation O {input := {@required id: String} output := {id: String title: String}}", "resource field id"; "optional member is not an identifier binding")]
 #[test_case("resource R {properties: {title: String} operations: [O]}\noperation O {output := {title: String @property(name: \"title\") label: String}}", "resource field title"; "duplicate property bindings")]
-#[test_case("resource R {properties: {title: String} operations: [O]}\noperation O {output := {@property(name: 42) title: String}}", "resource field title"; "non-string property alias cannot fall back")]
 #[test_case("resource R {identifiers: {id: String} properties: {title: String} collectionOperations: [Batch]}\noperation Batch {input := {@nestedProperties items: Items}}\nlist Items {member: Item}\nstructure Item {title: String @notProperty @property(name: \"bogus\") label: String}", "resource field bogus"; "explicit nested property alias is checked before exclusion")]
 #[test_case("resource R {properties: {title: String} operations: [O]}\noperation O {output := {@nestedProperties one: Item @nestedProperties two: Item}}\nstructure Item {title: String}", "resource field two"; "second nested property root")]
 #[test_case("resource R {identifiers: {id: String} list: All}\n@readonly operation All {output := {@nestedProperties one: Item @nestedProperties two: Item}}\nstructure Item {}", "resource field two"; "second collection marker after a plain structure")]
@@ -222,12 +217,38 @@ fn reports_relationship_at_target(body: &str, token: &str) {
 #[test_case("resource R {identifiers: {id: String} properties: {value: String} read: Get}\n@readonly operation Get {input := {@required id: String} output := {@nestedProperties data: Item}}\nstructure Item {@required id: String value: String}", "resource field id"; "plain nested property structure cannot infer identifiers")]
 #[test_case("resource R {identifiers: {id: String} properties: {value: String} read: Get}\n@readonly operation Get {input := {@required @property(name:\"value\") id: String}}", "resource field value"; "input identifier alias cannot supply property")]
 #[test_case("resource R {identifiers: {id: String} properties: {value: String} list: All}\n@readonly operation All {output := {@nestedProperties items: Items}}\nlist Items {member: Item}\nstructure Item {@required @property(name:\"value\") id: String}", "resource field value"; "element identifier alias cannot supply property")]
-#[test_case("resource R {identifiers: {id: String} properties: {value: String} read: Get}\n@readonly operation Get {input := {@required id: String} output := {@nestedProperties item: Item}}\nstructure Item {value: String @required @resourceIdentifier(42) key: String}", "resource field key"; "nested property cannot hide malformed identifier")]
-#[test_case("resource R {identifiers: {id: String} properties: {value: String} read: Get}\n@readonly operation Get {input := {@required id: String} output := {@nestedProperties item: Item}}\nstructure Item {value: String @required @resourceIdentifier(\"\") key: String}", "resource field key"; "nested property cannot hide empty identifier")]
+#[test_case("resource R {identifiers: {id: String} properties: {value: String} read: Get}\n@readonly operation Get {input := {@required id: String} output := {@nestedProperties item: Item}}\nstructure Item {value: String @required @resourceIdentifier(\"\") key: String}", "length min 1"; "nested property cannot hide empty identifier")]
 fn rejects_invalid_graph(body: &str, reason: &str) {
     let doc = parse_document(&format!("{HEADER}{body}")).unwrap();
     let error = assemble(&[("api", &doc)]).unwrap_err();
     assert!(error.message.contains(reason), "{error}");
+}
+
+#[test_case("resource R {identifiers: {id: String} list: All}\n@readonly operation All {output := {@required @resourceIdentifier(42) id: String}}", "resourceIdentifier", "$", "id"; "malformed list output identifier")]
+#[test_case("resource R {identifiers: {id: String} read: Get}\n@readonly operation Get {input := {@required id: String} output := {@nestedProperties data: Data @required id: String}}\nstructure Data {}\napply GetOutput$id @resourceIdentifier(42)", "resourceIdentifier", "$", "id"; "nested properties cannot hide malformed output identifier")]
+#[test_case("resource R {identifiers: {id: String} operations: [O]}\noperation O {input := {@required @resourceIdentifier(42) id: String}}", "resourceIdentifier", "$", "id"; "malformed identifier trait cannot fall back")]
+#[test_case("resource R {identifiers: {id: String} operations: [O]}\noperation O {input := {@required id: String}}\napply OInput$id @resourceIdentifier(42)", "resourceIdentifier", "$", "id"; "malformed applied identifier trait cannot fall back")]
+#[test_case("resource R {properties: {title: String} operations: [O]}\noperation O {output := {@property(name: 42) title: String}}", "property", "$.name", "title"; "non string property alias cannot fall back")]
+#[test_case("resource R {identifiers: {id: String} properties: {value: String} read: Get}\n@readonly operation Get {input := {@required id: String} output := {@nestedProperties item: Item}}\nstructure Item {value: String @required @resourceIdentifier(42) key: String}", "resourceIdentifier", "$", "key"; "nested property cannot hide malformed identifier")]
+fn rejects_malformed_binding(body: &str, marker: &str, path: &str, field: &str) {
+    let doc = parse_document(&format!("{HEADER}{body}")).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    assert!(report.model.is_none());
+    assert!(
+        matches!(
+            &report.diagnostics[0].kind,
+            DiagnosticKind::InvalidTraitValue { trait_id, reason, .. }
+                if trait_id == &format!("smithy.api#{marker}") && reason.starts_with(&format!("{path}: expected string"))
+        ),
+        "{report:?}"
+    );
+    assert!(
+        report.diagnostics.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::InvalidResourceField(name) if name == field
+        )),
+        "{report:?}"
+    );
 }
 
 #[test_case("identifiers"; "identifiers")]
@@ -308,24 +329,32 @@ fn check_closure(api: &rusty_smithy_ast::Document, right: &str, valid: bool) {
     }
 }
 
-#[test_case("integer", "0", "", true; "matching pinned prelude traits")]
-#[test_case("integer", "1", "", false; "different default")]
-#[test_case("long", "0", "", false; "different scalar kind")]
-#[test_case("integer", "0", r#"rename: {"ns#PrimitiveInteger": "primitiveInteger"}"#, false; "explicit case change still collides")]
+#[test_case("PrimitiveInteger", "integer", "@default(0)", "", true; "matching pinned prelude traits")]
+#[test_case("PrimitiveInteger", "integer", "@default(-0)", "", true; "equal numeric default with different spelling")]
+#[test_case("PrimitiveBoolean", "boolean", "@default(false)", "", true; "matching boolean default")]
+#[test_case("PrimitiveInteger", "integer", "@default(1)", "", false; "different default")]
+#[test_case("PrimitiveInteger", "integer", "", "", false; "missing primitive default")]
+#[test_case("PrimitiveInteger", "integer", "@default(0) @sensitive", "", false; "extra local trait on primitive")]
+#[test_case("String", "string", "", "", true; "empty trait sets")]
+#[test_case("String", "string", "@sensitive", "", false; "extra local trait on string")]
+#[test_case("PrimitiveInteger", "long", "@default(0)", "", false; "different scalar kind")]
+#[test_case("PrimitiveInteger", "integer", "@default(0)", r#"rename: {"ns#PrimitiveInteger": "primitiveInteger"}"#, false; "explicit case change still collides")]
 fn compares_prelude_traits_in_service_closure(
+    name: &str,
     kind: &str,
-    default: &str,
+    traits: &str,
     rename: &str,
     valid: bool,
 ) {
     let source = format!(
-        "{HEADER}service S {{operations: [Get] {rename}}}
+        "{HEADER}service S {{resources: [R] {rename}}}
+resource R {{operations: [Get]}}
 operation Get {{output := {{
-    prelude: smithy.api#PrimitiveInteger = null
-    local: ns#PrimitiveInteger = null
+    prelude: smithy.api#{name} = null
+    local: ns#{name} = null
 }}}}
-@default({default})
-{kind} PrimitiveInteger"
+{traits}
+{kind} {name}"
     );
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("api", &doc)]);
@@ -698,7 +727,10 @@ structure In {{@required @resourceIdentifier("{name}") alias: String}}"#
     );
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("lifecycle", &doc)]);
-    let kinds: Vec<_> = report.diagnostics.into_iter().map(|d| d.kind).collect();
+    let kinds = binding_diagnostics(
+        report.diagnostics,
+        name.is_empty().then_some("resourceIdentifier"),
+    );
     let field = if name.is_empty() { "alias" } else { name };
     assert!(kinds.contains(&DiagnosticKind::InvalidResourceField(field.into())));
     assert_eq!(
@@ -712,6 +744,20 @@ structure In {{@required @resourceIdentifier("{name}") alias: String}}"#
     assert_eq!(kinds.len(), 1 + usize::from(invalid_lifecycle));
 }
 
+fn binding_diagnostics(
+    diagnostics: Vec<rusty_smithy_interpreter::Diagnostic>,
+    malformed: Option<&str>,
+) -> Vec<DiagnosticKind> {
+    let mut kinds = diagnostics.into_iter().map(|d| d.kind);
+    if let Some(marker) = malformed {
+        assert!(
+            matches!(kinds.next(), Some(DiagnosticKind::InvalidTraitValue { trait_id, .. })
+            if trait_id == format!("smithy.api#{marker}"))
+        );
+    }
+    kinds.collect()
+}
+
 #[test_case("\"\""; "empty identifier")]
 #[test_case("42"; "non-string identifier")]
 fn invalid_explicit_name_reports_only_the_member(value: &str) {
@@ -723,10 +769,9 @@ structure Out {{title: String}}"
     );
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("input", &doc)]);
-    assert_eq!(report.diagnostics.len(), 1);
     assert_eq!(
-        report.diagnostics[0].kind,
-        DiagnosticKind::InvalidResourceField("alias".into())
+        binding_diagnostics(report.diagnostics, Some("resourceIdentifier")),
+        [DiagnosticKind::InvalidResourceField("alias".into())]
     );
 }
 
@@ -742,10 +787,12 @@ structure Item {{{members}}}"
     );
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("list", &doc)]);
-    assert_eq!(report.diagnostics.len(), 1);
     assert_eq!(
-        report.diagnostics[0].kind,
-        DiagnosticKind::InvalidResourceField(error.into())
+        binding_diagnostics(
+            report.diagnostics,
+            (error == "alias").then_some("resourceIdentifier")
+        ),
+        [DiagnosticKind::InvalidResourceField(error.into())]
     );
 }
 
@@ -770,7 +817,12 @@ structure Out {{{output}}}
     );
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("properties", &doc)]);
-    let kinds: Vec<_> = report.diagnostics.into_iter().map(|d| d.kind).collect();
+    let malformed = match errors.first() {
+        Some(&"alias") => Some("resourceIdentifier"),
+        Some(&"bad") => Some("property"),
+        _ => None,
+    };
+    let kinds = binding_diagnostics(report.diagnostics, malformed);
     let expected: Vec<_> = errors
         .iter()
         .map(|&name| DiagnosticKind::InvalidResourceField(name.into()))
@@ -795,8 +847,8 @@ structure Out {{{output}}}
 #[test_case("", r#"@required @resourceIdentifier("missing") alias: String title: Integer"#, "", &["missing","title"]; "bad output identifier and target")]
 #[test_case(r#"@required @resourceIdentifier("a") x: String @required @resourceIdentifier("b") y: String"#, "@nestedProperties data: Data", "structure Data {title: Integer bad: String worse: String}", &["a","b","title","bad","worse"]; "all identifiers and nested properties")]
 #[test_case("", r#"title: Integer @property(name:"title") a: Integer @property(name:"title") b: String"#, "", &["title","title","title"]; "two target errors and one property conflict")]
-#[test_case("", "@property(name:42) bad: String @property(name:12) worse: String title: String", "", &["bad","worse"]; "each malformed property alias")]
-#[test_case(r#"@required @resourceIdentifier("") x: String @required @resourceIdentifier("missing") y: String title: Integer"#, "", "", &["x","missing","title"]; "malformed identifier cannot mask later errors")]
+#[test_case("", "@property(name:42) bad: String @property(name:12) worse: String title: String", "", &["smithy.api#property on ns#Out$bad","smithy.api#property on ns#Out$worse","bad","worse"]; "each malformed property alias")]
+#[test_case(r#"@required @resourceIdentifier("") x: String @required @resourceIdentifier("missing") y: String title: Integer"#, "", "", &["smithy.api#resourceIdentifier on ns#In$x","x","missing","title"]; "malformed identifier cannot mask later errors")]
 #[test_case("title: Integer", "title: Integer", "", &["title","title"]; "distinct sides keep same named errors")]
 #[test_case("@nestedProperties data: Data", "@nestedProperties result: Data", "structure Data {title: Integer}", &["title"]; "shared nested property checked once")]
 #[test_case("", "@nestedProperties first: Data @nestedProperties second: Data @nestedProperties third: Data", "structure Data {}", &["second","third","title"]; "each additional marker conflicts")]
@@ -966,7 +1018,12 @@ fn assert_resource_fields(source: &str, errors: &[&str]) {
         .diagnostics
         .iter()
         .map(|d| match &d.kind {
-            DiagnosticKind::InvalidResourceField(name) => name.as_str(),
+            DiagnosticKind::InvalidResourceField(name) => name.clone(),
+            DiagnosticKind::InvalidTraitValue {
+                target, trait_id, ..
+            } => {
+                format!("{trait_id} on {target}")
+            }
             _ => panic!("{d:?}"),
         })
         .collect();

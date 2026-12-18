@@ -77,7 +77,9 @@ finding, including warnings, and preserves `AssemblyError` formatting.
 `assemble_with_diagnostics` reports declarations and mixin dependency cycles
 globally, then each file's imports and source-ordered syntax findings.
 Expand mixins in dependency order before checking enum values, aggregate
-constraints and defaults. Finish with metadata. First declarations and
+constraints and defaults. Check the entity graph, protocol indexes, trait
+values and resource bindings before metadata. Validate merged trait values
+in first-application order. First declarations and
 imports remain bound on collisions. Invalid metadata values do not
 participate in merges. Related ranges identify the original binding or value.
 
@@ -157,7 +159,8 @@ Check user trait definitions after all applications, since `apply` can supply
 reconcile compatible duplicate declarations, which this subset rejects.
 Rust reports non-trait uses at each application without merging their values;
 Java can also report a value conflict for such uses.
-Trait selectors and value constraints are deferred to #38.
+Assembly and interchange validate merged trait values against effective schemas.
+Assembly points to the contributing application. Trait selectors are deferred.
 
 [JSON AST `apply`](https://smithy.io/2.0/spec/json-ast.html#ast-apply-type)
 entries use the same conflict rules. Rust and pinned Java merge inline and

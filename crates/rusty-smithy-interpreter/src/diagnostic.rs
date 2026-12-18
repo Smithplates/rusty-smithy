@@ -58,7 +58,7 @@ pub struct Diagnostic {
     pub kind: DiagnosticKind,
     /// Offending syntax.
     pub primary: SourceRange,
-    /// Earlier declaration, import, trait application or metadata value when applicable.
+    /// Earlier source location when applicable.
     pub related: Option<SourceRange>,
 }
 
@@ -190,6 +190,10 @@ pub enum DiagnosticKind {
     UnknownMetadataTarget(String),
     /// Unresolved syntactic shape ID in a trait argument.
     UnknownTraitValueTarget(String),
+    /// Repeated literal key in a trait object.
+    DuplicateTraitObjectKey(String),
+    /// A constructed node exceeds the container nesting limit.
+    NodeDepthExceeded,
     /// Unknown trait ID.
     UnknownTrait(String),
     /// A shape used as a trait without a trait definition.
@@ -219,6 +223,17 @@ pub enum DiagnosticKind {
     InvalidMemberIndex,
     /// Default node incompatible with the target type.
     InvalidDefaultValue(String),
+    /// An effective trait node violates its definition.
+    InvalidTraitValue {
+        /// Shape or member receiving the trait.
+        target: String,
+        /// Absolute trait ID.
+        trait_id: String,
+        /// Node path and failed constraint.
+        reason: String,
+    },
+    /// Unrecognized structure field in a trait application.
+    UnknownTraitField(String, String, String),
     /// A blob default string is not standard Base64.
     InvalidBlobEncoding(String),
     /// A structure member must repeat its target's default or explicitly use null.
@@ -254,6 +269,7 @@ impl Diagnostic {
     pub fn severity(&self) -> Severity {
         match self.kind {
             DiagnosticKind::UnknownImport(_)
+            | DiagnosticKind::UnknownTraitField(..)
             | DiagnosticKind::DanglingDocumentation
             | DiagnosticKind::InvalidBlobEncoding(_) => Severity::Warning,
             DiagnosticKind::UnknownMetadataTarget(_)
@@ -266,10 +282,18 @@ impl Diagnostic {
 impl fmt::Display for DiagnosticKind {
     #[expect(
         clippy::too_many_lines,
-        reason = "Each diagnostic has one display arm."
+        reason = "one exhaustive match for diagnostic messages"
     )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidTraitValue {
+                target,
+                trait_id: id,
+                reason,
+            } => write!(f, "invalid trait value for {id} on {target}: {reason}"),
+            Self::UnknownTraitField(target, id, path) => {
+                write!(f, "unknown structure field {path} in {id} on {target}")
+            }
             Self::DanglingDocumentation => f.write_str("unattached documentation comment"),
             Self::DuplicateShape(id) => write!(f, "duplicate shape ID {id}"),
             Self::ShapeCaseCollision(id, previous) => {
@@ -344,6 +368,12 @@ impl fmt::Display for DiagnosticKind {
             Self::MixinResource(id) => write!(f, "resource mixin {id} cannot define properties"),
             Self::UnknownMetadataTarget(id) => write!(f, "unknown metadata target {id}"),
             Self::UnknownTraitValueTarget(id) => write!(f, "unknown trait value target {id}"),
+            Self::DuplicateTraitObjectKey(key) => write!(f, "duplicate trait object key {key:?}"),
+            Self::NodeDepthExceeded => write!(
+                f,
+                "node nesting exceeds {} containers",
+                rusty_smithy_ast::MAX_NODE_DEPTH
+            ),
             Self::UnknownTrait(id) => write!(f, "unknown trait {id}"),
             Self::NotATrait(id) => write!(f, "{id} is not a trait definition"),
             Self::MixinTrait(id) => write!(f, "mixin {id} cannot be applied as a trait"),
@@ -358,9 +388,7 @@ impl fmt::Display for DiagnosticKind {
             }
             Self::UnknownApplyTarget(id) => write!(f, "unknown apply target {id}"),
             Self::ImmutablePrelude(id) => write!(f, "cannot apply traits to prelude shape {id}"),
-            Self::InvalidEnumValue(id, expected) => {
-                write!(f, "expected {expected} enum value for {id}")
-            }
+            Self::InvalidEnumValue(id, kind) => write!(f, "expected {kind} enum value for {id}"),
             Self::DuplicateEnumValue(id) => write!(f, "duplicate enum value for {id}"),
             Self::InvalidMemberIndex => f.write_str(
                 "member index must use decimal digits without leading zeros and be between 1 and 2147483647",

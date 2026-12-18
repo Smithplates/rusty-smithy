@@ -418,6 +418,7 @@ fn checks_only_known_default_mismatches(
 #[test_case("L", "[]"; "empty list")]
 #[test_case("M", "{}"; "empty map")]
 #[test_case("PrimitiveInteger", "null"; "primitive override")]
+#[test_case("PrimitiveInteger", "-0"; "numeric equality with primitive default")]
 fn equivalent_to_annotation(target: &str, value: &str) {
     let header = "$version: \"2.0\"\nnamespace a\nlist L { member: String }\nmap M { key: String value: L }\nstructure S";
     let assigned = model(&format!(
@@ -947,6 +948,8 @@ fn validates_enum_values_before_public_model_defaults(wire: Option<MetadataValue
 #[test_case("structure S { field: Double = \"1\"\n}"; "quoted number")]
 #[test_case("structure S { field: Timestamp = \"bad\"\n}"; "timestamp")]
 #[test_case("structure S { field: Timestamp = \"2020-01-01T00:00:00+01:00\"\n}"; "timestamp offset")]
+#[test_case("@default(\"2020-01-01T00:00:00z\") timestamp S"; "timestamp lowercase utc")]
+#[test_case("@default(\"2020-01-01 00:00:00Z\") timestamp S"; "timestamp space separator")]
 #[test_case("@default(\"2000-01-01T12:00:00.1234567891Z\") timestamp T"; "overprecision on root timestamp")]
 #[test_case("timestamp T\noperation Run { output := { value: T } }\napply RunOutput$value @default(\"2000-01-01T12:00:00.1234567891Z\")"; "overprecision on applied timestamp response")]
 #[test_case("structure S { field: Document = [1]\n}"; "nonempty document")]
@@ -998,6 +1001,36 @@ fn checks_effective_enum_values_after_apply(role: &str, suffix: &str) {
         MetadataValue::String("ready".into())
     );
     assert_eq!(model(&to_idl(&assembled).unwrap()["a.smithy"]), assembled);
+}
+
+#[test_case("+1", false; "leading plus")]
+#[test_case("01", false; "leading zero")]
+#[test_case("-00", false; "negative leading zero")]
+#[test_case("1.0", false; "decimal")]
+#[test_case("1e0", false; "exponent")]
+#[test_case("-2147483649", false; "underflow")]
+#[test_case("2147483648", false; "overflow")]
+#[test_case("2", false; "undeclared value")]
+#[test_case("-2147483648", true; "minimum")]
+#[test_case("2147483647", true; "maximum")]
+#[test_case("-0", true; "signed zero")]
+fn validates_constructed_int_enum_default(number: &str, valid: bool) {
+    let mut assembled = model(
+        "namespace a\n@default(1) intEnum Code {\n\
+         MIN = -2147483648\n ZERO = 0\n ONE = 1\n MAX = 2147483647\n}",
+    );
+    *assembled
+        .traits
+        .get_mut("a#Code")
+        .unwrap()
+        .get_mut("smithy.api#default")
+        .unwrap() = MetadataValue::Number(number.into());
+    let expected = if valid {
+        Ok(())
+    } else {
+        Err(Kind::InvalidDefaultValue("a#Code".into()))
+    };
+    assert_eq!(assembled.validate_defaults(), expected);
 }
 
 #[test_case("-0", true; "signed zero matches the first wire value")]
