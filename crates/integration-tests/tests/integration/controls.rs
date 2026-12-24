@@ -222,6 +222,9 @@ const HIDDEN_VERSION_IN_COMPLETE_TAG: &str =
 const INVALID_TAG_WITH_HIDDEN_VERSION: &str =
     "$x:[#re\"\"\"\nabc\"]\n$version:\"2.1\"\n\x01\"\"\"]";
 
+#[test_case("$x:[String#hex\"zz\"]\n$y:[String#hex\"ww\"]", "2", "\"zz\"", "expected hexadecimal byte pairs"; "legacy pass locates version after two ambiguous tags")]
+#[test_case("$x:#re\"ok\"\n$y:@", "2.1", "@", "expected node value"; "standalone annotation token before version")]
+#[test_case("$x:#re\"ok\"\n$y:=", "2", "=", "expected node value"; "standalone assignment before version")]
 #[test_case(INVALID_ARRAY_STRING, "2.1", r#""\q""#, "invalid string literal"; "invalid array string with explicit minor")]
 #[test_case(INVALID_ARRAY_STRING, "2", r#""\q""#, "invalid string literal"; "invalid array string with bare major")]
 #[test_case(INVALID_OBJECT_STRING, "2.1", r#""\q""#, "invalid string literal"; "invalid object string with explicit minor")]
@@ -635,6 +638,7 @@ fn duplicate_recovery_does_not_promote_version_text_in_a_block(delimiter: &str) 
 #[test_case("$x:#re\"ok\"\n$y:! $z:true\n"; "same-line control after invalid punctuation")]
 #[test_case("$x:#re\"ok\"\n$y:!\n$z:é\n"; "unrelated second invalid token")]
 #[test_case("$x:#re\"ok\"\n$y:! true\n"; "invalid punctuation is not the entire value")]
+#[test_case("$x:#re\"ok\"\n$y:@other\n"; "annotation is not a standalone token")]
 #[test_case("$x: #re \"ok\"\n$x: [01\n"; "unclosed duplicate body")]
 #[test_case("$x: #re \"ok\"\n$x: [01}\n"; "mismatched duplicate delimiters")]
 #[test_case("$x: #re \"ok\"\n$x true $other: 1\n"; "same-line control after missing colon")]

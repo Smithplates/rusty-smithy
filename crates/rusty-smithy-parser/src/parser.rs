@@ -64,11 +64,11 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
     };
     let (second, discovered_version) = parse_with_retries(latest);
     if second.is_err()
-        && let Some(version) = discovered_version
+        && let Some(version) = discovered_version.or(first_version)
         && version.version == Some(Version::V2_1)
     {
-        // Once discovery finds a real declaration, retry in its grammar
-        // without recovery changing which block alternatives can parse.
+        // The first pass can reach the declaration through qualified IDs
+        // that fail as tags in 2.1. Replay without skipping another error.
         let strict = Parser {
             effective_version: Version::V2_1,
             control_pass: ControlPass::ReplayVersion(version),
@@ -829,8 +829,16 @@ impl<'a> Parser<'a> {
             let end = self.current.span.end;
             // Unterminated quotes consume the rest of the source. Other
             // invalid tokens must occupy the entire value to be recoverable.
-            let bounded_invalid = self.current.kind == Kind::Invalid
-                && end < self.source.len()
+            let bounded_invalid = matches!(
+                self.current.kind,
+                Kind::Invalid
+                    | Kind::At
+                    | Kind::Equals
+                    | Kind::Dot
+                    | Kind::Colon
+                    | Kind::Dollar
+                    | Kind::Comma
+            ) && end < self.source.len()
                 && (self.text().starts_with('"')
                     || self
                         .require_statement_end_at(&next_token(
