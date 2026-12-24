@@ -94,6 +94,24 @@ class WorkloadTests(unittest.TestCase):
                 )
             self.assertEqual(run.call_count, 3)
 
+    def test_native_adapter_rejects_missing_or_stale_recipe(self):
+        image = self.root / "smithplates-run"
+        image.write_bytes(b"executable")
+        image.chmod(0o500)
+        manifest_path = image.with_suffix(".json")
+        manifest = {
+            "jars_sha256": native_image.checksum(native_image.LOCK),
+            "smithplates_sha256": native_image.checksum(native_image.SMITHPLATES_LOCK),
+            "source_sha256": native_image.checksum(native_image.RUN_SOURCE),
+            "image_sha256": native_image.checksum(image),
+        }
+        with patch.object(native_image, "RUN_IMAGE", image):
+            for recipe_fields in ({}, {"recipe_sha256": "0" * 64}):
+                with self.subTest(recipe_fields=recipe_fields):
+                    manifest_path.write_text(json.dumps({**manifest, **recipe_fields}))
+                    with self.assertRaisesRegex(ValueError, "recipe"):
+                        native_image.identity(image)
+
     def test_native_adapter_attests_the_compiled_source_snapshot(self):
         source = self.root / "SmithplatesRun.java"
         original = b"class SmithplatesRun {}"

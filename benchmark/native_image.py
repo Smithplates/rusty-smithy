@@ -39,6 +39,17 @@ def checksum(path):
         return file_digest(source, "sha256").hexdigest()
 
 
+def run_recipe():
+    # Traced settings and reachability rules affect which templates are linked.
+    inputs = (
+        "native_image.py",
+        "dependencies.py",
+        "workloads.py",
+        "models/catalog.smithy",
+    )
+    return digest({name: (HERE / name).read_bytes() for name in inputs})
+
+
 def identity(image=IMAGE):
     manifest_path = image.with_suffix(".json")
     if not manifest_path.exists() or not image.exists():
@@ -49,8 +60,15 @@ def identity(image=IMAGE):
     jars_changed = manifest["jars_sha256"] != checksum(LOCK)
     if image in (SMITHPLATES_IMAGE, RUN_IMAGE):
         jars_changed |= manifest["smithplates_sha256"] != checksum(SMITHPLATES_LOCK)
-    if image == RUN_IMAGE and manifest["source_sha256"] != checksum(RUN_SOURCE):
-        raise ValueError("Smithplates adapter changed; rebuild with --smithplates-run")
+    if image == RUN_IMAGE:
+        if manifest.get("recipe_sha256") != run_recipe():
+            raise ValueError(
+                "Smithplates recipe changed; rebuild with --smithplates-run"
+            )
+        if manifest["source_sha256"] != checksum(RUN_SOURCE):
+            raise ValueError(
+                "Smithplates adapter changed; rebuild with --smithplates-run"
+            )
     if jars_changed or manifest["image_sha256"] != checksum(image):
         raise ValueError(
             "GraalVM executable or JAR lock changed; rebuild the native image"
@@ -187,6 +205,7 @@ def main():
     image = SMITHPLATES_IMAGE if args.smithplates else IMAGE
     if args.smithplates_run:
         image = RUN_IMAGE
+        recipe = run_recipe()
     locks = {"jars_sha256": checksum(LOCK)}
     if image != IMAGE:
         locks["smithplates_sha256"] = checksum(SMITHPLATES_LOCK)
@@ -240,6 +259,8 @@ def main():
         if image == RUN_IMAGE:
             for case in (*SMITHPLATES, *CLIENT_VARIANTS):
                 run_generator([executable], work, case, "native")
+            if recipe != run_recipe():
+                raise ValueError("Smithplates recipe changed during the build")
         else:
             version_output = subprocess.check_output(
                 [executable, "--version"],
@@ -258,6 +279,7 @@ def main():
     }
     if image == RUN_IMAGE:
         manifest["source_sha256"] = source_sha256
+        manifest["recipe_sha256"] = recipe
     image.with_suffix(".json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(image)
 

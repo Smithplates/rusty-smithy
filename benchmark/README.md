@@ -186,7 +186,9 @@ the Rust model control is shared. For this host the runner removes `JAVA_HOME`,
 uses an empty search path and passes no classpath. Preflight compares stdin
 with the verified model. The clock includes Rust assembly, serialization,
 process launch, reassembly and generation. `smoke.json` records the adapter
-source, dependency locks and executable digests under `native_plugin`.
+source, build recipe, dependency locks and executable digests under
+`native_plugin`. Rebuild after changing the adapter, tracing code or Catalog
+seed. The runner rejects images without a matching recipe fingerprint.
 
 Smithplates uses the same Catalog routes with `@tags(["items"])` and
 `@httpService(serialization: "json")`. The Java trait provider fills in the
