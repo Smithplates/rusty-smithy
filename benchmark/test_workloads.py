@@ -1,5 +1,6 @@
 """Exercise the correctness gates without downloading tools or launching a JVM."""
 
+import json
 import sys
 import tempfile
 import unittest
@@ -7,7 +8,16 @@ from pathlib import Path
 from unittest.mock import patch
 
 from smoke import compare, invoke, jvm_identity, run_case, runtimes
-from workloads import CLIENT, artifacts, commands, digest, verify, verify_document
+from workloads import (
+    CLIENT,
+    NATIVE_PLUGIN_HOST,
+    artifacts,
+    commands,
+    config,
+    digest,
+    verify,
+    verify_document,
+)
 
 
 class WorkloadTests(unittest.TestCase):
@@ -103,6 +113,59 @@ class WorkloadTests(unittest.TestCase):
         self.assertIn("provider.jar", hosts["smithy-jvm"])
         self.assertIn("--bridge-classes", hosts["rusty-smithy"])
         self.assertNotIn("classes", native)
+
+    def test_rust_native_plugin_keeps_settings_and_checks_stdin_before_timing(self):
+        case = "smithplates-python"
+        paths = {"smithy-aws-traits": "traits.jar", "smithplates-http-ir": "http.jar"}
+        hosts = commands(
+            case, paths, "rust", "native", self.jvms, "classes", native_plugin=True
+        )
+        cmd = hosts[NATIVE_PLUGIN_HOST]
+        self.assertNotIn("--classpath", cmd)
+        self.assertNotIn("--bridge-classes", cmd)
+        self.assertIn("--bridge-classes", hosts["rusty-smithy"])
+        settings = config(case, paths)
+        files = self.python_client()
+        stages = []
+
+        def generate(command, cwd, parent, *, env):
+            self.assertEqual(command, cmd)
+            self.assertNotIn("JAVA_HOME", env)
+            self.assertFalse(Path(env["PATH"]).exists())
+            build = json.loads((cwd / "smithy-build.json").read_text())
+            run = build["plugins"][f"run::{case}"]
+            executable, arg, *flags = run["command"]
+            self.assertEqual(executable, "/bin/smithplates-run")
+            self.assertEqual(
+                json.loads((cwd / arg).read_text()),
+                settings["plugins"][f"smithplates::{case}"],
+            )
+            stages.append(flags)
+            root = cwd / "out/source" / case
+            for name, data in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_bytes(data)
+            if flags:
+                (root / "stdin.json").write_text('{"shapes":{}}')
+            return 1, 2
+
+        with (
+            patch("smoke.WORK", self.root),
+            patch("smoke.RUN_IMAGE", Path("/bin/smithplates-run")),
+            patch("smoke.measure", side_effect=generate),
+        ):
+            args = (
+                case,
+                {"catalog.smithy": b""},
+                paths,
+                {NATIVE_PLUGIN_HOST: cmd},
+                None,
+                digest(files),
+            )
+            with self.assertRaisesRegex(ValueError, "stdin differs"):
+                run_case(*args, model_digest=digest({"model.json": b"{}"}))
+            run_case(*args, model_digest=digest({"model.json": b'{"shapes":{}}'}))
+        self.assertEqual(stages, [["--capture"], ["--capture"], []])
 
     def test_empty_artifact(self):
         self.model.touch()

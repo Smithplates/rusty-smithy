@@ -17,6 +17,7 @@ SMITHPLATES = {
 }
 CASES = ("model", "types", "types-ts", "openapi", CLIENT)
 SMITHPLATES_CASES = ("model", *SMITHPLATES)
+NATIVE_PLUGIN_HOST = "rusty-smithy-native-plugin"
 SIZES = {"small": 1, "multi": 8, "large": 128}
 SERVICE = "benchmark.example#Catalog"
 GENERATOR = HERE.parent / "target/release/smithy-benchmark-types"
@@ -87,7 +88,9 @@ def config(case, jars):
     return settings
 
 
-def commands(case, jars, rust_cli, native_cli, jvms, bridge_classes=None):
+def commands(
+    case, jars, rust_cli, native_cli, jvms, bridge_classes=None, *, native_plugin=False
+):
     # Both JVMs run the same main class and providers as the linked image.
     cp = os.pathsep.join(map(str, jars.values()))
     args = ["--projection", "source", "--plugin", case, "--output", "out"]
@@ -103,6 +106,8 @@ def commands(case, jars, rust_cli, native_cli, jvms, bridge_classes=None):
     }
     hosts["smithy-graalvm-native"] = [str(native_cli), *java_args]
     hosts["rusty-smithy"] = rust
+    if native_plugin and case in SMITHPLATES:
+        hosts[NATIVE_PLUGIN_HOST] = [str(rust_cli), "build", *args]
     return hosts
 
 

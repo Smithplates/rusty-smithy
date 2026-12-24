@@ -1,6 +1,6 @@
 # Smithy generation benchmarks
 
-What does it cost to generate the **same files** on four hosts?
+What does it cost to generate the **same files** on different hosts?
 
 - `smithy-jvm`: official Smithy CLI launched by OpenJDK on `PATH`.
 - `smithy-graalvm-jvm`: the same JARs and CLI arguments launched by
@@ -8,6 +8,8 @@ What does it cost to generate the **same files** on four hosts?
 - `smithy-graalvm-native`: the same CLI compiled ahead of time with GraalVM
   Native Image. The executable contains the providers and starts without Java.
 - `rusty-smithy`: release Rust binary. Only SPI workloads use the JVM bridge.
+- `rusty-smithy-native-plugin` (optional): Rust passes the projected JSON
+  model to a native Smithplates executable. No JVM starts.
 
 The local smoke suite runs one verification and one measured invocation per
 host and case. Compare hosts within a workload. A single sample
@@ -101,6 +103,59 @@ cargo fetch --locked --manifest-path benchmark/rust-check/Cargo.toml
 python3 benchmark/native_image.py --graal-home "$graal_home" --smithplates
 ```
 
+### Use native Smithplates from Rust
+
+Build the [stdin adapter](SmithplatesRun.java) after preparing the JARs. This
+target works independently of the full native Smithy CLI (`--smithplates`).
+
+```sh
+python3 benchmark/native_image.py --graal-home "$graal_home" --smithplates-run
+```
+
+The builder traces the bundled Python, Rust and TypeScript HTTP clients and
+checks each native output against the eight-operation reference. Copy
+`target/benchmark/smithplates-run` to the machine running the Rust CLI.
+Use an absolute executable path in your project's `smithy-build.json`.
+Keep the model sources and trait imports. Replace the `smithplates::client`
+entry under `plugins` with:
+
+```json
+{
+  "run::client": {
+    "command": ["/opt/bin/smithplates-run", "smithplates.json"]
+  }
+}
+```
+
+Put the original plugin settings object in `smithplates.json` relative to
+`SMITHY_ROOT_DIR` (the project root). For example, for the Catalog service:
+
+```json
+{
+  "rust": {
+    "http": {
+      "rootNamespace": "catalog",
+      "client": {"mode": "async", "httpLibrary": "reqwest"},
+      "outputs": [{
+        "services": ["benchmark.example#Catalog"],
+        "sourceOutputDir": "src/generated",
+        "testOutputDir": "tests"
+      }]
+    }
+  }
+}
+```
+
+Run `"$cli" build --projection source --plugin client --output out`.
+Rust reads any imported trait JARs as model archives. It starts the executable
+in `out/source/client/` and sends the projected Smithy JSON AST on stdin.
+The executable reassembles it with Smithy 1.71.0 and invokes Smithplates
+0.12.0. Use the default `sendPrelude: false`. Missing settings, invalid
+models or zero generated files fail the build. Set `SMITHPLATES_LOG_LEVEL`
+in the `run` entry's `env` to override `WARNING`. This image targets the
+bundled HTTP clients; external Scala templates and runtime plugin loading
+are outside its scope.
+
 ## Run offline
 
 Use trusted local binaries. The smoke runner executes them as your user.
@@ -122,6 +177,14 @@ systemd-run --user --wait --pipe --quiet --same-dir \
   python3 benchmark/smoke.py --rust-cli "$cli" --graal-home "$graal_home" \
     --suite smithplates --size all --bridge-classes target/bridge
 ```
+
+Append `--smithplates-run` to that command to compare the native subprocess
+alongside the four hosts. Only the three client rows gain a fifth measurement;
+the Rust model control is shared. For this host the runner removes `JAVA_HOME`,
+uses an empty search path and passes no classpath. Preflight compares stdin
+with the verified model. The clock includes Rust assembly, serialization,
+process launch, reassembly and generation. `smoke.json` records the adapter
+source, dependency locks and executable digests under `native_plugin`.
 
 Smithplates uses the same Catalog routes with `@tags(["items"])` and
 `@httpService(serialization: "json")`. The Java trait provider fills in the
@@ -162,7 +225,7 @@ Source trees must match byte for byte, including paths. The complete reference
 tree must also match [the expected digests](outputs.json) before sampling.
 This catches missing files even when every host runs the same faulty plugin.
 When changing a fixture or generator, inspect the output diff and update only
-the affected pins after checking the new trees across all four hosts.
+the affected pins after checking the new trees across all applicable hosts.
 Compilation and comparison are outside the clock. On success, the command
 prints a fresh `target/benchmark/smoke-*/` directory containing a Markdown
 table and `smoke.json` with raw measurements and input/output identities.

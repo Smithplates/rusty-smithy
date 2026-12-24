@@ -17,7 +17,10 @@ of time. Record both revisions and exact tool identities.
   generation and the model-only control separate from source generation.
 - Run the standard and Smithplates suites separately. Smithplates uses its own
   classpath, image and model control. Time Python, Rust and TypeScript HTTP
-  client generation in separate processes on all four hosts.
+  client generation in separate processes on all four hosts. The optional
+  [native plugin](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues/34)
+  adds a fifth smoke measurement per client: Rust runs Smithplates as a native
+  subprocess. Keep that comparison separate from the four-host permutations.
 - Require fresh outputs, successful exits, expected operations and matching
   artifacts. Compile or type-check every host's code offline. Check timed
   artifacts against the same reference outside the timed interval.

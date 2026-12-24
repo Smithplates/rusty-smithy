@@ -10,10 +10,11 @@ from pathlib import Path
 
 from dependencies import HERE, LOCK, SMITHPLATES_LOCK, WORK, jars, smithplates_jars
 from measure import measure
-from native_image import IMAGE, SMITHPLATES_IMAGE, checksum, identity
+from native_image import IMAGE, RUN_IMAGE, SMITHPLATES_IMAGE, checksum, identity
 from workloads import (
     CASES,
     GENERATOR,
+    NATIVE_PLUGIN_HOST,
     SIZES,
     SMITHPLATES_CASES,
     artifacts,
@@ -86,12 +87,34 @@ def memory_parent():
     return parent
 
 
-def invoke(command, settings, inputs, case, parent, reference=None, stdin_digest=None):
+def native_settings(cwd, settings, case, capture):
+    plugin = settings["plugins"][f"smithplates::{case}"]
+    (cwd / "smithplates.json").write_text(json.dumps(plugin))
+    command = [str(RUN_IMAGE), "smithplates.json"]
+    if capture:
+        command.append("--capture")
+    run = {"command": command, "env": {"SMITHPLATES_LOG_LEVEL": "SEVERE"}}
+    return {**settings, "plugins": {f"run::{case}": run}}
+
+
+def invoke(
+    command,
+    settings,
+    inputs,
+    case,
+    parent,
+    reference=None,
+    stdin_digest=None,
+    *,
+    native_plugin=False,
+):
     with tempfile.TemporaryDirectory(dir=WORK) as tmp:
         cwd = Path(tmp)
         (cwd / "model").mkdir()
         for name, data in inputs.items():
             (cwd / "model" / name).write_bytes(data)
+        if native_plugin:
+            settings = native_settings(cwd, settings, case, reference is None)
         (cwd / "smithy-build.json").write_text(json.dumps(settings))
         # --quiet configures the official CLI, but not the JVM started by Rust.
         # Give every Java launcher the same log level and startup diagnostic.
@@ -103,6 +126,9 @@ def invoke(command, settings, inputs, case, parent, reference=None, stdin_digest
             **os.environ,
             "JDK_JAVA_OPTIONS": "-Djava.util.logging.config.file=logging.properties",
         }
+        if native_plugin:
+            env["PATH"] = str(cwd / "empty-path")
+            env.pop("JAVA_HOME", None)
         wall_ns, peak = measure(command, cwd, parent, env=env)
         files = artifacts(cwd / "out", case, stdin_digest)
         if reference is None:
@@ -133,8 +159,17 @@ def run_case(case, inputs, paths, hosts, parent, expected_digest, model_digest=N
     reference = None
     for host, cmd in hosts.items():
         try:
+            native_plugin = host == NATIVE_PLUGIN_HOST
+            if native_plugin and model_digest is None:
+                raise ValueError("Run the model control before native Smithplates")
             files, _ = invoke(
-                cmd, settings, inputs, case, parent, stdin_digest=stdin_digest
+                cmd,
+                settings,
+                inputs,
+                case,
+                parent,
+                stdin_digest=model_digest if native_plugin else stdin_digest,
+                native_plugin=native_plugin,
             )
             if reference is None:
                 reference = files
@@ -152,7 +187,15 @@ def run_case(case, inputs, paths, hosts, parent, expected_digest, model_digest=N
     settings = config(case, paths)
     samples = {}
     for host, cmd in hosts.items():
-        _, samples[host] = invoke(cmd, settings, inputs, case, parent, reference)
+        _, samples[host] = invoke(
+            cmd,
+            settings,
+            inputs,
+            case,
+            parent,
+            reference,
+            native_plugin=host == NATIVE_PLUGIN_HOST,
+        )
     return {
         "case": case,
         "artifacts": len(reference),
@@ -178,6 +221,13 @@ def markdown(report):
         lines.extend(
             [
                 f"Plugin: `{report['smithplates']}`. Each language is a separate HTTP client build.",
+                "",
+            ]
+        )
+    if "native_plugin" in report:
+        lines.extend(
+            [
+                f"`{NATIVE_PLUGIN_HOST}`: Rust → projected JSON → standalone Smithplates (no JVM).",
                 "",
             ]
         )
@@ -214,9 +264,16 @@ def main():
         "--suite", choices=("standard", "smithplates"), default="standard"
     )
     parser.add_argument(
+        "--smithplates-run",
+        action="store_true",
+        help="Also run native Smithplates from Rust",
+    )
+    parser.add_argument(
         "--time-only", action="store_true", help="Skip cgroup accounting"
     )
     args = parser.parse_args()
+    if args.smithplates_run and args.suite != "smithplates":
+        parser.error("--smithplates-run requires --suite smithplates")
     launchers, identities = runtimes(args.graal_home)
     rust_cli = args.rust_cli.resolve(strict=True)
     bridge_classes = args.bridge_classes
@@ -254,6 +311,8 @@ def main():
     }
     if smithplates:
         report["smithplates"] = paths["smithplates-plugin"].name
+    if args.smithplates_run:
+        report["native_plugin"] = identity(RUN_IMAGE)
     for size in SIZES if args.size == "all" else [args.size]:
         inputs = {
             k: v.encode() for k, v in fixtures(size, smithplates=smithplates).items()
@@ -267,7 +326,15 @@ def main():
         model_digest = None
         for case in SMITHPLATES_CASES if smithplates else CASES:
             print(f"Checking {size}/{case}", flush=True)
-            hosts = commands(case, paths, rust_cli, image, launchers, bridge_classes)
+            hosts = commands(
+                case,
+                paths,
+                rust_cli,
+                image,
+                launchers,
+                bridge_classes,
+                native_plugin=args.smithplates_run,
+            )
             row = run_case(
                 case, inputs, paths, hosts, parent, expected[size][case], model_digest
             )
