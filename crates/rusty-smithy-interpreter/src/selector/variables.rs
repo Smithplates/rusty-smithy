@@ -2148,7 +2148,7 @@ impl<'a> Context<'a> {
             return;
         };
         let mut owns_union_effects = false;
-        if matches!(source, Source::Union(..)) {
+        if matches!(source, Source::Union(..) | Source::ErrorUnion(_)) {
             let step = std::ptr::from_ref(step);
             let mut before = self.snapshot(Rc::clone(&self.bindings));
             before.covered = (!covered.0.is_empty()).then(|| covered.clone());
@@ -2170,6 +2170,7 @@ impl<'a> Context<'a> {
                 event,
                 generation: self.writes,
             });
+            // ErrorUnion only runs outside probes, so it never opens a scope.
             owns_union_effects = self.probe.is_some() && self.witness.is_none();
             if owns_union_effects {
                 Rc::make_mut(&mut self.unions).push(UnionEffects {

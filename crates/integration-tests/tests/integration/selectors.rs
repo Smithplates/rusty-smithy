@@ -4700,6 +4700,18 @@ fn duplicate_union_terminal_fanout(prefix: &str, suffix: &str) {
     assert!(start.elapsed() < std::time::Duration::from_secs(3));
 }
 
+#[test]
+fn duplicate_error_union_fanout_preserves_even_write_parity() {
+    let unions = ":is(*, *, > [trait|error]) ".repeat(30);
+    let start = std::time::Instant::now();
+    check_unknown_targets(
+        &format!("structure :not({unions} $s(:not([var|s])) integer) [var|s ?= false]"),
+        "@mark structure S {}\noperation Other { errors: [Missing] }",
+        1,
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(3));
+}
+
 #[test_case(":is(*, *)"; "second emission satisfies receiver")]
 #[test_case(":is(:is(*, *), *)"; "receiver stops before third emission")]
 fn duplicate_union_receiver_observes_writes(union: &str) {
