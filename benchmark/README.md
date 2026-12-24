@@ -113,7 +113,9 @@ python3 benchmark/native_image.py --graal-home "$graal_home" --smithplates-run
 ```
 
 The builder traces the bundled Python, Rust and TypeScript HTTP clients and
-checks each native output against the eight-operation reference. Copy
+checks each native output against the eight-operation reference. It also
+compares Python sync, Python OpenTelemetry and TypeScript Axios against the
+JVM adapter. These extra checks run at image build time only. Copy
 `target/benchmark/smithplates-run` to the machine running the Rust CLI.
 Use an absolute executable path in your project's `smithy-build.json`.
 Keep the model sources and trait imports. Replace the `smithplates::client`

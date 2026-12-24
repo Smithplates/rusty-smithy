@@ -4,9 +4,11 @@ import json
 import sys
 import tempfile
 import unittest
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
+import native_image
 from smoke import compare, invoke, jvm_identity, run_case, runtimes
 from workloads import (
     CLIENT,
@@ -91,6 +93,43 @@ class WorkloadTests(unittest.TestCase):
                     digest({"model.json": b"one"}),
                 )
             self.assertEqual(run.call_count, 3)
+
+    def test_native_adapter_attests_the_compiled_source_snapshot(self):
+        source = self.root / "SmithplatesRun.java"
+        original = b"class SmithplatesRun {}"
+        source.write_bytes(original)
+        image = self.root / "smithplates-run"
+
+        def compile_image(command, **kwargs):
+            if command[0].name == "javac":
+                source.write_bytes(b"class SmithplatesRun { int changed; }")
+                self.assertEqual(command[-1].name, source.name)
+                self.assertEqual(command[-1].read_bytes(), original)
+            else:
+                command[command.index("-o") + 1].write_bytes(b"executable")
+
+        with (
+            patch.multiple(
+                native_image,
+                RUN_IMAGE=image,
+                RUN_SOURCE=source,
+                WORK=self.root,
+            ),
+            patch.object(
+                sys, "argv", ["build", "--graal-home", ".", "--smithplates-run"]
+            ),
+            patch("native_image.jars", return_value={}),
+            patch("native_image.smithplates_jars", return_value={}),
+            patch("native_image.trace"),
+            patch("native_image.run_generator"),
+            patch("native_image.subprocess.check_output", return_value="GraalVM"),
+            patch("native_image.subprocess.run", side_effect=compile_image),
+        ):
+            native_image.main()
+            manifest = json.loads(image.with_suffix(".json").read_text())
+            self.assertEqual(manifest["source_sha256"], sha256(original).hexdigest())
+            with self.assertRaisesRegex(ValueError, "Smithplates adapter changed"):
+                native_image.identity(image)
 
     def test_shared_missing_python_module_stops_before_sampling(self):
         paths = {"smithy-aws-traits": "traits.jar", "smithplates-http-ir": "http.jar"}

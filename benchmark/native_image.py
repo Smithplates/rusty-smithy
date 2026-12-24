@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 from hashlib import file_digest
 from pathlib import Path
+from zipfile import ZipFile
 
 from dependencies import HERE, LOCK, SMITHPLATES_LOCK, WORK, jars, smithplates_jars
 from workloads import (
@@ -25,6 +26,12 @@ IMAGE = WORK / "smithy-native"
 SMITHPLATES_IMAGE = WORK / "smithplates-native"
 RUN_IMAGE = WORK / "smithplates-run"
 RUN_SOURCE = HERE / "SmithplatesRun.java"
+# Reachability probes, separate from the measured workloads.
+CLIENT_VARIANTS = {
+    "python-sync": ("python", {"mode": "sync"}),
+    "python-otel": ("python", {"openTelemetry": {"enabled": True}}),
+    "typescript-axios": ("typescript", {"httpLibrary": "axios"}),
+}
 
 
 def checksum(path):
@@ -62,17 +69,23 @@ def trace(java, classpath, paths, work, image):
         (model / name).write_text(text)
     agent = f"-agentlib:native-image-agent=config-merge-dir={metadata}"
     cases = CASES if image == IMAGE else SMITHPLATES_CASES
+    if image == RUN_IMAGE:
+        cases = (*cases, *CLIENT_VARIANTS)
     for case in cases:
         print(f"Tracing {case}", flush=True)
-        settings = config(case, paths)
-        if image == RUN_IMAGE and case in SMITHPLATES:
-            plugin = settings["plugins"][f"smithplates::{case}"]
+        if image == RUN_IMAGE and case != "model":
+            language, options = CLIENT_VARIANTS.get(
+                case, (case.removeprefix("smithplates-"), {})
+            )
+            base = f"smithplates-{language}"
+            plugin = config(base, paths)["plugins"][f"smithplates::{base}"]
+            plugin[language]["http"]["client"].update(options)
             (work / f"{case}.json").write_text(json.dumps(plugin))
             run_generator(
                 [java, agent, "-cp", classpath, RUN_SOURCE.stem], work, case, "trace"
             )
             continue
-        (work / "smithy-build.json").write_text(json.dumps(settings))
+        (work / "smithy-build.json").write_text(json.dumps(config(case, paths)))
         subprocess.run(
             [
                 java,
@@ -92,12 +105,45 @@ def trace(java, classpath, paths, work, image):
             cwd=work,
             check=True,
         )
+    if image == RUN_IMAGE:
+        include_http_templates(metadata, paths["smithplates-http-service-renderer"])
     return metadata
+
+
+def include_http_templates(metadata, renderer):
+    # Clients select templates at runtime based on model shapes and settings.
+    # Catalog alone never loads e.g. the enum or union renderers.
+    path = metadata / "reachability-metadata.json"
+    data = json.loads(path.read_text())
+    for language, _ in SMITHPLATES.values():
+        for directory in ("common", "http/client", "http/models", "http/fragments"):
+            data["resources"].append({"glob": f"{language}/src/{directory}/**"})
+    data["resources"].append({"glob": "python/src/telemetry/**"})
+    with ZipFile(renderer) as jar:
+        for name in jar.namelist():
+            if not name.startswith("scalate/precompiled/") or not (
+                "/src/http/client/" in name or "/src/http/models/" in name
+            ):
+                continue
+            binary = name.removesuffix(".class").replace("/", ".")
+            if name.endswith("_ssp.class"):
+                data["reflection"].append(
+                    {
+                        "type": binary,
+                        "methods": [{"name": "<init>", "parameterTypes": []}],
+                    }
+                )
+            elif name.endswith("_ssp$FrameworkNames$1.class"):
+                data["reflection"].append({"type": binary, "allDeclaredFields": True})
+    path.write_text(json.dumps(data))
 
 
 def run_generator(command, work, case, phase):
     output = work / phase / case
-    directory = output / "source" / case
+    artifact = (
+        f"smithplates-{CLIENT_VARIANTS[case][0]}" if case in CLIENT_VARIANTS else case
+    )
+    directory = output / "source" / artifact
     directory.mkdir(parents=True)
     env = dict(os.environ) if phase == "trace" else {"PATH": "", "HOME": str(work)}
     env["SMITHY_ROOT_DIR"] = str(work)
@@ -110,8 +156,13 @@ def run_generator(command, work, case, phase):
             check=True,
             timeout=120,
         )
+    files = artifacts(output, artifact)
+    if case in CLIENT_VARIANTS:
+        if phase == "native" and files != artifacts(work / "trace" / case, artifact):
+            raise ValueError(f"JVM and native adapter disagree for {case}")
+        return
     expected = json.loads((HERE / "outputs.json").read_text())["smithplates"]["multi"]
-    if digest(artifacts(output, case)) != expected[case]:
+    if digest(files) != expected[case]:
         raise ValueError(f"Unexpected {phase} output for {case}")
 
 
@@ -136,6 +187,9 @@ def main():
     image = SMITHPLATES_IMAGE if args.smithplates else IMAGE
     if args.smithplates_run:
         image = RUN_IMAGE
+    locks = {"jars_sha256": checksum(LOCK)}
+    if image != IMAGE:
+        locks["smithplates_sha256"] = checksum(SMITHPLATES_LOCK)
     paths = jars() if image == IMAGE else smithplates_jars(jars())
     classpath = os.pathsep.join(map(str, paths.values()))
     if image == IMAGE:
@@ -145,6 +199,10 @@ def main():
         work = Path(tmp)
         main_class = JAVA_MAIN
         if image == RUN_IMAGE:
+            source = work / RUN_SOURCE.name
+            source.write_bytes(RUN_SOURCE.read_bytes())
+            source.chmod(0o400)
+            source_sha256 = checksum(source)
             classes = work / "classes"
             subprocess.run(
                 [
@@ -154,12 +212,12 @@ def main():
                     classpath,
                     "-d",
                     classes,
-                    RUN_SOURCE,
+                    source,
                 ],
                 check=True,
             )
             classpath = os.pathsep.join([str(classes), classpath])
-            main_class = RUN_SOURCE.stem
+            main_class = source.stem
         metadata = trace(tools / "java", classpath, paths, work, image)
         executable = work / image.name
         subprocess.run(
@@ -180,7 +238,7 @@ def main():
         )
         # A native host must start independently of the runtime JDK.
         if image == RUN_IMAGE:
-            for case in SMITHPLATES:
+            for case in (*SMITHPLATES, *CLIENT_VARIANTS):
                 run_generator([executable], work, case, "native")
         else:
             version_output = subprocess.check_output(
@@ -195,13 +253,11 @@ def main():
     manifest = {
         "compiler": version,
         "flags": flags,
-        "jars_sha256": checksum(LOCK),
+        **locks,
         "image_sha256": checksum(image),
     }
-    if image != IMAGE:
-        manifest["smithplates_sha256"] = checksum(SMITHPLATES_LOCK)
     if image == RUN_IMAGE:
-        manifest["source_sha256"] = checksum(RUN_SOURCE)
+        manifest["source_sha256"] = source_sha256
     image.with_suffix(".json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(image)
 
