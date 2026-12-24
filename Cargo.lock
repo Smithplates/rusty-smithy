@@ -254,6 +254,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusty-smithy-benchmark"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rusty-smithy-ast",
+ "serde_json",
+ "test-case",
+]
+
+[[package]]
 name = "rusty-smithy-interpreter"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,93 @@
+# Smithy generation benchmarks
+
+What does it cost to generate the **same files** using the official Smithy
+CLI and `rusty-smithy`? Compare hosts within a row, never across generators.
+
+The local smoke suite runs one verification pair and one measured pair per
+case. Use it to check interoperability and instrumentation. A single pair
+cannot establish a speedup. See the [architecture plan](PLAN.md) for full
+sampling, reporting and Forgejo publication.
+
+| Artifact | Smithy Java | rusty-smithy | Check |
+| --- | --- | --- | --- |
+| `model` | Built-in | Built-in | Projected JSON AST, service and operation count |
+| `types` | `run::types` | `run::types` | Generated Rust structs, `rustc` |
+| `types-ts` | `run::types-ts` | `run::types-ts` | Generated TypeScript interfaces, `tsc --strict` |
+| `openapi` | Java SPI | JVM bridge | OpenAPI paths, response schema and complete document |
+| `typescript-client-codegen` | Java SPI | JVM bridge | Entire client source tree, commands and `tsc` |
+
+## Prepare once
+
+Use Linux with pidfds, Python 3.11+, stable Rust, a JDK (tested with 25),
+Node.js 18+ and npm. Run from the workspace root. Build the target **separately**
+from the suite; use a revision containing `rusty-smithy-cli`. The suite has no
+dependency on the target's Rust crates.
+
+```sh
+cargo build --locked --release -p rusty-smithy-benchmark
+python3 benchmark/dependencies.py
+npm ci --prefix benchmark --ignore-scripts --no-audit --no-fund
+
+# Point this at the checkout under test.
+target_repo=../rusty-smithy-build
+cargo build --locked --release --manifest-path "$target_repo/Cargo.toml" -p rusty-smithy-cli
+cli=$(realpath "$target_repo/target/release/rusty-smithy")
+```
+
+Preparation downloads Maven Central JARs to `target/benchmark/jars` and checks
+[SHA-256 pins](jars.sha256). The Java CLI, model, build, OpenAPI and protocol
+libraries are **1.71.0**. The TypeScript and AWS TypeScript providers are
+**0.31.1**, with additional codegen libraries from **1.58.0**. Only one copy of
+each JAR goes on the classpath. This tests released binaries, independently
+of the [IDL conformance pin](../PLAN.md). The [npm lock](package-lock.json)
+supplies the generated client's dependencies and compiler for offline checks.
+
+## Run offline
+
+Use trusted local binaries. The smoke runner executes them as your user.
+The command below gives the runner its own cgroup v2 subtree on a systemd
+user session supporting `DelegateSubgroup`. Pass the current `PATH` so the
+transient service uses the same Java, Node and Rust tools as your shell.
+
+```sh
+systemd-run --user --wait --pipe --quiet --same-dir \
+  --setenv="PATH=$PATH" -p Delegate=memory -p DelegateSubgroup=runner \
+  python3 benchmark/smoke.py --rust-cli "$cli" --size all
+```
+
+Without delegated memory accounting, run a timing-only check. This mode
+stops when the CLI exits and cannot track detached descendants:
+
+```sh
+python3 benchmark/smoke.py --rust-cli "$cli" --time-only
+```
+
+`--size` accepts `small` (default), `multi`, `large` or `all`. The
+[Catalog seed](models/catalog.smithy) uses `restJson1` with a path label,
+required response field and optional field. The larger fixtures generate
+8 or 128 operations, each with its own file, route, input and output.
+This measures scaling with operation count, not service complexity.
+
+The runner selects `source` and exactly one artifact, with fresh inputs and
+empty output directories per process. Both hosts import the same protocol
+model explicitly. Only the Java plugin workloads load the provider classpath.
+The stdin cases send the projected JSON AST to the same
+[prebuilt executable](../crates/rusty-smithy-benchmark). Its type mapping
+is deliberately limited to these fixtures.
+
+During preflight, `--capture` saves the generator's stdin for comparison
+against the verified model. Measured runs omit that extra write. The runner
+checks every measured output against the verified reference. Model and
+OpenAPI JSON ignore whitespace and object key order and reject duplicate keys.
+Source trees must match byte for byte, including paths.
+Compilation and comparison are outside the clock. On success, the command
+prints a fresh `target/benchmark/smoke-*/` directory containing a Markdown
+table and `smoke.json` with raw measurements and input/output identities.
+
+Run the harness tests, including cgroup cleanup, timeout and OOM cases:
+
+```sh
+systemd-run --user --wait --pipe --quiet --same-dir \
+  -p Delegate=memory -p DelegateSubgroup=runner \
+  python3 -m unittest discover -s benchmark
+```

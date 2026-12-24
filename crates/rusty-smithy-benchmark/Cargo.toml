@@ -1,0 +1,20 @@
+[package]
+name = "rusty-smithy-benchmark"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "smithy-benchmark-types"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+rusty-smithy-ast = { path = "../rusty-smithy-ast" }
+serde_json = "1"
+
+[dev-dependencies]
+test-case.workspace = true
+
+[lints]
+workspace = true

@@ -221,6 +221,9 @@ as an object key; both JSON directions reject it. IDL has no such restriction.
 
 ## Development
 
+See the [generation benchmarks](benchmark/README.md) for paired Smithy CLI
+workloads, output checks and the measurement and publication plan.
+
 Use stable Rust with rustfmt and Clippy. From the workspace root:
 
 ```sh
