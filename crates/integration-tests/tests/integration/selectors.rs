@@ -4687,6 +4687,19 @@ fn duplicate_union_set_fanout(prefix: &str, after_unions: &str, suffix: &str) {
     assert!(start.elapsed() < std::time::Duration::from_secs(3));
 }
 
+#[test_case(":not(:in(> member ", "))"; "membership rejects every member")]
+#[test_case(":recursive(", ")"; "recursion ignores repeated discoveries")]
+#[test_case(":not(:in(> member ", ")) [var|s ?= false]"; "rejected members retain even write parity")]
+#[test_case(":in(:is(> member ", ", * $s(*), * $s(integer))) [var|s]"; "membership stops at first matching sibling")]
+#[test_case(":recursive(", ") $seen(:not([var|seen])) [var|seen]"; "recursive tail runs once")]
+fn duplicate_union_terminal_fanout(prefix: &str, suffix: &str) {
+    let unions = ":is(*, *) ".repeat(30);
+    let selector = format!("structure {prefix}{unions} $s(:not([var|s])){suffix}");
+    let start = std::time::Instant::now();
+    check_marked_selector(&selector, "@mark structure S { x: String }", None);
+    assert!(start.elapsed() < std::time::Duration::from_secs(3));
+}
+
 #[test_case(":is(*, *)"; "second emission satisfies receiver")]
 #[test_case(":is(:is(*, *), *)"; "receiver stops before third emission")]
 fn duplicate_union_receiver_observes_writes(union: &str) {
