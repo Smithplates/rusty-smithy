@@ -1,25 +1,30 @@
 # Smithy generation benchmarks
 
-What does it cost to generate the **same files** using the official Smithy
-CLI and `rusty-smithy`? Compare hosts within a row, never across generators.
+What does it cost to generate the **same files** on three hosts?
 
-The local smoke suite runs one verification pair and one measured pair per
-case. Use it to check interoperability and instrumentation. A single pair
+- `smithy-jvm`: official Smithy CLI launched by `java` on `PATH`.
+- `smithy-graalvm-native`: the same CLI compiled ahead of time with GraalVM
+  Native Image. The executable contains the providers and starts without Java.
+- `rusty-smithy`: release Rust binary. Only SPI workloads use the JVM bridge.
+
+The local smoke suite runs one verification and one measured invocation per
+host and case. Compare hosts within a workload. A single sample
 cannot establish a speedup. See the [architecture plan](PLAN.md) for full
 sampling, reporting and Forgejo publication.
 
-| Artifact | Smithy Java | rusty-smithy | Check |
-| --- | --- | --- | --- |
-| `model` | Built-in | Built-in | Projected JSON AST, service and operation count |
-| `types` | `run::types` | `run::types` | Generated Rust structs, `rustc` |
-| `types-ts` | `run::types-ts` | `run::types-ts` | Generated TypeScript interfaces, `tsc --strict` |
-| `openapi` | Java SPI | JVM bridge | OpenAPI paths, response schema and complete document |
-| `typescript-client-codegen` | Java SPI | JVM bridge | Entire client source tree, commands and `tsc` |
+| Artifact | Smithy JVM | GraalVM Native Image | rusty-smithy | Check |
+| --- | --- | --- | --- | --- |
+| `model` | Built-in | Built-in | Built-in | Projected JSON AST, service and operation count |
+| `types` | `run::types` | `run::types` | `run::types` | Generated Rust structs, `rustc` |
+| `types-ts` | `run::types-ts` | `run::types-ts` | `run::types-ts` | Generated TypeScript interfaces, `tsc --strict` |
+| `openapi` | Java SPI | Linked provider | JVM bridge | OpenAPI paths, response schema and complete document |
+| `typescript-client-codegen` | Java SPI | Linked provider | JVM bridge | Entire client source tree, commands and `tsc` |
 
 ## Prepare once
 
-Use Linux with pidfds, Python 3.11+, stable Rust, a JDK (tested with 25),
-Node.js 18+ and npm. Run from the workspace root. Build the target **separately**
+Use Linux with pidfds, Python 3.11+, stable Rust, OpenJDK 21, GraalVM 25
+with Native Image and its C toolchain, Node.js 18+ and npm. Run from the
+workspace root. Build the target **separately**
 from the suite; use a revision containing `rusty-smithy-cli`. The suite has no
 dependency on the target's Rust crates.
 
@@ -27,6 +32,8 @@ dependency on the target's Rust crates.
 cargo build --locked --release -p rusty-smithy-benchmark
 python3 benchmark/dependencies.py
 npm ci --prefix benchmark --ignore-scripts --no-audit --no-fund
+export PATH="/usr/lib/jvm/java-21-openjdk/bin:$PATH"
+python3 benchmark/native_image.py --graal-home /usr/lib/jvm/java-25-graalvm
 
 # Point this at the checkout under test.
 target_repo=../rusty-smithy-build
@@ -41,6 +48,24 @@ libraries are **1.71.0**. The TypeScript and AWS TypeScript providers are
 each JAR goes on the classpath. This tests released binaries, independently
 of the [IDL conformance pin](../PLAN.md). The [npm lock](package-lock.json)
 supplies the generated client's dependencies and compiler for offline checks.
+
+Adjust the JDK paths for your machine. The [image builder](native_image.py)
+traces all five workloads for reflection and resources, then links the locked
+classpath. Rebuild when changing providers or workloads. Native Image cannot
+discover arbitrary new plugin JARs at runtime. The runner checks the executable
+and JAR digests and records the compiler separately from `java -version`.
+Launching `java` from a GraalVM JDK still counts as a JVM run.
+
+For Rust targets supporting precompiled bridge classes, build them once
+with the same JDK as the JVM baseline. Pass `--bridge-classes target/bridge`
+to the runner. Omitting that option measures the CLI's default source launch.
+The report identifies the mode; keep them separate in historical comparisons.
+
+```sh
+cp=$(cd benchmark && python3 -c 'import os, dependencies; print(os.pathsep.join(map(str, dependencies.jars().values())))')
+javac -proc:none -cp "$cp" -d target/bridge \
+  "$target_repo/crates/rusty-smithy-build-jvm/src/SmithyBridge.java"
+```
 
 ## Run offline
 
@@ -69,8 +94,8 @@ required response field and optional field. The larger fixtures generate
 This measures scaling with operation count, not service complexity.
 
 The runner selects `source` and exactly one artifact, with fresh inputs and
-empty output directories per process. Both hosts import the same protocol
-model explicitly. Only the Java plugin workloads load the provider classpath.
+empty output directories per process. All hosts import the same protocol
+model explicitly. The JVM CLI uses the Native Image build classpath.
 The stdin cases send the projected JSON AST to the same
 [prebuilt executable](../crates/rusty-smithy-benchmark). Its type mapping
 is deliberately limited to these fixtures.

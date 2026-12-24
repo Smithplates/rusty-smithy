@@ -6,7 +6,9 @@ is unsupported; never substitute a different binary.
 
 ## 1. Matched workloads · [#30](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues/30)
 
-The [smoke suite](README.md) establishes a known output for each case. Keep
+The [smoke suite](README.md) compares the official JVM CLI, the independently
+compiled GraalVM Native Image CLI and Rust. It establishes a known output
+for each case. Keep
 the suite revision, input bytes, generator binaries, Java runtime and settings
 fixed when changing the target Rust revision. Build release binaries ahead
 of time. Record both revisions and exact tool identities.
@@ -14,7 +16,7 @@ of time. Record both revisions and exact tool identities.
 - Verify model equivalence before comparing generators. Keep specification
   generation and the model-only control separate from source generation.
 - Require fresh outputs, successful exits, expected operations and matching
-  artifacts. Compile or type-check both hosts' code offline. Check timed
+  artifacts. Compile or type-check every host's code offline. Check timed
   artifacts against the same reference outside the timed interval.
 - Extend the operation-count sweep with a representative multi-file service,
   shared types, errors, a transformed projection and compatible 2.1 features.
@@ -36,8 +38,9 @@ tool compilation, artifact checks and rendering.
 2. Verify timing, concurrent versus sequential allocations, short-lived
    children, timeout cleanup, OOM and unavailable delegation. Require complete
    accounting for every published measurement.
-3. For full runs use two untimed warm-up pairs and 20 measured pairs per case.
-   Balance Java-first and Rust-first order with a recorded shuffle seed.
+3. For full runs use two untimed warm-up rounds and 24 measured rounds per case.
+   Balance all six host orders with a recorded shuffle seed. Keep JVM vendor,
+   Native Image compiler, binary digest and bridge mode in the comparison key.
    Run sequentially. Capture failures, throttling and outliers; do not trim
    or silently replace samples.
 4. Record case, pair, order, host, elapsed ns, peak bytes, CPU time, status,
@@ -45,7 +48,8 @@ tool compilation, artifact checks and rendering.
    generator and fixture digests, sampling policy, kernel, runner class and
    quotas. Version the schema. Reproduce reports offline from fixed samples.
 5. Show median, IQR and p95 wall ms; median and maximum peak MiB; counts and
-   failures. Compute median paired Rust/Java ratios and seeded paired bootstrap
+   failures. Compute separate paired Rust/JVM and Rust/Native Image ratios
+   within each round. Report their medians and seeded paired bootstrap
    95% intervals. Below 1 means less time or memory. Suppress ratios on failed
    or incomplete comparisons. Do not infer generator time by subtracting medians.
 

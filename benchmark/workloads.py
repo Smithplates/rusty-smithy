@@ -14,14 +14,6 @@ SIZES = {"small": 1, "multi": 8, "large": 128}
 SERVICE = "benchmark.example#Catalog"
 GENERATOR = HERE.parent / "target/release/smithy-benchmark-types"
 JAVA_MAIN = "software.amazon.smithy.cli.SmithyCli"
-CLI_JARS = (
-    "smithy-cli",
-    "smithy-syntax",
-    "smithy-build",
-    "smithy-model",
-    "smithy-utils",
-    "smithy-diff",
-)
 
 
 def fixtures(size):
@@ -62,16 +54,20 @@ def config(case, jars):
     return settings
 
 
-def commands(case, jars, rust_cli):
-    # The stdin and control cases must not pay for provider discovery.
-    providers = case in ("openapi", CLIENT)
-    paths = jars.values() if providers else (jars[name] for name in CLI_JARS)
-    cp = os.pathsep.join(map(str, paths))
+def commands(case, jars, rust_cli, native_cli, bridge_classes=None):
+    # Match the official JVM CLI's classpath to the linked Native Image.
+    cp = os.pathsep.join(map(str, jars.values()))
     args = ["--projection", "source", "--plugin", case, "--output", "out"]
+    java_args = ["build", "--quiet", *args]
+    rust = [str(rust_cli), "build", *args]
+    if case in ("openapi", CLIENT):
+        rust.extend(["--classpath", cp])
+        if bridge_classes is not None:
+            rust.extend(["--bridge-classes", str(bridge_classes)])
     return {
-        "smithy": ["java", "-cp", cp, JAVA_MAIN, "build", "--quiet", *args],
-        "rusty-smithy": [str(rust_cli), "build", *args]
-        + (["--classpath", cp] if providers else []),
+        "smithy-jvm": ["java", "-cp", cp, JAVA_MAIN, *java_args],
+        "smithy-graalvm-native": [str(native_cli), *java_args],
+        "rusty-smithy": rust,
     }
 
 

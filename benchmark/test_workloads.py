@@ -6,8 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from smoke import compare, invoke
-from workloads import artifacts, digest, verify_document
+from smoke import compare, invoke, run_case
+from workloads import CLIENT, artifacts, commands, digest, verify_document
 
 
 class WorkloadTests(unittest.TestCase):
@@ -26,6 +26,28 @@ class WorkloadTests(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "No output"),
         ):
             invoke([sys.executable, "-c", "pass"], {}, {}, "model", None)
+
+    def test_native_image_mismatch_stops_before_sampling(self):
+        hosts = commands("model", {"smithy-aws-traits": "traits.jar"}, "rust", "native")
+        with patch("smoke.invoke") as run:
+            run.side_effect = [
+                ({"model.json": b"one"}, {}),
+                ({"model.json": b"two"}, {}),
+            ]
+            with self.assertRaisesRegex(ValueError, "Artifact mismatch"):
+                run_case("model", {}, {"smithy-aws-traits": "traits.jar"}, hosts, None)
+            self.assertEqual(run.call_count, 2)
+
+    def test_linked_providers_run_without_java_classpath(self):
+        hosts = commands(
+            CLIENT, {"plugin": "provider.jar"}, "rust", "native", "classes"
+        )
+        native = hosts["smithy-graalvm-native"]
+        self.assertEqual(native[0], "native")
+        self.assertNotIn("provider.jar", native)
+        self.assertIn("provider.jar", hosts["smithy-jvm"])
+        self.assertIn("--bridge-classes", hosts["rusty-smithy"])
+        self.assertNotIn("classes", native)
 
     def test_empty_artifact(self):
         self.model.touch()

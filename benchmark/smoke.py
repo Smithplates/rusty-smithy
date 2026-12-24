@@ -1,14 +1,14 @@
-"""Run local, single-pair smoke checks. These samples are not a baseline."""
+"""Run a verified sample per host and workload. These samples are not a baseline."""
 
 import argparse
 import json
 import subprocess
 import tempfile
-from hashlib import sha256
 from pathlib import Path
 
 from dependencies import LOCK, WORK, jars
 from measure import measure
+from native_image import IMAGE, checksum, identity
 from workloads import (
     CASES,
     GENERATOR,
@@ -59,29 +59,35 @@ def compare(expected, actual):
         raise ValueError(f"Artifact mismatch: {', '.join(changed[:10])}")
 
 
-def pair(case, inputs, paths, rust_cli, parent, model_digest=None):
+def run_case(case, inputs, paths, hosts, parent, model_digest=None):
     settings = config(case, paths)
-    hosts = commands(case, paths, rust_cli)
     stdin_digest = None
     if case in ("types", "types-ts"):
         if model_digest is None:
             raise ValueError("Run the model control before stdin workloads")
         stdin_digest = model_digest
         settings["plugins"][f"run::{case}"]["command"].append("--capture")
-    # Check both outputs independently before timing either host.
-    java, rust = [
-        invoke(cmd, settings, inputs, case, parent, stdin_digest=stdin_digest)[0]
-        for cmd in hosts.values()
-    ]
-    compare(java, rust)
+    reference = None
+    for host, cmd in hosts.items():
+        try:
+            files, _ = invoke(
+                cmd, settings, inputs, case, parent, stdin_digest=stdin_digest
+            )
+            if reference is None:
+                reference = files
+            else:
+                compare(reference, files)
+        except Exception as error:
+            error.add_note(f"Preflight failed for {case} on {host}")
+            raise
     settings = config(case, paths)
     samples = {}
     for host, cmd in hosts.items():
-        _, samples[host] = invoke(cmd, settings, inputs, case, parent, java)
+        _, samples[host] = invoke(cmd, settings, inputs, case, parent, reference)
     return {
         "case": case,
-        "artifacts": len(java),
-        "output_sha256": digest(java),
+        "artifacts": len(reference),
+        "output_sha256": digest(reference),
         "samples": samples,
     }
 
@@ -90,44 +96,63 @@ def markdown(report):
     lines = [
         "# Smithy generation smoke check",
         "",
-        "One verified pair per case. Fresh CLI processes; no performance conclusions.",
+        "One verified sample per host per case. Fresh CLI processes; no performance conclusions.",
         "Peak is cgroup memory including descendants. A dash means unmeasured.",
         "",
-        "| Model | Artifact | Files | Smithy ms | Rust ms | Smithy peak MiB | Rust peak MiB |",
-        "|---|---|---:|---:|---:|---:|---:|",
+        f"JVM: `{report['java']}`  ",
+        f"Native: `{report['native_image']['compiler'].splitlines()[0]}`  ",
+        f"Rust Java bridge: `{report['bridge']['mode']}`",
+        "",
+        "| Model | Artifact | Files | Host | Wall ms | Peak MiB |",
+        "|---|---|---:|---|---:|---:|",
     ]
     for row in report["rows"]:
-        values = [row["size"], row["case"], str(row["artifacts"])]
-        for metric, divisor in (("wall_ns", 1e6), ("peak_bytes", 1024**2)):
-            for host in ("smithy", "rusty-smithy"):
-                value = row["samples"][host][metric]
-                values.append("—" if value is None else f"{value / divisor:.1f}")
-        lines.append("| " + " | ".join(values) + " |")
+        for host, sample in row["samples"].items():
+            peak = sample["peak_bytes"]
+            memory = "—" if peak is None else f"{peak / 1024**2:.1f}"
+            lines.append(
+                f"| {row['size']} | {row['case']} | {row['artifacts']} | {host} "
+                f"| {sample['wall_ns'] / 1e6:.1f} | {memory} |"
+            )
     return "\n".join(lines) + "\n"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rust-cli", required=True, type=Path)
+    parser.add_argument(
+        "--bridge-classes",
+        type=Path,
+        help="Trusted precompiled Rust JVM bridge directory",
+    )
     parser.add_argument("--size", choices=[*SIZES, "all"], default="small")
     parser.add_argument(
         "--time-only", action="store_true", help="Skip cgroup accounting"
     )
     args = parser.parse_args()
     rust_cli = args.rust_cli.resolve(strict=True)
+    bridge_classes = args.bridge_classes
+    bridge = {"mode": "source"}
+    if bridge_classes:
+        bridge_classes = bridge_classes.resolve(strict=True)
+        bridge = {
+            "mode": "precompiled",
+            "sha256": checksum(bridge_classes / "SmithyBridge.class"),
+        }
     paths = jars()
     parent = None if args.time_only else memory_parent()
     report = {
         "profile": "smoke",
+        "native_image": identity(),
+        "bridge": bridge,
         "rust_cli": subprocess.check_output([rust_cli, "--version"], text=True).strip(),
         "java": subprocess.check_output(
             ["java", "-version"], stderr=subprocess.STDOUT, text=True
-        ).splitlines()[0],
+        )
+        .strip()
+        .replace("\n", " "),
         "smithy": paths["smithy-cli"].name,
-        "digests": {
-            p.name: sha256(p.read_bytes()).hexdigest()
-            for p in (LOCK, rust_cli, GENERATOR)
-        },
+        "digests": {p.name: checksum(p) for p in (LOCK, rust_cli, GENERATOR)},
         "models": {},
         "rows": [],
     }
@@ -142,7 +167,8 @@ def main():
         model_digest = None
         for case in CASES:
             print(f"Checking {size}/{case}", flush=True)
-            row = pair(case, inputs, paths, rust_cli, parent, model_digest)
+            hosts = commands(case, paths, rust_cli, IMAGE, bridge_classes)
+            row = run_case(case, inputs, paths, hosts, parent, model_digest)
             if case == "model":
                 model_digest = row["output_sha256"]
             report["rows"].append({"size": size, **row})
