@@ -93,7 +93,17 @@ def invoke(command, settings, inputs, case, parent, reference=None, stdin_digest
         for name, data in inputs.items():
             (cwd / "model" / name).write_bytes(data)
         (cwd / "smithy-build.json").write_text(json.dumps(settings))
-        wall_ns, peak = measure(command, cwd, parent)
+        # --quiet configures the official CLI, but not the JVM started by Rust.
+        # Give every Java launcher the same log level and startup diagnostic.
+        (cwd / "logging.properties").write_text(
+            "handlers=java.util.logging.ConsoleHandler\n.level=SEVERE\n"
+            "java.util.logging.ConsoleHandler.level=SEVERE\n"
+        )
+        env = {
+            **os.environ,
+            "JDK_JAVA_OPTIONS": "-Djava.util.logging.config.file=logging.properties",
+        }
+        wall_ns, peak = measure(command, cwd, parent, env=env)
         files = artifacts(cwd / "out", case, stdin_digest)
         if reference is None:
             verify(case, files, cwd / "out/source" / case, len(inputs))
@@ -224,6 +234,7 @@ def main():
     report = {
         "profile": "smoke",
         "suite": args.suite,
+        "java_logging": "SEVERE",
         "native_image": identity(image),
         "bridge": bridge,
         "rust_cli": subprocess.check_output([rust_cli, "--version"], text=True).strip(),

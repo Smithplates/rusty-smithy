@@ -34,7 +34,7 @@ compilation or HTTP requests.
 ## Prepare once
 
 Use Linux with pidfds, Python 3.11+, stable Rust, OpenJDK 25, GraalVM 25
-with Native Image and its C toolchain, Node.js 18+ and npm. Run from the
+with Native Image and its C toolchain, Node.js 20+ and npm. Run from the
 workspace root. Build the target **separately**
 from the suite; use a revision containing `rusty-smithy-cli`. The suite has no
 dependency on the target's Rust crates.
@@ -70,6 +70,9 @@ Keep OpenJDK first on `PATH` for both the baseline and Rust's Java bridge.
 The runner rejects identical JVM launchers, disabled JITs and injected options
 (`JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`). It checks JVMCI
 compiler selection before timing and records both versions and launcher hashes.
+For each build, the runner sets its own `JDK_JAVA_OPTIONS` to apply the same
+`SEVERE` Java logging level to both JVMs and Rust's bridge. Each Java launcher
+prints one options notice. This avoids timing per-file provider logs on Rust.
 Use matching JDK versions when possible. The timings include fresh JVM startup;
 they do not isolate steady-state JIT performance.
 

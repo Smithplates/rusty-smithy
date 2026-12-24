@@ -93,13 +93,34 @@ class WorkloadTests(unittest.TestCase):
 
     def test_matching_clients_cannot_skip_a_route(self):
         files = {
+            "src/generated/benchmark/example/get_item_output.py": (
+                b"\nclass GetItemOutput(BaseModel):\n"
+                b"    name: str = Field(...)\n"
+                b"    note: str | None = Field(default=None)\n"
+            ),
             "src/generated/benchmark/example/catalog/client/items_client.py": (
                 b'async def get_item() -> GetItemOutput:\n    return "GET", "/items/{_encoded_id_}"\n'
                 b'async def get_item001() -> GetItem001Output:\n    return "GET", "/items/{_encoded_id_}"\n'
-            )
+            ),
         }
         with self.assertRaisesRegex(ValueError, "binding for GetItem001"):
             verify("smithplates-python", files, self.root, 2)
+
+    def test_comment_cannot_replace_required_response_field(self):
+        base = "src/generated/benchmark/example"
+        files = {
+            f"{base}/catalog/client/items_client.py": (
+                b'async def get_item() -> GetItemOutput:\n    return "GET", "/items/{_encoded_id_}"\n'
+                b"# name: str = Field(...)\n"
+            ),
+            f"{base}/get_item_output.py": (
+                b"\nclass GetItemOutput(BaseModel):\n"
+                b"    name: str | None = Field(default=None)\n"
+                b"    note: str | None = Field(default=None)\n"
+            ),
+        }
+        with self.assertRaisesRegex(ValueError, "response: GetItemOutput"):
+            verify("smithplates-python", files, self.root, 1)
 
     def test_measured_tree_includes_all_smithplates_modules(self):
         client = self.output / "source/smithplates-rust/src/generated/catalog"
@@ -132,11 +153,61 @@ class WorkloadTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "model.json"):
             compare(expected, artifacts(self.output, "model"))
 
-    def test_equal_but_incomplete_models(self):
-        service = {"operations": [], "traits": {"aws.protocols#restJson1": {}}}
+    def test_model_requires_exact_operation_references(self):
+        service = {
+            "type": "service",
+            "operations": [{"target": "benchmark.example#GetItem"}] * 2,
+            "traits": {"aws.protocols#restJson1": {}},
+        }
         model = {"shapes": {"benchmark.example#Catalog": service}}
-        with self.assertRaisesRegex(ValueError, "operation count"):
-            verify_document("model", model, 1)
+        with self.assertRaisesRegex(ValueError, "operation count/references"):
+            verify_document("model", model, 2)
+        service["operations"][0] = {"target": "benchmark.example#GetItem001"}
+        with self.assertRaisesRegex(ValueError, "Incorrect model operation"):
+            verify_document("model", model, 2)
+
+    def catalog_openapi(self):
+        paths = {}
+        schemas = {}
+        for suffix in ("001", ""):
+            name = f"GetItem{suffix}"
+            schema_name = f"{name}ResponseContent"
+            schema_ref = {"$ref": f"#/components/schemas/{schema_name}"}
+            paths[f"/items{suffix}/{{id}}"] = {
+                "get": {
+                    "operationId": name,
+                    "responses": {
+                        "200": {"content": {"application/json": {"schema": schema_ref}}}
+                    },
+                }
+            }
+            schemas[schema_name] = {
+                "type": "object",
+                "required": ["name"],
+                "properties": {"name": {"type": "string"}, "note": {"type": "string"}},
+            }
+        return {"paths": paths, "components": {"schemas": schemas}}
+
+    def test_openapi_requires_get_on_every_route(self):
+        document = self.catalog_openapi()
+        verify_document("openapi", document, 2)
+        route = document["paths"]["/items001/{id}"]
+        route.clear()
+        with self.assertRaisesRegex(ValueError, "OpenAPI operation: /items001"):
+            verify_document("openapi", document, 2)
+
+    def test_openapi_checks_clone_operation_id_and_response_schema(self):
+        document = self.catalog_openapi()
+        operation = document["paths"]["/items001/{id}"]["get"]
+        operation["operationId"] = "GetItem"
+        with self.assertRaisesRegex(ValueError, "OpenAPI operation: /items001"):
+            verify_document("openapi", document, 2)
+        operation["operationId"] = "GetItem001"
+        content = operation["responses"]["200"]["content"]
+        response = content["application/json"]["schema"]
+        response["$ref"] = "#/components/schemas/GetItemResponseContent"
+        with self.assertRaisesRegex(ValueError, "OpenAPI response schema: /items001"):
+            verify_document("openapi", document, 2)
 
     def test_duplicate_keys_cannot_hide_conflicts(self):
         self.model.write_text('{"shapes":{"a#Shape":{},"a#Shape":{"type":"string"}}}')

@@ -27,7 +27,12 @@ def _wait_empty(leaf, deadline):
 
 
 def measure(
-    command: list[str], cwd: Path, parent: Path | None, timeout: float = 120
+    command: list[str],
+    cwd: Path,
+    parent: Path | None,
+    timeout: float = 120,
+    *,
+    env: dict[str, str] | None = None,
 ) -> tuple[int, int | None]:
     """Return elapsed ns and peak bytes. Call from a single-threaded runner."""
     if not isinstance(command, list) or not command or not command[0]:
@@ -55,6 +60,7 @@ def measure(
             subprocess.Popen(
                 command,
                 cwd=cwd,
+                env=env,
                 start_new_session=leaf is None,
                 preexec_fn=gate if leaf else None,  # noqa: PLW1509 - single-threaded above
             )

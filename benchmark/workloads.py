@@ -165,27 +165,98 @@ def artifacts(output, case, stdin_digest=None):
 
 
 def verify_document(case, data, count):
+    routes = {}
+    for i in range(count):
+        suffix = f"{i:03}" if i else ""
+        routes[f"/items{suffix}/{{id}}"] = f"GetItem{suffix}"
     if case == "model":
-        service = data["shapes"][SERVICE]
-        if (
-            len(service["operations"]) != count
-            or "aws.protocols#restJson1" not in service["traits"]
-        ):
-            raise ValueError("Wrong service or operation count")
-        return
-    paths = data["paths"]
-    operation = paths["/items/{id}"]["get"]
-    response = operation["responses"]["200"]["content"]["application/json"]["schema"]
-    schema = data["components"]["schemas"]["GetItemResponseContent"]
+        verify_model_document(data, routes)
+    else:
+        verify_openapi_document(data, routes)
+
+
+def verify_model_document(data, routes):
+    shapes = data["shapes"]
+    service = shapes.get(SERVICE, {})
+    operations = service.get("operations", [])
+    namespace = SERVICE.split("#")[0]
+    expected = {f"{namespace}#{name}": route for route, name in routes.items()}
     if (
-        len(paths) != count
-        or operation["operationId"] != "GetItem"
-        or response["$ref"] != "#/components/schemas/GetItemResponseContent"
-        or schema["required"] != ["name"]
-        or schema["properties"]
-        != {"name": {"type": "string"}, "note": {"type": "string"}}
+        service.get("type") != "service"
+        or "aws.protocols#restJson1" not in service.get("traits", {})
+        or len(operations) != len(expected)
+        or {ref.get("target") for ref in operations} != expected.keys()
     ):
-        raise ValueError("Incorrect OpenAPI operation or response schema")
+        raise ValueError("Wrong service or operation count/references")
+    for shape_id, route in expected.items():
+        operation = shapes.get(shape_id, {})
+        if operation.get("type") != "operation" or operation.get("traits", {}).get(
+            "smithy.api#http"
+        ) != {"method": "GET", "uri": route, "code": 200}:
+            raise ValueError(f"Incorrect model operation: {shape_id}")
+        for direction in ("input", "output"):
+            target = f"{shape_id}{direction.title()}"
+            if (
+                operation.get(direction) != {"target": target}
+                or shapes.get(target, {}).get("type") != "structure"
+            ):
+                raise ValueError(f"Incorrect model {direction}: {shape_id}")
+
+
+def verify_openapi_document(data, routes):
+    paths = data["paths"]
+    if paths.keys() != routes.keys():
+        raise ValueError("Incorrect OpenAPI routes")
+    schemas = data.get("components", {}).get("schemas", {})
+    for route, name in routes.items():
+        path = paths[route]
+        if path.keys() != {"get"} or path["get"].get("operationId") != name:
+            raise ValueError(f"Incorrect OpenAPI operation: {route}")
+        operation = path["get"]
+        schema_name = f"{name}ResponseContent"
+        try:
+            content = operation["responses"]["200"]["content"]
+            response = content["application/json"]["schema"]
+        except KeyError as error:
+            raise ValueError(f"Missing OpenAPI response schema: {route}") from error
+        schema = schemas.get(schema_name, {})
+        if (
+            response.get("$ref") != f"#/components/schemas/{schema_name}"
+            or schema.get("type") != "object"
+            or schema.get("required") != ["name"]
+            or schema.get("properties")
+            != {"name": {"type": "string"}, "note": {"type": "string"}}
+        ):
+            raise ValueError(f"Incorrect OpenAPI response schema: {route}")
+
+
+def verify_response(language, files, suffix):
+    """Require the pinned template's declarations inside the named response."""
+    base = "src/generated/benchmark/example"
+    name = f"GetItem{suffix}Output"
+    if language == "python":
+        path = f"{base}/get_item{suffix}_output.py"
+        declaration = (
+            f"class {name}(BaseModel):\n"
+            "    name: str = Field(...)\n"
+            "    note: str | None = Field(default=None)\n"
+        )
+    elif language == "rust":
+        path = "src/generated/catalog/models.rs"
+        declaration = (
+            f"pub struct {name} {{\n"
+            '    #[serde(rename = "name")]\n'
+            "    pub name: String,\n"
+            '    #[serde(rename = "note", default, skip_serializing_if = "Option::is_none")]\n'
+            "    pub note: Option<String>,\n}"
+        )
+    else:
+        path = f"{base}/getItem{suffix}Output.ts"
+        declaration = (
+            f"export interface {name} {{\n  name: string;\n  note?: string | null;\n}}"
+        )
+    if ("\n" + declaration).encode() not in files.get(path, b""):
+        raise ValueError(f"Incorrect {language} response: {name}")
 
 
 def verify_smithplates(case, files, directory, count):
@@ -196,17 +267,14 @@ def verify_smithplates(case, files, directory, count):
         client = f"{base}/catalog/client/items_client.py"
         method = "async def get_item"
         label = "{_encoded_id_}"
-        fields = ("name: str = Field(...)", "note: str | None = Field(default=None)")
     elif language == "rust":
         client = "src/generated/catalog/client.rs"
         method = "pub async fn get_item"
         label = "{id}"
-        fields = ("pub name: String,", "pub note: Option<String>,")
     else:
         client = f"{base}/catalog/clients/itemsClient.ts"
         method = "async getItem"
         label = "${encodeRfc3986(String(id))}"
-        fields = ("name: string;", "note?: string | null;")
     bodies = files[client].decode().split(method)[1:]
     if len(bodies) != count:
         raise ValueError(f"Wrong number of {language} client methods")
@@ -219,9 +287,7 @@ def verify_smithplates(case, files, directory, count):
             or f"GetItem{suffix}Output" not in body
         ):
             raise ValueError(f"Incorrect {language} binding for GetItem{suffix}")
-    for field in fields:
-        if sum(data.count(field.encode()) for data in files.values()) != count:
-            raise ValueError(f"Incorrect {language} response field: {field}")
+        verify_response(language, files, suffix)
     if language == "python":
         for name, source in files.items():
             compile(source, name, "exec")
