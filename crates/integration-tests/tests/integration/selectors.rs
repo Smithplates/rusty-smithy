@@ -4676,6 +4676,20 @@ fn duplicate_union_write_fanout(depth: usize, leading: &str, rejected: bool) {
     assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
 }
 
+#[test_case(8; "full root captures at the cache budget")]
+#[test_case(32; "full root captures beyond the cache budget")]
+fn duplicate_union_preserves_odd_write_parity_with_unused_captures(count: usize) {
+    let mut captures = String::new();
+    for i in 0..count {
+        write!(captures, "$v{i}(:root(*)) ").unwrap();
+    }
+    let unions = ":is(*, *, *) ".repeat(20);
+    let selector = format!("structure {captures}:not({unions}$s(:not([var|s])) integer) [var|s]");
+    let start = std::time::Instant::now();
+    check_marked_selector(&selector, "@mark structure S {}", None);
+    assert!(start.elapsed() < std::time::Duration::from_secs(3));
+}
+
 #[test_case("", "", ""; "terminal set retains the successful output")]
 #[test_case("$a(", "", ") [var|a] [var|s ?= false]"; "captured set retains output and even write parity")]
 #[test_case("$a(:is(", ", *)", ") [var|a] [var|s]"; "forwarding union preserves odd write parity")]

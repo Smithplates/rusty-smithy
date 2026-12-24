@@ -579,25 +579,46 @@ impl<'a> Effects<'a> {
             self.sets.clear();
             self.size = 0;
         }
-        self.size += 1;
         let changes = Changes::between(&before, after);
-        for scopes in std::iter::once(&before.unions).chain(&changes.unions) {
-            if self.sets.insert(Rc::as_ptr(scopes).cast()) {
-                self.size += scopes
-                    .iter()
-                    .map(|scope| 1 + scope.introduced.len())
-                    .sum::<usize>();
-            }
+        self.retain_sets(
+            Some(&before.unions),
+            Some(&before.bindings.choices),
+            before.bindings.captures.values(),
+        );
+        // Register the first input's shared sets, but charge only growth
+        // beyond that baseline, including the first entry and its changes.
+        if self.entries.is_empty() {
+            self.size = 0;
         }
-        for choices in std::iter::once(&before.bindings.choices).chain(&changes.choices) {
+        self.size += 1;
+        self.retain_sets(
+            changes.unions.as_ref(),
+            changes.choices.as_ref(),
+            changes.captures.values().flatten(),
+        );
+        drop(self.entries.insert((input, before), (changes, matched)));
+    }
+
+    fn retain_sets<'b>(
+        &mut self,
+        scopes: Option<&UnionScopes<'_>>,
+        choices: Option<&Choices>,
+        captures: impl Iterator<Item = &'b Capture>,
+    ) {
+        if let Some(scopes) = scopes
+            && self.sets.insert(Rc::as_ptr(scopes).cast())
+        {
+            self.size += scopes
+                .iter()
+                .map(|scope| 1 + scope.introduced.len())
+                .sum::<usize>();
+        }
+        if let Some(choices) = choices
+            && self.sets.insert(Rc::as_ptr(choices).cast())
+        {
             self.size += choices.0.iter().map(|t| t.required.len()).sum::<usize>();
         }
-        for capture in before
-            .bindings
-            .captures
-            .values()
-            .chain(changes.captures.values().flatten())
-        {
+        for capture in captures {
             let set = &capture.definite;
             if self.sets.insert(Rc::as_ptr(set).cast()) {
                 self.size += set.len();
@@ -608,7 +629,6 @@ impl<'a> Effects<'a> {
                 }
             }
         }
-        drop(self.entries.insert((input, before), (changes, matched)));
     }
 
     fn lookup(&self, input: usize, before: Snapshot<'a>) -> Option<&(Changes<'a>, bool)> {
