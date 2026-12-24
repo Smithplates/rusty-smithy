@@ -6,12 +6,16 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from smoke import compare, invoke, run_case
-from workloads import CLIENT, artifacts, commands, digest, verify_document
+from smoke import compare, invoke, jvm_identity, run_case, runtimes
+from workloads import CLIENT, artifacts, commands, digest, verify, verify_document
 
 
 class WorkloadTests(unittest.TestCase):
     def setUp(self):
+        self.jvms = {
+            "smithy-jvm": "/openjdk/java",
+            "smithy-graalvm-jvm": "/graalvm/java",
+        }
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -27,20 +31,53 @@ class WorkloadTests(unittest.TestCase):
         ):
             invoke([sys.executable, "-c", "pass"], {}, {}, "model", None)
 
+    def test_same_java_under_two_names_is_rejected(self):
+        java = self.root / "bin/java"
+        java.parent.mkdir()
+        java.symlink_to(sys.executable)
+        with (
+            patch.dict("os.environ", {}, clear=True),
+            patch("smoke.shutil.which", return_value=sys.executable),
+            self.assertRaisesRegex(ValueError, "distinct JVMs"),
+        ):
+            runtimes(self.root)
+
+    def test_graalvm_brand_alone_does_not_prove_graal_jit(self):
+        with patch("smoke.subprocess.run") as probe:
+            probe.return_value.stderr = "Oracle GraalVM"
+            probe.return_value.stdout = (
+                "bool UseCompiler = true\nbool UseJVMCICompiler = false\n"
+                "intx TieredStopAtLevel = 4\n"
+            )
+            with self.assertRaisesRegex(ValueError, "Graal JIT"):
+                jvm_identity("java", graal=True)
+
+    def test_graalvm_jvm_differs_only_by_launcher(self):
+        hosts = commands(
+            CLIENT, {"plugin": "provider.jar"}, "rust", "native", self.jvms
+        )
+        graal = hosts["smithy-graalvm-jvm"]
+        self.assertEqual(graal[0], "/graalvm/java")
+        self.assertEqual(graal[1:], hosts["smithy-jvm"][1:])
+        self.assertEqual(hosts["smithy-jvm"][0], "/openjdk/java")
+
     def test_native_image_mismatch_stops_before_sampling(self):
-        hosts = commands("model", {"smithy-aws-traits": "traits.jar"}, "rust", "native")
+        hosts = commands(
+            "model", {"smithy-aws-traits": "traits.jar"}, "rust", "native", self.jvms
+        )
         with patch("smoke.invoke") as run:
             run.side_effect = [
+                ({"model.json": b"one"}, {}),
                 ({"model.json": b"one"}, {}),
                 ({"model.json": b"two"}, {}),
             ]
             with self.assertRaisesRegex(ValueError, "Artifact mismatch"):
                 run_case("model", {}, {"smithy-aws-traits": "traits.jar"}, hosts, None)
-            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_count, 3)
 
     def test_linked_providers_run_without_java_classpath(self):
         hosts = commands(
-            CLIENT, {"plugin": "provider.jar"}, "rust", "native", "classes"
+            CLIENT, {"plugin": "provider.jar"}, "rust", "native", self.jvms, "classes"
         )
         native = hosts["smithy-graalvm-native"]
         self.assertEqual(native[0], "native")
@@ -53,6 +90,27 @@ class WorkloadTests(unittest.TestCase):
         self.model.touch()
         with self.assertRaisesRegex(ValueError, "empty artifact"):
             artifacts(self.output, "model")
+
+    def test_matching_clients_cannot_skip_a_route(self):
+        files = {
+            "src/generated/benchmark/example/catalog/client/items_client.py": (
+                b'async def get_item() -> GetItemOutput:\n    return "GET", "/items/{_encoded_id_}"\n'
+                b'async def get_item001() -> GetItem001Output:\n    return "GET", "/items/{_encoded_id_}"\n'
+            )
+        }
+        with self.assertRaisesRegex(ValueError, "binding for GetItem001"):
+            verify("smithplates-python", files, self.root, 2)
+
+    def test_measured_tree_includes_all_smithplates_modules(self):
+        client = self.output / "source/smithplates-rust/src/generated/catalog"
+        client.mkdir(parents=True)
+        (client / "client.rs").write_text("pub struct Client;")
+        models = client / "models.rs"
+        models.write_text("pub struct Item;")
+        reference = artifacts(self.output, "smithplates-rust")
+        models.unlink()
+        with self.assertRaisesRegex(ValueError, "models.rs"):
+            compare(reference, artifacts(self.output, "smithplates-rust"))
 
     def test_unexpected_file(self):
         self.model.write_text("{}")

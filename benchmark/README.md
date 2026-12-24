@@ -1,8 +1,10 @@
 # Smithy generation benchmarks
 
-What does it cost to generate the **same files** on three hosts?
+What does it cost to generate the **same files** on four hosts?
 
-- `smithy-jvm`: official Smithy CLI launched by `java` on `PATH`.
+- `smithy-jvm`: official Smithy CLI launched by OpenJDK on `PATH`.
+- `smithy-graalvm-jvm`: the same JARs and CLI arguments launched by
+  `--graal-home/bin/java` with the Graal JIT enabled.
 - `smithy-graalvm-native`: the same CLI compiled ahead of time with GraalVM
   Native Image. The executable contains the providers and starts without Java.
 - `rusty-smithy`: release Rust binary. Only SPI workloads use the JVM bridge.
@@ -12,17 +14,26 @@ host and case. Compare hosts within a workload. A single sample
 cannot establish a speedup. See the [architecture plan](PLAN.md) for full
 sampling, reporting and Forgejo publication.
 
-| Artifact | Smithy JVM | GraalVM Native Image | rusty-smithy | Check |
+| Artifact | OpenJDK and GraalVM JVMs | GraalVM Native Image | rusty-smithy | Check |
 | --- | --- | --- | --- | --- |
 | `model` | Built-in | Built-in | Built-in | Projected JSON AST, service and operation count |
 | `types` | `run::types` | `run::types` | `run::types` | Generated Rust structs, `rustc` |
 | `types-ts` | `run::types-ts` | `run::types-ts` | `run::types-ts` | Generated TypeScript interfaces, `tsc --strict` |
 | `openapi` | Java SPI | Linked provider | JVM bridge | OpenAPI paths, response schema and complete document |
 | `typescript-client-codegen` | Java SPI | Linked provider | JVM bridge | Entire client source tree, commands and `tsc` |
+| `smithplates-python` | Scala SPI | Linked provider | JVM bridge | Async `httpx` client, Python bytecode compilation |
+| `smithplates-rust` | Scala SPI | Linked provider | JVM bridge | Async `reqwest` client, `cargo check --locked --offline` |
+| `smithplates-typescript` | Scala SPI | Linked provider | JVM bridge | `fetch` client, `tsc --strict` |
+
+The default `standard` suite runs the first five rows. `--suite smithplates`
+runs its own `model` control and the last three rows. Each row times one CLI
+build including startup, assembly, generation and writes. The client language
+is the output, not the generator runtime. These measurements do not time
+compilation or HTTP requests.
 
 ## Prepare once
 
-Use Linux with pidfds, Python 3.11+, stable Rust, OpenJDK 21, GraalVM 25
+Use Linux with pidfds, Python 3.11+, stable Rust, OpenJDK 25, GraalVM 25
 with Native Image and its C toolchain, Node.js 18+ and npm. Run from the
 workspace root. Build the target **separately**
 from the suite; use a revision containing `rusty-smithy-cli`. The suite has no
@@ -32,8 +43,9 @@ dependency on the target's Rust crates.
 cargo build --locked --release -p rusty-smithy-benchmark
 python3 benchmark/dependencies.py
 npm ci --prefix benchmark --ignore-scripts --no-audit --no-fund
-export PATH="/usr/lib/jvm/java-21-openjdk/bin:$PATH"
-python3 benchmark/native_image.py --graal-home /usr/lib/jvm/java-25-graalvm
+export PATH="/usr/lib/jvm/java-25-openjdk/bin:$PATH"
+graal_home=/usr/lib/jvm/java-25-graalvm
+python3 benchmark/native_image.py --graal-home "$graal_home"
 
 # Point this at the checkout under test.
 target_repo=../rusty-smithy-build
@@ -50,11 +62,16 @@ of the [IDL conformance pin](../PLAN.md). The [npm lock](package-lock.json)
 supplies the generated client's dependencies and compiler for offline checks.
 
 Adjust the JDK paths for your machine. The [image builder](native_image.py)
-traces all five workloads for reflection and resources, then links the locked
+traces each suite's workloads for reflection and resources, then links its locked
 classpath. Rebuild when changing providers or workloads. Native Image cannot
 discover arbitrary new plugin JARs at runtime. The runner checks the executable
 and JAR digests and records the compiler separately from `java -version`.
-Launching `java` from a GraalVM JDK still counts as a JVM run.
+Keep OpenJDK first on `PATH` for both the baseline and Rust's Java bridge.
+The runner rejects identical JVM launchers, disabled JITs and injected options
+(`JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`). It checks JVMCI
+compiler selection before timing and records both versions and launcher hashes.
+Use matching JDK versions when possible. The timings include fresh JVM startup;
+they do not isolate steady-state JIT performance.
 
 For Rust targets supporting precompiled bridge classes, build them once
 with the same JDK as the JVM baseline. Pass `--bridge-classes target/bridge`
@@ -67,6 +84,20 @@ javac -proc:none -cp "$cp" -d target/bridge \
   "$target_repo/crates/rusty-smithy-build-jvm/src/SmithyBridge.java"
 ```
 
+### Smithplates preparation
+
+For [Smithplates 0.12.0](https://github.com/Jacoby6000/smithplates/releases/tag/v0.12.0),
+prepare the [extra Maven dependencies](smithplates.sha256), the
+[Rust client check](rust-check/Cargo.toml) and a separate Native Image.
+This keeps Scala and template libraries off the standard suite's classpath.
+If running only Smithplates, skip the standard image and stdin generator builds.
+
+```sh
+python3 benchmark/dependencies.py --smithplates
+cargo fetch --locked --manifest-path benchmark/rust-check/Cargo.toml
+python3 benchmark/native_image.py --graal-home "$graal_home" --smithplates
+```
+
 ## Run offline
 
 Use trusted local binaries. The smoke runner executes them as your user.
@@ -77,14 +108,30 @@ transient service uses the same Java, Node and Rust tools as your shell.
 ```sh
 systemd-run --user --wait --pipe --quiet --same-dir \
   --setenv="PATH=$PATH" -p Delegate=memory -p DelegateSubgroup=runner \
-  python3 benchmark/smoke.py --rust-cli "$cli" --size all
+  python3 benchmark/smoke.py --rust-cli "$cli" --graal-home "$graal_home" --size all
 ```
+
+Run all three Smithplates languages with the precompiled bridge:
+
+```sh
+systemd-run --user --wait --pipe --quiet --same-dir \
+  --setenv="PATH=$PATH" -p Delegate=memory -p DelegateSubgroup=runner \
+  python3 benchmark/smoke.py --rust-cli "$cli" --graal-home "$graal_home" \
+    --suite smithplates --size all --bridge-classes target/bridge
+```
+
+Smithplates uses the same Catalog routes with `@tags(["items"])` and
+`@httpService(serialization: "json")`. The Java trait provider fills in the
+serialization default; specifying it explicitly keeps the projected JSON
+identical on every host. The runner checks each method, route, response type
+and required/optional fields before timing. Python compilation checks syntax
+without importing runtime dependencies.
 
 Without delegated memory accounting, run a timing-only check. This mode
 stops when the CLI exits and cannot track detached descendants:
 
 ```sh
-python3 benchmark/smoke.py --rust-cli "$cli" --time-only
+python3 benchmark/smoke.py --rust-cli "$cli" --graal-home "$graal_home" --time-only
 ```
 
 `--size` accepts `small` (default), `multi`, `large` or `all`. The
@@ -95,10 +142,13 @@ This measures scaling with operation count, not service complexity.
 
 The runner selects `source` and exactly one artifact, with fresh inputs and
 empty output directories per process. All hosts import the same protocol
-model explicitly. The JVM CLI uses the Native Image build classpath.
+model explicitly. Both JVMs use the Native Image build classpath.
 The stdin cases send the projected JSON AST to the same
 [prebuilt executable](../crates/rusty-smithy-benchmark). Its type mapping
-is deliberately limited to these fixtures.
+is deliberately limited to these fixtures. `types-ts` generates interfaces
+only. `typescript-client-codegen` runs the upstream Java generator, including
+commands, protocol serialization and client runtime configuration. On Rust,
+that row includes the JVM bridge and Java generation.
 
 During preflight, `--capture` saves the generator's stdin for comparison
 against the verified model. Measured runs omit that extra write. The runner

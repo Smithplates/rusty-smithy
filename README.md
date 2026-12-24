@@ -221,8 +221,9 @@ as an object key; both JSON directions reject it. IDL has no such restriction.
 
 ## Development
 
-See the [generation benchmarks](benchmark/README.md) for JVM, GraalVM Native Image and Rust
-workloads, output checks and the measurement and publication plan.
+The [generation benchmarks](benchmark/README.md) compare OpenJDK, the GraalVM
+JVM, GraalVM Native Image and Rust. They include Smithplates HTTP client
+generation for Python, Rust and TypeScript.
 
 Use stable Rust with rustfmt and Clippy. From the workspace root:
 

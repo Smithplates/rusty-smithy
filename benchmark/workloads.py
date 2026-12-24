@@ -7,18 +7,32 @@ from hashlib import sha256
 from pathlib import Path
 
 from dependencies import HERE
+from rust_check import check_rust
 
 CLIENT = "typescript-client-codegen"
+SMITHPLATES = {
+    "smithplates-python": ("python", "httpx"),
+    "smithplates-rust": ("rust", "reqwest"),
+    "smithplates-typescript": ("typescript", "fetch"),
+}
 CASES = ("model", "types", "types-ts", "openapi", CLIENT)
+SMITHPLATES_CASES = ("model", *SMITHPLATES)
 SIZES = {"small": 1, "multi": 8, "large": 128}
 SERVICE = "benchmark.example#Catalog"
 GENERATOR = HERE.parent / "target/release/smithy-benchmark-types"
 JAVA_MAIN = "software.amazon.smithy.cli.SmithyCli"
 
 
-def fixtures(size):
+def fixtures(size, *, smithplates=False):
     """Keep the seed operation and clone it into distinct files, routes and types."""
     seed = (HERE / "models/catalog.smithy").read_text()
+    if smithplates:
+        # The Java trait provider materializes this default in the model AST.
+        seed = seed.replace(
+            "@restJson1",
+            '@smithplates.codegen.http#httpService(serialization: "json")\n@restJson1',
+        )
+        seed = seed.replace("@http(method:", '@tags(["items"])\n@http(method:')
     header, operation = seed.split("@readonly\n")
     files = {}
     names = ["GetItem"]
@@ -41,7 +55,26 @@ def config(case, jars):
         "sources": ["model"],
         "imports": [str(jars["smithy-aws-traits"])],
     }
-    if case in ("types", "types-ts"):
+    if "smithplates-http-ir" in jars:
+        settings["imports"].append(str(jars["smithplates-http-ir"]))
+    if case in SMITHPLATES:
+        language, library = SMITHPLATES[case]
+        client = {"httpLibrary": library}
+        if language != "typescript":
+            client["mode"] = "async"
+        http = {
+            "rootNamespace": "catalog" if language == "rust" else "generated",
+            "client": client,
+            "outputs": [
+                {
+                    "sourceOutputDir": "src/generated",
+                    "testOutputDir": "tests",
+                    "services": [SERVICE],
+                }
+            ],
+        }
+        settings["plugins"] = {f"smithplates::{case}": {language: {"http": http}}}
+    elif case in ("types", "types-ts"):
         language = "rust" if case == "types" else "typescript"
         settings["plugins"] = {f"run::{case}": {"command": [str(GENERATOR), language]}}
     elif case in ("openapi", CLIENT):
@@ -54,21 +87,23 @@ def config(case, jars):
     return settings
 
 
-def commands(case, jars, rust_cli, native_cli, bridge_classes=None):
-    # Match the official JVM CLI's classpath to the linked Native Image.
+def commands(case, jars, rust_cli, native_cli, jvms, bridge_classes=None):
+    # Both JVMs run the same main class and providers as the linked image.
     cp = os.pathsep.join(map(str, jars.values()))
     args = ["--projection", "source", "--plugin", case, "--output", "out"]
     java_args = ["build", "--quiet", *args]
     rust = [str(rust_cli), "build", *args]
-    if case in ("openapi", CLIENT):
+    if case in ("openapi", CLIENT) or case in SMITHPLATES:
         rust.extend(["--classpath", cp])
         if bridge_classes is not None:
             rust.extend(["--bridge-classes", str(bridge_classes)])
-    return {
-        "smithy-jvm": ["java", "-cp", cp, JAVA_MAIN, *java_args],
-        "smithy-graalvm-native": [str(native_cli), *java_args],
-        "rusty-smithy": rust,
+    hosts = {
+        host: [str(java), "-cp", cp, JAVA_MAIN, *java_args]
+        for host, java in jvms.items()
     }
+    hosts["smithy-graalvm-native"] = [str(native_cli), *java_args]
+    hosts["rusty-smithy"] = rust
+    return hosts
 
 
 def digest(files):
@@ -115,7 +150,7 @@ def artifacts(output, case, stdin_digest=None):
         captured = canonical(files.pop("stdin.json"))
         if digest({"model.json": captured}) != stdin_digest:
             raise ValueError(f"{case} stdin differs from the verified projection")
-    if case != CLIENT:
+    if case != CLIENT and case not in SMITHPLATES:
         expected = {
             "model": "model.json",
             "openapi": "Catalog.openapi.json",
@@ -153,10 +188,72 @@ def verify_document(case, data, count):
         raise ValueError("Incorrect OpenAPI operation or response schema")
 
 
+def verify_smithplates(case, files, directory, count):
+    """Check the generated API and each operation's method, label and route."""
+    language, _ = SMITHPLATES[case]
+    base = "src/generated/benchmark/example"
+    if language == "python":
+        client = f"{base}/catalog/client/items_client.py"
+        method = "async def get_item"
+        label = "{_encoded_id_}"
+        fields = ("name: str = Field(...)", "note: str | None = Field(default=None)")
+    elif language == "rust":
+        client = "src/generated/catalog/client.rs"
+        method = "pub async fn get_item"
+        label = "{id}"
+        fields = ("pub name: String,", "pub note: Option<String>,")
+    else:
+        client = f"{base}/catalog/clients/itemsClient.ts"
+        method = "async getItem"
+        label = "${encodeRfc3986(String(id))}"
+        fields = ("name: string;", "note?: string | null;")
+    bodies = files[client].decode().split(method)[1:]
+    if len(bodies) != count:
+        raise ValueError(f"Wrong number of {language} client methods")
+    for i, body in enumerate(bodies):
+        suffix = f"{i:03}" if i else ""
+        if (
+            not body.startswith(f"{suffix}(")
+            or f"/items{suffix}/{label}" not in body
+            or '"GET"' not in body
+            or f"GetItem{suffix}Output" not in body
+        ):
+            raise ValueError(f"Incorrect {language} binding for GetItem{suffix}")
+    for field in fields:
+        if sum(data.count(field.encode()) for data in files.values()) != count:
+            raise ValueError(f"Incorrect {language} response field: {field}")
+    if language == "python":
+        for name, source in files.items():
+            compile(source, name, "exec")
+    elif language == "rust":
+        check_rust(directory)
+    else:
+        subprocess.run(
+            [
+                HERE / "node_modules/.bin/tsc",
+                "--noEmit",
+                "--strict",
+                "--target",
+                "ES2022",
+                "--module",
+                "commonjs",
+                "--baseUrl",
+                "src",
+                *sorted(files),
+            ],
+            cwd=directory,
+            check=True,
+            timeout=120,
+        )
+
+
 def verify(case, files, directory, count):
     """Check the reference independently of cross-host equality, outside timing."""
     if case in ("model", "openapi"):
         verify_document(case, json.loads(next(iter(files.values()))), count)
+        return
+    if case in SMITHPLATES:
+        verify_smithplates(case, files, directory, count)
         return
     if case == CLIENT:
         if (

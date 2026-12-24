@@ -2,17 +2,20 @@
 
 import argparse
 import json
+import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
-from dependencies import LOCK, WORK, jars
+from dependencies import HERE, LOCK, SMITHPLATES_LOCK, WORK, jars, smithplates_jars
 from measure import measure
-from native_image import IMAGE, checksum, identity
+from native_image import IMAGE, SMITHPLATES_IMAGE, checksum, identity
 from workloads import (
     CASES,
     GENERATOR,
     SIZES,
+    SMITHPLATES_CASES,
     artifacts,
     commands,
     config,
@@ -20,6 +23,56 @@ from workloads import (
     fixtures,
     verify,
 )
+
+
+def jvm_identity(java, graal):
+    probe = subprocess.run(
+        [java, "-XX:+UnlockExperimentalVMOptions", "-XX:+PrintFlagsFinal", "-version"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    version = " ".join(probe.stderr.splitlines())
+    flags = {}
+    for line in probe.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 4 and fields[1] in {
+            "UseCompiler",
+            "UseJVMCICompiler",
+            "TieredStopAtLevel",
+        }:
+            flags[fields[1]] = fields[3]
+    expected = {
+        "UseCompiler": "true",
+        "UseJVMCICompiler": "true" if graal else "false",
+        "TieredStopAtLevel": "4",
+    }
+    if graal != ("graalvm" in version.lower()) or flags != expected:
+        name = "GraalVM with the Graal JIT" if graal else "a non-Graal HotSpot JVM"
+        raise ValueError(f"Expected {name} at {java}; found {version}, {flags}")
+    return {"version": version, "flags": flags, "launcher_sha256": checksum(java)}
+
+
+def runtimes(graal_home):
+    for variable in ("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"):
+        if os.environ.get(variable):
+            raise ValueError(f"Unset {variable} before benchmarking JVMs")
+    baseline = shutil.which("java")
+    if not baseline:
+        raise ValueError("Put OpenJDK first on PATH for Smithy and the Rust bridge")
+    java = Path(baseline).resolve(strict=True)
+    graal = (graal_home / "bin/java").resolve(strict=True)
+    if java.samefile(graal):
+        raise ValueError(
+            "Use distinct JVMs: OpenJDK on PATH and GraalVM via --graal-home"
+        )
+    launchers = {"smithy-jvm": java, "smithy-graalvm-jvm": graal}
+    identities = {
+        "smithy-jvm": jvm_identity(java, graal=False),
+        "smithy-graalvm-jvm": jvm_identity(graal, graal=True),
+    }
+    return launchers, identities
 
 
 def memory_parent():
@@ -94,18 +147,30 @@ def run_case(case, inputs, paths, hosts, parent, model_digest=None):
 
 def markdown(report):
     lines = [
-        "# Smithy generation smoke check",
+        f"# Smithy generation smoke check: {report['suite']}",
         "",
         "One verified sample per host per case. Fresh CLI processes; no performance conclusions.",
         "Peak is cgroup memory including descendants. A dash means unmeasured.",
         "",
-        f"JVM: `{report['java']}`  ",
+        f"OpenJDK: `{report['jvms']['smithy-jvm']['version']}`  ",
+        f"GraalVM JVM: `{report['jvms']['smithy-graalvm-jvm']['version']}`  ",
         f"Native: `{report['native_image']['compiler'].splitlines()[0]}`  ",
         f"Rust Java bridge: `{report['bridge']['mode']}`",
         "",
-        "| Model | Artifact | Files | Host | Wall ms | Peak MiB |",
-        "|---|---|---:|---|---:|---:|",
     ]
+    if "smithplates" in report:
+        lines.extend(
+            [
+                f"Plugin: `{report['smithplates']}`. Each language is a separate HTTP client build.",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            "| Model | Artifact | Files | Host | Wall ms | Peak MiB |",
+            "|---|---|---:|---|---:|---:|",
+        ]
+    )
     for row in report["rows"]:
         for host, sample in row["samples"].items():
             peak = sample["peak_bytes"]
@@ -121,15 +186,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rust-cli", required=True, type=Path)
     parser.add_argument(
+        "--graal-home", required=True, type=Path, help="GraalVM JDK for the JIT host"
+    )
+    parser.add_argument(
         "--bridge-classes",
         type=Path,
         help="Trusted precompiled Rust JVM bridge directory",
     )
     parser.add_argument("--size", choices=[*SIZES, "all"], default="small")
     parser.add_argument(
+        "--suite", choices=("standard", "smithplates"), default="standard"
+    )
+    parser.add_argument(
         "--time-only", action="store_true", help="Skip cgroup accounting"
     )
     args = parser.parse_args()
+    launchers, identities = runtimes(args.graal_home)
     rust_cli = args.rust_cli.resolve(strict=True)
     bridge_classes = args.bridge_classes
     bridge = {"mode": "source"}
@@ -140,24 +212,33 @@ def main():
             "sha256": checksum(bridge_classes / "SmithyBridge.class"),
         }
     paths = jars()
+    smithplates = args.suite == "smithplates"
+    image = SMITHPLATES_IMAGE if smithplates else IMAGE
+    pins = [LOCK, rust_cli, HERE / "package-lock.json"]
+    if smithplates:
+        paths = smithplates_jars(paths)
+        pins.extend([SMITHPLATES_LOCK, HERE / "rust-check/Cargo.lock"])
+    else:
+        pins.append(GENERATOR)
     parent = None if args.time_only else memory_parent()
     report = {
         "profile": "smoke",
-        "native_image": identity(),
+        "suite": args.suite,
+        "native_image": identity(image),
         "bridge": bridge,
         "rust_cli": subprocess.check_output([rust_cli, "--version"], text=True).strip(),
-        "java": subprocess.check_output(
-            ["java", "-version"], stderr=subprocess.STDOUT, text=True
-        )
-        .strip()
-        .replace("\n", " "),
+        "jvms": identities,
         "smithy": paths["smithy-cli"].name,
-        "digests": {p.name: checksum(p) for p in (LOCK, rust_cli, GENERATOR)},
+        "digests": {p.name: checksum(p) for p in pins},
         "models": {},
         "rows": [],
     }
+    if smithplates:
+        report["smithplates"] = paths["smithplates-plugin"].name
     for size in SIZES if args.size == "all" else [args.size]:
-        inputs = {k: v.encode() for k, v in fixtures(size).items()}
+        inputs = {
+            k: v.encode() for k, v in fixtures(size, smithplates=smithplates).items()
+        }
         report["models"][size] = {
             "operations": SIZES[size],
             "files": len(inputs),
@@ -165,9 +246,9 @@ def main():
             "sha256": digest(inputs),
         }
         model_digest = None
-        for case in CASES:
+        for case in SMITHPLATES_CASES if smithplates else CASES:
             print(f"Checking {size}/{case}", flush=True)
-            hosts = commands(case, paths, rust_cli, IMAGE, bridge_classes)
+            hosts = commands(case, paths, rust_cli, image, launchers, bridge_classes)
             row = run_case(case, inputs, paths, hosts, parent, model_digest)
             if case == "model":
                 model_digest = row["output_sha256"]
