@@ -57,8 +57,9 @@ separately from the main ABNF.
 - The ABNF caps the first scalar immediately after `//` in `LineComment`
   at U+10FFF; later scalars follow `NotNL` through U+10FFFF. The
   [Rust lexer][rust-comment-boundary] and [pinned Java fixture][java-comment-boundary]
-  accept both U+10FFF and U+11000 immediately after `//`. Rust keeps its
-  current behavior pending an explicit conformance decision.
+  accept both U+10FFF and U+11000 immediately after `//`. Ordinary IDL
+  comments follow Java here. Inside `#hex`, Rust enforces the [first-scalar
+  limit and complete byte pairs][hex-pair].
 - The [pinned Java probes][java-block-errors] check ordinary 2.0 and tagged
   raw 2.1 blocks separately. Both report `Text block must start with a new line`
   for a missing opening newline. With two closing quotes at EOF, both report
@@ -97,10 +98,10 @@ separately from the main ABNF.
 [operations]: ../../tests/integration/operations.rs
 [parser]: ../../../rusty-smithy-parser/src/parser.rs
 [rust-block-errors]: ../../tests/integration/lexical.rs#L61-L63
-[rust-comment-boundary]: ../../../rusty-smithy-parser/src/lexer.rs#L325-L330
+[rust-comment-boundary]: ../../../rusty-smithy-parser/src/lexer.rs#L332-L337
 [rust-raw-block-errors]: ../../../rusty-smithy-parser/src/parser/tagged.rs#L565-L604
 [shapes]: ../../tests/integration/shapes.rs
 [tagged]: ../../../rusty-smithy-parser/src/parser/tagged.rs
-[hex-content]: ../../../rusty-smithy-parser/src/parser/tagged.rs#L534-L541
-[hex-pair]: ../../../rusty-smithy-parser/src/parser/tagged.rs#L584-L587
+[hex-content]: ../../../rusty-smithy-parser/src/parser/tagged.rs#L535-L542
+[hex-pair]: ../../../rusty-smithy-parser/src/parser/tagged.rs#L586-L593
 [traits]: ../../tests/integration/traits.rs
