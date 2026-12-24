@@ -295,16 +295,28 @@ fn ordinary_control_recovery_requires_a_real_boundary(control: &str, tail: &str)
     assert_eq!(&control[error.span], "#");
 }
 
+#[test_case("foo.bar", "2.1", "expected # in absolute shape ID"; "unfinished absolute ID before explicit minor")]
+#[test_case("foo.bar", "2", "expected # in absolute shape ID"; "unfinished absolute ID before bare major")]
+#[test_case("foo#", "2.1", "expected shape name"; "missing shape name before explicit minor")]
+#[test_case("foo#Bar$", "2", "expected member name after $"; "missing member name before bare major")]
+fn incomplete_control_id_stops_at_newline(id: &str, version: &str, message: &str) {
+    check_incomplete_id(&format!("$x:#re\"ok\"\n$y:{id}\n"), version, message, "\n");
+}
+
 #[test_case("2.1"; "long dotted chain with explicit minor")]
 #[test_case("2"; "long dotted chain with bare major")]
 fn malformed_dotted_namespace_reaches_late_version(version: &str) {
     let namespace = "a.".repeat(8_191);
     let control = format!("$x:[#re\"ok\" {namespace}a]\n");
+    check_incomplete_id(&control, version, "expected # in absolute shape ID", "]");
+}
+
+fn check_incomplete_id(control: &str, version: &str, message: &str, token: &str) {
     let declaration = format!("$version:\"{version}\"\n");
     let early = parse_document(&format!("{declaration}{control}")).unwrap_err();
     let late = parse_document(&format!("{control}{declaration}")).unwrap_err();
-    assert_eq!(late.message, "expected # in absolute shape ID");
-    assert_eq!(&control[late.span.clone()], "]");
+    assert_eq!(late.message, message);
+    assert_eq!(&control[late.span.clone()], token);
     assert_eq!(early.message, late.message);
     assert_eq!(
         early.span,

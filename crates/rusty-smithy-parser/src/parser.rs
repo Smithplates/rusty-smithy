@@ -855,7 +855,15 @@ impl<'a> Parser<'a> {
             {
                 recoverable = true;
             }
-            let value = self.parse_node(context)?;
+            let starts_id = self.current.kind == Kind::Identifier;
+            let value = self.parse_node(context).inspect_err(|_| {
+                // An incomplete ID leaves the first non-ID token current.
+                // Resume there only when it ends this control.
+                if starts_id && self.require_statement_end().is_ok() {
+                    recovery_start = self.current.span.start;
+                    recoverable = true;
+                }
+            })?;
             if let Err(error) = self.require_statement_end() {
                 // Keep the grammar's value boundary so adjacent strings
                 // aren't rescanned as a block. Check a member ID followed
