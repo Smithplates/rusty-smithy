@@ -126,9 +126,10 @@ systemd-run --user --wait --pipe --quiet --same-dir \
 Smithplates uses the same Catalog routes with `@tags(["items"])` and
 `@httpService(serialization: "json")`. The Java trait provider fills in the
 serialization default; specifying it explicitly keeps the projected JSON
-identical on every host. The runner checks each method, route, response type
-and required/optional fields before timing. Python compilation checks syntax
-without importing runtime dependencies.
+identical on every host. The runner checks request construction and response
+declarations against the pinned templates before timing. Recheck those patterns
+when upgrading Smithplates. Python compilation checks syntax without importing
+runtime dependencies.
 
 Without delegated memory accounting, run a timing-only check. This mode
 stops when the CLI exits and cannot track detached descendants:

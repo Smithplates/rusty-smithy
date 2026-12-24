@@ -201,6 +201,12 @@ def verify_model_document(data, routes):
                 or shapes.get(target, {}).get("type") != "structure"
             ):
                 raise ValueError(f"Incorrect model {direction}: {shape_id}")
+        member = shapes[f"{shape_id}Input"].get("members", {}).get("id", {})
+        if member.get("target") != "smithy.api#String" or not {
+            "smithy.api#httpLabel",
+            "smithy.api#required",
+        }.issubset(member.get("traits", {})):
+            raise ValueError(f"Incorrect model input label: {shape_id}Input.id")
 
 
 def verify_openapi_document(data, routes):
@@ -213,6 +219,14 @@ def verify_openapi_document(data, routes):
         if path.keys() != {"get"} or path["get"].get("operationId") != name:
             raise ValueError(f"Incorrect OpenAPI operation: {route}")
         operation = path["get"]
+        if not any(
+            parameter.get("name") == "id"
+            and parameter.get("in") == "path"
+            and parameter.get("required") is True
+            and parameter.get("schema", {}).get("type") == "string"
+            for parameter in operation.get("parameters", [])
+        ):
+            raise ValueError(f"Incorrect OpenAPI path parameter: {route}")
         schema_name = f"{name}ResponseContent"
         try:
             content = operation["responses"]["200"]["content"]
@@ -266,15 +280,30 @@ def verify_smithplates(case, files, directory, count):
     if language == "python":
         client = f"{base}/catalog/client/items_client.py"
         method = "async def get_item"
-        label = "{_encoded_id_}"
+        request = (
+            "\n        _encoded_id_ = _encode_path_label(id_)\n"
+            '        request_url = f"{self._base_url}/items@N@/{_encoded_id_}"\n'
+            "        response = await self._client.request(\n"
+            '            "GET",\n            request_url,\n'
+        )
     elif language == "rust":
         client = "src/generated/catalog/client.rs"
         method = "pub async fn get_item"
-        label = "{id}"
+        request = (
+            "\n        let spec = runtime::RequestSpec {\n"
+            '            method: "GET",\n'
+            '            path: "/items@N@/{id}",\n'
+            '            bindings: &[\n                runtime::Binding::Label("id", "id"),\n'
+        )
     else:
         client = f"{base}/catalog/clients/itemsClient.ts"
         method = "async getItem"
-        label = "${encodeRfc3986(String(id))}"
+        request = (
+            "\n    const requestUrl = `${this.baseUrl}/items@N@/${encodeRfc3986(String(id))}`"
+            ' + (queryString ? "?" + queryString : "");\n'
+            "    const response = await this.fetchFn(\n"
+            '      requestUrl,\n      {\n        method: "GET",\n'
+        )
     bodies = files[client].decode().split(method)[1:]
     if len(bodies) != count:
         raise ValueError(f"Wrong number of {language} client methods")
@@ -282,8 +311,7 @@ def verify_smithplates(case, files, directory, count):
         suffix = f"{i:03}" if i else ""
         if (
             not body.startswith(f"{suffix}(")
-            or f"/items{suffix}/{label}" not in body
-            or '"GET"' not in body
+            or request.replace("@N@", suffix) not in body
             or f"GetItem{suffix}Output" not in body
         ):
             raise ValueError(f"Incorrect {language} binding for GetItem{suffix}")

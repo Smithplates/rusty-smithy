@@ -91,34 +91,43 @@ class WorkloadTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "empty artifact"):
             artifacts(self.output, "model")
 
-    def test_matching_clients_cannot_skip_a_route(self):
-        files = {
-            "src/generated/benchmark/example/get_item_output.py": (
+    def python_client(self, method=b'"GET",', path=b"/items/"):
+        base = "src/generated/benchmark/example"
+        return {
+            f"{base}/catalog/client/items_client.py": (
+                b"class Client:\n    async def get_item(self, id_) -> GetItemOutput:\n"
+                b"        _encoded_id_ = _encode_path_label(id_)\n"
+                b'        request_url = f"{self._base_url}'
+                + path
+                + b'{_encoded_id_}"\n'
+                b"        response = await self._client.request(\n"
+                b"            " + method + b"\n            request_url,\n        )\n"
+            ),
+            f"{base}/get_item_output.py": (
                 b"\nclass GetItemOutput(BaseModel):\n"
                 b"    name: str = Field(...)\n"
                 b"    note: str | None = Field(default=None)\n"
             ),
-            "src/generated/benchmark/example/catalog/client/items_client.py": (
-                b'async def get_item() -> GetItemOutput:\n    return "GET", "/items/{_encoded_id_}"\n'
-                b'async def get_item001() -> GetItem001Output:\n    return "GET", "/items/{_encoded_id_}"\n'
-            ),
         }
-        with self.assertRaisesRegex(ValueError, "binding for GetItem001"):
-            verify("smithplates-python", files, self.root, 2)
+
+    def test_matching_clients_cannot_skip_a_route(self):
+        with self.assertRaisesRegex(ValueError, "binding for GetItem"):
+            verify(
+                "smithplates-python", self.python_client(path=b"/wrong/"), self.root, 1
+            )
+
+    def test_get_in_comment_does_not_validate_post(self):
+        files = self.python_client(method=b'"POST",  # "GET"')
+        with self.assertRaisesRegex(ValueError, "binding for GetItem"):
+            verify("smithplates-python", files, self.root, 1)
 
     def test_comment_cannot_replace_required_response_field(self):
-        base = "src/generated/benchmark/example"
-        files = {
-            f"{base}/catalog/client/items_client.py": (
-                b'async def get_item() -> GetItemOutput:\n    return "GET", "/items/{_encoded_id_}"\n'
-                b"# name: str = Field(...)\n"
-            ),
-            f"{base}/get_item_output.py": (
-                b"\nclass GetItemOutput(BaseModel):\n"
-                b"    name: str | None = Field(default=None)\n"
-                b"    note: str | None = Field(default=None)\n"
-            ),
-        }
+        files = self.python_client()
+        output = "src/generated/benchmark/example/get_item_output.py"
+        files[output] = files[output].replace(
+            b"name: str = Field(...)",
+            b"name: str | None = None  # name: str = Field(...)",
+        )
         with self.assertRaisesRegex(ValueError, "response: GetItemOutput"):
             verify("smithplates-python", files, self.root, 1)
 
@@ -166,6 +175,58 @@ class WorkloadTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Incorrect model operation"):
             verify_document("model", model, 2)
 
+    def test_model_requires_string_input_labels_on_every_operation(self):
+        namespace = "benchmark.example#"
+        shapes = {
+            f"{namespace}Catalog": {
+                "type": "service",
+                "operations": [],
+                "traits": {"aws.protocols#restJson1": {}},
+            }
+        }
+        for suffix in ("", "001"):
+            shape_id = f"{namespace}GetItem{suffix}"
+            shapes[f"{namespace}Catalog"]["operations"].append({"target": shape_id})
+            shapes[shape_id] = {
+                "type": "operation",
+                "traits": {
+                    "smithy.api#http": {
+                        "method": "GET",
+                        "uri": f"/items{suffix}/{{id}}",
+                        "code": 200,
+                    }
+                },
+                "input": {"target": f"{shape_id}Input"},
+                "output": {"target": f"{shape_id}Output"},
+            }
+            shapes[f"{shape_id}Input"] = {
+                "type": "structure",
+                "members": {
+                    "id": {
+                        "target": "smithy.api#String",
+                        "traits": {
+                            "smithy.api#httpLabel": {},
+                            "smithy.api#required": {},
+                        },
+                    }
+                },
+            }
+            shapes[f"{shape_id}Output"] = {"type": "structure"}
+        model = {"shapes": shapes}
+        verify_document("model", model, 2)
+        member = shapes[f"{namespace}GetItem001Input"]["members"]["id"]
+        for trait in ("smithy.api#httpLabel", "smithy.api#required"):
+            with self.subTest(missing_trait=trait):
+                del member["traits"][trait]
+                with self.assertRaisesRegex(
+                    ValueError, r"label: .*GetItem001Input\.id"
+                ):
+                    verify_document("model", model, 2)
+                member["traits"][trait] = {}
+        member["target"] = "smithy.api#Integer"
+        with self.assertRaisesRegex(ValueError, r"label: .*GetItem001Input\.id"):
+            verify_document("model", model, 2)
+
     def catalog_openapi(self):
         paths = {}
         schemas = {}
@@ -176,6 +237,14 @@ class WorkloadTests(unittest.TestCase):
             paths[f"/items{suffix}/{{id}}"] = {
                 "get": {
                     "operationId": name,
+                    "parameters": [
+                        {
+                            "name": "id",
+                            "in": "path",
+                            "required": True,
+                            "schema": {"type": "string"},
+                        }
+                    ],
                     "responses": {
                         "200": {"content": {"application/json": {"schema": schema_ref}}}
                     },
@@ -195,6 +264,26 @@ class WorkloadTests(unittest.TestCase):
         route.clear()
         with self.assertRaisesRegex(ValueError, "OpenAPI operation: /items001"):
             verify_document("openapi", document, 2)
+
+    def test_openapi_requires_string_path_parameters_on_every_route(self):
+        document = self.catalog_openapi()
+        operation = document["paths"]["/items001/{id}"]["get"]
+        parameters = operation.pop("parameters")
+        with self.assertRaisesRegex(ValueError, "OpenAPI path parameter: /items001"):
+            verify_document("openapi", document, 2)
+        parameter = parameters[0]
+        for key, value in (
+            ("name", "other"),
+            ("in", "query"),
+            ("required", False),
+            ("schema", {"type": "integer"}),
+        ):
+            with self.subTest(key=key):
+                operation["parameters"] = [{**parameter, key: value}]
+                with self.assertRaisesRegex(
+                    ValueError, "OpenAPI path parameter: /items001"
+                ):
+                    verify_document("openapi", document, 2)
 
     def test_openapi_checks_clone_operation_id_and_response_schema(self):
         document = self.catalog_openapi()
