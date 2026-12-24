@@ -122,7 +122,7 @@ def compare(expected, actual):
         raise ValueError(f"Artifact mismatch: {', '.join(changed[:10])}")
 
 
-def run_case(case, inputs, paths, hosts, parent, model_digest=None):
+def run_case(case, inputs, paths, hosts, parent, expected_digest, model_digest=None):
     settings = config(case, paths)
     stdin_digest = None
     if case in ("types", "types-ts"):
@@ -143,6 +143,12 @@ def run_case(case, inputs, paths, hosts, parent, model_digest=None):
         except Exception as error:
             error.add_note(f"Preflight failed for {case} on {host}")
             raise
+    # Identical hosts can share a generator regression, including missing files.
+    actual_digest = digest(reference)
+    if actual_digest != expected_digest:
+        raise ValueError(
+            f"{case} output differs from outputs.json: expected {expected_digest}, got {actual_digest}"
+        )
     settings = config(case, paths)
     samples = {}
     for host, cmd in hosts.items():
@@ -150,7 +156,7 @@ def run_case(case, inputs, paths, hosts, parent, model_digest=None):
     return {
         "case": case,
         "artifacts": len(reference),
-        "output_sha256": digest(reference),
+        "output_sha256": actual_digest,
         "samples": samples,
     }
 
@@ -224,7 +230,9 @@ def main():
     paths = jars()
     smithplates = args.suite == "smithplates"
     image = SMITHPLATES_IMAGE if smithplates else IMAGE
-    pins = [LOCK, rust_cli, HERE / "package-lock.json"]
+    outputs = HERE / "outputs.json"
+    expected = json.loads(outputs.read_text())[args.suite]
+    pins = [LOCK, rust_cli, HERE / "package-lock.json", outputs]
     if smithplates:
         paths = smithplates_jars(paths)
         pins.extend([SMITHPLATES_LOCK, HERE / "rust-check/Cargo.lock"])
@@ -260,7 +268,9 @@ def main():
         for case in SMITHPLATES_CASES if smithplates else CASES:
             print(f"Checking {size}/{case}", flush=True)
             hosts = commands(case, paths, rust_cli, image, launchers, bridge_classes)
-            row = run_case(case, inputs, paths, hosts, parent, model_digest)
+            row = run_case(
+                case, inputs, paths, hosts, parent, expected[size][case], model_digest
+            )
             if case == "model":
                 model_digest = row["output_sha256"]
             report["rows"].append({"size": size, **row})

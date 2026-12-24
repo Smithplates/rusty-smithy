@@ -1,0 +1,45 @@
+{
+  "standard": {
+    "small": {
+      "model": "52df35a27241c416f40d93339e65615d86c3b41383aad3551987100de70f67c7",
+      "types": "b1240276087cf1f2b337d3865d6c3f5fa3bff686ea8ffd3897bbce5fb0ca8c58",
+      "types-ts": "86ab27efdba3a60f28cb67364848943b89b217ab439074d33d7f583e99c6894b",
+      "openapi": "722198e884c809a73cb91f878a2f8ee7d514f478b2a7c2160694317668538051",
+      "typescript-client-codegen": "1a64039e68f42dd719af86cb7597cf922b7048929d41d12aebdda1db9f1fd17a"
+    },
+    "multi": {
+      "model": "7389302cfadc7ff646e072cd66785a0bc7fb338240d4d2138a093f06e3a8bb32",
+      "types": "79ed200fcdf6d07c8e1dab9a2ff2fe740e39e0e55105fe32ce295276910a7726",
+      "types-ts": "ab9a87c1274944837f0b370e7a01284f96b3458da3890727f6f942ed8e6531cb",
+      "openapi": "81a897309d0a5e5998f9df6cc5066e1bc77acc774178f059777ab1c71ee419e1",
+      "typescript-client-codegen": "1ab9ed47e7895ee323c5405cef7cd21b0d5d1edda064342e5d2d7e9a50508f13"
+    },
+    "large": {
+      "model": "21017f51fb3b46e42034cff206818b02705adbc2f994e0d3da4c5518133a169c",
+      "types": "b725e4718817f4154dfc54ecf15454bec1c172f4d36746503a24eb4dc5981ce3",
+      "types-ts": "119cf0015cd75f48d32214149d0a03d4ee5f4c32c707fe48b4b0638384574cc7",
+      "openapi": "f89f74342b99634ad893b30acddd93eb9042a663514f144f695d783f90d4786d",
+      "typescript-client-codegen": "9fe8aa71d3ac78cc85d218eb49fcbed9cab5758d4a3b7c33675f15d5c699f656"
+    }
+  },
+  "smithplates": {
+    "small": {
+      "model": "77c75c11ee644bb52f652b7122d869fdef6e8d76d10bb23e26508c5dfdacb935",
+      "smithplates-python": "cb682a3930d2989e4b92fd75847bcabb5cc0b16c67a8d9f0bb7567957b66fda6",
+      "smithplates-rust": "24c97f793f3afa8895ed50c2adc4644c876821b6f300a2e96ffd5ca4ae022c7a",
+      "smithplates-typescript": "508be98b6992e0009844c264923aff2bcd0831a2f63e3b6702dce2ee3198c714"
+    },
+    "multi": {
+      "model": "a399b5d1c09654bfd2ac45296e4f701c8bafab28e8817173933d702c5a818900",
+      "smithplates-python": "758eef08231d413e4a81d52ea16eaf3bf243daee590f07ed9fbf5dbf9c509c28",
+      "smithplates-rust": "a7c15cdd80de6c540559df286e7d38b9cc92e104c384b50f704d79b4d078d4c3",
+      "smithplates-typescript": "e8167b790bb359215c9848cea1c901b5c85da9fd1c526c98288755c0929d5b5c"
+    },
+    "large": {
+      "model": "694d6e2784d2d3feed072e8daf71437c72df38ae13f78a9e05f39d78d17c3bae",
+      "smithplates-python": "3a6a4d1ff0fb70441b7b78074509b0ca6c22f2f8e67b54122a61cd0622d5a296",
+      "smithplates-rust": "4fd92267378a7b32c6c101cd17deafe64987e996f312887dc023aa29fd719308",
+      "smithplates-typescript": "9e46e4bf3e5bb16b707f47ec33d0c07b137e55efbc28276cdef18015ab93bc86"
+    }
+  }
+}

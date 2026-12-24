@@ -207,6 +207,14 @@ def verify_model_document(data, routes):
             "smithy.api#required",
         }.issubset(member.get("traits", {})):
             raise ValueError(f"Incorrect model input label: {shape_id}Input.id")
+        if shapes[f"{shape_id}Output"].get("members") != {
+            "name": {
+                "target": "smithy.api#String",
+                "traits": {"smithy.api#required": {}},
+            },
+            "note": {"target": "smithy.api#String"},
+        }:
+            raise ValueError(f"Incorrect model response: {shape_id}Output")
 
 
 def verify_openapi_document(data, routes):

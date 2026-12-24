@@ -72,8 +72,26 @@ class WorkloadTests(unittest.TestCase):
                 ({"model.json": b"two"}, {}),
             ]
             with self.assertRaisesRegex(ValueError, "Artifact mismatch"):
-                run_case("model", {}, {"smithy-aws-traits": "traits.jar"}, hosts, None)
+                run_case(
+                    "model",
+                    {},
+                    {"smithy-aws-traits": "traits.jar"},
+                    hosts,
+                    None,
+                    digest({"model.json": b"one"}),
+                )
             self.assertEqual(run.call_count, 3)
+
+    def test_shared_missing_python_module_stops_before_sampling(self):
+        paths = {"smithy-aws-traits": "traits.jar", "smithplates-http-ir": "http.jar"}
+        hosts = commands("smithplates-python", paths, "rust", "native", self.jvms)
+        files = self.python_client()
+        bindings = "src/generated/smithplates/codegen/http/bindings.py"
+        expected = digest({**files, bindings: b"class Binding: pass"})
+        with patch("smoke.invoke", return_value=(files, {})) as run:
+            with self.assertRaisesRegex(ValueError, "differs from outputs.json"):
+                run_case("smithplates-python", {}, paths, hosts, None, expected)
+            self.assertEqual(run.call_count, len(hosts))
 
     def test_linked_providers_run_without_java_classpath(self):
         hosts = commands(
@@ -175,7 +193,7 @@ class WorkloadTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Incorrect model operation"):
             verify_document("model", model, 2)
 
-    def test_model_requires_string_input_labels_on_every_operation(self):
+    def catalog_model(self):
         namespace = "benchmark.example#"
         shapes = {
             f"{namespace}Catalog": {
@@ -211,10 +229,28 @@ class WorkloadTests(unittest.TestCase):
                     }
                 },
             }
-            shapes[f"{shape_id}Output"] = {"type": "structure"}
-        model = {"shapes": shapes}
+            shapes[f"{shape_id}Output"] = {
+                "type": "structure",
+                "members": {
+                    "name": {
+                        "target": "smithy.api#String",
+                        "traits": {"smithy.api#required": {}},
+                    },
+                    "note": {"target": "smithy.api#String"},
+                },
+            }
+        return {"shapes": shapes}
+
+    def test_model_requires_response_members_on_every_operation(self):
+        model = self.catalog_model()
+        del model["shapes"]["benchmark.example#GetItem001Output"]["members"]["name"]
+        with self.assertRaisesRegex(ValueError, "model response: .*GetItem001Output"):
+            verify_document("model", model, 2)
+
+    def test_model_requires_string_input_labels_on_every_operation(self):
+        model = self.catalog_model()
         verify_document("model", model, 2)
-        member = shapes[f"{namespace}GetItem001Input"]["members"]["id"]
+        member = model["shapes"]["benchmark.example#GetItem001Input"]["members"]["id"]
         for trait in ("smithy.api#httpLabel", "smithy.api#required"):
             with self.subTest(missing_trait=trait):
                 del member["traits"][trait]

@@ -158,7 +158,11 @@ During preflight, `--capture` saves the generator's stdin for comparison
 against the verified model. Measured runs omit that extra write. The runner
 checks every measured output against the verified reference. Model and
 OpenAPI JSON ignore whitespace and object key order and reject duplicate keys.
-Source trees must match byte for byte, including paths.
+Source trees must match byte for byte, including paths. The complete reference
+tree must also match [the expected digests](outputs.json) before sampling.
+This catches missing files even when every host runs the same faulty plugin.
+When changing a fixture or generator, inspect the output diff and update only
+the affected pins after checking the new trees across all four hosts.
 Compilation and comparison are outside the clock. On success, the command
 prints a fresh `target/benchmark/smoke-*/` directory containing a Markdown
 table and `smoke.json` with raw measurements and input/output identities.
