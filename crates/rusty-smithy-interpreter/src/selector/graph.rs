@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 use std::rc::Rc;
 
@@ -27,7 +27,7 @@ fn enum_definition(member: &Vertex<'_>, recovery: Option<&super::Recovery<'_>>) 
     // wire value is unavailable. Null marks that required, unknown field.
     let value = match traits.get(ENUM_VALUE) {
         _ if recovery
-            .and_then(|r| r.settled_traits.get(id))
+            .and_then(|r| r.settled_traits.get(id.as_ref()))
             .is_some_and(|settled| !settled.contains(ENUM_VALUE)) =>
         {
             Value::Null
@@ -84,7 +84,44 @@ enum TargetKind {
     Error,
 }
 
-fn target_kind(label: &str) -> TargetKind {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EdgeLabel {
+    Target,
+    Member,
+    Trait,
+    Mixin,
+    Input,
+    Output,
+    Error,
+    Resource,
+    Identifier,
+    Property,
+    Operation,
+    CollectionOperation,
+    Lifecycle(Lifecycle),
+}
+
+impl EdgeLabel {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Target => "",
+            Self::Member => "member",
+            Self::Trait => "trait",
+            Self::Mixin => "mixin",
+            Self::Input => "input",
+            Self::Output => "output",
+            Self::Error => "error",
+            Self::Resource => "resource",
+            Self::Identifier => "identifier",
+            Self::Property => "property",
+            Self::Operation => "operation",
+            Self::CollectionOperation => "collectionOperation",
+            Self::Lifecycle(role) => role.keyword(),
+        }
+    }
+}
+
+fn target_kind(label: EdgeLabel) -> TargetKind {
     RELATIONSHIPS
         .iter()
         .find(|(name, _, _)| *name == label)
@@ -96,30 +133,39 @@ fn member_target_kind(owner: &str, name: &str) -> TargetKind {
     if is_map_key(owner, name) {
         TargetKind::StringFamily
     } else {
-        target_kind("")
+        target_kind(EdgeLabel::Target)
     }
 }
 
-const RELATIONSHIPS: &[(&str, &[&str], TargetKind)] = {
-    use TargetKind::{Error, Shape, StringFamily};
-    const fn lifecycle(role: Lifecycle) -> (&'static str, &'static [&'static str], TargetKind) {
-        (role.keyword(), &["resource"], Shape("operation"))
+const RELATIONSHIPS: &[(EdgeLabel, &[&str], TargetKind)] = {
+    use EdgeLabel as Label;
+    use TargetKind::{Shape, StringFamily};
+    const fn lifecycle(role: Lifecycle) -> (Label, &'static [&'static str], TargetKind) {
+        (Label::Lifecycle(role), &["resource"], Shape("operation"))
     }
     &[
-        ("input", &["operation"], Shape("structure")),
-        ("output", &["operation"], Shape("structure")),
-        ("error", &["operation", "service"], Error),
+        (Label::Input, &["operation"], Shape("structure")),
+        (Label::Output, &["operation"], Shape("structure")),
+        (Label::Error, &["operation", "service"], TargetKind::Error),
         (
-            "member",
+            Label::Member,
             &["aggregateType", "enum", "intEnum"],
             Shape("member"),
         ),
-        ("resource", &["service", "resource"], Shape("resource")),
-        ("identifier", &["resource"], StringFamily),
-        ("", &["member"], Shape("dataType")),
-        ("property", &["resource"], Shape("dataType")),
-        ("operation", &["service", "resource"], Shape("operation")),
-        ("collectionOperation", &["resource"], Shape("operation")),
+        (Label::Resource, &["service", "resource"], Shape("resource")),
+        (Label::Identifier, &["resource"], StringFamily),
+        (Label::Target, &["member"], Shape("dataType")),
+        (Label::Property, &["resource"], Shape("dataType")),
+        (
+            Label::Operation,
+            &["service", "resource"],
+            Shape("operation"),
+        ),
+        (
+            Label::CollectionOperation,
+            &["resource"],
+            Shape("operation"),
+        ),
         lifecycle(Lifecycle::Read),
         lifecycle(Lifecycle::Update),
         lifecycle(Lifecycle::Delete),
@@ -143,7 +189,7 @@ pub(super) fn kind_edges(kinds: &[Kind]) -> Vec<(usize, &'static str, usize)> {
                 if !sources.iter().any(|name| is_kind(source.name, name)) {
                     continue;
                 }
-                let target_kind = if label.is_empty() && source.is_map_key {
+                let target_kind = if label == EdgeLabel::Target && source.is_map_key {
                     TargetKind::StringFamily
                 } else {
                     dest
@@ -156,9 +202,10 @@ pub(super) fn kind_edges(kinds: &[Kind]) -> Vec<(usize, &'static str, usize)> {
                     TargetKind::Error => target.name == "structure",
                     TargetKind::StringFamily => is_kind(target.name, "string"),
                 };
-                if compatible && (!label.is_empty() || source.owner.is_some_and(has_member_targets))
+                if compatible
+                    && (label != EdgeLabel::Target || source.owner.is_some_and(has_member_targets))
                 {
-                    edges.push((i, label, j));
+                    edges.push((i, label.as_str(), j));
                 }
             }
         }
@@ -169,7 +216,7 @@ pub(super) fn kind_edges(kinds: &[Kind]) -> Vec<(usize, &'static str, usize)> {
 #[derive(Clone, Copy)]
 struct MissingEdge<'a> {
     owner: usize,
-    label: &'static str,
+    label: EdgeLabel,
     target: &'a str,
     kind: TargetKind,
 }
@@ -187,8 +234,8 @@ pub(super) fn is_selected_label(kind: &str, label: &str, labels: &[&str]) -> boo
 
 #[derive(Clone, Debug)]
 pub(super) enum VertexId {
-    Known(String),
-    InheritedMember(String),
+    Known(Rc<str>),
+    InheritedMember(Rc<str>),
     Anonymous,
 }
 
@@ -203,8 +250,8 @@ pub(super) struct Vertex<'a> {
     pub version: Option<&'a str>,
     pub unresolved_member: bool,
     pub incomplete_enum_members: bool,
-    forward: Vec<(&'static str, usize)>,
-    reverse: Vec<(&'static str, usize)>,
+    forward: Vec<(EdgeLabel, usize)>,
+    reverse: Vec<(EdgeLabel, usize)>,
 }
 
 impl Vertex<'_> {
@@ -240,19 +287,23 @@ impl Vertex<'_> {
         self.required_trait == Some(id)
     }
 
-    pub(super) fn edges(&self, reverse: bool) -> &[(&'static str, usize)] {
-        if reverse {
+    pub(super) fn edges(
+        &self,
+        reverse: bool,
+    ) -> impl ExactSizeIterator<Item = (&'static str, usize)> {
+        let edges = if reverse {
             &self.reverse
         } else {
             &self.forward
-        }
+        };
+        edges.iter().map(|&(label, index)| (label.as_str(), index))
     }
 }
 
 #[derive(Clone, Default)]
 pub(super) struct Graph<'a> {
     pub nodes: Rc<Vec<Vertex<'a>>>,
-    pub ids: BTreeMap<String, usize>,
+    pub ids: Rc<HashMap<Rc<str>, usize>>,
     independent: OnceCell<Vec<bool>>,
     pub root_count: usize,
     pub has_missing_errors: bool,
@@ -483,6 +534,25 @@ impl VertexLayout {
     }
 }
 
+fn prelude_vertex_count() -> usize {
+    prelude::SHAPES
+        .iter()
+        .map(|shape| 1 + shape.members.len())
+        .sum()
+}
+
+// Root indexing appends each shape immediately before its members.
+fn declared_slots(model: &Model) -> impl Iterator<Item = (usize, &str, &ResolvedShape)> {
+    model
+        .shapes
+        .iter()
+        .scan(prelude_vertex_count(), |slot, (id, shape)| {
+            let root = *slot;
+            *slot += 1 + shape.members().len();
+            Some((root, id.as_str(), shape))
+        })
+}
+
 impl<'a> Graph<'a> {
     // A subtree can be skipped on a later walk only if none of its
     // descendants can also be visited through another branch. Peel leaves
@@ -516,46 +586,67 @@ impl<'a> Graph<'a> {
         })
     }
 
-    pub(super) fn new(model: &'a Model, recovery: Option<&'a super::Recovery<'_>>) -> Self {
-        let mut graph = Self::default();
+    fn index_roots(model: &'a Model) -> Self {
+        let declared = model.shapes.values().map(|shape| 1 + shape.members().len());
+        let capacity = prelude_vertex_count() + declared.sum::<usize>();
+        let mut graph = Self {
+            nodes: Rc::new(Vec::with_capacity(capacity)),
+            ids: Rc::new(HashMap::with_capacity(capacity)),
+            ..Self::default()
+        };
+        let mut member_id = String::new();
         for shape in prelude::SHAPES {
             let id = format!("smithy.api#{}", shape.name);
             graph.add(&id, shape.kind, model);
-            for member in shape.members {
-                graph.add(&format!("{id}${}", member.name), "member", model);
-            }
+            graph.index_members(
+                &id,
+                shape.members.iter().map(|member| member.name),
+                &mut member_id,
+                model,
+            );
         }
         for (id, shape) in &model.shapes {
             graph.add(id, shape.keyword(), model);
-            for member in shape.members() {
-                graph.add(&format!("{id}${}", member.name), "member", model);
-            }
+            graph.index_members(
+                id,
+                shape.members().iter().map(|member| member.name.as_str()),
+                &mut member_id,
+                model,
+            );
         }
         graph.root_count = graph.nodes.len();
+        graph
+    }
+
+    pub(super) fn new(model: &'a Model, recovery: Option<&'a super::Recovery<'_>>) -> Self {
+        let mut graph = Self::index_roots(model);
+        let mut slot = 0;
         for shape in prelude::SHAPES {
-            let id = format!("smithy.api#{}", shape.name);
-            for member in shape.members {
+            let owner = graph.indexed_vertex(slot);
+            for (position, member) in shape.members.iter().enumerate() {
+                let index = graph.indexed_vertex(slot + 1 + position);
                 let target = has_member_targets(shape.kind).then_some(member.target);
-                graph.member(&id, member.name, target);
+                graph.link_member(owner, index, member.name, target);
             }
+            slot += 1 + shape.members.len();
         }
-        for (id, shape) in &model.shapes {
+        for (slot, id, shape) in declared_slots(model) {
+            let owner = graph.indexed_vertex(slot);
             if let Some(parents) = model.mixins.get(id) {
                 for parent in parents {
                     graph.relationship(
-                        graph.ids[id],
-                        "mixin",
+                        owner,
+                        EdgeLabel::Mixin,
                         parent,
                         TargetKind::Shape(shape.keyword()),
                     );
                 }
             }
-            graph.connect(id, shape);
+            graph.connect(owner, slot, shape);
             if shape.keyword() == "enum"
-                && recovery.is_some_and(|r| r.unavailable_mixins.contains(id.as_str()))
+                && recovery.is_some_and(|r| r.unavailable_mixins.contains(id))
             {
-                let index = graph.ids[id];
-                graph.nodes_mut()[index].incomplete_enum_members = true;
+                graph.nodes_mut()[owner].incomplete_enum_members = true;
             }
         }
         for index in 0..graph.nodes.len() {
@@ -566,7 +657,7 @@ impl<'a> Graph<'a> {
                 graph.trait_definitions.push(index);
             }
             for id in traits.keys() {
-                let _ = graph.edge(index, "trait", id);
+                let _ = graph.edge(index, EdgeLabel::Trait, id);
             }
             // The synthetic enum key has no model edge.
             if graph.nodes[index].kind == "enum"
@@ -587,11 +678,11 @@ impl<'a> Graph<'a> {
         if let Some(recovery) = recovery {
             graph.link_recovery_members(recovery.unavailable_mixins);
             for (owner, errors) in recovery.missing_errors {
-                if let Some(&source) = graph.ids.get(owner) {
+                if let Some(&source) = graph.ids.get(owner.as_str()) {
                     for target in errors {
                         graph.missing.push(MissingEdge {
                             owner: source,
-                            label: "error",
+                            label: EdgeLabel::Error,
                             target,
                             kind: TargetKind::Error,
                         });
@@ -603,22 +694,38 @@ impl<'a> Graph<'a> {
         graph.open_traits(recovery);
         if let Some(recovery) = recovery.filter(|r| r.service.is_none()) {
             for dest in graph.root_count..graph.nodes.len() {
-                for &(label, owner) in &graph.nodes[dest].reverse {
+                for (label, owner) in graph.nodes[dest].edges(true) {
                     if label == "operation" && graph.nodes[owner].kind == "service" {
                         graph.declared_operations.push((owner, dest));
                     }
                 }
             }
-            if !graph.declared_operations.is_empty() {
+            if !graph.declared_operations.is_empty() && !recovery.member_case_conflicts.is_empty() {
                 graph.record_member_case_conflicts(model, recovery);
             }
         }
         graph
     }
 
+    fn indexed_id(&self, slot: usize) -> &str {
+        let VertexId::Known(id) = &self.nodes[slot].id else {
+            unreachable!("indexed declarations have known IDs");
+        };
+        id
+    }
+
+    fn indexed_vertex(&self, slot: usize) -> usize {
+        if self.ids.len() == self.root_count {
+            slot
+        } else {
+            // Duplicate spellings use the last indexed vertex for every occurrence.
+            self.ids[self.indexed_id(slot)]
+        }
+    }
+
     fn open_traits(&mut self, recovery: Option<&'a super::Recovery<'_>>) {
         for (id, settled) in recovery.into_iter().flat_map(|r| r.settled_traits) {
-            if let Some(&i) = self.ids.get(id) {
+            if let Some(&i) = self.ids.get(id.as_str()) {
                 self.nodes_mut()[i].settled_traits = Some(settled);
                 self.open_trait_sources.push(i);
             }
@@ -643,10 +750,7 @@ impl<'a> Graph<'a> {
             let kind = Kind {
                 name: node.kind,
                 owner,
-                has_members: node
-                    .edges(false)
-                    .iter()
-                    .any(|&(label, _)| label == "member"),
+                has_members: node.edges(false).any(|(label, _)| label == "member"),
                 is_map_key: map_key,
             };
             groups.entry(kind).or_default().0.push(i);
@@ -667,7 +771,7 @@ impl<'a> Graph<'a> {
                     .as_ref()
                     .is_none_or(|outputs| kind.can_match(outputs))
                 {
-                    let _ = traits.insert(id.clone(), node.kind == "document");
+                    let _ = traits.insert(id.as_ref().to_owned(), node.kind == "document");
                 }
             }
         }
@@ -680,8 +784,11 @@ impl<'a> Graph<'a> {
     }
 
     fn record_member_case_conflicts(&mut self, model: &Model, recovery: &super::Recovery<'_>) {
-        for (&id, positions) in recovery.member_case_conflicts {
-            let members = model.shapes[id].members();
+        for (slot, id, shape) in declared_slots(model) {
+            let Some(positions) = recovery.member_case_conflicts.get(id) else {
+                continue;
+            };
+            let members = shape.members();
             // Caller-edited ASTs can repeat an exact name. These occurrences
             // share a vertex, so keep edges supported by the accepted member.
             let accepted: BTreeMap<_, _> = members
@@ -690,17 +797,17 @@ impl<'a> Graph<'a> {
                 .filter(|(index, _)| !positions.contains(index))
                 .map(|(_, member)| (member.name.as_str(), member.target.as_str()))
                 .collect();
-            let rejected: BTreeSet<_> = positions
+            let rejected: BTreeMap<_, _> = positions
                 .iter()
-                .map(|&index| members[index].name.as_str())
+                .map(|&index| (members[index].name.as_str(), slot + 1 + index))
                 .collect();
-            for name in rejected {
-                let member_id = format!("{id}${name}");
-                let source = self.ids[&member_id];
+            for (name, member_slot) in rejected {
+                let source = self.indexed_vertex(member_slot);
                 let supported = accepted.get(name).map(|&target| {
                     if target.is_empty()
-                        && let Some(MemberTargetFailure::Unresolved(target)) =
-                            recovery.member_target_failures.get(&member_id)
+                        && let Some(MemberTargetFailure::Unresolved(target)) = recovery
+                            .member_target_failures
+                            .get(self.indexed_id(member_slot))
                     {
                         target.as_str()
                     } else {
@@ -708,23 +815,22 @@ impl<'a> Graph<'a> {
                     }
                 });
                 if supported.is_none() {
-                    self.rejected_member_edges
-                        .push((self.ids[id], "member", source));
+                    let owner = self.indexed_vertex(slot);
+                    self.rejected_member_edges.push((owner, "member", source));
                 }
                 self.rejected_member_edges.extend(
                     self.nodes[source]
                         .edges(false)
-                        .iter()
-                        .filter(|&&(label, dest)| {
+                        .filter(|&(label, dest)| {
                             label.is_empty()
                                 && supported.is_none_or(|target| match &self.nodes[dest].id {
                                     VertexId::Known(id) | VertexId::InheritedMember(id) => {
-                                        id != target
+                                        id.as_ref() != target
                                     }
                                     VertexId::Anonymous => !target.is_empty(),
                                 })
                         })
-                        .map(|&(_, dest)| (source, "", dest)),
+                        .map(|(_, dest)| (source, "", dest)),
                 );
             }
         }
@@ -733,8 +839,7 @@ impl<'a> Graph<'a> {
     pub(super) fn member_owner_kind(&self, member: &Vertex<'_>) -> Option<&'static str> {
         member
             .edges(true)
-            .iter()
-            .find_map(|&(label, i)| (label == "member").then_some(self.nodes[i].kind))
+            .find_map(|(label, i)| (label == "member").then_some(self.nodes[i].kind))
     }
 
     pub(super) fn evidence_graphs(&self, model: &Model) -> Option<[Self; 2]> {
@@ -750,12 +855,12 @@ impl<'a> Graph<'a> {
                     .insert((source, label, dest));
             }
         };
-        for (id, shape) in &model.shapes {
+        for (slot, id, shape) in declared_slots(model) {
             let namespace = crate::mixins::namespace(id);
+            let source = self.indexed_vertex(slot);
             if let Some(entity) = shape.entity() {
                 if model.forbids_entity_relationships(id, entity) {
-                    let source = self.ids[id];
-                    for &(label, dest) in self.nodes[source].edges(false) {
+                    for (label, dest) in self.nodes[source].edges(false) {
                         if label != "trait" {
                             mark_uncertain(source, label, Some(dest));
                         }
@@ -768,8 +873,8 @@ impl<'a> Graph<'a> {
                         .is_err()
                     {
                         mark_uncertain(
-                            self.ids[id],
-                            relationship_label(edge.role),
+                            source,
+                            relationship_label(edge.role).as_str(),
                             self.ids.get(edge.target).copied(),
                         );
                     }
@@ -782,20 +887,20 @@ impl<'a> Graph<'a> {
                         .is_err()
                     {
                         mark_uncertain(
-                            self.ids[id],
-                            relationship_label(role),
+                            source,
+                            relationship_label(role).as_str(),
                             self.ids.get(target).copied(),
                         );
                     }
                 }
             } else if has_member_targets(shape.keyword()) {
-                for member in shape.members() {
-                    if let Some(&dest) = self.ids.get(&member.target)
+                for (position, member) in shape.members().iter().enumerate() {
+                    if let Some(&dest) = self.ids.get(member.target.as_str())
                         && model
                             .eligible_member_target_kind(id, shape, member)
                             .is_none()
                     {
-                        mark_uncertain(self.ids[&format!("{id}${}", member.name)], "", Some(dest));
+                        mark_uncertain(self.indexed_vertex(slot + 1 + position), "", Some(dest));
                     }
                 }
             }
@@ -895,7 +1000,7 @@ impl<'a> Graph<'a> {
             Ok::<_, Infallible>(())
         });
         (!duplicates.is_empty()).then(|| {
-            let resources: Vec<_> = order.into_iter().map(|id| self.ids[id]).collect();
+            let resources: Vec<_> = order.into_iter().map(|id| self.ids[id.as_str()]).collect();
             let ranks = resources
                 .iter()
                 .rev()
@@ -919,7 +1024,7 @@ impl<'a> Graph<'a> {
         let mut direct = BTreeSet::new();
         for (id, shape) in &model.shapes {
             if matches!(shape, ResolvedShape::Service(_)) {
-                let owner = self.ids[id];
+                let owner = self.ids[id.as_str()];
                 let mut rejected = self.rejected_operation_bindings(owner);
                 if let Some(order) = order {
                     self.reject_duplicate_resources(owner, order, &mut rejected);
@@ -998,8 +1103,7 @@ impl<'a> Graph<'a> {
     fn eligible_resources(&self, index: usize, reverse: bool) -> impl Iterator<Item = usize> + '_ {
         self.nodes[index]
             .edges(reverse)
-            .iter()
-            .filter_map(move |&(label, next)| {
+            .filter_map(move |(label, next)| {
                 let edge = if reverse {
                     (next, label, index)
                 } else {
@@ -1054,7 +1158,7 @@ impl<'a> Graph<'a> {
             if !matches!(self.nodes[owner].kind, "service" | "resource") {
                 continue;
             }
-            for &(label, dest) in self.nodes[owner].edges(false) {
+            for (label, dest) in self.nodes[owner].edges(false) {
                 let edge = (owner, label, dest);
                 if label != "trait"
                     && self.nodes[dest].kind == "operation"
@@ -1086,7 +1190,7 @@ impl<'a> Graph<'a> {
                     } else {
                         mark_uncertain(
                             self.ids[id],
-                            relationship_label(edge.role),
+                            relationship_label(edge.role).as_str(),
                             self.ids.get(edge.target).copied(),
                         );
                     }
@@ -1103,14 +1207,14 @@ impl<'a> Graph<'a> {
                 .properties
                 .iter()
                 .filter(|(key, _)| !rejected.contains(key.as_str()))
-                .map(|(_, target)| target)
+                .map(|(_, target)| target.as_str())
                 .collect();
             let owner = self.ids[id];
             // Unresolved targets are linked placeholders outside the ID index.
-            for &(label, dest) in self.nodes[owner].edges(false) {
+            for (label, dest) in self.nodes[owner].edges(false) {
                 if label == "property"
                     && let VertexId::Known(target) = &self.nodes[dest].id
-                    && !supported.contains(target)
+                    && !supported.contains(target.as_ref())
                 {
                     mark_uncertain(owner, label, Some(dest));
                 }
@@ -1138,22 +1242,18 @@ impl<'a> Graph<'a> {
     ) -> impl Iterator<Item = usize> + 'b {
         let layout = self.vertex_layout();
         let (origin, context) = layout.position(index);
-        let mut traversal = self.traversal(context);
-        if self.has_scopes() && self.nodes[origin].kind == "service" {
-            traversal.scope = Scope::Established(self.root_scope(origin));
-        }
         let node = &self.nodes[origin];
+        let traversal = self.scoped_traversal(origin, context);
         let edges = node
             .edges(reverse)
-            .iter()
-            .filter(move |&&(label, _)| is_selected_label(node.kind, label, labels))
-            .map(move |&(label, next)| (label, next, reverse));
+            .filter(move |&(label, _)| is_selected_label(node.kind, label, labels))
+            .map(move |(label, next)| (label, next, reverse));
         let owners = (node.kind == "resource" && labels.contains(&"bound"))
-            .then_some(&node.reverse)
+            .then(|| node.edges(true))
             .into_iter()
             .flatten()
-            .filter(|&&(label, _)| label == "resource")
-            .map(|&(label, next)| (label, next, true));
+            .filter(|&(label, _)| label == "resource")
+            .map(|(label, next)| (label, next, true));
         let additional_traits = (labels.contains(&"trait") && evidence.allows_inherited_traits())
             .then(|| self.possible_traits(origin, reverse))
             .into_iter()
@@ -1173,6 +1273,9 @@ impl<'a> Graph<'a> {
                 {
                     return None;
                 }
+                let Some(traversal) = &traversal else {
+                    return Some(next);
+                };
                 // Pin a resource scope only when an outgoing edge can use it.
                 let (scope, scoped_rejections) = match traversal.scope {
                     Scope::Provisional(id) if !reverse => {
@@ -1266,7 +1369,7 @@ impl<'a> Graph<'a> {
             };
         candidates.iter().copied().filter(move |&other| {
             let (source, definition) = if reverse { (other, index) } else { (index, other) };
-            !self.nodes[index].edges(reverse).contains(&("trait", other))
+            !self.nodes[index].edges(reverse).any(|edge| edge == ("trait", other))
                 && matches!(&self.nodes[definition].id, VertexId::Known(id) if self.nodes[source].may_inherit(id))
         })
     }
@@ -1294,6 +1397,17 @@ impl<'a> Graph<'a> {
                 Rc::new(rejected)
             }),
         }
+    }
+
+    fn scoped_traversal(&self, origin: usize, context: usize) -> Option<Traversal> {
+        if !self.has_scopes() {
+            return None;
+        }
+        let mut traversal = self.traversal(context);
+        if self.nodes[origin].kind == "service" {
+            traversal.scope = Scope::Established(self.root_scope(origin));
+        }
+        Some(traversal)
     }
 
     fn traversal(&self, context: usize) -> Traversal {
@@ -1367,13 +1481,35 @@ impl<'a> Graph<'a> {
         !self.uncertain_edges.is_empty() || self.has_scopes()
     }
 
+    fn index_members<'b>(
+        &mut self,
+        owner: &str,
+        names: impl ExactSizeIterator<Item = &'b str>,
+        id: &mut String,
+        model: &'a Model,
+    ) {
+        if names.len() == 0 {
+            return;
+        }
+        id.clear();
+        id.push_str(owner);
+        id.push('$');
+        let prefix = id.len();
+        for name in names {
+            id.truncate(prefix);
+            id.push_str(name);
+            self.add(id, "member", model);
+        }
+    }
+
     fn add(&mut self, id: &str, kind: &'static str, model: &'a Model) {
-        let _ = self.ids.insert(id.to_owned(), self.nodes.len());
-        self.push(
-            VertexId::Known(id.to_owned()),
-            kind,
-            Some(model.schema_traits(id)),
-        );
+        let traits = model.schema_traits(id);
+        let index = self.nodes.len();
+        let entry = Rc::make_mut(&mut self.ids)
+            .entry(id.into())
+            .insert_entry(index);
+        let id = Rc::clone(entry.key());
+        self.push(VertexId::Known(id), kind, Some(traits));
     }
 
     fn push(&mut self, id: VertexId, kind: &'static str, traits: Option<&'a Traits>) {
@@ -1392,7 +1528,7 @@ impl<'a> Graph<'a> {
         });
     }
 
-    fn edge(&mut self, source: usize, label: &'static str, target: &str) -> bool {
+    fn edge(&mut self, source: usize, label: EdgeLabel, target: &str) -> bool {
         let Some(&dest) = self.ids.get(target) else {
             return false;
         };
@@ -1400,19 +1536,13 @@ impl<'a> Graph<'a> {
         true
     }
 
-    fn link(&mut self, source: usize, label: &'static str, dest: usize) {
+    fn link(&mut self, source: usize, label: EdgeLabel, dest: usize) {
         let nodes = self.nodes_mut();
         nodes[source].forward.push((label, dest));
         nodes[dest].reverse.push((label, source));
     }
 
-    fn relationship(
-        &mut self,
-        owner: usize,
-        label: &'static str,
-        target: &'a str,
-        kind: TargetKind,
-    ) {
+    fn relationship(&mut self, owner: usize, label: EdgeLabel, target: &'a str, kind: TargetKind) {
         if !self.edge(owner, label, target) {
             self.missing.push(MissingEdge {
                 owner,
@@ -1432,7 +1562,7 @@ impl<'a> Graph<'a> {
             if edge.target.is_empty()
                 && let VertexId::Known(member) = &self.nodes[edge.owner].id
                 && let Some(MemberTargetFailure::Unresolved(target)) =
-                    failures.and_then(|map| map.get(member))
+                    failures.and_then(|map| map.get(member.as_ref()))
             {
                 edge.target = target;
             }
@@ -1462,11 +1592,12 @@ impl<'a> Graph<'a> {
                 self.link(owner, label, dest);
                 if let VertexId::Known(member) = &self.nodes[owner].id
                     && matches!(
-                        failures.and_then(|map| map.get(member)),
+                        failures.and_then(|map| map.get(member.as_ref())),
                         Some(MemberTargetFailure::Rejected)
                     )
                 {
-                    self.rejected_member_edges.push((owner, label, dest));
+                    self.rejected_member_edges
+                        .push((owner, label.as_str(), dest));
                 }
                 continue;
             }
@@ -1481,11 +1612,11 @@ impl<'a> Graph<'a> {
                 .entry((target, kind))
                 .or_insert_with(|| self.placeholder(VertexId::Known(target.into()), kind));
             // A compatible member reference may have created this vertex first.
-            if label == "mixin" && self.nodes[dest].required_trait.is_none() {
+            if label == EdgeLabel::Mixin && self.nodes[dest].required_trait.is_none() {
                 self.open_trait_sources.push(dest);
                 self.require_trait(dest, crate::mixins::MIXIN);
                 if requires_members(self.nodes[dest].kind) {
-                    self.link_inherited_members(dest, target);
+                    self.link_inherited_members(dest);
                 }
             }
             self.link(owner, label, dest);
@@ -1503,22 +1634,22 @@ impl<'a> Graph<'a> {
                 continue;
             };
             let kind = self.nodes[owner].kind;
-            let inherited: &[&str] = match kind {
-                "structure" => &["member"],
+            let inherited: &[EdgeLabel] = match kind {
+                "structure" => &[EdgeLabel::Member],
                 _ if requires_members(kind)
-                    && self.nodes[owner].edges(false).iter().any(|&(label, i)| {
+                    && self.nodes[owner].edges(false).any(|(label, i)| {
                         label == "member" && matches!(self.nodes[i].id, VertexId::Known(_))
                     }) =>
                 {
-                    &["member"]
+                    &[EdgeLabel::Member]
                 }
-                "service" => &["operation", "resource", "error"],
-                "operation" => &["error"],
+                "service" => &[EdgeLabel::Operation, EdgeLabel::Resource, EdgeLabel::Error],
+                "operation" => &[EdgeLabel::Error],
                 _ => &[],
             };
             for &label in inherited {
-                if label == "member" {
-                    graph.link_inherited_members(owner, id);
+                if label == EdgeLabel::Member {
+                    graph.link_inherited_members(owner);
                 } else {
                     let dest = graph.placeholder(VertexId::Anonymous, target_kind(label));
                     graph.link(owner, label, dest);
@@ -1543,10 +1674,9 @@ impl<'a> Graph<'a> {
                 || (requires_members(kind)
                     && !self.nodes[owner]
                         .edges(false)
-                        .iter()
-                        .any(|&(label, _)| label == "member"))
+                        .any(|(label, _)| label == "member"))
             {
-                self.link_inherited_members(owner, id);
+                self.link_inherited_members(owner);
             }
         }
     }
@@ -1554,8 +1684,7 @@ impl<'a> Graph<'a> {
     fn retain_enum_value_keys(&mut self, owner: usize) {
         let members: Vec<_> = self.nodes[owner]
             .edges(false)
-            .iter()
-            .filter_map(|&(label, member)| (label == "member").then_some(member))
+            .filter_map(|(label, member)| (label == "member").then_some(member))
             .collect();
         for member in members {
             let node = &mut self.nodes_mut()[member];
@@ -1573,32 +1702,35 @@ impl<'a> Graph<'a> {
         }
     }
 
-    fn link_inherited_members(&mut self, owner: usize, id: &str) {
+    fn link_inherited_members(&mut self, owner: usize) {
+        let VertexId::Known(id) = &self.nodes[owner].id else {
+            unreachable!("owners with unavailable mixins have known IDs");
+        };
+        let id = Rc::clone(id);
         let names = collection_member_names(self.nodes[owner].kind);
         if names.is_empty() {
-            let identity = VertexId::InheritedMember(id.into());
-            self.link_inherited_member(owner, identity, "");
+            self.link_inherited_member(owner, VertexId::InheritedMember(id), "");
         } else {
             for &name in names {
-                let id = format!("{id}${name}");
-                if !self.nodes[owner].edges(false).iter().any(|&(label, i)| {
+                if !self.nodes[owner].edges(false).any(|(label, i)| {
                     label == "member"
-                        && matches!(&self.nodes[i].id, VertexId::Known(known) if *known == id)
+                        && matches!(&self.nodes[i].id, VertexId::Known(known)
+                            if known.strip_prefix(id.as_ref()).and_then(|suffix| suffix.strip_prefix('$')) == Some(name))
                 }) {
-                    self.link_inherited_member(owner, VertexId::Known(id), name);
+                    self.link_inherited_member(owner, VertexId::Known(format!("{id}${name}").into()), name);
                 }
             }
         }
     }
 
     fn link_inherited_member(&mut self, owner: usize, id: VertexId, name: &str) {
-        let member = self.placeholder(id, target_kind("member"));
-        self.link(owner, "member", member);
+        let member = self.placeholder(id, target_kind(EdgeLabel::Member));
+        self.link(owner, EdgeLabel::Member, member);
         self.open_trait_sources.push(member);
         let kind = self.nodes[owner].kind;
         if has_member_targets(kind) {
             let target = self.placeholder(VertexId::Anonymous, member_target_kind(kind, name));
-            self.link(member, "", target);
+            self.link(member, EdgeLabel::Target, target);
         } else {
             self.require_trait(member, ENUM_VALUE);
         }
@@ -1607,7 +1739,7 @@ impl<'a> Graph<'a> {
     fn require_trait(&mut self, index: usize, id: &'static str) {
         self.has_required_traits = true;
         self.nodes_mut()[index].required_trait = Some(id);
-        let _ = self.edge(index, "trait", id);
+        let _ = self.edge(index, EdgeLabel::Trait, id);
     }
 
     fn placeholder(&mut self, id: VertexId, kind: TargetKind) -> usize {
@@ -1632,19 +1764,16 @@ impl<'a> Graph<'a> {
         dest
     }
 
-    fn member(&mut self, root: &str, name: &str, target: Option<&'a str>) {
-        let index = self.ids[&format!("{root}${name}")];
-        let owner = self.ids[root];
-        self.link(owner, "member", index);
+    fn link_member(&mut self, owner: usize, index: usize, name: &str, target: Option<&'a str>) {
+        self.link(owner, EdgeLabel::Member, index);
         if let Some(target) = target {
             let kind = member_target_kind(self.nodes[owner].kind, name);
-            self.relationship(index, "", target, kind);
+            self.relationship(index, EdgeLabel::Target, target, kind);
             self.nodes_mut()[index].unresolved_member = self.nodes[index].forward.is_empty();
         }
     }
 
-    fn connect(&mut self, id: &str, shape: &'a ResolvedShape) {
-        let source = self.ids[id];
+    fn connect(&mut self, source: usize, slot: usize, shape: &'a ResolvedShape) {
         if let Some(entity) = shape.entity() {
             if let EntityRef::Service(service) = entity {
                 self.nodes_mut()[source].version =
@@ -1664,37 +1793,80 @@ impl<'a> Graph<'a> {
                 }
             }
             _ => {
-                for member in shape.members() {
+                for (position, member) in shape.members().iter().enumerate() {
+                    let index = self.indexed_vertex(slot + 1 + position);
                     let target =
                         has_member_targets(shape.keyword()).then_some(member.target.as_str());
-                    self.member(id, &member.name, target);
+                    self.link_member(source, index, &member.name, target);
                 }
             }
         }
     }
 }
 
-fn relationship_label(role: &'static str) -> &'static str {
+fn relationship_label(role: &str) -> EdgeLabel {
     match role {
-        "errors" => "error",
-        "operations" => "operation",
-        "resources" => "resource",
-        "identifiers" => "identifier",
-        "properties" => "property",
-        "collectionOperations" => "collectionOperation",
-        lifecycle => lifecycle,
+        "input" => EdgeLabel::Input,
+        "output" => EdgeLabel::Output,
+        "errors" => EdgeLabel::Error,
+        "operations" => EdgeLabel::Operation,
+        "resources" => EdgeLabel::Resource,
+        "identifiers" => EdgeLabel::Identifier,
+        "properties" => EdgeLabel::Property,
+        "collectionOperations" => EdgeLabel::CollectionOperation,
+        _ => EdgeLabel::Lifecycle(Lifecycle::from_keyword(role).expect("known relationship role")),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        BTreeMap, BTreeSet, BindingScopes, EXACT_HISTORIES, Evidence, Exclusions, Graph, Rc, Scope,
-        ScopeRejections, VertexId,
+        BTreeMap, BTreeSet, BindingScopes, EXACT_HISTORIES, EdgeLabel, Evidence, Exclusions, Graph,
+        Rc, Scope, ScopeRejections, VertexId,
     };
     use crate::selector::{Recovery, parser};
-    use crate::{Model, ResolvedResource, ResolvedService, ResolvedShape};
+    use crate::{Model, ResolvedMember, ResolvedResource, ResolvedService, ResolvedShape};
     use std::collections::HashMap;
+
+    #[test]
+    fn duplicate_member_slots_keep_order_and_traversal_only_targets() {
+        let member = |name: &str, target: &str| ResolvedMember {
+            name: name.into(),
+            target: target.into(),
+        };
+        let model = Model {
+            shapes: BTreeMap::from([(
+                "example#Structure".into(),
+                ResolvedShape::Structure(vec![
+                    member("repeated", "example#Missing"),
+                    member("other", "smithy.api#Integer"),
+                    member("repeated", "smithy.api#String"),
+                ]),
+            )]),
+            ..Model::default()
+        };
+        let graph = Graph::new(&model, None);
+        let owner = graph.ids["example#Structure"];
+        let repeated = graph.ids["example#Structure$repeated"];
+        let other = graph.ids["example#Structure$other"];
+        assert_eq!(repeated, owner + 3);
+        assert!(graph.nodes[owner].edges(false).eq([
+            ("member", repeated),
+            ("member", other),
+            ("member", repeated),
+        ]));
+        assert!(graph.nodes[repeated].edges(true).eq([("member", owner); 2]));
+        let placeholder = graph.root_count;
+        assert!(
+            graph.nodes[repeated]
+                .edges(false)
+                .eq([("", graph.ids["smithy.api#String"]), ("", placeholder),])
+        );
+        assert!(
+            matches!(&graph.nodes[placeholder].id, VertexId::Known(id) if id.as_ref() == "example#Missing")
+        );
+        assert!(!graph.ids.contains_key("example#Missing"));
+    }
 
     #[test]
     fn resource_containment_materializes_only_scopes_used_by_the_selector() {
@@ -1799,9 +1971,9 @@ mod tests {
             graph.push(VertexId::Anonymous, "service", None);
             let resource = graph.nodes.len();
             graph.push(VertexId::Anonymous, "resource", None);
-            graph.link(service, "operation", 0);
-            graph.link(service, "resource", resource);
-            graph.link(resource, "operation", 0);
+            graph.link(service, EdgeLabel::Operation, 0);
+            graph.link(service, EdgeLabel::Resource, resource);
+            graph.link(resource, EdgeLabel::Operation, 0);
             drop(scopes.insert(
                 service,
                 Rc::new(BTreeSet::from([(resource, "operation", 0)])),
@@ -1887,9 +2059,9 @@ mod tests {
             graph.push(VertexId::Known("example#Parent".into()), "resource", None);
             let resource = graph.nodes.len();
             graph.push(VertexId::Known("example#R".into()), "resource", None);
-            graph.link(parent, "resource", 0);
-            graph.link(parent, "resource", resource);
-            graph.link(resource, "resource", 0);
+            graph.link(parent, EdgeLabel::Resource, 0);
+            graph.link(parent, EdgeLabel::Resource, resource);
+            graph.link(resource, EdgeLabel::Resource, 0);
             drop(scopes.insert(parent, Rc::new(BTreeSet::from([(resource, "resource", 0)]))));
         }
         graph.root_count = graph.nodes.len();

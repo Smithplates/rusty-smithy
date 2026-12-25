@@ -1053,7 +1053,10 @@ impl Model {
         if !self.has_mixin_provenance() {
             return self.validate_mixin_traits();
         }
-        let mut replay = self.mixin_snapshot();
+        self.validate_mixin_replay(self.mixin_validation_snapshot())
+    }
+
+    fn validate_mixin_replay(&self, mut replay: Self) -> Result<(), Kind> {
         replay.expand_mixins_in_place(&self.mixins)?;
         for id in self.overlapping_declarations.keys() {
             if replay.overlapping_declarations.get(id) != self.overlapping_declarations.get(id) {
@@ -1131,13 +1134,67 @@ impl Model {
         Self {
             shapes: self.shapes.clone(),
             traits: self.traits.clone(),
+            inferred_enum_values: self.inferred_enum_values.clone(),
+            ..self.mixin_provenance_snapshot()
+        }
+    }
+
+    fn mixin_provenance_snapshot(&self) -> Self {
+        Self {
             mixins: self.mixins.clone(),
             inherited: self.inherited.clone(),
             overlapping_declarations: self.overlapping_declarations.clone(),
             introduced_bindings: self.introduced_bindings.clone(),
-            inferred_enum_values: self.inferred_enum_values.clone(),
             ..Self::default()
         }
+    }
+
+    fn mixin_validation_snapshot(&self) -> Self {
+        // Replay checks every marker after stripping inherited traits and detecting
+        // cycles. Keep its shape kind and all applications for localTraits checks.
+        let marked = self
+            .traits
+            .iter()
+            .filter(|(_, applied)| applied.contains_key(MIXIN))
+            .map(|(id, _)| id);
+        let roots: HashSet<_> = self
+            .mixins
+            .keys()
+            .chain(self.mixins.values().flatten())
+            .chain(marked)
+            .map(String::as_str)
+            .collect();
+        // Public models can have roots that alias another shape's member IDs,
+        // including IDs generated during enum inference.
+        if roots.iter().any(|id| id.contains('$')) || self.shapes.keys().any(|id| id.contains('$'))
+        {
+            return self.mixin_snapshot();
+        }
+        let in_scope =
+            |target: &str| roots.contains(target.split_once('$').map_or(target, |(id, _)| id));
+        let mut snapshot = self.mixin_provenance_snapshot();
+        for &id in &roots {
+            if let Some(shape) = self.shapes.get(id) {
+                drop(snapshot.shapes.insert(id.into(), shape.clone()));
+            }
+        }
+        for (target, applied) in &self.traits {
+            if in_scope(target) {
+                drop(snapshot.traits.insert(target.clone(), applied.clone()));
+            } else if let Some(private) = applied.get(operation::PRIVATE) {
+                // Member targets and operation errors can be private even without
+                // a corresponding shape or an edge in the mixin graph.
+                let traits = Traits::from([(operation::PRIVATE.into(), private.clone())]);
+                drop(snapshot.traits.insert(target.clone(), traits));
+            }
+        }
+        snapshot.inferred_enum_values.extend(
+            self.inferred_enum_values
+                .iter()
+                .filter(|target| in_scope(target))
+                .cloned(),
+        );
+        snapshot
     }
 
     /// Expand the ordered mixin relationships as in [`Self::expand_mixins`],
@@ -2044,3 +2101,6 @@ fn merge_member_traits<'a>(
 pub(super) fn namespace(id: &str) -> &str {
     id.split_once('#').map_or("", |(namespace, _)| namespace)
 }
+
+#[cfg(test)]
+mod tests;

@@ -59,7 +59,7 @@ impl ValidationSources {
         id: &str,
         target: &str,
         value: &MetadataValue,
-        location: &SourceRange,
+        location: &crate::traits::Site,
     ) -> Option<Kind> {
         let conflicts = match id {
             IDX => &mut self.conflicting_indexes,
@@ -71,7 +71,7 @@ impl ValidationSources {
             conflicts
                 .entry(target.into())
                 .or_default()
-                .push(location.clone());
+                .push(location.to_range());
         }
         error
     }
@@ -198,7 +198,7 @@ impl Model {
             };
             let primary = marker
                 .and_then(|marker| sources.origins.get(id)?.get(marker))
-                .map_or_else(|| location(id), |origin| origin.first.clone());
+                .map_or_else(|| location(id), |origin| origin.first.to_range());
             emit(Diagnostic {
                 kind,
                 primary,

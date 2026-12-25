@@ -10,12 +10,23 @@ pub(super) fn is_member_id(id: &str) -> bool {
     id.contains('$')
 }
 
+pub(super) fn set_member_id(key: &mut String, root: &str, name: &str) {
+    key.clear();
+    key.reserve(root.len() + 1 + name.len());
+    key.push_str(root);
+    key.push('$');
+    key.push_str(name);
+}
+
 // Keep this index separate from exact resolution. Callers check exact duplicates.
-pub(super) fn root_case_collision(id: &str, ids: &mut HashMap<String, String>) -> Option<String> {
+pub(super) fn root_case_collision<'a, T: From<&'a str> + AsRef<str>>(
+    id: &'a str,
+    ids: &mut HashMap<String, T>,
+) -> Option<String> {
     match ids.entry(id.to_ascii_lowercase()) {
-        Entry::Occupied(entry) => Some(entry.get().clone()),
+        Entry::Occupied(entry) => Some(entry.get().as_ref().to_owned()),
         Entry::Vacant(entry) => {
-            let _ = entry.insert(id.to_owned());
+            let _ = entry.insert(id.into());
             None
         }
     }
@@ -64,6 +75,7 @@ pub(super) fn resolve_relative_root<'a>(
     file: &FileState<'a>,
     declarations: &Declarations<'_>,
 ) -> (String, Option<RootKind>, Option<&'a SpannedText>) {
+    const PRELUDE: &str = "smithy.api";
     let namespace = file.namespace;
     if let Some(import) = file.imports.get(root) {
         return (
@@ -72,7 +84,10 @@ pub(super) fn resolve_relative_root<'a>(
             Some(import.target),
         );
     }
-    let local = format!("{namespace}#{root}");
+    let mut local = String::with_capacity(namespace.len().max(PRELUDE.len()) + 1 + root.len());
+    local.push_str(namespace);
+    local.push('#');
+    local.push_str(root);
     if let Some(declaration) = declarations.get(&local) {
         return (
             local,
@@ -84,7 +99,13 @@ pub(super) fn resolve_relative_root<'a>(
     if let Some(kind) = prelude::by_name(root).and_then(|shape| shape.root_kind_from(namespace))
         && !file.omitted.contains(&local)
     {
-        return (format!("smithy.api#{root}"), Some(kind), None);
+        // Reuse the lookup allocation without retaining arbitrarily long
+        // local namespace prefixes on every prelude reference.
+        if namespace.len() > 2 * (PRELUDE.len() + 1 + root.len()) {
+            return (["smithy.api#", root].concat(), Some(kind), None);
+        }
+        local.replace_range(..namespace.len(), PRELUDE);
+        return (local, Some(kind), None);
     }
     (local, None, None)
 }

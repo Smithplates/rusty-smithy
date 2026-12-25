@@ -3,7 +3,12 @@ use std::str::Chars;
 
 /// Decodes a quoted or text-block token already validated by the lexer.
 pub(super) fn decode_string(text: &str) -> Option<String> {
-    decode_escapes(&raw_content(text)?)
+    let content = raw_content(text)?;
+    if content.contains('\\') {
+        decode_escapes(&content)
+    } else {
+        Some(content.into_owned())
+    }
 }
 
 pub(super) fn raw_content(text: &str) -> Option<Cow<'_, str>> {

@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fmt::Write as _;
+use std::fmt;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
@@ -70,6 +70,9 @@ impl ValidationSources {
 
 type CompiledPattern = Result<regress::Regex, regress::Error>;
 type BoundsKey = (&'static str, Option<&'static str>, *const Value);
+// Trait validation can re-enter with the standalone prelude model. Both
+// models remain immutably borrowed for the lifetime of these indices.
+type SchemaKey<'a> = (*const Model, &'a str);
 
 #[derive(Default)]
 pub(super) struct ValidationCache<'a> {
@@ -81,7 +84,8 @@ pub(super) struct ValidationCache<'a> {
     pattern_nodes: HashMap<*const Value, Rc<CompiledPattern>>,
     legacy_enums: HashMap<*const Value, LegacyEnum<'a>>,
     bounds: HashMap<BoundsKey, Option<Bounds<'a>>>,
-    members: HashMap<&'a str, Rc<MemberIndex<'a>>>,
+    schemas: HashMap<SchemaKey<'a>, Schema<'a>>,
+    members: HashMap<SchemaKey<'a>, Rc<MemberIndex<'a>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -190,8 +194,19 @@ impl<'a> ValidationCache<'a> {
         )
     }
 
+    fn schema(&mut self, model: &'a Model, id: &str) -> Option<Schema<'a>> {
+        let owner = std::ptr::from_ref(model);
+        if let Some(shape) = self.schemas.get(&(owner, id)) {
+            return Some(*shape);
+        }
+        let shape = model.schema(id)?;
+        let _ = self.schemas.insert((owner, shape.id), shape);
+        Some(shape)
+    }
+
     fn member_index(&mut self, model: &'a Model, shape: &Schema<'a>) -> Rc<MemberIndex<'a>> {
-        if let Some(index) = self.members.get(shape.id) {
+        let key = (std::ptr::from_ref(model), shape.id);
+        if let Some(index) = self.members.get(&key) {
             return Rc::clone(index);
         }
         let mut index = MemberIndex::default();
@@ -227,7 +242,7 @@ impl<'a> ValidationCache<'a> {
             let _ = index.by_name.insert(name, entry);
         }
         let index = Rc::new(index);
-        drop(self.members.insert(shape.id, Rc::clone(&index)));
+        drop(self.members.insert(key, Rc::clone(&index)));
         index
     }
 
@@ -329,13 +344,13 @@ impl<'a> ValidationCache<'a> {
 }
 
 struct Catalog {
-    members: BTreeMap<String, Vec<ResolvedMember>>,
-    traits: BTreeMap<String, Traits>,
+    shapes: HashMap<String, (&'static str, Vec<ResolvedMember>)>,
+    traits: HashMap<String, Traits>,
 }
 
 static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
-    let mut members = BTreeMap::new();
-    let mut traits = BTreeMap::new();
+    let mut shapes = HashMap::with_capacity(prelude::SHAPES.len());
+    let mut traits = HashMap::new();
     for shape in prelude::SHAPES {
         let id = format!("smithy.api#{}", shape.name);
         drop(traits.insert(id.clone(), decode(shape.traits)));
@@ -350,9 +365,9 @@ static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
                 }
             })
             .collect();
-        drop(members.insert(id, fields));
+        drop(shapes.insert(id, (shape.kind, fields)));
     }
-    Catalog { members, traits }
+    Catalog { shapes, traits }
 });
 
 /// Substitute the prelude discriminator for an omitted `discriminated` argument.
@@ -384,9 +399,13 @@ fn decode(text: &str) -> Traits {
 }
 
 pub(super) fn prelude_traits(id: &str) -> Option<&'static Traits> {
+    if !id.starts_with("smithy.api#") {
+        return None;
+    }
     CATALOG.traits.get(id)
 }
 
+#[derive(Clone, Copy)]
 struct Schema<'a> {
     id: &'a str,
     kind: &'static str,
@@ -423,8 +442,8 @@ impl Model {
         let (id, kind, members) = if let Some((id, shape)) = self.shapes.get_key_value(id) {
             (id, shape.keyword(), shape.members())
         } else {
-            let (id, members) = CATALOG.members.get_key_value(id)?;
-            (id, prelude::lookup(id)?.kind, members.as_slice())
+            let (id, (kind, members)) = CATALOG.shapes.get_key_value(id)?;
+            (id, *kind, members.as_slice())
         };
         Some(Schema {
             id,
@@ -472,19 +491,31 @@ impl Model {
         enums: BTreeMap<&str, EnumValues<usize>>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        let mut ordered = Vec::new();
+        let applications: usize = sources
+            .origins
+            .values()
+            .map(crate::traits::TraitMap::len)
+            .sum();
+        let mut ordered = Vec::with_capacity(applications + sources.evidence.len());
+        let mut applicable = HashMap::new();
         for (target, traits) in &sources.origins {
-            for (id, origin) in traits {
+            let values = self.schema_traits(target);
+            for (id, origin) in traits.iter() {
                 if origin.check_retained_value
-                    && self.is_applicable_trait(id)
-                    && let Some(value) = self.schema_traits(target).get(id)
+                    && *applicable
+                        .entry(id.as_str())
+                        .or_insert_with(|| self.is_applicable_trait(id))
+                    && let Some(value) = values.get(id)
                 {
                     ordered.push((target, id, origin, value, &[][..]));
                 }
             }
         }
         for (target, id, evidence) in &sources.evidence {
-            if self.is_applicable_trait(id) {
+            if *applicable
+                .entry(id.as_str())
+                .or_insert_with(|| self.is_applicable_trait(id))
+            {
                 ordered.push((
                     target,
                     id,
@@ -503,7 +534,7 @@ impl Model {
             self.visit_trait_value(target, id, value, gaps, &mut cache, |index, kind| {
                 emit(Diagnostic {
                     kind,
-                    primary: origin.location(index).clone(),
+                    primary: origin.location(index),
                     related: None,
                 })
             })?;
@@ -566,7 +597,7 @@ impl Model {
                 "$.selector: invalid or unsupported selector at byte {offset}"
             ))?;
         }
-        visitor.visit(id, value, "$", 0, None)?;
+        visitor.visit(id, value, format_args!("$"), 0, None)?;
         if id == crate::TRAIT_ID
             && let Value::Object(definition) = value
             && let Some(Value::Array(conflicts)) = definition.get("conflicts")
@@ -650,7 +681,11 @@ impl<'model, E> Visitor<'model, '_, E> {
         )
     }
 
-    fn report_node_issue(&mut self, path: &str, issue: metadata::NodeIssue<'_>) -> Result<(), E> {
+    fn report_node_issue(
+        &mut self,
+        path: fmt::Arguments<'_>,
+        issue: metadata::NodeIssue<'_>,
+    ) -> Result<(), E> {
         self.depth_issues += usize::from(matches!(issue, metadata::NodeIssue::Depth));
         self.invalid(node_issue_reason(path, issue))
     }
@@ -659,14 +694,14 @@ impl<'model, E> Visitor<'model, '_, E> {
         &mut self,
         id: &str,
         value: &Value,
-        path: &str,
+        path: fmt::Arguments<'_>,
         depth: usize,
         member: Option<SchemaMember<'model>>,
     ) -> Result<(), E> {
         if self.gaps.is_missing(value) {
             return Ok(());
         }
-        let Some(shape) = self.model.schema(id) else {
+        let Some(shape) = self.cache.schema(self.model, id) else {
             return Ok(());
         };
         if shape.kind == "document" {
@@ -706,7 +741,7 @@ impl<'model, E> Visitor<'model, '_, E> {
                     if depth == 0 {
                         self.index = Some(i);
                     }
-                    self.collection(&shape, "member", item, &format!("{path}[{i}]"), depth)?;
+                    self.collection(&shape, "member", item, format_args!("{path}[{i}]"), depth)?;
                 }
                 if self.depth_issues == depth_issues
                     && effective(UNIQUE_ITEMS)
@@ -726,15 +761,15 @@ impl<'model, E> Visitor<'model, '_, E> {
             }
             Value::Object(entries) if shape.kind == "map" => {
                 for (key, item) in entries {
-                    let field = format!("{path}[{key:?}]");
+                    let field = format_args!("{path}[{key:?}]");
                     self.collection(
                         &shape,
                         "key",
                         &Value::String(key.clone()),
-                        &format!("{field} (key)"),
+                        format_args!("{field} (key)"),
                         depth,
                     )?;
-                    self.collection(&shape, "value", item, &field, depth)?;
+                    self.collection(&shape, "value", item, field, depth)?;
                 }
             }
             Value::Object(entries) => self.object(&shape, entries, path, depth)?,
@@ -768,14 +803,20 @@ impl<'model, E> Visitor<'model, '_, E> {
             .allows_value(shape.id, value)
     }
 
-    fn visit_open_node(&mut self, value: &Value, path: &str, depth: usize) -> Result<(), E> {
+    fn visit_open_node(
+        &mut self,
+        value: &Value,
+        path: fmt::Arguments<'_>,
+        depth: usize,
+    ) -> Result<(), E> {
         value.visit_node_issues(depth, &mut Vec::new(), &mut |steps, issue| {
             if depth == 0
                 && let Some(NodeStep::Index(index)) = steps.first()
             {
                 self.index = Some(*index);
             }
-            self.report_node_issue(&node_path(path, steps), issue)
+            let suffix = fmt::from_fn(|f| steps.iter().try_for_each(|step| write!(f, "{step}")));
+            self.report_node_issue(format_args!("{path}{suffix}"), issue)
         })
     }
 
@@ -784,7 +825,7 @@ impl<'model, E> Visitor<'model, '_, E> {
         shape: &Schema<'model>,
         name: &str,
         value: &Value,
-        path: &str,
+        path: fmt::Arguments<'_>,
         depth: usize,
     ) -> Result<(), E> {
         if self.gaps.is_missing(value) {
@@ -815,9 +856,12 @@ impl<'model, E> Visitor<'model, '_, E> {
         &mut self,
         member: SchemaMember<'model>,
         value: &Value,
-        path: &str,
+        path: fmt::Arguments<'_>,
         depth: usize,
     ) -> Result<(), E> {
+        if member.required && matches!(value, Value::Null) && !self.gaps.is_missing(value) {
+            return self.invalid(format!("{path}: unexpected null"));
+        }
         self.visit(
             &member.definition.target,
             value,
@@ -831,7 +875,7 @@ impl<'model, E> Visitor<'model, '_, E> {
         &mut self,
         shape: &Schema<'model>,
         entries: &BTreeMap<String, Value>,
-        path: &str,
+        path: fmt::Arguments<'_>,
         depth: usize,
     ) -> Result<(), E> {
         let incomplete = self.cache.has_incomplete_members(shape.id);
@@ -840,14 +884,14 @@ impl<'model, E> Visitor<'model, '_, E> {
             else {
                 return self.invalid(format!("{path}: union requires exactly one member"));
             };
-            let path = node_path(path, &[NodeStep::Field(name)]);
+            let path = format_args!("{path}{}", NodeStep::Field(name));
             let Some(member) = self.cache.member(self.model, shape, name) else {
                 if incomplete {
-                    return self.visit_open_node(value, &path, depth + 1);
+                    return self.visit_open_node(value, path, depth + 1);
                 }
                 return self.invalid(format!("{path}: unknown union member"));
             };
-            return self.visit_member(member, value, &path, depth);
+            return self.visit_member(member, value, path, depth);
         }
         let index = self.cache.member_index(self.model, shape);
         if let Some(name) = index.conflicting_member {
@@ -856,13 +900,18 @@ impl<'model, E> Visitor<'model, '_, E> {
         let mut known = Vec::new();
         let mut unknown = Vec::new();
         for (name, value) in entries {
-            if let Some(&member) = index.by_name.get(name.as_str()) {
+            if let Some(member) = index.by_name.get(name.as_str()) {
+                // A lone field with no missing required peers needs no ordering.
+                if entries.len() == 1 && index.required.len() == usize::from(member.required) {
+                    let field = format_args!("{path}{}", NodeStep::Field(name));
+                    return self.visit_member(*member, value, field, depth);
+                }
                 known.push((member, Some(value)));
             } else {
                 unknown.push((name, value));
             }
         }
-        known.extend(index.required.iter().filter_map(|&member| {
+        known.extend(index.required.iter().filter_map(|member| {
             (!entries.contains_key(&member.definition.name)).then_some((member, None))
         }));
         known.sort_unstable_by_key(|(member, _)| member.position);
@@ -872,27 +921,23 @@ impl<'model, E> Visitor<'model, '_, E> {
                 None => {
                     self.invalid(format!("{path}: missing required member {name}"))?;
                 }
-                Some(value @ Value::Null) if member.required && !self.gaps.is_missing(value) => {
-                    let field = node_path(path, &[NodeStep::Field(name)]);
-                    self.invalid(format!("{field}: unexpected null"))?;
-                }
                 Some(value) => self.visit_member(
-                    member,
+                    *member,
                     value,
-                    &node_path(path, &[NodeStep::Field(name)]),
+                    format_args!("{path}{}", NodeStep::Field(name)),
                     depth,
                 )?,
             }
         }
         for (name, value) in unknown {
-            let path = node_path(path, &[NodeStep::Field(name)]);
-            self.visit_open_node(value, &path, depth + 1)?;
+            let path = format_args!("{path}{}", NodeStep::Field(name));
+            self.visit_open_node(value, path, depth + 1)?;
             if incomplete {
                 continue;
             }
             (self.report)(
                 self.index,
-                Kind::UnknownTraitField(self.target.into(), self.id.into(), path),
+                Kind::UnknownTraitField(self.target.into(), self.id.into(), path.to_string()),
             )?;
         }
         Ok(())
@@ -906,22 +951,17 @@ fn reject_invalid_trait(_: Option<usize>, kind: Kind) -> Result<(), Kind> {
     }
 }
 
-fn node_path(path: &str, steps: &[NodeStep<'_>]) -> String {
-    let mut path = path.to_owned();
-    for step in steps {
-        match step {
-            NodeStep::Field(name) if is_valid_identifier(name) => {
-                write!(path, ".{name}")
-            }
-            NodeStep::Field(name) => write!(path, "[{name:?}]"),
-            NodeStep::Index(index) => write!(path, "[{index}]"),
+impl fmt::Display for NodeStep<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Field(name) if is_valid_identifier(name) => write!(f, ".{name}"),
+            Self::Field(name) => write!(f, "[{name:?}]"),
+            Self::Index(index) => write!(f, "[{index}]"),
         }
-        .expect("writing to String cannot fail");
     }
-    path
 }
 
-fn node_issue_reason(path: &str, issue: metadata::NodeIssue<'_>) -> String {
+fn node_issue_reason(path: fmt::Arguments<'_>, issue: metadata::NodeIssue<'_>) -> String {
     match issue {
         metadata::NodeIssue::Depth => format!("{path}: excessive node nesting"),
         metadata::NodeIssue::Number(text) => format!("{path}: invalid number {text:?}"),
@@ -1214,9 +1254,32 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{Kind, ValidationCache, Value};
-    use crate::assemble;
+    use crate::{Model, ResolvedShape, assemble};
     use rusty_smithy_ast::MAX_NODE_DEPTH;
     use rusty_smithy_parser::parse_document;
+
+    #[test]
+    fn prelude_constraint_validation_uses_its_own_member_definitions() {
+        let id = "smithy.api#idRef";
+        let mut model = Model::default();
+        drop(
+            model
+                .shapes
+                .insert(id.into(), ResolvedShape::Structure(Vec::new())),
+        );
+        let config =
+            Value::Object([("failWhenMissing".into(), Value::String("yes".into()))].into());
+        let mut cache = ValidationCache::default();
+        let mut warnings = Vec::new();
+        model
+            .visit_trait_value("example#S", id, &config, &[], &mut cache, |_, kind| {
+                warnings.push(kind);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
+        assert!(matches!(warnings.as_slice(), [Kind::UnknownTraitField(..)]));
+        assert!(!cache.is_valid_prelude_trait(id, &config));
+    }
 
     #[test]
     fn depth_findings_skip_only_containing_list_uniqueness() {

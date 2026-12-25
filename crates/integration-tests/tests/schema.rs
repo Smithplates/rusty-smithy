@@ -1094,6 +1094,42 @@ fn preserves_both_mixin_application_origins(local: &str, other: &str) {
 }
 
 #[test]
+fn promoted_mixin_traits_preserve_first_and_conflicting_sites() {
+    let first = format!(
+        "{HEADER}@trait string label\n@mixin(localTraits: [documentation])\n@documentation(42)\n@label(\"first\") structure M {{}}"
+    );
+    let mut extra = HEADER.to_owned();
+    for index in 0..9 {
+        writeln!(extra, "@trait structure t{index} {{}}\napply M @t{index}").unwrap();
+    }
+    extra.push_str("apply M @label(\"first\")");
+    let last = format!("{HEADER}apply M @label(\"last\")");
+    let root = parse_document(&first).unwrap();
+    let more = parse_document(&extra).unwrap();
+    let conflict = parse_document(&last).unwrap();
+    let report =
+        assemble_with_diagnostics(&[("root", &root), ("more", &more), ("last", &conflict)]);
+    let [duplicate, invalid] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert!(matches!(
+        duplicate.kind,
+        DiagnosticKind::TraitConflict { .. }
+    ));
+    assert_eq!(duplicate.primary.source, "last");
+    assert_eq!(&last[duplicate.primary.span.clone()], "@label(\"last\")");
+    let related = duplicate.related.as_ref().unwrap();
+    assert_eq!(related.source, "root");
+    assert_eq!(&first[related.span.clone()], "@label(\"first\")");
+    assert!(matches!(
+        invalid.kind,
+        DiagnosticKind::InvalidTraitValue { .. }
+    ));
+    assert_eq!(invalid.primary.source, "root");
+    assert_eq!(&first[invalid.primary.span.clone()], "@documentation(42)");
+}
+
+#[test]
 fn validates_length_after_concatenating_applications() {
     let doc = parse_document(SCHEMA).unwrap();
     let model = assemble(&[("schema", &doc)]).unwrap();

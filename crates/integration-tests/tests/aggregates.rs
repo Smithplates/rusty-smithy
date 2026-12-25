@@ -324,6 +324,22 @@ fn checks_default_target_visibility_before_type(namespace: &str, expected: &Diag
     ]; "case conflict preserves independent union cycle"
 )]
 #[test_case(
+    "structure S { First: String FIRST: String first: String }",
+    &[
+        (DiagnosticKind::MemberCaseConflict("a#S$FIRST".into(), "a#S$First".into()), "FIRST"),
+        (DiagnosticKind::MemberCaseConflict("a#S$first".into(), "a#S$First".into()), "first"),
+    ]; "small structure retains first spelling"
+)]
+#[test_case(
+    "structure S { First: String a: String b: String c: String d: String e: String f: String \
+     g: String h: String i: String j: String k: String l: String m: String n: String \
+     FIRST: String first: String }",
+    &[
+        (DiagnosticKind::MemberCaseConflict("a#S$FIRST".into(), "a#S$First".into()), "FIRST"),
+        (DiagnosticKind::MemberCaseConflict("a#S$first".into(), "a#S$First".into()), "first"),
+    ]; "large structure retains first spelling"
+)]
+#[test_case(
     "@mixin union M { next: S }\nunion U with [M] { NEXT: String }\n\
      structure S { @required next: U }",
     &[

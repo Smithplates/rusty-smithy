@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::ops::Range;
 
 use rusty_smithy_ast::{
@@ -19,7 +18,7 @@ impl Parser<'_> {
         self.skip_whitespace();
         let _ = self.expect(Kind::LeftBrace, "expected opening brace for operation")?;
         let mut properties = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = 0_u8;
         loop {
             self.skip_whitespace();
             if self.current.kind == Kind::RightBrace {
@@ -34,18 +33,24 @@ impl Parser<'_> {
             }
             let key = self.expect(Kind::Identifier, "expected operation property or }")?;
             let keyword = &self.source[key.clone()];
-            if !matches!(keyword, "input" | "output" | "errors") {
-                return Err(ParseError {
-                    span: key,
-                    message: "unknown operation property",
-                });
-            }
-            if !seen.insert(keyword) {
+            let flag = match keyword {
+                "input" => 1,
+                "output" => 2,
+                "errors" => 4,
+                _ => {
+                    return Err(ParseError {
+                        span: key,
+                        message: "unknown operation property",
+                    });
+                }
+            };
+            if seen & flag != 0 {
                 return Err(ParseError {
                     span: key,
                     message: "duplicate operation property",
                 });
             }
+            seen |= flag;
             self.skip_whitespace();
             let _ = self.expect(Kind::Colon, "expected colon after operation property")?;
             let start = key.start;
@@ -54,6 +59,9 @@ impl Parser<'_> {
                 "output" => Property::Output(self.parse_io(name, output_suffix, key, choices)?),
                 _ => Property::Errors(self.parse_errors()?),
             };
+            if properties.is_empty() {
+                properties.reserve_exact(2);
+            }
             properties.push(OperationProperty {
                 span: start..self.current.span.start,
                 kind,

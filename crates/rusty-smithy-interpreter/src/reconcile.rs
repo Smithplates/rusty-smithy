@@ -1,7 +1,7 @@
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind as Kind, Emit, IntroducedBindings, Model,
-    ResolvedMember, ResolvedShape, SourceRange, aggregate::TargetKinds, entity, mixins, namespace,
-    operation, shape_id, top_level_shapes,
+    AssembledModel, Declarations, Diagnostic, DiagnosticKind as Kind, Emit, IntroducedBindings,
+    Model, ResolvedMember, ResolvedShape, SourceRange, aggregate::TargetKinds, entity, mixins,
+    namespace, operation, shape_id, top_level_shapes,
 };
 use rusty_smithy_ast::{
     Document, EntityPropertyKind as Property, Shape, ShapeKind, SpannedText, Target,
@@ -287,15 +287,21 @@ impl Graph {
         blocked: bool,
         selected: Option<&[bool]>,
         mut local: impl FnMut(Diagnostic),
-    ) -> Model {
+    ) -> AssembledModel {
         let mut entities = Vec::new();
         let checks = GraphChecks {
             incomplete: &mut self.incomplete,
             entities: &mut entities,
             selected,
         };
-        let Ok(model) =
-            crate::assemble_pass(files, index, omitted, Some(checks), blocked, &mut |d| {
+        let Ok(model) = crate::assemble_pass(
+            files,
+            index,
+            omitted,
+            Some(checks),
+            blocked,
+            crate::Findings::All,
+            &mut |d| {
                 match d.kind {
                     Kind::MixinCycle(_) | Kind::ReusedOperationIo(_) => self.early.push(d),
                     Kind::MissingIndex(_) | Kind::DuplicateIndex(..) | Kind::IndexGap(..) => {
@@ -306,7 +312,8 @@ impl Graph {
                     _ => local(d),
                 }
                 Ok::<_, Infallible>(())
-            });
+            },
+        );
         // A missing mixin can hide a privacy marker until the next witness.
         self.early.retain(
             |d| !matches!(&d.kind, Kind::ReusedOperationIo(id) if self.incomplete.contains(id)),
@@ -321,7 +328,7 @@ pub(super) fn validate<'a, E>(
     index: Index<'a>,
     blocked: bool,
     emit: &mut Emit<'_, E>,
-) -> Result<Model, E> {
+) -> Result<AssembledModel, E> {
     let kind_changes: HashSet<_> = index
         .0
         .iter()
@@ -330,6 +337,8 @@ pub(super) fn validate<'a, E>(
         .collect();
     let mut local = Vec::new();
     let mut graph = Graph::default();
+    // Witnesses refine diagnostics only. Keep the original model paired
+    // with the selector checks performed on that exact graph.
     let model = graph.collect(files, index, &BTreeSet::new(), blocked, None, |d| {
         local.push(d);
     });
@@ -794,4 +803,21 @@ pub(super) fn sorted_targets<'a>(
         .collect();
     targets.sort_unstable();
     targets
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::AssembledModel;
+    use rusty_smithy_parser::parse_document;
+
+    #[test]
+    fn compatible_declarations_keep_the_original_selector_check() {
+        let first =
+            parse_document("namespace ns\nstructure Input { @required id: String }").unwrap();
+        let second = parse_document("namespace ns\nstructure Input { id: String }").unwrap();
+        let (model, diagnostics) =
+            AssembledModel::assemble(&[("first", &first), ("second", &second)]);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert!(model.unwrap().selectors_checked);
+    }
 }

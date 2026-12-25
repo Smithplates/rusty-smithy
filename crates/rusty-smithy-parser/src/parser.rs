@@ -4,6 +4,7 @@ mod operation;
 mod tagged;
 mod traits;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::ops::Range;
@@ -182,8 +183,8 @@ fn parse_statements(parser: &mut Parser<'_>) -> Result<Document, ParseError> {
         statements,
         dangling_documentation: Vec::new(),
     };
-    let input_suffix = document.operation_input_suffix().to_owned();
-    let output_suffix = document.operation_output_suffix().to_owned();
+    let input_suffix = operation_suffix(document.operation_input_suffix());
+    let output_suffix = operation_suffix(document.operation_output_suffix());
     while parser.current.kind != Kind::Eof {
         let statement = if parser.text() == "apply" {
             if !has_namespace {
@@ -206,6 +207,15 @@ fn parse_statements(parser: &mut Parser<'_>) -> Result<Document, ParseError> {
     }
     document.dangling_documentation = std::mem::take(&mut parser.dangling_documentation);
     Ok(document)
+}
+
+// The statement vector grows while parsing shapes, so only custom suffixes need a copy.
+fn operation_suffix(suffix: &str) -> Cow<'static, str> {
+    match suffix {
+        "Input" => Cow::Borrowed("Input"),
+        "Output" => Cow::Borrowed("Output"),
+        other => Cow::Owned(other.to_owned()),
+    }
 }
 
 fn documentation_statement(comment: SpannedText) -> Statement {
@@ -540,10 +550,12 @@ impl<'a> Parser<'a> {
         documentation_start: usize,
         choices: &mut BlockChoices,
     ) -> Result<(ShapeKind, usize), ParseError> {
+        const MEMBER_SCAN_LIMIT: usize = 16;
+
         let enumeration = EnumKind::from_keyword(keyword);
         self.skip_whitespace();
         let _ = self.expect(Kind::LeftBrace, "expected opening brace")?;
-        let mut members = Vec::new();
+        let mut members = Vec::<Member>::new();
         let mut member_names = HashSet::new();
         loop {
             self.skip_whitespace();
@@ -559,11 +571,27 @@ impl<'a> Parser<'a> {
             let elision = (enumeration.is_none() && self.current.kind == Kind::Dollar)
                 .then(|| self.advance().start);
             let name = self.expect(Kind::Identifier, "expected member name")?;
-            if !member_names.insert(&self.source[name.clone()]) {
+            let text = &self.source[name.clone()];
+            let duplicate = if members.len() < MEMBER_SCAN_LIMIT {
+                members.iter().any(|member| member.name.value == text)
+            } else {
+                if members.len() == MEMBER_SCAN_LIMIT {
+                    member_names.extend(
+                        members
+                            .iter()
+                            .map(|member| &self.source[member.name.span.clone()]),
+                    );
+                }
+                !member_names.insert(text)
+            };
+            if duplicate {
                 return Err(ParseError {
                     span: name,
                     message: "duplicate member name",
                 });
+            }
+            if members.is_empty() {
+                members.reserve_exact(2);
             }
             members.push(self.parse_member(name, annotations, index, keyword, elision, choices)?);
         }
@@ -750,21 +778,27 @@ impl<'a> Parser<'a> {
         let mut keys = HashSet::new();
         while self.current.kind == Kind::Dollar {
             let start = self.advance().start;
-            let key = self.decode_current_key()?;
-            let duplicate = !keys.insert(key.value.clone());
+            let key = if self.current.kind == Kind::Identifier {
+                Cow::Borrowed(&self.source[self.current.span.clone()])
+            } else {
+                Cow::Owned(self.decode_current_key()?.value)
+            };
+            let is_version = key == "version";
+            let duplicate = if is_version {
+                self.control_version.is_some()
+            } else {
+                !keys.insert(key.clone())
+            };
             if duplicate {
                 self.defer_control_error(self.error("duplicate control key"))?;
             }
-            let _ = self.advance();
-            let is_version = key.value == "version";
-            if is_version {
+            let span = self.advance();
+            let kind = if is_version {
                 // The decoded key identifies the declaration even if its delimiter is missing.
                 self.control_version = Some(ControlVersion {
                     offset: start,
                     version: None,
                 });
-            }
-            let kind = if is_version {
                 self.parse_control_delimiter()?;
                 let initial = self.effective_version;
                 let version = self.parse_version()?;
@@ -772,7 +806,7 @@ impl<'a> Parser<'a> {
                     offset: start,
                     version: Some(self.effective_version),
                 });
-                if keys.len() > 1 && initial != self.effective_version {
+                if !keys.is_empty() && initial != self.effective_version {
                     return Err(ParseError {
                         span: version.span,
                         message: "earlier controls require a different Smithy version",
@@ -783,6 +817,10 @@ impl<'a> Parser<'a> {
                 }
                 Some(StatementKind::Version(version))
             } else {
+                let key = SpannedText {
+                    span,
+                    value: key.into_owned(),
+                };
                 let context = if matches!(
                     key.value.as_str(),
                     "operationInputSuffix" | "operationOutputSuffix"
@@ -1108,6 +1146,18 @@ mod tests {
             .map(|(kind, _)| kind)
     }
 
+    #[test_case("", "a"; "last linear scan")]
+    #[test_case("$p", "a"; "indexed elision at promotion")]
+    #[test_case("$p $q", "a"; "indexed elision after promotion")]
+    #[test_case("$p $q", "q"; "member added during promotion")]
+    fn rejects_duplicate_before_parsing_target(extra: &str, duplicate: &str) {
+        let prefix = format!("{{ 1. $a $b $c $d $e $f $g $h $i $j $k $l $m $n $o {extra} ");
+        let input = format!("{prefix}{duplicate} }}");
+        let error = parse_members_2_1(&input, "structure").unwrap_err();
+        assert_eq!(error.message, "duplicate member name");
+        assert_eq!(error.span, prefix.len()..prefix.len() + duplicate.len());
+    }
+
     #[test_case("enum"; "string")]
     #[test_case("intEnum"; "integer")]
     fn rejects_index_on_enum_in_2_1(keyword: &str) {
@@ -1198,7 +1248,10 @@ mod tests {
     }
 
     #[test_case("$version: ", "\"3\"", "unsupported Smithy version"; "unsupported version")]
+    #[test_case("$version: \"2.0\"\n$", r#""\u0076ersion""#, "duplicate control key"; "escaped duplicate version")]
+    #[test_case("$\"\\u0076ersion\": \"2.0\"\n$", "version", "duplicate control key"; "literal duplicate version")]
     #[test_case("$x: true\n$", "x", "duplicate control key"; "duplicate control key")]
+    #[test_case("$x: true\n$", r#""\u0078""#, "duplicate control key"; "escaped duplicate control key")]
     #[test_case("$x: { x: true ", r#""\u0078""#, "duplicate object key"; "duplicate object key")]
     #[test_case("$operationOutputSuffix: ", "2", "expected string for operation suffix"; "numeric suffix")]
     #[test_case("$operationInputSuffix: ", "true", "expected string for operation suffix"; "true suffix")]

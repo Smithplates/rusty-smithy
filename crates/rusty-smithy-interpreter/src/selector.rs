@@ -159,6 +159,25 @@ impl<'a> References<'a> {
             }
             return Ok(true);
         };
+        // Graph construction adds only the synthetic enum trait to known
+        // roots. Its presence (including the @enum alias) depends on members.
+        if self.graph.get().is_none()
+            && !target.contains('$')
+            && let Some(kind) = model.default_target_kind(target)
+            && let Ok(selector) = self
+                .pending
+                .entry(text)
+                .or_insert_with(|| parser::parse(text))
+            && let [Step::Attribute(attr)] = selector.steps.as_slice()
+        {
+            let traits = model.schema_traits(target);
+            if let Some(id) = attr.trait_presence_id(traits)
+                && !(kind == "enum"
+                    && matches!(id.as_ref(), "smithy.api#enum" | graph::SYNTHETIC_ENUM))
+            {
+                return Ok(traits.contains_key(id.as_ref()));
+            }
+        }
         let graph = self.graph.get_or_init(|| Graph::new(model, None));
         let Some(index) = graph.ids.get(target) else {
             return Ok(false);
@@ -1922,6 +1941,26 @@ impl<'a> Predicate<'a> {
                         Witness::Pass
                     );
                 }
+                // A local, type-only suffix can only retain or drop each
+                // neighbor. Existence needs neither ordering nor deduplication.
+                if !membership
+                    && evidence == Evidence::ORDINARY
+                    && self.selector.stream_len == 0
+                    && self.selector.attribute_reads == AttributeReads::None
+                    && !graph.has_partial_vertices()
+                    && !graph.has_excluded_edges()
+                    && let [Step::Neighbor(reverse, labels, kind), tail @ ..] =
+                        self.selector.steps.as_slice()
+                    && tail.iter().all(Step::is_local)
+                {
+                    return graph
+                        .neighbors_of_kind(i, *reverse, labels, *kind, evidence)
+                        .any(|j| {
+                            attribute::alternatives(graph, None, |scope| {
+                                local_sequence(tail, graph.vertex(j), scope)
+                            }) == Some(true)
+                        });
+                }
                 goal.satisfied(&graph.evaluate(
                     &self.selector,
                     Rc::new(Matches::from([i])),
@@ -2282,22 +2321,57 @@ impl Graph<'_> {
         selector: &Selector<'_>,
         applications: &[(&str, &str)],
     ) -> Rc<Matches> {
-        // Filters preserve their inputs. Traversals can select a target from
-        // an unrelated starting shape and must start with the whole graph.
-        let starts = if selector.steps.iter().all(Step::is_filter) {
-            applications
-                .iter()
-                .filter_map(|&(target, _)| self.ids.get(target).map(|&i| self.root_vertex(i)))
-                .collect()
-        } else {
-            self.roots().collect()
-        };
+        // Filters preserve their inputs. A traversal can reach an application
+        // from another shape, so we must also account for its starting point.
         let goal = if self.has_scopes() {
             Goal::TargetSet
         } else {
             Goal::Set
         };
-        let targets = self.select(selector, Rc::new(starts), goal, Evidence::ORDINARY);
+        let applied = || {
+            applications
+                .iter()
+                .filter_map(|&(target, _)| self.ids.get(target).map(|&i| self.root_vertex(i)))
+                .collect::<Matches>()
+        };
+        let targets = if selector.steps.iter().all(Step::is_filter) {
+            self.select(selector, Rc::new(applied()), goal, Evidence::ORDINARY)
+        } else if selector.stream_len == 0
+            && !self.has_partial_vertices()
+            && !self.has_required_traits
+            && !self.has_excluded_edges()
+            && let [
+                Step::Type(kind),
+                Step::Neighbor(false, labels, _),
+                tail @ ..,
+            ] = selector.steps.as_slice()
+            && !labels.contains(&"bound")
+            && tail.iter().all(Step::is_filter)
+        {
+            // For `structure > member :test(...)` and similar selectors, only
+            // applied targets need the predicate. Check the original forward
+            // label at the source; `bound` has no symmetric incoming edge.
+            let mut candidates = applied();
+            // Shared targets can have quadratic fan-in. Limit the reverse
+            // probe to the cost of scanning the original root range.
+            let incoming: usize = candidates
+                .iter()
+                .map(|&i| self.nodes[i].edges(true).len())
+                .sum();
+            if incoming > self.root_count {
+                return self.select_roots(selector, goal, Evidence::ORDINARY);
+            }
+            candidates.retain(|&i| {
+                self.nodes[i].edges(true).any(|(label, source)| {
+                    let owner = self.nodes[source].kind;
+                    is_kind(owner, kind) && graph::is_selected_label(owner, label, labels)
+                })
+            });
+            self.evaluate_steps(tail, Rc::new(candidates), goal, None, Evidence::ORDINARY)
+                .collect()
+        } else {
+            self.select_roots(selector, goal, Evidence::ORDINARY)
+        };
         if self.has_scopes() {
             Rc::new(targets.iter().map(|&i| self.origin(i)).collect())
         } else {
@@ -3185,33 +3259,31 @@ impl Graph<'_> {
         }
         // Stop estimating as soon as probing from the target is cheaper.
         let node = &self.nodes[target];
-        let incoming = node.edges(!reverse);
+        let mut incoming = node.edges(!reverse);
         // `bound` always walks from resource to owner. Probe the owner's
         // outgoing resource edges even for a forward selector.
-        let children = if labels.contains(&"bound") {
-            node.edges(false)
-        } else {
-            &[]
-        };
-        let mut budget = incoming.len() + children.len();
+        let bound = labels.contains(&"bound");
+        let mut children = node.edges(false);
+        let mut budget = incoming.len() + if bound { children.len() } else { 0 };
         for &i in starts {
             let source = &self.nodes[i];
-            let extra = if !reverse && labels.contains(&"bound") {
+            let extra = if !reverse && bound {
                 source.edges(true).len()
             } else {
                 0
             };
             let Some(left) = budget.checked_sub(source.edges(reverse).len() + extra + 1) else {
-                return incoming.iter().any(|&(label, j)| {
+                return incoming.any(|(label, j)| {
                     starts.contains(&j)
                         && graph::is_selected_label(self.nodes[j].kind, label, labels)
                         && self.edge_is_evidence(j, label, target, reverse, evidence)
-                }) || children.iter().any(|&(label, j)| {
-                    label == "resource"
-                        && self.nodes[j].kind == "resource"
-                        && starts.contains(&j)
-                        && self.edge_is_evidence(target, label, j, false, evidence)
-                });
+                }) || (bound
+                    && children.any(|(label, j)| {
+                        label == "resource"
+                            && self.nodes[j].kind == "resource"
+                            && starts.contains(&j)
+                            && self.edge_is_evidence(target, label, j, false, evidence)
+                    }));
             };
             budget = left;
         }
@@ -3333,12 +3405,25 @@ impl Graph<'_> {
     }
 
     fn all(&self, selector: &Selector<'_>, evidence: Evidence) -> Rc<Matches> {
-        self.select(
-            selector,
-            Rc::new(self.roots().collect()),
-            Goal::Set,
-            evidence,
-        )
+        self.select_roots(selector, Goal::Set, evidence)
+    }
+
+    fn select_roots(&self, selector: &Selector<'_>, goal: Goal, evidence: Evidence) -> Rc<Matches> {
+        // For traversals like `structure > member`, filter the dense root
+        // range before allocating a set. Keep recovery and streams intact.
+        if selector.stream_len == 0
+            && !self.has_partial_vertices()
+            && !self.has_scopes()
+            && let [Step::Type(kind), rest @ ..] = selector.steps.as_slice()
+        {
+            let roots = (0..self.root_count)
+                .filter(|&i| is_kind(self.nodes[i].kind, kind))
+                .collect();
+            return self
+                .evaluate_steps(rest, Rc::new(roots), goal, None, evidence)
+                .collect();
+        }
+        self.select(selector, Rc::new(self.roots().collect()), goal, evidence)
     }
 
     fn closure(&self, starts: &Matches, evidence: Evidence) -> Matches {
@@ -3618,6 +3703,17 @@ pub(super) struct Recovery<'a> {
     pub member_case_conflicts: &'a MemberCaseConflicts<'a>,
 }
 
+impl Recovery<'_> {
+    fn is_empty(&self) -> bool {
+        self.service.is_none()
+            && self.settled_traits.is_empty()
+            && self.unavailable_mixins.is_empty()
+            && self.missing_errors.is_empty()
+            && self.member_target_failures.is_empty()
+            && self.member_case_conflicts.is_empty()
+    }
+}
+
 /// Keep selector checks from repeating a more specific application error.
 #[derive(Default)]
 pub(super) struct Rejected(BTreeMap<String, BTreeSet<String>>);
@@ -3643,12 +3739,59 @@ impl Rejected {
 }
 
 impl Model {
+    /// Select absolute shape and member IDs from a valid model, including the prelude.
+    ///
+    /// # Errors
+    /// Returns the byte offset of an invalid selector.
+    pub fn select(&self, selector: &str) -> Result<BTreeSet<String>, String> {
+        let selector = parser::parse(selector)
+            .map_err(|offset| format!("invalid selector at byte {offset}"))?;
+        let graph = Graph::new(self, None);
+        let outputs = graph.all(&selector, Evidence::ORDINARY);
+        Ok(graph
+            .ids
+            .iter()
+            .filter(|&(_, index)| outputs.contains(index))
+            .map(|(id, _)| id.as_ref().to_owned())
+            .collect())
+    }
+
     /// Validate selector definitions and applications on a resolved model.
     ///
     /// # Errors
     /// Returns the first invalid selector or incompatible target.
     pub fn validate_trait_selectors(&self) -> Result<(), DiagnosticKind> {
         self.visit_selectors(None, |_, _, kind| Err(kind))
+            .map(|_| ())
+    }
+
+    // Only the immutable graph crosses threads. No findings are emitted by
+    // the probe: failures still need source locations and recovery checks.
+    pub(super) fn with_selector_probe<T, E>(
+        &self,
+        findings: crate::Findings,
+        enabled: bool,
+        validate: impl FnOnce() -> Result<T, E>,
+    ) -> Result<(T, bool), E> {
+        // Fail-fast assembly can stop before selectors are needed at all.
+        if matches!(findings, crate::Findings::First)
+            || !enabled
+            || self.shapes.len() < 512
+            || !std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+        {
+            return Ok((validate()?, false));
+        }
+        std::thread::scope(|scope| {
+            let probe = std::thread::Builder::new().spawn_scoped(scope, || {
+                self.visit_selectors(None, |_, _, _| Err(())) == Ok(true)
+            });
+            let result = validate()?;
+            let passed = probe.is_ok_and(|task| {
+                task.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            });
+            Ok((result, passed))
+        })
     }
 
     pub(super) fn check_selectors<E>(
@@ -3657,8 +3800,9 @@ impl Model {
         declarations: &Declarations<'_>,
         (rejected, member_case_conflicts): (&Rejected, &MemberCaseConflicts<'_>),
         service: Option<&str>,
+        selectors_passed: bool,
         emit: &mut Emit<'_, E>,
-    ) -> Result<(), E> {
+    ) -> Result<bool, E> {
         let recovery = Recovery {
             service,
             settled_traits: &sources.settled_traits,
@@ -3672,7 +3816,13 @@ impl Model {
                 .map(String::as_str)
                 .collect(),
         };
-        self.check_recovered_selectors(&recovery, |target, id, kind| {
+        if selectors_passed && recovery.is_empty() {
+            return Ok(true);
+        }
+        let mut valid = true;
+        let ordinary = self.check_recovered_selectors(&recovery, |target, id, kind| {
+            // Even suppressed findings invalidate the ordinary writer check.
+            valid = false;
             // Dedicated checks already report these invalid targets.
             if rejected.0.get(target).is_some_and(|ids| ids.contains(id))
                 || (matches!(
@@ -3695,7 +3845,7 @@ impl Model {
             }
             let primary = site
                 .filter(|site| !site.is_inherited)
-                .map(|site| site.first.clone())
+                .map(|site| site.first.to_range())
                 .or_else(|| {
                     declarations
                         .get(crate::shape_id::ShapeId::split(target).root)
@@ -3707,25 +3857,26 @@ impl Model {
                     primary,
                     related: site
                         .filter(|site| site.is_inherited)
-                        .map(|site| site.first.clone()),
+                        .map(|site| site.first.to_range()),
                 })?;
             }
             Ok(())
-        })
+        })?;
+        Ok(valid && ordinary)
     }
 
     fn check_recovered_selectors<E>(
         &self,
         recovery: &Recovery<'_>,
         mut report: impl FnMut(&str, &str, DiagnosticKind) -> Result<(), E>,
-    ) -> Result<(), E> {
+    ) -> Result<bool, E> {
         let Some(service) = recovery.service else {
             return self.visit_selectors(Some(recovery), report);
         };
         let mut original = Vec::new();
         let mut failed = BTreeSet::new();
         let mut malformed = BTreeSet::new();
-        self.visit_selectors(Some(recovery), |target, id, kind| {
+        let _ = self.visit_selectors(Some(recovery), |target, id, kind| {
             if matches!(kind, DiagnosticKind::InvalidTraitTarget { .. }) {
                 let _ = failed.insert((target, id));
             } else if let DiagnosticKind::InvalidTraitSelector { offset, .. } = kind {
@@ -3762,24 +3913,21 @@ impl Model {
         for (target, id, kind) in original {
             report(target, id, kind)?;
         }
-        Ok(())
+        Ok(false)
     }
 
-    fn visit_selectors<'a, E>(
-        &'a self,
-        recovery: Option<&Recovery<'_>>,
-        mut report: impl FnMut(&'a str, &'a str, DiagnosticKind) -> Result<(), E>,
-    ) -> Result<(), E> {
-        if self.traits.is_empty() {
-            return Ok(());
-        }
+    fn selector_groups(&self) -> BTreeMap<&str, Group<'_>> {
         let mut groups = BTreeMap::<&str, Group<'_>>::new();
+        let mut constraints = HashMap::new();
         for (target, traits) in &self.traits {
             if let Some(selector) = constraint(traits) {
                 groups.entry(selector).or_default().definitions.push(target);
             }
             for id in traits.keys() {
-                if let Some(selector) = constraint(self.schema_traits(id)) {
+                if let Some(selector) = *constraints
+                    .entry(id.as_str())
+                    .or_insert_with(|| constraint(self.schema_traits(id)))
+                {
                     groups
                         .entry(selector)
                         .or_default()
@@ -3788,11 +3936,20 @@ impl Model {
                 }
             }
         }
+        groups
+    }
+
+    fn visit_selectors<'a, E>(
+        &'a self,
+        recovery: Option<&Recovery<'_>>,
+        mut report: impl FnMut(&'a str, &'a str, DiagnosticKind) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let mut ordinary = recovery.is_none_or(Recovery::is_empty);
         let graph = OnceCell::new();
         let stripped = OnceCell::new();
         let incomplete = OnceCell::new();
         let stripped_incomplete = OnceCell::new();
-        for (selector, group) in groups {
+        for (selector, group) in self.selector_groups() {
             let applications = group.applications;
             let steps = match parser::parse(selector) {
                 Ok(steps) => steps,
@@ -3815,7 +3972,29 @@ impl Model {
             if selector == "*" || applications.is_empty() {
                 continue;
             }
-            let graph = graph.get_or_init(|| Graph::new(self, recovery));
+            // A known root matching a single type filter needs no edges.
+            // Leave failures and missing roots to the recovery graph.
+            if let [Step::Type(kind)] = steps.steps.as_slice()
+                && applications.iter().all(|&(id, _)| {
+                    self.shapes
+                        .get(id)
+                        .is_some_and(|shape| is_kind(shape.keyword(), kind))
+                })
+            {
+                continue;
+            }
+            let graph = graph.get_or_init(|| {
+                if ordinary {
+                    // Unresolved service operations can enable recovery even
+                    // with empty maps. They require a placeholder vertex.
+                    let complete = Graph::new(self, None);
+                    ordinary = complete.nodes.len() == complete.root_count;
+                    if ordinary || recovery.is_none() {
+                        return complete;
+                    }
+                }
+                Graph::new(self, recovery)
+            });
             let matches =
                 graph.possible_targets((self, &stripped), selector, &steps, &applications);
             let incomplete = || {
@@ -3859,7 +4038,7 @@ impl Model {
                 }
             }
         }
-        Ok(())
+        Ok(ordinary)
     }
 }
 
@@ -3872,6 +4051,110 @@ mod tests {
     use crate::{ResolvedOperation, ResolvedShape};
     use std::collections::{BTreeMap, BTreeSet};
     use std::rc::Rc;
+
+    #[test]
+    fn applied_selector_checks_the_owner_before_filtering_the_member() {
+        let mut model = Model::default();
+        let list = ResolvedShape::List(vec![crate::ResolvedMember {
+            name: "member".into(),
+            target: "smithy.api#Integer".into(),
+        }]);
+        drop(model.shapes.insert("example#Numbers".into(), list));
+        let graph = Graph::new(&model, None);
+        let targets = [
+            ("example#Numbers$member", "example#value"),
+            ("example#Missing", "example#value"),
+            ("smithy.api#length$min", "example#value"),
+            ("smithy.api#length$min", "example#alias"),
+            ("smithy.api#metadata$key", "example#value"),
+            ("smithy.api#http$uri", "example#value"),
+        ];
+        let text = "structure > member :test(> number)";
+        let result = graph.targets(text, &parser::parse(text).unwrap(), &targets);
+        assert_eq!(
+            *result,
+            BTreeSet::from([graph.ids["smithy.api#length$min"]])
+        );
+    }
+
+    #[test]
+    fn neighbor_type_test_distinguishes_existence_from_membership() {
+        let model = Model::default();
+        let graph = Graph::new(&model, None);
+        let predicate = Predicate::new(parser::parse("> :test(boolean, number)").unwrap());
+        let min = graph.ids["smithy.api#length$min"];
+        let key = graph.ids["smithy.api#metadata$key"];
+        assert!(predicate.test(&graph, min, false, Evidence::ORDINARY));
+        assert!(!predicate.test(&graph, min, true, Evidence::ORDINARY));
+        assert!(!predicate.test(&graph, key, false, Evidence::ORDINARY));
+    }
+
+    #[test]
+    fn neighbor_predicate_follows_nested_traversals() {
+        let model = Model::default();
+        let graph = Graph::new(&model, None);
+        let predicate = Predicate::new(parser::parse("> :test(> string)").unwrap());
+        let metadata = graph.ids["smithy.api#metadata"];
+        assert!(predicate.test(&graph, metadata, false, Evidence::ORDINARY));
+    }
+
+    #[test]
+    fn select_returns_traversal_outputs_including_members_and_prelude_targets() {
+        let mut model = Model::default();
+        let shape = ResolvedShape::Structure(vec![crate::ResolvedMember {
+            name: "value".into(),
+            target: "smithy.api#String".into(),
+        }]);
+        drop(model.shapes.insert("example#Box".into(), shape));
+        assert_eq!(
+            model.select("[id|namespace=example] :is(*, member >)"),
+            Ok(BTreeSet::from([
+                "example#Box".into(),
+                "example#Box$value".into(),
+                "smithy.api#String".into(),
+            ]))
+        );
+    }
+
+    #[test]
+    fn select_reports_invalid_syntax() {
+        assert_eq!(
+            Model::default().select("member ["),
+            Err("invalid selector at byte 8".into())
+        );
+    }
+
+    #[test]
+    fn reference_trait_presence_reuses_parsed_selector_without_graph() {
+        let model = Model {
+            shapes: BTreeMap::from([("example#Target".into(), ResolvedShape::Structure(vec![]))]),
+            traits: BTreeMap::from([(
+                "example#Target".into(),
+                BTreeMap::from([("example#trait".into(), crate::MetadataValue::Null)]),
+            )]),
+            ..Model::default()
+        };
+        let mut references = References::default();
+        let text = "[trait|trait]";
+        assert_eq!(references.check(&model, text, None), Ok(true));
+        assert_eq!(
+            references.check(&model, text, Some("smithy.api#required")),
+            Ok(true)
+        );
+        assert_eq!(
+            references.check(&model, text, Some("smithy.api#timestampFormat")),
+            Ok(true)
+        );
+        assert_eq!(
+            references.check(&model, text, Some("example#Target")),
+            Ok(false)
+        );
+        assert!(references.graph.get().is_none());
+        assert_eq!(
+            references.check(&model, "[trait|enum]", Some("smithy.api#timestampFormat")),
+            Ok(true)
+        );
+    }
 
     #[test]
     fn broad_reference_selectors_share_a_bounded_output_cache() {

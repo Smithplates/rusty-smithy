@@ -213,9 +213,9 @@ impl Model {
                 .origins
                 .get(&id)
                 .and_then(|values| values.get(ENUM_VALUE))
-                .map(|origin| origin.first.clone())
-                .or_else(|| locations.get(&id).cloned())
-                .unwrap_or_else(|| member_range(index, &id))
+                .map(|origin| &origin.first)
+                .or_else(|| locations.get(&id))
+                .map_or_else(|| member_range(index, &id), traits::Site::to_range)
         };
         let mut values = EnumValues::new(*kind);
         values.incomplete = !is_complete;

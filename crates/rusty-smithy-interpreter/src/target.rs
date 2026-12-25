@@ -102,7 +102,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 shapes,
                 ..Model::default()
             },
-            ordered: Vec::new(),
+            ordered: Vec::with_capacity(declarations.len()),
             member_target_failures: BTreeMap::new(),
             rejected_overrides: HashSet::new(),
             entities,

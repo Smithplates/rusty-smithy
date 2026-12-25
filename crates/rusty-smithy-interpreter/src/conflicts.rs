@@ -8,26 +8,32 @@ use crate::{
 };
 
 impl Model {
+    fn declared_conflicts(&self, id: &str) -> Option<&[Value]> {
+        let Value::Object(definition) = self.schema_traits(id).get("smithy.api#trait")? else {
+            return None;
+        };
+        let Value::Array(conflicts) = definition.get("conflicts")? else {
+            return None;
+        };
+        self.is_applicable_trait(id).then_some(conflicts)
+    }
+
     fn visit_conflicts<E>(
         &self,
         mut report: impl FnMut(&str, Vec<(String, String)>) -> Result<(), E>,
     ) -> Result<(), E> {
         let mut resolved_members = HashMap::<_, HashSet<_>>::new();
         let mut conflict_counts = HashMap::<_, HashMap<_, usize>>::new();
+        let mut declarations = HashMap::new();
         for (target, traits) in &self.traits {
             let mut pairs = Vec::new();
             for id in traits.keys() {
-                let Some(Value::Object(definition)) =
-                    self.schema_traits(id).get("smithy.api#trait")
+                let Some(conflicts) = *declarations
+                    .entry(id.as_str())
+                    .or_insert_with(|| self.declared_conflicts(id))
                 else {
                     continue;
                 };
-                let Some(Value::Array(conflicts)) = definition.get("conflicts") else {
-                    continue;
-                };
-                if !self.is_applicable_trait(id) {
-                    continue;
-                }
                 let declared = conflicts.iter().filter_map(|value| match value {
                     Value::String(name) => Some(name.as_str()),
                     _ => None,
@@ -116,10 +122,10 @@ impl Model {
                     [left, right].map(|id| (id, origins.and_then(|traits| traits.get(id))));
                 sites.sort_unstable_by_key(|(_, site)| site.map(|origin| origin.order));
                 let [(id, earlier), (_, later)] = sites;
-                let primary = later.map_or_else(|| location(target), |site| site.first.clone());
+                let primary = later.map_or_else(|| location(target), |site| site.first.to_range());
                 // Inferred enum values have no application; use the member name.
                 let related = earlier
-                    .map(|site| site.first.clone())
+                    .map(|site| site.first.to_range())
                     .or_else(|| (id == ENUM_VALUE).then(|| location(target)))
                     .filter(|other| *other != primary);
                 (primary, related)

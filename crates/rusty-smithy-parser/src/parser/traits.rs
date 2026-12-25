@@ -56,8 +56,12 @@ impl Parser<'_> {
     fn parse_traits(&mut self, choices: &mut BlockChoices) -> Result<Vec<Trait>, ParseError> {
         let mut traits = Vec::new();
         while self.current.kind == Kind::At {
-            traits.push(self.parse_trait(choices)?);
+            let annotation = self.parse_trait(choices)?;
             self.skip_whitespace();
+            if traits.is_empty() && self.current.kind != Kind::At {
+                return Ok(vec![annotation]);
+            }
+            traits.push(annotation);
         }
         Ok(traits)
     }

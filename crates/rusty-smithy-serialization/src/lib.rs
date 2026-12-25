@@ -8,12 +8,15 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rusty_smithy_ast::{is_valid_absolute_root_id, is_valid_identifier};
 use rusty_smithy_interpreter::{
-    DiagnosticKind, ENUM_VALUE, EntityRef, MetadataValue, Model, OperationRef, ResolvedShape,
-    prelude,
+    AssembledModel, DiagnosticKind, ENUM_VALUE, EntityRef, MetadataValue, Model, OperationRef,
+    ResolvedShape, prelude,
 };
 
 pub use idl::to_idl;
-pub use json::{from_json_ast, from_json_reader, to_json_ast, to_json_writer};
+pub use json::{
+    JsonModelReport, ModelSnapshot, from_json_ast, from_json_reader, inspect_json_ast,
+    json_ast_to_idl, to_json_ast, to_json_writer,
+};
 
 // Java ShapeId.compareTo folds ASCII case, then breaks ties by spelling.
 fn compare_ids(left: &str, right: &str) -> std::cmp::Ordering {
@@ -125,15 +128,29 @@ fn validate_names<'a>(id: &'a str, shape: &ResolvedShape) -> Result<&'a str, Str
 
 fn validate_for_write(model: &Model) -> Result<(), String> {
     model.validate_mixins().map_err(|error| error.to_string())?;
-    validate_model(model, &[])
+    validate_model(ValidationInput::Model(model), &[])
 }
 
-fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String> {
+#[derive(Clone, Copy)]
+enum ValidationInput<'a> {
+    Model(&'a Model),
+    Assembled(&'a AssembledModel),
+}
+
+fn validate_model(input: ValidationInput<'_>, empty_applies: &[String]) -> Result<(), String> {
+    let model = match input {
+        ValidationInput::Model(model) => model,
+        ValidationInput::Assembled(assembled) => assembled.model(),
+    };
     model
         .validate_operation_targets()
-        .and_then(|()| model.validate_entities())
+        .and_then(|()| match input {
+            ValidationInput::Model(model) => model.validate_entities(),
+            ValidationInput::Assembled(assembled) => assembled.validate_entities(),
+        })
         .map_err(|error| error.to_string())?;
     let mut member_ids = HashSet::new();
+    let mut checked_targets = HashSet::new();
     for (id, shape) in &model.shapes {
         let namespace = validate_names(id, shape)?;
         for member in shape.members() {
@@ -142,8 +159,11 @@ fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String>
             {
                 return Err(format!("invalid or repeated member {id}${}", member.name));
             }
-            if matches!(shape, ResolvedShape::Enum(..)) {
-                // Aggregate validation requires enum members to target Unit.
+            // Enum members have separate Unit checks. Other data targets
+            // depend on the referring namespace, not on the member name.
+            if matches!(shape, ResolvedShape::Enum(..))
+                || !checked_targets.insert((namespace, member.target.as_str()))
+            {
                 continue;
             }
             if model.is_operation_or_io(&member.target)
@@ -191,8 +211,13 @@ fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String>
         .validate_defaults()
         .and_then(|()| model.validate_indexes())
         .and_then(|()| model.validate_trait_values())
-        .and_then(|()| model.validate_trait_conflicts())
-        .and_then(|()| model.validate_trait_selectors())
+        .and_then(|()| match input {
+            ValidationInput::Model(model) => model
+                .validate_trait_conflicts()
+                .and_then(|()| model.validate_trait_selectors()),
+            // Published assemblies have already passed the conflict check.
+            ValidationInput::Assembled(assembled) => assembled.validate_trait_selectors(),
+        })
         .map_err(|error| error.to_string())?;
     model
         .metadata
@@ -210,6 +235,7 @@ fn validate_applications(
         .iter()
         .map(|(target, traits)| (target, Some(traits)))
         .chain(empty_applies.iter().map(|target| (target, None)));
+    let mut checked_traits = HashSet::new();
     for (target, traits) in applications {
         let member = target.split_once('$');
         let exists = match member {
@@ -233,11 +259,13 @@ fn validate_applications(
             return Err(DiagnosticKind::InvalidEnumValueTarget(target.clone()).to_string());
         }
         for (id, value) in traits {
-            if !model.is_trait(id) {
-                return Err(format!("invalid trait ID {id} on {target}"));
-            }
-            if model.is_mixin(id) {
-                return Err(DiagnosticKind::MixinTrait(id.clone()).to_string());
+            if checked_traits.insert(id.as_str()) {
+                if !model.is_trait(id) {
+                    return Err(format!("invalid trait ID {id} on {target}"));
+                }
+                if model.is_mixin(id) {
+                    return Err(DiagnosticKind::MixinTrait(id.clone()).to_string());
+                }
             }
             value.validate_node()?;
         }

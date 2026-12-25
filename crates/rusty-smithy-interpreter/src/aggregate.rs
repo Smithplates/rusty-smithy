@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use rusty_smithy_ast::{Member, Shape, SimpleType, Target};
 
 use crate::graph::add_cycles;
-use crate::shape_id::root_case_collision;
+use crate::shape_id::{root_case_collision, set_member_id};
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, Traits,
     UNIT, prelude,
@@ -316,13 +316,13 @@ impl Model {
     /// Returns the first case-only user ID collision, invalid member set, target
     /// type, default target or recursive definition.
     pub fn validate_aggregates(&self) -> Result<(), DiagnosticKind> {
-        let mut folded_ids = HashMap::new();
-        for id in self.shapes.keys() {
+        let mut folded_ids = HashMap::<_, &str>::with_capacity(self.shapes.len());
+        for (id, shape) in &self.shapes {
             if let Some(previous) = root_case_collision(id, &mut folded_ids) {
                 return Err(DiagnosticKind::ShapeCaseCollision(id.clone(), previous));
             }
             if let Some((_, kind)) = self
-                .aggregate_errors(id, &self.shapes[id], None, true, (TargetKinds::Model, None))
+                .aggregate_errors(id, shape, None, true, (TargetKinds::Model, None))
                 .into_iter()
                 .next()
             {
@@ -433,9 +433,10 @@ impl Model {
                                 None
                             }
                         }
-                        DiagnosticKind::InvalidDefaultTarget(target) => {
-                            defaults.locations.get(target).cloned()
-                        }
+                        DiagnosticKind::InvalidDefaultTarget(target) => defaults
+                            .locations
+                            .get(target)
+                            .map(crate::traits::Site::to_range),
                         _ => None,
                     },
                     kind,
@@ -480,9 +481,10 @@ impl Model {
             let related = match &kind {
                 // Resolution and cross-declaration comparison already link these spans.
                 DiagnosticKind::MemberCaseConflict(..) => continue,
-                DiagnosticKind::InvalidDefaultTarget(target) => {
-                    defaults.locations.get(target).cloned()
-                }
+                DiagnosticKind::InvalidDefaultTarget(target) => defaults
+                    .locations
+                    .get(target)
+                    .map(crate::traits::Site::to_range),
                 _ => None,
             };
             findings.push(Diagnostic {
@@ -539,13 +541,11 @@ impl Model {
             _ => {}
         }
         let is_enum = matches!(shape, ResolvedShape::Enum(..));
-        let mut names = HashMap::new();
+        let mut key = String::new();
         let mut reported_enum_defaults = HashSet::new();
-        for (i, (member, traits)) in self.members_with_traits(id, shape).enumerate() {
+        for (i, (member, earlier)) in member_spellings(shape.members()).enumerate() {
             let target = &member.target;
-            let syntax = origin.and_then(|o| o.member_target(shape, i));
             let name = member.name.as_str();
-            let earlier = earlier_member_name(&mut names, name);
             if is_enum && target != UNIT {
                 errors.push((
                     Position::Member(i),
@@ -564,27 +564,31 @@ impl Model {
                     continue;
                 }
             }
+            set_member_id(&mut key, id, name);
             let kind = if shape.is_unexpected_collection_member(name) {
-                DiagnosticKind::UnexpectedMember(format!("{id}${name}"))
+                DiagnosticKind::UnexpectedMember(key.clone())
             } else if shape.is_invalid_unit_target(target) {
-                DiagnosticKind::UnitTarget(format!("{id}${name}"))
+                DiagnosticKind::UnitTarget(key.clone())
             } else if !matches!(map_keys, TargetKinds::Skip)
                 && is_map_key(shape.keyword(), name)
-                && let Some(non_string) =
-                    self.non_string_target(namespace, target, syntax, map_keys)
+                && let Some(non_string) = self.non_string_target(
+                    namespace,
+                    target,
+                    origin.and_then(|o| o.member_target(shape, i)),
+                    map_keys,
+                )
             {
                 DiagnosticKind::InvalidMapKey(non_string.to_owned())
             } else if !matches!(origin, Some(Origin::Inline { .. }))
-                && traits.is_some_and(|traits| traits.contains_key(DEFAULT))
-                && let Some(member_id) = self.invalid_member_default(
-                    (id, name),
+                && self.has_invalid_member_default(
+                    &key,
                     shape,
                     (namespace, target),
                     (map_keys, defaults),
                 )
                 && (!is_enum || reported_enum_defaults.insert(name))
             {
-                DiagnosticKind::InvalidDefaultTarget(member_id)
+                DiagnosticKind::InvalidDefaultTarget(key.clone())
             } else {
                 continue;
             };
@@ -603,17 +607,19 @@ impl Model {
         errors
     }
 
-    fn invalid_member_default(
+    fn has_invalid_member_default(
         &self,
-        (id, name): (&str, &str),
+        member: &str,
         shape: &ResolvedShape,
         (namespace, target): (&str, &str),
         (scope, defaults): (TargetKinds<'_, '_>, Option<&crate::defaults::Sources>),
-    ) -> Option<String> {
-        let member = format!("{id}${name}");
-        (!defaults.is_some_and(|defaults| scope.uses_occurrence_default(&member, target, defaults))
-            && self.forbids_aggregate_default(shape, namespace, Some(target)))
-        .then_some(member)
+    ) -> bool {
+        self.traits
+            .get(member)
+            .is_some_and(|traits| traits.contains_key(DEFAULT))
+            && !defaults
+                .is_some_and(|defaults| scope.uses_occurrence_default(member, target, defaults))
+            && self.forbids_aggregate_default(shape, namespace, Some(target))
     }
 
     fn user_data_target(&self, target: &str) -> Option<&ResolvedShape> {
@@ -706,19 +712,31 @@ impl Model {
     ) -> BTreeSet<&str> {
         let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut remaining = HashMap::new();
-        let mut pending_unions = BTreeSet::new();
+        let mut pending_unions = HashSet::new();
         let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut terminating = Vec::new();
+        let mut key = String::new();
+        // Scalar targets cannot participate in either recursion graph.
+        // Filter them before constructing member IDs or resolving markers.
+        let records: HashSet<_> = self
+            .shapes
+            .iter()
+            .filter_map(|(id, shape)| {
+                matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
+                    .then_some(id.as_str())
+            })
+            .collect();
+        let has_unions = self
+            .shapes
+            .values()
+            .any(|shape| matches!(shape, ResolvedShape::Union(_)));
         'shapes: for (id, shape) in &self.shapes {
             let id = id.as_str();
             if is_unproven(id) {
                 continue;
             }
-            let mut names = HashMap::new();
-            let mut accepted_fields = shape
-                .members()
-                .iter()
-                .filter(|field| earlier_member_name(&mut names, &field.name).is_none());
+            let mut accepted_fields = member_spellings(shape.members())
+                .filter_map(|(member, earlier)| earlier.is_none().then_some(member));
             let target = |field: &crate::ResolvedMember| {
                 (self.shapes.contains_key(&field.target) && !is_unproven(&field.target))
                     .then(|| self.eligible_member_target_kind(id, shape, field))
@@ -740,7 +758,11 @@ impl Model {
                 ResolvedShape::Structure(_) => {
                     let mut count = 0;
                     for field in accepted_fields {
-                        if !is_required(self.traits.get(&format!("{id}${}", field.name))) {
+                        if !records.contains(field.target.as_str()) {
+                            continue;
+                        }
+                        set_member_id(&mut key, id, &field.name);
+                        if !is_required(self.traits.get(&key)) {
                             continue;
                         }
                         match target(field) {
@@ -750,8 +772,13 @@ impl Model {
                             Some("union") => {}
                             _ => continue,
                         }
-                        count += 1;
-                        parents.entry(&field.target).or_default().push(id);
+                        if has_unions {
+                            count += 1;
+                            parents.entry(&field.target).or_default().push(id);
+                        }
+                    }
+                    if !has_unions {
+                        continue;
                     }
                     if count == 0 {
                         terminating.push(id);
@@ -765,7 +792,9 @@ impl Model {
                 }
                 ResolvedShape::Union(_) => {
                     for field in accepted_fields {
-                        if !matches!(target(field), Some("union" | "structure")) {
+                        if !records.contains(field.target.as_str())
+                            || !matches!(target(field), Some("union" | "structure"))
+                        {
                             terminating.push(id);
                             continue 'shapes;
                         }
@@ -776,47 +805,73 @@ impl Model {
                 _ => {}
             }
         }
-        while !pending_unions.is_empty()
-            && let Some(id) = terminating.pop()
-        {
-            for parent in parents.remove(id).into_iter().flatten() {
-                // A union needs one terminating alternative, a structure
-                // needs every required member (including repeated targets).
-                let is_terminating = if let Some(count) = remaining.get_mut(parent) {
-                    *count -= 1;
-                    *count == 0
-                } else {
-                    pending_unions.remove(parent)
-                };
-                if is_terminating {
-                    terminating.push(parent);
-                }
-            }
-        }
-        let mut invalid = BTreeSet::new();
-        if !pending_unions.is_empty() {
-            // Report only unions in a cycle, excluding incoming paths.
-            // Prune edges to terminating parents before copying the transpose.
-            let is_blocked = |id: &str| {
-                pending_unions.contains(id) || remaining.get(id).is_some_and(|&count| count > 0)
-            };
-            parents.retain(|_, dependents| {
-                dependents.retain(|parent| is_blocked(parent));
-                !dependents.is_empty()
-            });
-            add_cycles(&parents, &mut invalid, |id| pending_unions.contains(id));
-        }
+        let mut invalid = nonterminating_unions(pending_unions, remaining, parents, terminating);
         add_cycles(&edges, &mut invalid, |_| true);
         invalid
     }
+}
+
+fn nonterminating_unions<'a>(
+    mut pending_unions: HashSet<&'a str>,
+    mut remaining: HashMap<&'a str, usize>,
+    mut parents: HashMap<&'a str, Vec<&'a str>>,
+    mut terminating: Vec<&'a str>,
+) -> BTreeSet<&'a str> {
+    while !pending_unions.is_empty()
+        && let Some(id) = terminating.pop()
+    {
+        for parent in parents.remove(id).into_iter().flatten() {
+            // A union needs one terminating alternative, a structure
+            // needs every required member (including repeated targets).
+            let is_terminating = if let Some(count) = remaining.get_mut(parent) {
+                *count -= 1;
+                *count == 0
+            } else {
+                pending_unions.remove(parent)
+            };
+            if is_terminating {
+                terminating.push(parent);
+            }
+        }
+    }
+    let mut invalid = BTreeSet::new();
+    if !pending_unions.is_empty() {
+        // Report only unions in a cycle, excluding incoming paths.
+        // Prune edges to terminating parents before copying the transpose.
+        let is_blocked = |id: &str| {
+            pending_unions.contains(id) || remaining.get(id).is_some_and(|&count| count > 0)
+        };
+        parents.retain(|_, dependents| {
+            dependents.retain(|parent| is_blocked(parent));
+            !dependents.is_empty()
+        });
+        add_cycles(&parents, &mut invalid, |id| pending_unions.contains(id));
+    }
+    invalid
 }
 
 pub(super) fn is_invalid_structure_default_kind(kind: &str) -> bool {
     !matches!(kind, "list" | "map" | "enum" | "intEnum") && SimpleType::from_keyword(kind).is_none()
 }
 
-fn earlier_member_name<'a>(names: &mut HashMap<String, &'a str>, name: &'a str) -> Option<&'a str> {
-    earlier_spelling(names, name, || name).copied()
+// Preserve the first spelling even when that occurrence has an invalid target.
+// Small aggregates need neither a hash table nor lowercase copies.
+pub(super) fn member_spellings(
+    members: &[crate::ResolvedMember],
+) -> impl Iterator<Item = (&crate::ResolvedMember, Option<&str>)> {
+    let mut names = HashMap::new();
+    members.iter().enumerate().map(move |(i, member)| {
+        let name = member.name.as_str();
+        let earlier = if members.len() <= 16 {
+            members[..i]
+                .iter()
+                .find(|m| m.name.eq_ignore_ascii_case(name))
+                .map(|m| m.name.as_str())
+        } else {
+            earlier_spelling(&mut names, name, || name).copied()
+        };
+        (member, earlier)
+    })
 }
 
 pub(super) fn earlier_spelling<'a, T>(

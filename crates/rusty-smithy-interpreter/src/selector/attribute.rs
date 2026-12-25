@@ -815,9 +815,8 @@ impl<'a> Part<'a> {
                 {
                     let members = owner
                         .edges(false)
-                        .iter()
-                        .filter(|&&(label, _)| label == "member")
-                        .map(|&(_, i)| graph.vertex(i))
+                        .filter(|&(label, _)| label == "member")
+                        .map(|(_, i)| graph.vertex(i))
                         .filter(|member| matches!(member.id, VertexId::Known(_)));
                     out.extend(items.iter().zip(members).filter_map(|(entry, member)| {
                         let Value::Object(fields) = entry else {
@@ -1595,6 +1594,16 @@ impl ProjectionIndex<'_> {
 }
 
 impl Attribute<'_> {
+    pub(super) fn trait_presence_id(&self, map: &Traits) -> Option<Cow<'_, str>> {
+        let Self::Plain(path, None) = self else {
+            return None;
+        };
+        let [Key("trait"), Key(name)] = path.as_slice() else {
+            return None;
+        };
+        Some(trait_id(Some(map), name))
+    }
+
     pub(super) fn uses_variables(&self) -> bool {
         let reads = |operand: &Operand<'_>| matches!(operand, Operand::Path(path) if matches!(path.first(), Some(Key("var"))));
         match self {
@@ -1730,20 +1739,18 @@ impl Attribute<'_> {
     }
 
     fn matches_root<'a>(&'a self, vertex: &'a Vertex<'a>, scope: Scope<'a>) -> Option<bool> {
+        if let Some(map) = vertex.traits.as_deref()
+            && let Some(id) = self.trait_presence_id(map)
+        {
+            return if map.contains_key(id.as_ref()) {
+                Some(true)
+            } else {
+                (!vertex.may_inherit(&id)).then_some(false)
+            };
+        }
         let root = Part::Shape(vertex, scope);
         match self {
             Self::Plain(path, comparison) => {
-                if let [Key("trait"), Key(id)] = path.as_slice()
-                    && let Some(map) = vertex.traits.as_deref()
-                    && comparison.is_none()
-                {
-                    let id = trait_id(Some(map), id);
-                    return if map.contains_key(id.as_ref()) {
-                        Some(true)
-                    } else {
-                        (!vertex.may_inherit(&id)).then_some(false)
-                    };
-                }
                 let lhs = Resolved::resolve(root, path);
                 comparison
                     .as_ref()

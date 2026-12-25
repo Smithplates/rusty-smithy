@@ -1,6 +1,10 @@
 //! Offline Smithy 2.0 prelude. See `prelude/README.md` for provenance.
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 use super::RootKind;
+use serde_json::{Value, json};
 
 /// A root definition, including private schema dependencies.
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +49,39 @@ pub struct Member {
 
 pub(super) static SHAPES: &[Shape] = include!("../prelude/catalog.in");
 
+/// Return the Smithy JSON AST `shapes` object for the complete pinned prelude.
+///
+/// # Errors
+/// Returns an error if the catalog contains invalid trait JSON.
+pub fn json_shapes() -> Result<Value, String> {
+    let mut shapes = json!({});
+    for shape in SHAPES {
+        let mut definition = json!({"type": shape.kind});
+        let members = match shape.kind {
+            "structure" | "union" | "enum" | "intEnum" => {
+                definition["members"] = json!({});
+                &mut definition["members"]
+            }
+            _ => &mut definition,
+        };
+        for member in shape.members {
+            let mut reference = json!({"target": member.target});
+            add_traits(&mut reference, member.traits)?;
+            members[member.name] = reference;
+        }
+        add_traits(&mut definition, shape.traits)?;
+        shapes[format!("smithy.api#{}", shape.name)] = definition;
+    }
+    Ok(shapes)
+}
+
+fn add_traits(node: &mut Value, traits: &str) -> Result<(), String> {
+    if traits != "{}" {
+        node["traits"] = serde_json::from_str(traits).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 /// Look up an absolute root ID without applying visibility rules.
 #[must_use]
 pub fn lookup(id: &str) -> Option<&'static Shape> {
@@ -61,10 +98,9 @@ pub fn is_reserved_declaration(id: &str) -> bool {
 }
 
 pub(super) fn by_name(name: &str) -> Option<&'static Shape> {
-    let index = SHAPES
-        .binary_search_by_key(&name, |shape| shape.name)
-        .ok()?;
-    SHAPES.get(index)
+    static INDEX: LazyLock<HashMap<&str, &Shape>> =
+        LazyLock::new(|| SHAPES.iter().map(|shape| (shape.name, shape)).collect());
+    INDEX.get(name).copied()
 }
 
 pub(super) fn reserved_declaration(id: &str) -> Option<&'static Shape> {
@@ -85,4 +121,29 @@ pub fn is_member_target_from(id: &str, namespace: &str) -> bool {
 
 pub(super) fn member_target_from(id: &str, namespace: &str) -> Option<&'static Shape> {
     lookup(id).filter(|shape| matches!(shape.root_kind_from(namespace), Some(RootKind::Data)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{json, json_shapes};
+
+    #[test]
+    fn json_shapes_preserves_pinned_prelude_member_layout_and_traits() {
+        let shapes = json_shapes().unwrap();
+        assert_eq!(shapes.as_object().unwrap().len(), 145);
+        assert_eq!(
+            shapes["smithy.api#BigDecimal"],
+            json!({"type":"bigDecimal"})
+        );
+        assert_eq!(shapes["smithy.api#Unit"]["members"], json!({}));
+        let target = json!({"target":"smithy.api#NonEmptyString"});
+        assert_eq!(shapes["smithy.api#NonEmptyStringList"]["member"], target);
+        assert_eq!(shapes["smithy.api#NonEmptyStringMap"]["key"], target);
+        let locations = &shapes["smithy.api#HttpApiKeyLocations"];
+        assert_eq!(locations["traits"], json!({"smithy.api#private":{}}));
+        assert_eq!(
+            locations["members"]["HEADER"],
+            json!({"target":"smithy.api#Unit","traits":{"smithy.api#enumValue":"header"}})
+        );
+    }
 }

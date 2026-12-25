@@ -245,7 +245,7 @@ impl<'model> MemberIter<'model> {
 
     fn next_keyed(&mut self) -> Option<(String, &'model ResolvedMember, Option<&'model Traits>)> {
         let member = self.members.next()?;
-        let key = format!("{}${}", self.id, member.name);
+        let key = [self.id, "$", &member.name].concat();
         let traits = self.model.traits.get(&key);
         Some((key, member, traits))
     }
@@ -462,7 +462,10 @@ impl std::error::Error for AssemblyError {}
 /// Returns a located error for duplicate shape IDs, conflicting imports or
 /// declarations, unknown references, and conflicting metadata values.
 pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
-    assemble_model(files, &mut |diagnostic| Err(diagnostic.into()))
+    assemble_model(files, Findings::First, &mut |diagnostic| {
+        Err(diagnostic.into())
+    })
+    .map(AssembledModel::into_model)
 }
 
 /// Validate all files, retaining a model only for success or warnings alone.
@@ -476,17 +479,72 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 /// suppress missing defaults when an explicit default failed to resolve.
 #[must_use]
 pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
-    let mut diagnostics = Vec::new();
-    let Ok(model) = assemble_model(files, &mut |diagnostic| {
-        diagnostics.push(diagnostic);
-        Ok::<_, Infallible>(())
-    });
-    let publish = diagnostics
-        .iter()
-        .all(|d| d.severity() == Severity::Warning);
+    let (model, diagnostics) = AssembledModel::assemble(files);
     AssemblyReport {
-        model: publish.then_some(model),
+        model: model.map(AssembledModel::into_model),
         diagnostics,
+    }
+}
+
+/// Immutable assembly result. Only checks completed on this exact model can
+/// be reused; consuming it discards that evidence.
+/// Publication requires a valid entity graph, resource bindings and no
+/// conflicting traits. A rejected I/O target blocks publication even when
+/// its more specific diagnostic replaces a trait conflict.
+#[derive(Debug)]
+pub struct AssembledModel {
+    model: Model,
+    selectors_checked: bool,
+}
+
+impl AssembledModel {
+    /// Assemble with the same publication rules and diagnostics as
+    /// [`assemble_with_diagnostics`].
+    #[must_use]
+    pub fn assemble(files: &[(&str, &Document)]) -> (Option<Self>, Vec<Diagnostic>) {
+        let mut diagnostics = Vec::new();
+        let Ok(model) = assemble_model(files, Findings::All, &mut |diagnostic| {
+            diagnostics.push(diagnostic);
+            Ok::<_, Infallible>(())
+        });
+        let publish = diagnostics
+            .iter()
+            .all(|d| d.severity() == Severity::Warning);
+        (publish.then_some(model), diagnostics)
+    }
+
+    /// Borrow the effective model without invalidating its checks.
+    #[must_use]
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    /// Take the freely mutable model.
+    #[must_use]
+    pub fn into_model(self) -> Model {
+        self.model
+    }
+
+    /// Validate entity targets against the final definitions. Assembly
+    /// already checked containment, service closures and resource bindings.
+    ///
+    /// # Errors
+    /// Returns the first invalid relationship in the merged model.
+    pub fn validate_entities(&self) -> Result<(), DiagnosticKind> {
+        self.model
+            .check_entity_targets(None, &mut |_, _, kind| Err(kind))
+    }
+
+    /// Check selectors without assembly recovery or diagnostic suppression.
+    ///
+    /// # Errors
+    /// Returns the first invalid selector or incompatible target.
+    pub fn validate_trait_selectors(&self) -> Result<(), DiagnosticKind> {
+        if self.selectors_checked {
+            Ok(())
+        } else {
+            self.model.validate_trait_selectors()
+        }
     }
 }
 
@@ -646,7 +704,7 @@ fn index_declarations<'a, E>(
         for root in top_level_shapes(document) {
             for (shape, marker) in operation::definitions(root) {
                 let io_owner = marker.map(|_| root.name.value.as_str());
-                let id = format!("{namespace}#{}", shape.name.value);
+                let id = [namespace, "#", &shape.name.value].concat();
                 let (kind, related, rejected) = match declarations.entry(id) {
                     Entry::Vacant(entry) => {
                         if let Some(builtin) = prelude::reserved_declaration(entry.key()) {
@@ -723,6 +781,8 @@ fn index_declarations<'a, E>(
 }
 
 struct FileState<'d> {
+    source: &'d str,
+    shared_source: std::cell::OnceCell<std::rc::Rc<str>>,
     namespace: &'d str,
     omitted: &'d BTreeSet<String>,
     imports: BTreeMap<&'d str, ImportBinding<'d>>,
@@ -748,6 +808,8 @@ fn collect_file_state<'d, E>(
             }
         }
         let state = FileState {
+            source,
+            shared_source: std::cell::OnceCell::new(),
             namespace,
             omitted,
             imports,
@@ -792,6 +854,7 @@ impl FileState<'_> {
             declarations,
             traits,
             relationships,
+            member_targets: std::cell::RefCell::default(),
         }
     }
 }
@@ -830,7 +893,7 @@ fn check_mixin_markers(
         {
             files[evidence.origin.order.0].push(Diagnostic {
                 kind,
-                primary: evidence.origin.first.clone(),
+                primary: evidence.origin.first.to_range(),
                 related: None,
             });
             return false;
@@ -845,7 +908,7 @@ fn check_mixin_markers(
             }
             files[file_index].push(Diagnostic {
                 kind,
-                primary,
+                primary: primary.to_range(),
                 related: None,
             });
             Ok::<_, Infallible>(())
@@ -871,7 +934,7 @@ struct ValidationSources {
     uncertain_member_suppliers: HashSet<String>,
     uncertain_exports: HashMap<String, HashSet<&'static str>>,
     defaults: defaults::Sources,
-    enum_values: BTreeMap<String, SourceRange>,
+    enum_values: BTreeMap<String, traits::Site>,
     io_uses: operation::IoUses,
     disputed: HashMap<String, HashSet<&'static str>>,
     conflicting_indexes: indexes::Conflicts,
@@ -942,13 +1005,13 @@ fn prepare_mixin_roots<'a>(
             roots.sources.defaults.track_locals();
         }
         let mut effective = traits::Applications::default();
-        effective.seed_io_markers(declarations, early, &mut roots.remaining);
+        effective.seed_io_markers(declarations, file_state, early, &mut roots.remaining);
         if !early.is_empty() {
-            for (file_index, (&file, state)) in files.iter().zip(file_state).enumerate() {
+            for (file_index, (&(_, document), state)) in files.iter().zip(file_state).enumerate() {
                 let applications = traits::Applications::collect(
                     file_index,
-                    file,
-                    state.scope(),
+                    document,
+                    state,
                     (declarations, None),
                     (early, true),
                     &mut roots.syntax[file_index],
@@ -1014,10 +1077,17 @@ fn prepare_mixin_roots<'a>(
     }
 }
 
+#[derive(Clone, Copy)]
+enum Findings {
+    First,
+    All,
+}
+
 fn assemble_model<'d, E>(
     files: &[(&'d str, &'d Document)],
+    findings: Findings,
     emit: &mut Emit<'_, E>,
-) -> Result<Model, E> {
+) -> Result<AssembledModel, E> {
     let mut folded_ids = HashMap::new();
     let mut blocked = false;
     let declarations = index_declarations(files, &mut folded_ids, &mut |d| {
@@ -1028,7 +1098,15 @@ fn assemble_model<'d, E>(
     if index.0.values().any(|d| !d.repeats.is_empty()) {
         return reconcile::validate(files, index, blocked, emit);
     }
-    assemble_pass(files, index, &BTreeSet::new(), None, blocked, emit)
+    assemble_pass(
+        files,
+        index,
+        &BTreeSet::new(),
+        None,
+        blocked,
+        findings,
+        emit,
+    )
 }
 
 fn assemble_pass<'d, E>(
@@ -1037,8 +1115,9 @@ fn assemble_pass<'d, E>(
     omitted: &'d BTreeSet<String>,
     mut graph: Option<reconcile::GraphChecks<'_>>,
     blocked: bool,
+    findings: Findings,
     output: &mut Emit<'_, E>,
-) -> Result<Model, E> {
+) -> Result<AssembledModel, E> {
     let mut errors = 0;
     let emit: &mut Emit<'_, E> = &mut |d| {
         errors += usize::from(d.severity() >= Severity::Danger);
@@ -1063,7 +1142,7 @@ fn assemble_pass<'d, E>(
             .is_some_and(|checks| checks.selected.is_none()),
     };
     let ResolvedTargets {
-        resolution: (mut model, mut ordered, entities, candidates, rejections),
+        resolution: (mut model, ordered, entities, candidates, rejections),
         mut expansion,
         rejected,
         roots,
@@ -1084,9 +1163,6 @@ fn assemble_pass<'d, E>(
     let selected = graph.as_ref().and_then(|checks| checks.selected);
     // Defaults and trait values can traverse mixin edges through @idRef.
     model.mixins = mixins::direct_parents(&parents);
-    for (_, aggregate) in &mut ordered {
-        aggregate.align_members(&model.shapes);
-    }
     let checked = check_expanded_enums(
         &mut model,
         &ordered,
@@ -1113,47 +1189,50 @@ fn assemble_pass<'d, E>(
         ((&sources.defaults, &checked), selected),
     );
     expansion.diagnostics.drain(..).try_for_each(&mut record)?;
-    let case_conflicts = validate_expansion(
-        &model,
-        &ordered,
-        (&expansion, &sources, &checked),
-        (&declarations, &rejected, selected),
-        graph.as_ref().map(|checks| &*checks.incomplete),
-        &mut record,
-    )?;
-    comparisons.into_iter().try_for_each(&mut record)?;
-    let service = validate_relationships(
-        &model,
-        &declarations,
-        (&entities, &parents, graph),
-        (&sources, &case_conflicts),
-        checked,
-        (&expansion, &rejected),
-        &mut record,
-    )?;
+    let ((case_conflicts, service), selectors_passed) =
+        model.with_selector_probe(findings, selected.is_none() && !blocked, || {
+            let case_conflicts = validate_expansion(
+                &model,
+                &ordered,
+                (&expansion, &sources, &checked),
+                (&declarations, &rejected, selected),
+                graph.as_ref().map(|checks| &*checks.incomplete),
+                &mut record,
+            )?;
+            comparisons.into_iter().try_for_each(&mut record)?;
+            let service = validate_relationships(
+                &model,
+                &declarations,
+                (&entities, &parents, graph),
+                (&sources, &case_conflicts),
+                checked,
+                (&expansion, &rejected),
+                &mut record,
+            )?;
+            Ok::<_, E>((case_conflicts, service))
+        })?;
     let repair = service.as_deref().filter(|_| !blocked && errors == 1);
     check_selectors_and_metadata(
-        &mut model,
+        model,
         files,
         &declarations,
         &sources,
         (&invalid, &case_conflicts),
-        repair,
+        (repair, selectors_passed),
         output,
-    )?;
-    Ok(model)
+    )
 }
 
 fn check_selectors_and_metadata<E>(
-    model: &mut Model,
+    mut model: Model,
     files: &[(&str, &Document)],
     declarations: &Declarations<'_>,
     sources: &ValidationSources,
     checks: (&selector::Rejected, &aggregate::MemberCaseConflicts<'_>),
-    repair: Option<&str>,
+    (repair, selectors_passed): (Option<&str>, bool),
     output: &mut Emit<'_, E>,
-) -> Result<(), E> {
-    if let Some(owner) = repair {
+) -> Result<AssembledModel, E> {
+    let selectors_checked = if let Some(owner) = repair {
         // Metadata errors also block repair. Keep their diagnostics last.
         let mut metadata = Vec::new();
         model.metadata = metadata::assemble_metadata(files, declarations, &mut |d| {
@@ -1164,13 +1243,26 @@ fn check_selectors_and_metadata<E>(
             .iter()
             .all(|d| d.severity() == Severity::Warning)
             .then_some(owner);
-        model.check_selectors(sources, declarations, checks, retry, output)?;
+        let _ = model.check_selectors(sources, declarations, checks, retry, false, output)?;
         metadata.into_iter().try_for_each(output)?;
+        false
     } else {
-        model.check_selectors(sources, declarations, checks, None, output)?;
+        // Selectors see shapes, traits and relationships, never file metadata.
+        let checked = model.check_selectors(
+            sources,
+            declarations,
+            checks,
+            None,
+            selectors_passed,
+            output,
+        )?;
         model.metadata = metadata::assemble_metadata(files, declarations, output)?;
-    }
-    Ok(())
+        checked
+    };
+    Ok(AssembledModel {
+        model,
+        selectors_checked,
+    })
 }
 
 struct TargetPass<'a, 'd> {
@@ -1235,9 +1327,25 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             expansion.locate_member_trait_diagnostics(declarations, rejected, &mut syntax);
             emit_file_diagnostics(source, document, syntax, emit)?;
         }
-        let (traits, _) = remaining.finish(&mut sources);
-        for (target, values) in traits {
-            model.traits.entry(target).or_default().extend(values);
+        let (mut traits, _) = remaining.finish(&mut sources);
+        // Move the smaller table into the larger one. Later applications
+        // still take precedence on targets with early relationship markers.
+        let swapped = traits.len() > model.traits.len();
+        if swapped {
+            std::mem::swap(&mut model.traits, &mut traits);
+        }
+        for (target, mut values) in traits {
+            match model.traits.entry(target) {
+                Entry::Vacant(entry) => {
+                    let _ = entry.insert(values);
+                }
+                Entry::Occupied(mut entry) => {
+                    if swapped {
+                        std::mem::swap(entry.get_mut(), &mut values);
+                    }
+                    entry.get_mut().extend(values);
+                }
+            }
         }
         drop(mixins::inherit_shape_traits(
             &mut model.traits,
@@ -1277,35 +1385,20 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 &roots.exclusions,
                 self.use_local,
             );
-            for (file_index, ((&(source, document), state), findings)) in self
-                .files
-                .iter()
-                .zip(self.states)
-                .zip(&mut roots.syntax)
-                .enumerate()
-            {
-                let mut file = state.resolver(
-                    file_index,
-                    source,
-                    declarations,
-                    &roots.traits,
-                    self.relationships,
-                );
-                file.local_file = self.use_local.then_some(file_index);
-                file.resolve_shapes(
-                    document,
-                    &mut resolver,
-                    &mut roots.sources.io_uses,
-                    findings,
-                );
-            }
+            self.resolve_files(
+                declarations,
+                &roots.traits,
+                &mut roots.syntax,
+                &mut roots.sources.io_uses,
+                &mut resolver,
+            );
             // Settle targets before merging local annotations and independent applies.
             let mut rejected = std::mem::take(&mut resolver.rejected_overrides);
             roots.sources.member_target_failures =
                 std::mem::take(&mut resolver.member_target_failures);
             let contributions = std::mem::take(&mut resolver.contributions);
             let mut resolution = resolver.finish();
-            let (model, _, _, candidates, rejections) = &mut resolution;
+            let (model, ordered, _, candidates, rejections) = &mut resolution;
             model.traits.append(&mut roots.traits);
             let local_mixins = mixins::LocalMixins::build(
                 model,
@@ -1351,12 +1444,33 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 self.relationships.invalidate();
                 continue;
             }
+            for (_, aggregate) in ordered {
+                aggregate.align_members(&model.shapes);
+            }
             return ResolvedTargets {
                 resolution,
                 expansion,
                 rejected,
                 roots,
             };
+        }
+    }
+
+    fn resolve_files(
+        &self,
+        declarations: &Declarations<'d>,
+        traits: &BTreeMap<String, Traits>,
+        syntax: &mut [Vec<Diagnostic>],
+        io_uses: &mut operation::IoUses,
+        resolver: &mut target::Resolver<'d, '_, '_>,
+    ) {
+        for (file_index, ((&(source, document), state), findings)) in
+            self.files.iter().zip(self.states).zip(syntax).enumerate()
+        {
+            let mut file =
+                state.resolver(file_index, source, declarations, traits, self.relationships);
+            file.local_file = self.use_local.then_some(file_index);
+            file.resolve_shapes(document, resolver, io_uses, findings);
         }
     }
 }
@@ -1544,6 +1658,9 @@ struct FileResolver<'a, 'd> {
     declarations: &'a Declarations<'d>,
     traits: &'a BTreeMap<String, Traits>,
     relationships: &'a traits::Relationships<'a>,
+    // Imports, local declarations and relationship markers are fixed for
+    // one file in one resolution round. Failures always need their own span.
+    member_targets: std::cell::RefCell<HashMap<(&'d str, bool, bool), String>>,
 }
 
 impl Scope<'_> {
@@ -1565,7 +1682,7 @@ impl<'d> FileResolver<'_, 'd> {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         for shape in top_level_shapes(document) {
-            let id = format!("{}#{}", self.state.namespace, shape.name.value);
+            let id = [self.state.namespace, "#", &shape.name.value].concat();
             if matches!(shape.kind, ShapeKind::Operation { .. })
                 && !is_indexed_declaration(self.declarations.get(&id), self.file_index, shape)
             {
@@ -1587,8 +1704,8 @@ impl<'d> FileResolver<'_, 'd> {
     ) {
         let applications = traits::Applications::collect(
             self.file_index,
-            (self.source, document),
-            self.state.scope(),
+            document,
+            self.state,
             (self.declarations, Some(local_mixins)),
             (early, false),
             diagnostics,
@@ -1658,11 +1775,15 @@ impl<'d> FileResolver<'_, 'd> {
 
     fn resolve_member_target(
         &self,
-        text: &SpannedText,
+        text: &'d SpannedText,
         is_absolute: bool,
         is_inline_leaf: bool,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<String, target::MemberTargetFailure> {
+        let spelling = (text.value.as_str(), is_absolute, is_inline_leaf);
+        if let Some(target) = self.member_targets.borrow().get(&spelling) {
+            return Ok(target.clone());
+        }
         let namespace = self.state.namespace;
         let (target, root, import) = if is_absolute {
             (
@@ -1687,8 +1808,8 @@ impl<'d> FileResolver<'_, 'd> {
         let rejected = |kind| (kind, target::MemberTargetFailure::Rejected);
         let (kind, failure) = match root.filter(|_| !is_member_id(&target)) {
             Some(_)
-                if self.has_trait(&target, "smithy.api#private")
-                    && target.split_once('#').map(|(ns, _)| ns) != Some(namespace) =>
+                if target.split_once('#').map(|(ns, _)| ns) != Some(namespace)
+                    && self.has_trait(&target, operation::PRIVATE) =>
             {
                 rejected(DiagnosticKind::UnknownTarget(target))
             }
@@ -1705,7 +1826,14 @@ impl<'d> FileResolver<'_, 'd> {
             {
                 rejected(DiagnosticKind::InvalidMemberTarget(target))
             }
-            Some(_) => return Ok(target),
+            Some(_) => {
+                drop(
+                    self.member_targets
+                        .borrow_mut()
+                        .insert(spelling, target.clone()),
+                );
+                return Ok(target);
+            }
             None if prelude::lookup(&target).is_some() => {
                 rejected(DiagnosticKind::UnknownTarget(target))
             }

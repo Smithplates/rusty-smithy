@@ -153,13 +153,15 @@ fn scan_non_trivia(rest: &str, allow_tags: bool) -> (Kind, usize) {
     match rest.chars().next() {
         Some('-' | '0'..='9') => scan_number(rest, allow_tags),
         Some('a'..='z' | 'A'..='Z' | '_') => {
-            let len = identifier_prefix(rest).len();
-            let kind = if crate::is_valid_identifier(&rest[..len]) {
-                Kind::Identifier
-            } else {
+            // The first byte is not a digit and the prefix contains only
+            // identifier bytes. Only an all-underscore token is invalid.
+            let prefix = identifier_prefix(rest);
+            let kind = if prefix.trim_start_matches('_').is_empty() {
                 Kind::Invalid
+            } else {
+                Kind::Identifier
             };
-            (kind, len)
+            (kind, prefix.len())
         }
         Some('.') => (Kind::Dot, 1),
         Some('#') => (Kind::Hash, 1),

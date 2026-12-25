@@ -4,7 +4,7 @@ use std::fmt::Write;
 use rusty_smithy_ast::{EnumKind, SimpleType};
 use rusty_smithy_interpreter::{
     ENUM_VALUE, EntityRef, MemberIter, MetadataValue, Model, ModelVisitor, OperationRef,
-    ResolvedOperation,
+    ResolvedOperation, Traits,
 };
 
 use crate::{Field, Fields, validate_for_write};
@@ -23,15 +23,36 @@ const METADATA_FALLBACK_FILE: &str = "model-metadata.smithy";
 /// Returns an error if the model fails serialization validation.
 pub fn to_idl(model: &Model) -> Result<BTreeMap<String, String>, String> {
     validate_for_write(model)?;
+    write_documents(model, None)
+}
+
+#[derive(Default)]
+pub(crate) struct MemberApplies {
+    pub before: Vec<(String, Traits)>,
+    pub after: Vec<(String, Traits)>,
+}
+
+pub(crate) fn write_documents(
+    model: &Model,
+    applies: Option<&MemberApplies>,
+) -> Result<BTreeMap<String, String>, String> {
     let mut writer = IdlWriter {
         namespaces: BTreeMap::new(),
         metadata: Vec::new(),
         model,
+        joint_assembly: applies.is_some(),
     };
+    if let Some(applies) = applies {
+        writer.member_applies(&applies.before)?;
+    }
     model.visit_introduced_bindings(&mut writer)?;
+    if let Some(applies) = applies {
+        writer.member_applies(&applies.after)?;
+    }
     let mut files = BTreeMap::new();
     for (namespace, mut shapes) in writer.namespaces {
-        shapes.sort_unstable_by(|(left, _), (right, _)| crate::compare_ids(left, right));
+        // Keep applies on their original side of the declaring shape.
+        shapes.sort_by(|(left, _), (right, _)| crate::compare_ids(left, right));
         let mut file = format!("{HEADER}namespace {namespace}\n");
         for (_, declaration) in shapes {
             file.push_str(&declaration);
@@ -58,11 +79,24 @@ struct IdlWriter<'a> {
     namespaces: BTreeMap<&'a str, Vec<(&'a str, String)>>,
     metadata: Vec<(&'a str, String)>,
     model: &'a Model,
+    joint_assembly: bool,
 }
 
 fn node_text(value: &MetadataValue) -> Result<String, String> {
     // Resolved JSON node syntax is also valid IDL; references stay quoted.
     serde_json::to_string(&crate::json::JsonNode::<false>(value)).map_err(|error| error.to_string())
+}
+
+fn write_applies<'a>(
+    output: &mut String,
+    target: &str,
+    traits: impl IntoIterator<Item = (&'a String, &'a MetadataValue)>,
+) -> Result<(), String> {
+    for (key, value) in traits {
+        writeln!(output, "apply {target} @{key}({})", node_text(value)?)
+            .expect("writing to a String cannot fail");
+    }
+    Ok(())
 }
 
 fn write_traits<'a>(
@@ -82,6 +116,24 @@ fn write_traits<'a>(
 }
 
 impl<'a> IdlWriter<'a> {
+    fn member_applies(&mut self, applies: &'a [(String, Traits)]) -> Result<(), String> {
+        for (target, traits) in applies {
+            let (namespace, member) = target
+                .split_once('#')
+                .ok_or_else(|| format!("expected absolute member ID: {target}"))?;
+            let (owner, _) = member
+                .split_once('$')
+                .ok_or_else(|| format!("expected member ID: {target}"))?;
+            let mut statement = String::from("\n");
+            write_applies(&mut statement, target, traits)?;
+            self.namespaces
+                .entry(namespace)
+                .or_default()
+                .push((owner, statement));
+        }
+        Ok(())
+    }
+
     fn write_fields(
         &mut self,
         id: &'a str,
@@ -175,6 +227,7 @@ impl<'a> ModelVisitor<'a> for IdlWriter<'a> {
         members: MemberIter<'a>,
     ) -> Result<(), Self::Error> {
         let model = self.model;
+        let joint_assembly = self.joint_assembly;
         let declaration = self.start_shape(id, keyword)?;
         let assignment = EnumKind::from_keyword(keyword).map(|_| ENUM_VALUE);
         let mut applications = String::new();
@@ -185,10 +238,7 @@ impl<'a> ModelVisitor<'a> for IdlWriter<'a> {
                 .filter(|(member, _)| model.is_inherited_member(id, &member.name))
             {
                 let target = format!("{id}${}", member.name);
-                for (key, value) in model.introduced_traits(&target) {
-                    writeln!(applications, "apply {target} @{key}({})", node_text(value)?)
-                        .expect("writing to a String cannot fail");
-                }
+                write_applies(&mut applications, &target, model.introduced_traits(&target))?;
             }
         }
         for (member, traits) in members.declarations() {
@@ -205,12 +255,13 @@ impl<'a> ModelVisitor<'a> for IdlWriter<'a> {
             )?;
             write!(declaration, "    {}", member.name).expect("writing to a String cannot fail");
             if let Some(key) = assignment {
-                let value = traits
-                    .and_then(|t| t.get(key))
-                    .ok_or_else(|| format!("missing enum value for {id}${}", member.name))?;
-                if !model.is_inferred_enum_value(&format!("{id}${}", member.name)) {
-                    write!(declaration, " = {}", node_text(value)?)
-                        .expect("writing to a String cannot fail");
+                if let Some(value) = traits.and_then(|t| t.get(key)) {
+                    if !model.is_inferred_enum_value(&format!("{id}${}", member.name)) {
+                        write!(declaration, " = {}", node_text(value)?)
+                            .expect("writing to a String cannot fail");
+                    }
+                } else if keyword != "enum" && !joint_assembly {
+                    return Err(format!("missing enum value for {id}${}", member.name));
                 }
             } else {
                 write!(declaration, ": {}", member.target)

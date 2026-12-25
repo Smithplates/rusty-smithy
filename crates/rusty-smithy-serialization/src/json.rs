@@ -1,18 +1,118 @@
 //! Smithy JSON AST interchange for the supported model subset.
 
 use std::collections::HashSet;
+use std::sync::OnceLock;
 use std::{fmt, io};
 
-use rusty_smithy_interpreter::Model;
+use rusty_smithy_interpreter::{AssembledModel, Model};
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
 mod decode;
 mod encode;
+pub use decode::{JsonModelReport, inspect_json_ast, json_ast_to_idl};
 pub(crate) use encode::{JsonNode, sort_metadata_keys};
 
 const VERSION: &str = "2.0";
+
+/// Immutable model with validation evidence from assembly or JSON inspection.
+#[derive(Debug)]
+pub struct ModelSnapshot {
+    source: Source,
+    checked: OnceLock<Result<(), String>>,
+}
+
+#[derive(Debug)]
+enum Source {
+    Assembly(AssembledModel),
+    Inspected(JsonModelReport),
+}
+
+impl From<AssembledModel> for ModelSnapshot {
+    fn from(model: AssembledModel) -> Self {
+        Self::new(Source::Assembly(model))
+    }
+}
+
+impl ModelSnapshot {
+    fn new(source: Source) -> Self {
+        Self {
+            source,
+            checked: OnceLock::new(),
+        }
+    }
+
+    /// Inspect projected JSON, retaining semantic failures for diagnostics.
+    ///
+    /// # Errors
+    /// Fails when decoding or composition cannot produce an inspectable model.
+    pub fn inspect(json: &str) -> Result<Self, String> {
+        inspect_json_ast(json).map(|report| Self::new(Source::Inspected(report)))
+    }
+
+    /// First semantic failure reported by JSON inspection, if any.
+    #[must_use]
+    pub fn error(&self) -> Option<&str> {
+        match &self.source {
+            Source::Assembly(_) => None,
+            Source::Inspected(report) => report.error.as_deref(),
+        }
+    }
+
+    /// Borrow the effective model, including invalid projections.
+    #[must_use]
+    pub fn model(&self) -> &Model {
+        match &self.source {
+            Source::Assembly(assembled) => assembled.model(),
+            Source::Inspected(report) => &report.model,
+        }
+    }
+
+    /// Discard validation evidence and take the mutable model.
+    #[must_use]
+    pub fn into_model(self) -> Model {
+        match self.source {
+            Source::Assembly(assembled) => assembled.into_model(),
+            Source::Inspected(report) => report.model,
+        }
+    }
+
+    /// Write the same compact AST as [`to_json_ast`].
+    ///
+    /// # Errors
+    /// Reports invalid models and encoding failures.
+    pub fn to_json_ast(&self) -> Result<String, String> {
+        encode_validated(self.checked_model()?)
+    }
+
+    /// Write the same AST with two-space indentation and no trailing newline.
+    ///
+    /// # Errors
+    /// Reports invalid models and encoding failures.
+    pub fn to_pretty_json_ast(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(&encode::prepare(self.checked_model()?)?)
+            .map_err(|error| error.to_string())
+    }
+
+    fn checked_model(&self) -> Result<&Model, String> {
+        self.checked.get_or_init(|| self.validate()).clone()?;
+        Ok(self.model())
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let model = self.model();
+        model.validate_mixins().map_err(|error| error.to_string())?;
+        match &self.source {
+            Source::Assembly(assembled) => {
+                crate::validate_model(crate::ValidationInput::Assembled(assembled), &[])
+            }
+            // Decoding already ran validate_model with the additional empty
+            // apply targets. Only successful inspection proves the writer subset.
+            Source::Inspected(report) => report.error.clone().map_or(Ok(()), Err),
+        }
+    }
+}
 
 fn check_key(key: &str) -> Result<(), String> {
     if key == "$serde_json::private::RawValue" {
@@ -33,6 +133,11 @@ fn check_key(key: &str) -> Result<(), String> {
 /// Returns an error if the model is invalid or cannot be serialized.
 /// The raw JSON codec reserves the key `$serde_json::private::RawValue`.
 pub fn to_json_ast(model: &Model) -> Result<String, String> {
+    crate::validate_for_write(model)?;
+    encode_validated(model)
+}
+
+fn encode_validated(model: &Model) -> Result<String, String> {
     serde_json::to_string(&encode::prepare(model)?).map_err(|error| error.to_string())
 }
 
@@ -42,6 +147,7 @@ pub fn to_json_ast(model: &Model) -> Result<String, String> {
 ///
 /// Preserves write errors and reports invalid models as [`io::ErrorKind::InvalidData`].
 pub fn to_json_writer(writer: impl io::Write, model: &Model) -> io::Result<()> {
+    crate::validate_for_write(model).map_err(invalid_data)?;
     serde_json::to_writer(writer, &encode::prepare(model).map_err(invalid_data)?)
         .map_err(Into::into)
 }
@@ -119,9 +225,64 @@ impl<'de> Deserialize<'de> for InputObject<'de> {
 mod tests {
     use std::io::{self, ErrorKind};
 
-    use super::{from_json_ast, from_json_reader, to_json_ast, to_json_writer};
+    use super::{from_json_ast, from_json_reader, json_ast_to_idl, to_json_ast, to_json_writer};
     use rusty_smithy_interpreter::MetadataValue;
     use test_case::test_case;
+
+    #[test]
+    fn defers_external_targets_traits_and_mixin_overrides_to_assembly() {
+        let json = r#"{"smithy":"2","shapes":{
+            "ns#Child$x":{"type":"apply","traits":{"smithy.api#documentation":"override"}},
+            "ns#Child":{"type":"structure","mixins":[{"target":"dep#Base"}],
+                "traits":{"dep#note":"text"},"members":{"item":{"target":"dep#Item"}}}
+        }}"#;
+        assert!(from_json_ast(json).is_err());
+        let files = json_ast_to_idl(json).unwrap();
+        let child = rusty_smithy_parser::parse_document(&files["ns.smithy"]).unwrap();
+        let imports = rusty_smithy_parser::parse_document(
+            r#"$version: "2"
+namespace dep
+@trait
+string note
+string Item
+@mixin
+structure Base { x: String }
+"#,
+        )
+        .unwrap();
+        let model = rusty_smithy_interpreter::assemble(&[("child", &child), ("imports", &imports)])
+            .unwrap();
+        assert_eq!(model.mixins["ns#Child"], ["dep#Base"]);
+        assert_eq!(
+            model.traits["ns#Child"]["dep#note"],
+            MetadataValue::String("text".into())
+        );
+        assert_eq!(
+            model.traits["ns#Child$x"]["smithy.api#documentation"],
+            MetadataValue::String("override".into())
+        );
+        assert!(
+            model.shapes["ns#Child"]
+                .members()
+                .iter()
+                .any(|m| m.target == "dep#Item")
+        );
+    }
+
+    #[test_case(r#""ns#A\nstring B":{"type":"string"}"#, "invalid user shape ID"; "shape")]
+    #[test_case(r#""ns#A":{"type":"structure","members":{"x: String\ny":{"target":"dep#Item"}}}"#, "invalid member"; "member")]
+    #[test_case(r#""ns#A":{"type":"string","traits":{"dep#note\nstring B":{}}}"#, "invalid trait ID"; "trait")]
+    #[test_case(r#""ns#A":{"type":"string","mixins":[{"target":"dep#M]\nstring B"}]}"#, "absolute root shape ID"; "mixin")]
+    #[test_case(r#""ns#A":{"type":"operation","input":{"target":"dep#X}\nstring B"}}"#, "absolute root shape ID"; "operation")]
+    #[test_case(r#""ns#A":{"type":"resource","properties":{"x: String\ny":{"target":"dep#Item"}}}"#, "invalid resource field"; "resource property")]
+    #[test_case(r#""ns#A$x @required\nstring B":{"type":"apply","traits":{"dep#note":{}}}"#, "invalid apply target"; "apply")]
+    #[test_case(r#""ns#A$x":{"type":"apply"}"#, "empty apply"; "empty apply")]
+    #[test_case(r#""ns#A":{"type":"enum","members":{"X":{"target":"dep#Item"}}}"#, "expected smithy.api#Unit"; "discarded enum target")]
+    fn rejects_unsafe_declarations(entry: &str, reason: &str) {
+        let json = format!(r#"{{"smithy":"2","shapes":{{{entry}}}}}"#);
+        let error = json_ast_to_idl(&json).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
 
     #[test_case(r#"{"smithy.api#required":{},"smithy.api#\u0072equired":{}}"#, "duplicate key"; "duplicate trait")]
     #[test_case(r#"{"smithy.api#length":{"min":1,"min":2}}"#, "duplicate key"; "duplicate node key")]

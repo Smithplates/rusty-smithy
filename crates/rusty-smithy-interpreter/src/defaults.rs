@@ -8,9 +8,13 @@ use rusty_smithy_parser::is_valid_number;
 use crate::{
     CheckedEnums, Declaration, Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit,
     EnumValues, MetadataValue as Value, Model, ResolvedShape, SourceRange, ValidationSources,
-    aggregate::{Aggregate, Origin, TargetKinds, is_invalid_structure_default_kind},
+    aggregate::{
+        Aggregate, Origin, TargetKinds, is_invalid_structure_default_kind, member_spellings,
+    },
     enums::LocalWires,
-    metadata, mixins, prelude, schema, traits,
+    metadata, mixins, prelude, schema,
+    shape_id::set_member_id,
+    traits,
 };
 use mixins::{DefaultGroup, DefaultSelection};
 
@@ -36,7 +40,7 @@ pub(super) type Checks<'a, 'id> = (&'a Sources, &'a BTreeMap<&'id str, EnumValue
 
 #[derive(Default)]
 pub(super) struct Sources {
-    pub(super) locations: BTreeMap<String, SourceRange>,
+    pub(super) locations: BTreeMap<String, traits::Site>,
     pub(super) unresolved: HashSet<String>,
     pub(super) incomplete_mixins: HashSet<String>,
     local: Option<HashMap<String, LocalApplications>>,
@@ -58,7 +62,7 @@ type DeclarationSite<'a, 'd> = (usize, &'a Declaration<'d>);
 struct LocalDefault {
     value: Option<Value>,
     complete: bool,
-    location: SourceRange,
+    location: traits::Site,
     checked: Cell<bool>,
 }
 
@@ -138,7 +142,7 @@ impl Sources {
         id: &str,
         value: Option<&Value>,
         complete: bool,
-        location: &SourceRange,
+        location: &traits::Site,
     ) {
         if let Some(local) = &mut self.local {
             local
@@ -397,6 +401,7 @@ impl Model {
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let defaults = &sources.defaults;
+        let default_value = self.default_lookup();
         let mut cache = schema::ValidationCache::for_assembly(sources);
         let mut discarded = HashMap::new();
         for (id, key, evidence) in &sources.evidence {
@@ -453,7 +458,7 @@ impl Model {
                     if let Some(finding) = finding {
                         emit(Diagnostic {
                             kind: finding.into_kind(id),
-                            primary: evidence.origin.first.clone(),
+                            primary: evidence.origin.first.to_range(),
                             related: None,
                         })?;
                     }
@@ -462,21 +467,24 @@ impl Model {
             self.visit_defaults(
                 root,
                 defaults,
-                enum_values,
+                (enum_values, &default_value),
                 &mut cache,
                 Some(&sources.origins),
                 |index, id, finding| {
                     let kind = finding.into_kind(id);
-                    let primary = defaults.locations.get(id).cloned().unwrap_or_else(|| {
-                        let span = origin.member_name_span(&self.shapes[root], index);
-                        SourceRange::new(source, span)
-                    });
+                    let primary = defaults.locations.get(id).map_or_else(
+                        || {
+                            let span = origin.member_name_span(&self.shapes[root], index);
+                            SourceRange::new(source, span)
+                        },
+                        traits::Site::to_range,
+                    );
                     let related = if matches!(kind, Kind::DefaultMismatch(_)) {
                         index.and_then(|i| {
                             defaults
                                 .locations
                                 .get(&self.shapes[root].members()[i].target)
-                                .cloned()
+                                .map(traits::Site::to_range)
                         })
                     } else {
                         None
@@ -496,7 +504,10 @@ impl Model {
         &'a self,
         root: &str,
         sources: &Sources,
-        enum_values: &BTreeMap<&str, EnumValues<T>>,
+        (enum_values, default_value): (
+            &BTreeMap<&str, EnumValues<T>>,
+            &impl Fn(&str) -> Option<&'a Value>,
+        ),
         cache: &mut schema::ValidationCache<'a>,
         origins: Option<&traits::Origins>,
         mut report: impl FnMut(Option<usize>, &str, DefaultFinding<'a>) -> Result<(), E>,
@@ -504,8 +515,8 @@ impl Model {
         let shape = &self.shapes[root];
         // Aggregate validation owns forbidden aggregate and member locations.
         let namespace = mixins::namespace(root);
-        if !self.forbids_aggregate_default(shape, namespace, None)
-            && let Some(value) = self.default_value(root)
+        if let Some(value) = default_value(root)
+            && !self.forbids_aggregate_default(shape, namespace, None)
             && sources.can_check_value(root, cache)
             && !sources.checked_defaults.borrow().contains(root)
             && let Some(kind) = self.default_finding(
@@ -521,19 +532,22 @@ impl Model {
         let ResolvedShape::Structure(members) = shape else {
             return Ok(());
         };
-        let mut names = HashSet::new();
-        for (i, member) in members.iter().enumerate() {
-            if !names.insert(member.name.to_ascii_lowercase())
-                || member.target.is_empty()
+        let mut id = String::new();
+        for (i, (member, earlier)) in member_spellings(members).enumerate() {
+            if earlier.is_some() || member.target.is_empty() {
+                continue;
+            }
+            set_member_id(&mut id, root, &member.name);
+            if sources.checked_defaults.borrow().contains(&id) {
+                continue;
+            }
+            let value = default_value(&id);
+            let target_default = default_value(&member.target);
+            if (value.is_none() && target_default.is_none())
                 || self.is_invalid_structure_default_target(namespace, &member.target)
             {
                 continue;
             }
-            let id = format!("{root}${}", member.name);
-            if sources.checked_defaults.borrow().contains(&id) {
-                continue;
-            }
-            let value = self.default_value(&id);
             let finding = value
                 .filter(|_| sources.can_check_value(&id, cache))
                 .and_then(|value| {
@@ -563,7 +577,6 @@ impl Model {
                 }
             };
             // An invalid parent can hide an inherited default, so absence is uncertain.
-            let target_default = self.default_value(&member.target);
             let mismatch = (sources.is_effective_default_known(&id, cache)
                 && (value.is_some() || sources.is_inheritance_known(root, &id))
                 && sources.is_effective_default_known(&member.target, cache)
@@ -578,8 +591,20 @@ impl Model {
         Ok(())
     }
 
-    fn default_value(&self, id: &str) -> Option<&Value> {
-        self.schema_traits(id).get(ID)
+    // Most members and targets have no default. Index only effective
+    // applications, including nulls. A local trait set shadows the prelude.
+    fn default_lookup<'a>(&'a self) -> impl Fn(&str) -> Option<&'a Value> {
+        let values: HashMap<_, _> = self
+            .traits
+            .iter()
+            .filter_map(|(id, traits)| traits.get(ID).map(|value| (id.as_str(), value)))
+            .collect();
+        move |id| {
+            values.get(id).copied().or_else(|| {
+                let value = schema::prelude_traits(id)?.get(ID)?;
+                (!self.traits.contains_key(id)).then_some(value)
+            })
+        }
     }
 
     fn default_finding<'a, T>(
@@ -730,10 +755,10 @@ pub(super) fn check_occurrence<E>(
         )
     };
     check(root, root, None, emit)?;
-    let mut names = HashSet::new();
-    for (index, member) in definition.members().iter().enumerate() {
-        let id = format!("{root}${}", member.name);
-        if names.insert(member.name.to_ascii_lowercase()) {
+    let mut id = String::new();
+    for (index, (member, earlier)) in member_spellings(definition.members()).enumerate() {
+        if earlier.is_none() {
+            set_member_id(&mut id, root, &member.name);
             check(&id, &member.target, Some(index), emit)?;
         }
     }
@@ -751,7 +776,7 @@ struct Occurrence<'a, 'd, 'id> {
 struct DefaultTarget<'a> {
     keyword: &'static str,
     wires: Option<&'a EnumValues<usize>>,
-    required: Option<(&'a Value, Option<&'a SourceRange>)>,
+    required: Option<(&'a Value, Option<&'a traits::Site>)>,
 }
 
 impl Occurrence<'_, '_, '_> {
@@ -784,7 +809,7 @@ impl Occurrence<'_, '_, '_> {
         &self,
         target: &str,
         selected: Option<DeclarationSite<'_, '_>>,
-    ) -> Option<(&Value, Option<&SourceRange>)> {
+    ) -> Option<(&Value, Option<&traits::Site>)> {
         let (defaults, _) = self.checks;
         if let Some(site) = selected {
             if let GroupApplication::Known(local) = defaults.group_application(target, site.0, None)
@@ -812,7 +837,7 @@ impl Occurrence<'_, '_, '_> {
         if self.checks.0.locations.contains_key(id) {
             return None;
         }
-        self.model.default_value(id)
+        self.model.schema_traits(id).get(ID)
     }
 
     fn check<E>(
@@ -832,58 +857,59 @@ impl Occurrence<'_, '_, '_> {
         if is_canonical {
             let _ = defaults.checked_defaults.borrow_mut().insert(id.into());
         }
-        let mut report = |file, value: Option<&Value>, location: Option<&SourceRange>, complete| {
-            let selected = is_resolved
-                .then(|| self.select_target(target, file))
-                .flatten();
-            if forbids_default(
-                self.definition,
-                is_member,
-                selected.as_ref().map(|t| t.keyword),
-            ) {
-                if value.is_some() || location.is_some() {
-                    emit(Diagnostic {
-                        kind: Kind::InvalidDefaultTarget(id.to_owned()),
-                        primary: primary(),
-                        related: location.cloned(),
-                    })?;
-                }
-                return Ok(());
-            }
-            let Some(selected) = selected else {
-                return Ok(());
-            };
-            let site = || location.cloned().unwrap_or_else(&primary);
-            if let Some(kind) = self.model.find_default_value(
-                id,
-                target,
-                selected.keyword,
-                value,
-                (enum_values, selected.wires),
-            ) {
-                let is_warning = matches!(kind, Kind::InvalidBlobEncoding(_));
-                emit(Diagnostic {
-                    kind,
-                    primary: site(),
-                    related: None,
-                })?;
-                if !is_warning {
+        let mut report =
+            |file, value: Option<&Value>, location: Option<&traits::Site>, complete| {
+                let selected = is_resolved
+                    .then(|| self.select_target(target, file))
+                    .flatten();
+                if forbids_default(
+                    self.definition,
+                    is_member,
+                    selected.as_ref().map(|t| t.keyword),
+                ) {
+                    if value.is_some() || location.is_some() {
+                        emit(Diagnostic {
+                            kind: Kind::InvalidDefaultTarget(id.to_owned()),
+                            primary: primary(),
+                            related: location.map(traits::Site::to_range),
+                        })?;
+                    }
                     return Ok(());
                 }
-            }
-            if is_member
-                && complete
-                && let Some((required, related)) = selected.required
-                && let Some(kind) = member_default_mismatch(id, Some(required), value)
-            {
-                emit(Diagnostic {
-                    kind,
-                    primary: site(),
-                    related: related.cloned(),
-                })?;
-            }
-            Ok(())
-        };
+                let Some(selected) = selected else {
+                    return Ok(());
+                };
+                let site = || location.map_or_else(&primary, traits::Site::to_range);
+                if let Some(kind) = self.model.find_default_value(
+                    id,
+                    target,
+                    selected.keyword,
+                    value,
+                    (enum_values, selected.wires),
+                ) {
+                    let is_warning = matches!(kind, Kind::InvalidBlobEncoding(_));
+                    emit(Diagnostic {
+                        kind,
+                        primary: site(),
+                        related: None,
+                    })?;
+                    if !is_warning {
+                        return Ok(());
+                    }
+                }
+                if is_member
+                    && complete
+                    && let Some((required, related)) = selected.required
+                    && let Some(kind) = member_default_mismatch(id, Some(required), value)
+                {
+                    emit(Diagnostic {
+                        kind,
+                        primary: site(),
+                        related: related.map(traits::Site::to_range),
+                    })?;
+                }
+                Ok(())
+            };
         if is_complete
             && matches!(
                 defaults.group_application(id, self.owner.0, None),
@@ -968,11 +994,12 @@ impl CheckedEnums<'_> {
     pub fn validate_defaults(&self) -> Result<(), Kind> {
         let sources = Sources::default();
         let mut cache = schema::ValidationCache::default();
+        let default_value = self.model.default_lookup();
         for root in self.model.shapes.keys() {
             self.model.visit_defaults(
                 root,
                 &sources,
-                &self.values,
+                (&self.values, &default_value),
                 &mut cache,
                 None,
                 |_, _, finding| match finding {

@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
-use rusty_smithy_ast::{EnumKind, Lifecycle, SimpleType, is_valid_absolute_root_id};
+use rusty_smithy_ast::{
+    EnumKind, Lifecycle, SimpleType, is_valid_absolute_root_id, is_valid_identifier,
+};
 use rusty_smithy_interpreter::{
     DiagnosticKind, MetadataValue, Model, ResolvedMember, ResolvedOperation, ResolvedResource,
     ResolvedService, ResolvedShape, Traits, prelude,
@@ -9,8 +11,90 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::{InputObject, Object, VERSION};
+use crate::idl::MemberApplies;
 
 pub(super) fn read(json: &str) -> Result<Model, String> {
+    let report = inspect_json_ast(json)?;
+    if let Some(error) = report.error {
+        return Err(error);
+    }
+    Ok(report.model)
+}
+
+/// A decoded model and its first semantic error, for diagnostic plugins.
+#[derive(Debug)]
+pub struct JsonModelReport {
+    /// Expanded but not necessarily valid. Check `error` before generation.
+    pub model: Model,
+    /// Semantic validation failure, if any.
+    pub error: Option<String>,
+}
+
+/// Retain a broken projected model for diagnostics. Normal consumers should
+/// use [`crate::from_json_ast`], which rejects all validation failures.
+///
+/// # Errors
+/// Fails when decoding or composition cannot produce an inspectable model.
+pub fn inspect_json_ast(json: &str) -> Result<JsonModelReport, String> {
+    let (mut model, empty_applies) = decode(json, None)?;
+    let parents = std::mem::take(&mut model.mixins);
+    let model = model
+        .into_expanded_mixins(&parents)
+        .map_err(|e| e.to_string())?;
+    let error = crate::validate_model(crate::ValidationInput::Model(&model), &empty_applies).err();
+    Ok(JsonModelReport { model, error })
+}
+
+/// Convert a Smithy 2.x JSON AST to IDL documents for joint assembly.
+///
+/// References, traits and mixins can be defined in other documents. Assemble
+/// all returned documents together with those dependencies before use.
+///
+/// # Errors
+///
+/// Rejects malformed JSON AST syntax, invalid identifiers and declarations
+/// that cannot be represented in IDL, including empty member applies.
+pub fn json_ast_to_idl(json: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut applies = MemberApplies::default();
+    let (model, empty) = decode(json, Some(&mut applies))?;
+    if let Some(target) = empty.first() {
+        return Err(format!("cannot represent empty apply for {target} in IDL"));
+    }
+    for (id, shape) in &model.shapes {
+        let _ = crate::validate_names(id, shape)?;
+        if let ResolvedShape::Service(service) = shape {
+            for target in service.rename.keys() {
+                check_target(target)?;
+            }
+        }
+        for member in shape.members() {
+            if !is_valid_identifier(&member.name) {
+                return Err(format!("invalid member {id}${}", member.name));
+            }
+            if matches!(shape, ResolvedShape::Enum(..))
+                && member.target != rusty_smithy_interpreter::UNIT
+            {
+                return Err(format!(
+                    "expected smithy.api#Unit target for {id}${}",
+                    member.name
+                ));
+            }
+        }
+    }
+    for (target, _) in applies.before.iter().chain(&applies.after) {
+        if !target.split_once('$').is_some_and(|(root, name)| {
+            is_valid_absolute_root_id(root) && is_valid_identifier(name)
+        }) {
+            return Err(format!("invalid apply target {target:?}"));
+        }
+    }
+    crate::idl::write_documents(&model, Some(&applies))
+}
+
+fn decode(
+    json: &str,
+    mut separate_applies: Option<&mut MemberApplies>,
+) -> Result<(Model, Vec<String>), String> {
     let root: InputObject<'_> = parse(json)?;
     root.check_fields(&["smithy", "metadata", "shapes"])?;
     let version: String = root.require("smithy")?;
@@ -22,49 +106,49 @@ pub(super) fn read(json: &str) -> Result<Model, String> {
         metadata: root.read_nodes("metadata")?,
         ..Model::default()
     };
-    let mut parents = BTreeMap::new();
     let mut empty_applies = Vec::new();
     let mut applications = Vec::new();
     for (id, raw) in root.object_or_empty("shapes")?.0 {
         read_entry(
             raw.get(),
             &id,
-            &mut model.shapes,
-            &mut parents,
+            &mut model,
             &mut empty_applies,
             &mut applications,
+            separate_applies.as_deref_mut(),
         )
         .map_err(|error| format!("shape {id:?}: {error}"))?;
     }
     merge_applications(&mut model, applications)?;
-    let model = model
-        .into_expanded_mixins(&parents)
-        .map_err(|e| e.to_string())?;
-    crate::validate_model(&model, &empty_applies)?;
-    Ok(model)
+    Ok((model, empty_applies))
 }
 
 fn read_entry(
     json: &str,
     id: &str,
-    shapes: &mut BTreeMap<String, ResolvedShape>,
-    parents: &mut BTreeMap<String, Vec<String>>,
+    model: &mut Model,
     empty_applies: &mut Vec<String>,
     applications: &mut Vec<(String, Traits)>,
+    separate_applies: Option<&mut MemberApplies>,
 ) -> Result<(), String> {
     let shape: InputObject<'_> = parse(json)?;
     let kind: String = shape.require("type")?;
-    let has_traits = shape.read_traits(id, applications)?;
     if kind == "apply" {
         shape.check_fields(&["type", "traits"])?;
-        if !id.contains('$') {
+        let Some((owner, _)) = id.split_once('$') else {
             return Err("apply requires a member ID".into());
-        }
-        if !has_traits {
+        };
+        let destination = match separate_applies {
+            Some(applies) if model.shapes.contains_key(owner) => &mut applies.after,
+            Some(applies) => &mut applies.before,
+            None => applications,
+        };
+        if !shape.read_traits(id, destination)? {
             empty_applies.push(id.to_owned());
         }
         return Ok(());
     }
+    let _ = shape.read_traits(id, applications)?;
     if let Some(references) = shape.field::<Vec<InputObject<'_>>>("mixins")?
         && !references.is_empty()
     {
@@ -72,10 +156,10 @@ fn read_entry(
             .iter()
             .map(InputObject::reference)
             .collect::<Result<_, _>>()?;
-        drop(parents.insert(id.to_owned(), targets));
+        drop(model.mixins.insert(id.to_owned(), targets));
     }
     let resolved = read_shape(shape, &kind, id, applications)?;
-    drop(shapes.insert(id.to_owned(), resolved));
+    drop(model.shapes.insert(id.to_owned(), resolved));
     Ok(())
 }
 
@@ -179,12 +263,17 @@ fn read_target(
     member.check_fields(&["target", "traits"])?;
     let _ = member.read_traits(id, applications)?;
     let target: String = member.require("target")?;
-    if !is_valid_absolute_root_id(&target) {
+    check_target(&target)?;
+    Ok(target)
+}
+
+fn check_target(target: &str) -> Result<(), String> {
+    if !is_valid_absolute_root_id(target) {
         return Err(format!(
             "expected absolute root shape ID for target, got {target:?}"
         ));
     }
-    Ok(target)
+    Ok(())
 }
 
 fn merge_applications(
@@ -298,7 +387,9 @@ impl<'a> InputObject<'a> {
 
     fn reference(&self) -> Result<String, String> {
         self.check_fields(&["target"])?;
-        self.require("target")
+        let target: String = self.require("target")?;
+        check_target(&target)?;
+        Ok(target)
     }
 
     fn read_nodes(&self, field: &str) -> Result<BTreeMap<String, MetadataValue>, String> {
@@ -319,6 +410,9 @@ impl<'a> InputObject<'a> {
         applications: &mut Vec<(String, Traits)>,
     ) -> Result<bool, String> {
         let values = self.read_nodes("traits")?;
+        if let Some(id) = values.keys().find(|id| !is_valid_absolute_root_id(id)) {
+            return Err(format!("invalid trait ID {id} on {target}"));
+        }
         if values.is_empty() {
             return Ok(false);
         }

@@ -19,5 +19,6 @@ mod reconcile;
 mod resolution;
 mod selectors;
 mod shapes;
+mod snapshots;
 mod traits;
 mod versions;

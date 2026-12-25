@@ -1,12 +1,17 @@
-use std::cell::RefCell;
+mod map;
+
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::convert::Infallible;
+use std::ops::Range;
+use std::rc::Rc;
 
 use rusty_smithy_ast::{
     Document, EnumKind, Node, NodeKind, Shape, ShapeKind, SpannedText, StatementKind, Target, Trait,
 };
 use rusty_smithy_parser::is_valid_number;
 
+pub(super) use self::map::TraitMap;
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, FileState,
     MetadataValue as Value, Scope, SourceRange, TRAIT_ID, Traits, ValidationSources, defaults,
@@ -19,7 +24,7 @@ use crate::{
     shape_id,
 };
 
-pub(super) type MixinLocations = BTreeMap<String, (usize, SourceRange)>;
+pub(super) type MixinLocations = BTreeMap<String, (usize, Site)>;
 pub(super) type EarlyRoots<'a> = HashMap<&'a str, EarlyTraits>;
 
 #[derive(Default)]
@@ -49,7 +54,7 @@ fn forbidden_trait_definition_kind(target: &str, declarations: &Declarations<'_>
     }
 }
 
-type ApplicationValues = BTreeMap<String, BTreeMap<String, (Value, Origin)>>;
+type ApplicationValues = BTreeMap<String, TraitMap<(Value, Origin)>>;
 
 #[derive(Default)]
 pub(super) struct Applications {
@@ -60,7 +65,7 @@ pub(super) struct Applications {
     mixin_locations: MixinLocations,
 }
 
-pub(super) type Origins = BTreeMap<String, BTreeMap<String, Origin>>;
+pub(super) type Origins = BTreeMap<String, TraitMap<Origin>>;
 
 pub(super) struct TraitEvidence {
     pub node: LoweredNode,
@@ -68,7 +73,7 @@ pub(super) struct TraitEvidence {
 }
 
 impl TraitEvidence {
-    fn rejected(value: Value, location: SourceRange, file_index: usize) -> Self {
+    fn rejected(value: Value, location: Site, file_index: usize) -> Self {
         Self {
             node: LoweredNode {
                 value,
@@ -190,31 +195,54 @@ impl ArrayEvidence {
     }
 }
 
+// Share one source name across all trait applications in a file, including
+// inherited sites. Only diagnostics need an owned string in a SourceRange.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Site {
+    source: Rc<str>,
+    span: Range<usize>,
+}
+
+impl FileState<'_> {
+    fn site(&self, span: &Range<usize>) -> Site {
+        Site {
+            source: Rc::clone(self.shared_source.get_or_init(|| self.source.into())),
+            span: span.clone(),
+        }
+    }
+}
+
+impl Site {
+    pub(super) fn to_range(&self) -> SourceRange {
+        SourceRange::new(&self.source, &self.span)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Origin {
-    pub first: SourceRange,
+    pub first: Site,
     pub order: (usize, usize),
     pub is_synthetic: bool,
     pub is_inherited: bool,
     // Inherited values and values covered by combined evidence keep their sites.
     pub check_retained_value: bool,
     // Starting element of each subsequent array application.
-    appended: Vec<(usize, SourceRange)>,
+    appended: Vec<(usize, Site)>,
 }
 
 impl Origin {
-    fn conflict(&self, target: &str, id: &str, location: &SourceRange) -> Diagnostic {
+    fn conflict(&self, target: &str, id: &str, location: &Site) -> Diagnostic {
         Diagnostic {
             kind: Kind::TraitConflict {
                 target: target.into(),
                 trait_id: id.into(),
             },
-            primary: location.clone(),
-            related: Some(self.first.clone()),
+            primary: location.to_range(),
+            related: Some(self.first.to_range()),
         }
     }
 
-    fn new(first: SourceRange, file_index: usize, is_synthetic: bool) -> Self {
+    fn new(first: Site, file_index: usize, is_synthetic: bool) -> Self {
         let order = (file_index, first.span.start);
         Self {
             first,
@@ -241,7 +269,7 @@ impl Origin {
         &mut self,
         previous: &mut Value,
         value: Value,
-        location: &SourceRange,
+        location: &Site,
         kind: &str,
     ) -> Result<(), Value> {
         let start = match (&*previous, &value) {
@@ -259,13 +287,14 @@ impl Origin {
         Ok(())
     }
 
-    pub(super) fn location(&self, index: Option<usize>) -> &SourceRange {
+    pub(super) fn location(&self, index: Option<usize>) -> SourceRange {
         let end = self
             .appended
             .partition_point(|(start, _)| Some(*start) <= index);
         end.checked_sub(1)
             .and_then(|i| self.appended.get(i))
             .map_or(&self.first, |(_, location)| location)
+            .to_range()
     }
 }
 
@@ -274,7 +303,7 @@ pub(super) struct Application {
     pub(super) id: String,
     value: ApplicationValue,
     pub(super) is_apply: bool,
-    location: SourceRange,
+    location: Site,
     kind: &'static str,
     is_user_trait_reference: bool,
 }
@@ -296,8 +325,7 @@ impl ApplicationValue {
 }
 
 struct File<'a> {
-    source: &'a str,
-    scope: Scope<'a>,
+    state: &'a FileState<'a>,
     declarations: &'a Declarations<'a>,
     selection: Option<(&'a EarlyTraits, bool)>,
 }
@@ -316,10 +344,17 @@ impl Application {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum Marker {
+    #[default]
+    Unchecked,
+    Checked(Option<operation::TraitValue>),
+}
+
 #[derive(Default)]
 struct Candidates<'a> {
     annotations: Vec<(&'a [Trait], Scope<'a>)>,
-    effective: RefCell<BTreeMap<String, Option<operation::TraitValue>>>,
+    effective: [Cell<Marker>; operation::ELISION_MARKERS.len() + 2],
 }
 
 impl<'a> Candidates<'a> {
@@ -344,7 +379,7 @@ impl<'a> Candidates<'a> {
 
 #[derive(Default)]
 pub(super) struct Relationships<'a> {
-    candidates: BTreeMap<String, Candidates<'a>>,
+    candidates: HashMap<String, Candidates<'a>>,
 }
 
 impl<'a> Relationships<'a> {
@@ -375,11 +410,11 @@ impl<'a> Relationships<'a> {
             |traits| !traits.is_empty(),
             |root| {
                 let Ok(root) = root else { return };
-                if shape_id::is_member_id(&root.id) {
+                if shape_id::is_member_id(root.id) {
                     return;
                 }
                 self.candidates
-                    .entry(root.id)
+                    .entry(root.id.to_owned())
                     .or_default()
                     .annotations
                     .push((root.traits, scope));
@@ -408,7 +443,9 @@ impl<'a> Relationships<'a> {
 
     pub(super) fn invalidate(&self) {
         for candidate in self.candidates.values() {
-            candidate.effective.borrow_mut().clear();
+            for slot in &candidate.effective {
+                slot.set(Marker::Unchecked);
+            }
         }
     }
 
@@ -418,15 +455,24 @@ impl<'a> Relationships<'a> {
         id: &str,
         declarations: &Declarations<'_>,
     ) -> Option<operation::TraitValue> {
-        if declarations.get(target).and_then(|decl| decl.io_marker) == Some(id) {
+        if operation::is_io(|marker| marker == id)
+            && declarations.get(target).and_then(|decl| decl.io_marker) == Some(id)
+        {
             return Some(operation::TraitValue::Object);
         }
         let candidates = self.candidates.get(target)?;
         if id == TRAIT_ID && forbidden_trait_definition_kind(target, declarations).is_some() {
             return None;
         }
-        if let Some(value) = candidates.effective.borrow().get(id) {
-            return *value;
+        // Only the relationship markers are queried repeatedly. Cache misses
+        // as well as hits without an owned string or map node per marker.
+        let slot = operation::ELISION_MARKERS
+            .into_iter()
+            .chain([operation::ERROR, MIXIN])
+            .position(|marker| marker == id)
+            .map(|i| &candidates.effective[i]);
+        if let Some(Marker::Checked(value)) = slot.map(Cell::get) {
+            return value;
         }
         // These prelude traits retain the first resolvable value. Lowering and
         // conflict diagnostics belong to the ordinary, source-ordered pass.
@@ -447,7 +493,9 @@ impl<'a> Relationships<'a> {
                 }
                 Some(operation::TraitValue::of_node(id, node))
             });
-        let _ = candidates.effective.borrow_mut().insert(id.into(), value);
+        if let Some(slot) = slot {
+            slot.set(Marker::Checked(value));
+        }
         value
     }
 }
@@ -564,10 +612,17 @@ impl Applications {
             kind,
             ..
         } = application;
+        let appendable = matches!(*kind, "list" | "set");
+        if !appendable
+            && self.incomplete.is_empty()
+            && matches!(value, ApplicationValue::Complete(_))
+        {
+            return None;
+        }
         let retained = self.values.get(target).and_then(|ids| ids.get(id));
         // Appendable arrays agree regardless of their contents. Their root
         // kind is still known even when every contribution has gaps.
-        if matches!(*kind, "list" | "set")
+        if appendable
             && retained.is_none()
             && let Some(array) = self.arrays.get(target).and_then(|ids| ids.get(id))
             && !matches!(value.known_root()?, Value::Array(_))
@@ -576,7 +631,7 @@ impl Applications {
         }
         let (evidence, witness) = match value {
             ApplicationValue::Partial(node) if !node.malformed => {
-                if matches!(*kind, "list" | "set") && matches!(node.value, Value::Array(_)) {
+                if appendable && matches!(node.value, Value::Array(_)) {
                     if let Some((previous, origin)) = retained {
                         return (!matches!(previous, Value::Array(_))).then_some(origin);
                     }
@@ -653,7 +708,7 @@ impl Applications {
             let _ = entry.insert((file_index, location.clone()));
             diagnostics.push(Diagnostic {
                 kind: crate::mixins::member_marker_error(target),
-                primary: location.clone(),
+                primary: location.to_range(),
                 related: None,
             });
         }
@@ -669,7 +724,7 @@ impl Applications {
         {
             diagnostics.push(Diagnostic {
                 kind,
-                primary: location.clone(),
+                primary: location.to_range(),
                 related: None,
             });
         }
@@ -721,6 +776,7 @@ impl Applications {
     pub(super) fn seed_io_markers(
         &mut self,
         declarations: &Declarations<'_>,
+        files: &[FileState<'_>],
         early: &EarlyRoots<'_>,
         remaining: &mut Self,
     ) {
@@ -739,7 +795,11 @@ impl Applications {
                     marker.into(),
                     (
                         Value::Object(BTreeMap::new()),
-                        Origin::new(declaration.name_range(), declaration.file_index, true),
+                        Origin::new(
+                            files[declaration.file_index].site(&declaration.shape.name.span),
+                            declaration.file_index,
+                            true,
+                        ),
                     ),
                 ));
             }
@@ -748,28 +808,27 @@ impl Applications {
 
     pub(super) fn collect(
         file_index: usize,
-        (source, document): (&str, &Document),
-        scope: Scope<'_>,
+        document: &Document,
+        state: &FileState<'_>,
         (declarations, local_mixins): (&Declarations<'_>, Option<&LocalMixins<'_>>),
         (early, preparing): (&EarlyRoots<'_>, bool),
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Vec<Application> {
         let file = File {
-            source,
-            scope,
+            state,
             declarations,
             selection: None,
         };
         let mut applications = Vec::new();
         visit_roots(
             file_index,
-            (source, document),
-            scope,
+            (state.source, document),
+            state.scope(),
             (declarations, local_mixins),
             |_| true,
             |root| match root {
                 Ok(RootApplication { id, shape, traits }) => {
-                    let selection = early.get(id.as_str());
+                    let selection = early.get(id);
                     if !preparing || selection.is_some() {
                         let start = applications.len();
                         File {
@@ -777,7 +836,7 @@ impl Applications {
                             ..file
                         }
                         .attach(
-                            &id,
+                            id,
                             shape.and_then(|s| s.annotations.documentation.as_ref()),
                             traits,
                             None,
@@ -791,7 +850,7 @@ impl Applications {
                         }
                     }
                     if !preparing && let Some(shape) = shape {
-                        file.attach_members(&id, shape, &mut applications, diagnostics);
+                        file.attach_members(id, shape, &mut applications, diagnostics);
                     }
                 }
                 Err(diagnostic) => {
@@ -820,7 +879,7 @@ impl Applications {
         ) {
             diagnostics.push(Diagnostic {
                 kind,
-                primary: evidence.origin.first,
+                primary: evidence.origin.first.to_range(),
                 related: None,
             });
         } else if let Value::Array(items) = &evidence.node.value
@@ -905,43 +964,61 @@ impl Applications {
                 }
                 continue;
             };
-            let value = crate::normalize_trait_value(&id, value);
-            match self.values.entry(target.clone()).or_default().entry(id) {
-                Entry::Vacant(entry) => {
-                    if entry.key() == MIXIN && !shape_id::is_member_id(&target) {
-                        drop(
-                            self.mixin_locations
-                                .insert(target, (file_index, location.clone())),
-                        );
-                    }
-                    let _ = entry.insert((value, Origin::new(location, file_index, false)));
-                }
-                Entry::Occupied(mut entry) => {
-                    let (previous, origin) = entry.get_mut();
-                    if origin.is_synthetic && *previous == value {
-                        *origin = Origin::new(location, file_index, false);
-                    } else if let Err(value) = origin.merge(previous, value, &location, kind) {
-                        if entry.key() == MIXIN {
-                            sources.dispute_exports(&target, Some((&entry.get().0, &value)));
-                        }
-                        let conflict = entry.get().1.conflict(&target, entry.key(), &location);
-                        if entry.key() != ENUM_VALUE
-                            || sources.defaults.enum_wires.remember_finding(&conflict)
-                        {
-                            diagnostics.push(conflict);
-                        }
-                        sources.dispute_trait(entry.key(), target.clone());
-                        let id = entry.key().clone();
-                        self.record_rejected(
-                            target,
-                            id,
-                            TraitEvidence::rejected(value, location, file_index),
-                            sources,
-                            diagnostics,
-                        );
-                    }
-                }
+            self.merge_value(
+                (target, id, value),
+                (file_index, location, kind),
+                sources,
+                diagnostics,
+            );
+        }
+    }
+
+    fn merge_value(
+        &mut self,
+        (target, id, value): (String, String, Value),
+        (file_index, location, kind): (usize, Site, &str),
+        sources: &mut ValidationSources,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let value = crate::normalize_trait_value(&id, value);
+        let mut owner = match self.values.entry(target) {
+            Entry::Vacant(entry) => entry.insert_entry(TraitMap::default()),
+            Entry::Occupied(entry) => entry,
+        };
+        let Some((previous, origin)) = owner.get_mut().get_mut(&id) else {
+            if id == MIXIN && !shape_id::is_member_id(owner.key()) {
+                drop(
+                    self.mixin_locations
+                        .insert(owner.key().clone(), (file_index, location.clone())),
+                );
             }
+            drop(
+                owner
+                    .get_mut()
+                    .insert(id, (value, Origin::new(location, file_index, false))),
+            );
+            return;
+        };
+        if origin.is_synthetic && *previous == value {
+            *origin = Origin::new(location, file_index, false);
+        } else if let Err(value) = origin.merge(previous, value, &location, kind) {
+            let target = owner.key().clone();
+            let (previous, origin) = owner.get().get(&id).expect("retained application");
+            if id == MIXIN {
+                sources.dispute_exports(&target, Some((previous, &value)));
+            }
+            let conflict = origin.conflict(&target, &id, &location);
+            if id != ENUM_VALUE || sources.defaults.enum_wires.remember_finding(&conflict) {
+                diagnostics.push(conflict);
+            }
+            sources.dispute_trait(&id, target.clone());
+            self.record_rejected(
+                target,
+                id,
+                TraitEvidence::rejected(value, location, file_index),
+                sources,
+                diagnostics,
+            );
         }
     }
 
@@ -1000,7 +1077,7 @@ impl Applications {
         {
             let diagnostic = Diagnostic {
                 kind,
-                primary: location.clone(),
+                primary: location.to_range(),
                 related: None,
             };
             if wires.remember_finding(&diagnostic) {
@@ -1056,7 +1133,7 @@ impl Applications {
         if let Some(kind) = kind {
             let diagnostic = Diagnostic {
                 kind,
-                primary: application.location.clone(),
+                primary: application.location.to_range(),
                 related: None,
             };
             if application.id != ENUM_VALUE
@@ -1097,10 +1174,11 @@ impl Applications {
         for (target, ids) in self.incomplete {
             for (id, evidence) in ids {
                 if (id != ENUM_VALUE && CONSTRAINTS.contains(&id.as_str()))
-                    || !self
+                    || self
                         .values
                         .get(&target)
-                        .is_some_and(|values| values.contains_key(&id))
+                        .and_then(|values| values.get(&id))
+                        .is_none()
                 {
                     let _ = sources
                         .incomplete_traits
@@ -1122,7 +1200,6 @@ impl Applications {
         let traits: BTreeMap<String, Traits> = self
             .values
             .into_iter()
-            .filter(|(_, values)| !values.is_empty())
             .map(|(target, values)| {
                 for (id, spans) in [
                     (defaults::ID, &mut defaults.locations),
@@ -1133,14 +1210,12 @@ impl Applications {
                     }
                 }
                 let tracked = origins.entry(target.clone()).or_default();
-                let values = values
-                    .into_iter()
-                    .map(|(id, (value, origin))| {
-                        drop(tracked.insert(id.clone(), origin));
-                        (id, value)
-                    })
-                    .collect();
-                (target, values)
+                let mut traits = Traits::new();
+                for (id, (value, origin)) in values.into_entries() {
+                    drop(tracked.insert(id.clone(), origin));
+                    drop(traits.insert(id, value));
+                }
+                (target, traits)
             })
             .collect();
         defaults
@@ -1187,20 +1262,22 @@ impl File<'_> {
         let is_structure = matches!(shape.kind, ShapeKind::Structure { .. });
         let unique_members = is_enum || is_structure;
         let mut names = HashSet::new();
-        for member in shape.kind.members() {
+        let members = shape.kind.members();
+        let mut key = String::new();
+        for (position, member) in members.iter().enumerate() {
             let mut index = member.index.as_ref();
             let member_id = || format!("{id}${}", member.name.value);
             if is_enum && let Some(digits) = index.take() {
                 diagnostics.push(Diagnostic {
                     kind: Kind::UnexpectedEnumIndex(member_id()),
-                    primary: SourceRange::new(self.source, &digits.span),
+                    primary: SourceRange::new(self.state.source, &digits.span),
                     related: None,
                 });
             }
             if !is_structure && let Some(default) = &member.default {
                 diagnostics.push(Diagnostic {
                     kind: Kind::InvalidDefaultTarget(member_id()),
-                    primary: SourceRange::new(self.source, &default.span),
+                    primary: SourceRange::new(self.state.source, &default.span),
                     related: None,
                 });
             }
@@ -1208,22 +1285,20 @@ impl File<'_> {
                 let span = value.as_ref().map_or(&member.name.span, |node| &node.span);
                 diagnostics.push(Diagnostic {
                     kind: Kind::UnexpectedEnumValue(member_id()),
-                    primary: SourceRange::new(self.source, span),
+                    primary: SourceRange::new(self.state.source, span),
                     related: None,
                 });
             }
-            if unique_members && !names.insert(member.name.value.as_str()) {
+            if unique_members
+                && if members.len() <= 16 {
+                    members[..position]
+                        .iter()
+                        .any(|m| m.name.value == member.name.value)
+                } else {
+                    !names.insert(member.name.value.as_str())
+                }
+            {
                 continue;
-            }
-            if member.annotations.first_span().is_some() || index.is_some() {
-                self.attach(
-                    &member_id(),
-                    member.annotations.documentation.as_ref(),
-                    &member.annotations.traits,
-                    index,
-                    applications,
-                    diagnostics,
-                );
             }
             let assignment = match &member.target {
                 Target::EnumValue(Some(node)) if is_enum => Some((ENUM_VALUE, node)),
@@ -1231,8 +1306,23 @@ impl File<'_> {
                 _ if is_structure => member.default.as_ref().map(|node| (defaults::ID, node)),
                 _ => None,
             };
+            let annotated = member.annotations.first_span().is_some() || index.is_some();
+            if !annotated && assignment.is_none() {
+                continue;
+            }
+            shape_id::set_member_id(&mut key, id, &member.name.value);
+            if annotated {
+                self.attach(
+                    &key,
+                    member.annotations.documentation.as_ref(),
+                    &member.annotations.traits,
+                    index,
+                    applications,
+                    diagnostics,
+                );
+            }
             if let Some((id, node)) = assignment {
-                self.attach_assignment(&member_id(), id, node, applications, diagnostics);
+                self.attach_assignment(&key, id, node, applications, diagnostics);
             }
         }
     }
@@ -1252,9 +1342,9 @@ impl File<'_> {
             });
         };
         let Ok(value) = metadata::lower_node(
-            self.source,
+            self.state.source,
             node,
-            self.scope,
+            self.state.scope(),
             self.declarations,
             IdContext::for_trait(id),
             &mut |d| {
@@ -1278,12 +1368,9 @@ impl File<'_> {
         applications: &mut Vec<Application>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        let Self {
-            source,
-            scope,
-            declarations,
-            ..
-        } = *self;
+        let source = self.state.source;
+        let scope = self.state.scope();
+        let declarations = self.declarations;
         if let Some(doc) = documentation
             && self.includes("smithy.api#documentation")
         {
@@ -1292,7 +1379,7 @@ impl File<'_> {
                 id: "smithy.api#documentation".into(),
                 value: ApplicationValue::Complete(Value::String(doc.value.clone())),
                 is_apply: false,
-                location: SourceRange::new(source, &doc.span),
+                location: self.state.site(&doc.span),
                 kind: "string",
                 is_user_trait_reference: false,
             });
@@ -1345,16 +1432,16 @@ impl File<'_> {
                 target: target.to_owned(),
                 id,
                 value,
-                location: SourceRange::new(source, &annotation.span),
+                location: self.state.site(&annotation.span),
                 kind,
                 is_user_trait_reference,
             });
         }
         if let (Some(index), None) = (index, shorthand) {
-            let location = SourceRange::new(source, &index.span);
+            let location = self.state.site(&index.span);
             diagnostics.push(Diagnostic {
                 kind: Kind::InvalidMemberIndex,
-                primary: location.clone(),
+                primary: location.to_range(),
                 related: None,
             });
             // Keep the failure subject to the same override filtering as a valid index.
@@ -1385,15 +1472,15 @@ impl File<'_> {
             target: target.to_owned(),
             id: id.into(),
             value,
-            location: SourceRange::new(self.source, &node.span),
+            location: self.state.site(&node.span),
             kind,
             is_user_trait_reference: false,
         });
     }
 }
 
-struct RootApplication<'a> {
-    id: String,
+struct RootApplication<'id, 'a> {
+    id: &'id str,
     shape: Option<&'a Shape>,
     traits: &'a [Trait],
 }
@@ -1404,23 +1491,32 @@ fn visit_roots<'a>(
     scope: Scope<'_>,
     (declarations, local_mixins): (&Declarations<'_>, Option<&LocalMixins<'_>>),
     visits: impl Fn(&[Trait]) -> bool,
-    mut visit: impl FnMut(Result<RootApplication<'a>, Diagnostic>),
+    mut visit: impl FnMut(Result<RootApplication<'_, 'a>, Diagnostic>),
 ) {
     let namespace = crate::namespace(document);
+    // Reuse one lookup buffer and borrow the canonical ID from this pass's
+    // declarations. Witness selection may have changed the indexed occurrence.
+    let mut key = String::new();
     for statement in &document.statements {
         match &statement.kind {
             StatementKind::Shape(shape) => {
                 for (shape, _) in operation::definitions(shape) {
                     let traits = &shape.annotations.traits;
-                    if visits(traits) {
-                        let id = format!("{namespace}#{}", shape.name.value);
-                        if crate::is_indexed_declaration(declarations.get(&id), file_index, shape) {
-                            visit(Ok(RootApplication {
-                                id,
-                                shape: Some(shape),
-                                traits,
-                            }));
-                        }
+                    if !visits(traits) {
+                        continue;
+                    }
+                    key.clear();
+                    key.push_str(namespace);
+                    key.push('#');
+                    key.push_str(&shape.name.value);
+                    if let Some((id, declaration)) = declarations.get_key_value(&key)
+                        && crate::is_indexed_declaration(Some(declaration), file_index, shape)
+                    {
+                        visit(Ok(RootApplication {
+                            id,
+                            shape: Some(shape),
+                            traits,
+                        }));
                     }
                 }
             }
@@ -1446,7 +1542,7 @@ fn visit_roots<'a>(
                     Kind::ImmutablePrelude(id)
                 } else {
                     visit(Ok(RootApplication {
-                        id,
+                        id: &id,
                         shape: None,
                         traits,
                     }));
@@ -1469,7 +1565,7 @@ fn visit_external_defaults<'a>(
     traits: &'a [Trait],
     (file, scope): (usize, Scope<'_>),
     (declarations, mixins): (&Declarations<'_>, &LocalMixins<'_>),
-    visit: &mut impl FnMut(Result<RootApplication<'a>, Diagnostic>),
+    visit: &mut impl FnMut(Result<RootApplication<'_, 'a>, Diagnostic>),
 ) -> bool {
     let Some((root, _)) = id.split_once('$') else {
         return false;
@@ -1493,7 +1589,7 @@ fn visit_external_defaults<'a>(
     for annotation in traits {
         if shape_id::resolve(&annotation.id.value, scope, declarations).0 == defaults::ID {
             visit(Ok(RootApplication {
-                id: id.into(),
+                id,
                 shape: None,
                 traits: std::slice::from_ref(annotation),
             }));
