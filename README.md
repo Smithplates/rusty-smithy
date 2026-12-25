@@ -219,6 +219,180 @@ and arrays retain their order. JSON input rejects unsupported fields and
 duplicates. The raw JSON decoder reserves `$serde_json::private::RawValue`
 as an object key; both JSON directions reject it. IDL has no such restriction.
 
+## Build projections and run generators
+
+Install the CLI from the workspace root:
+
+```sh
+cargo install --locked --path crates/rusty-smithy-cli
+```
+
+For large projects, append `--features mimalloc` to try the CLI with
+mimalloc v2. It needs a C compiler and can trade higher peak memory for
+shorter builds. The default CLI uses the system allocator.
+
+In a project with a `model/` directory, create
+[`smithy-build.json`](https://smithy.io/2.0/guides/smithy-build-json.html).
+The build format version is independent of the IDL version.
+
+```json
+{
+  "version": "1.0",
+  "sources": ["model"],
+  "projections": {
+    "public": {
+      "transforms": [
+        {"name": "excludeShapesByTrait", "args": {"traits": ["internal"]}}
+      ],
+      "plugins": {
+        "run::client": {"command": ["my-generator", "--client"]}
+      }
+    }
+  }
+}
+```
+
+Replace `my-generator` with your executable. **Only build trusted projects.**
+Commands and Java providers run with your privileges, not in a sandbox.
+
+```sh
+rusty-smithy validate
+rusty-smithy build
+rusty-smithy build --projection public --plugin client
+```
+
+Use `--quiet` to hide CLI warnings while retaining errors. Java provider
+logging defaults to JUL `WARNING` (or an explicit JVM logging configuration);
+`--quiet` sets it to `SEVERE`. Use `--logging FINE` for more Java detail or
+`--logging OFF` to disable root JUL output. `--logging` by itself leaves
+native diagnostics unchanged. See the [JVM adapter](crates/rusty-smithy-build-jvm)
+for logging controls and output routing.
+
+`validate` assembles sources and shared imports without running plugins.
+`build` applies transforms in order, validates the result and runs plugins.
+The `source` projection keeps the original model. `apply` runs another
+projection's transforms in place, without its imports or plugins. Abstract
+projections never emit artifacts. Global plugins run on each concrete
+projection; local settings replace global settings by full plugin ID.
+
+`run::client` receives the projected JSON AST on stdin and runs in
+`build/smithy/public/client/`. No implicit shell is used. The plugin accepts
+`env` and `sendPrelude` and provides `SMITHY_ROOT_DIR`, `SMITHY_PLUGIN_DIR`,
+`SMITHY_PROJECTION_NAME`, `SMITHY_ARTIFACT_NAME` and `SMITHY_INCLUDES_PRELUDE`.
+Nonzero exits fail the build. Use `--plugin` with the artifact alias, not `run`.
+
+`model`, `build-info` and `sources` run by default. Add `nullabilityReport`
+to request member nullability. `sources` copies original source files for
+`source` and writes source-only `model.json` for other projections. Imports
+contribute to assembly but are not copied. Paths in `sources` and `imports`
+are relative to their declaring config. `outputDirectory` or `--output` is
+relative to the invocation directory. Repeat `--config` to merge files.
+
+### Embedding and compatibility
+
+| Crate | Responsibility |
+| --- | --- |
+| `rusty-smithy-build-config` | Config parsing, environment substitution, projection traversal |
+| `rusty-smithy-build-transforms` | Built-in model transforms |
+| `rusty-smithy-build` | Model discovery, `SmithyBuild`, `SmithyBuildPlugin`, contexts, manifests and standard plugins |
+| `rusty-smithy-build-jvm` | [Opt-in Java SPI providers and Maven resolution](crates/rusty-smithy-build-jvm) |
+| `rusty-smithy-cli` | `validate` and `build` commands |
+
+Use `SmithyBuild::register_plugin` and `register_transform` to extend a
+build in Rust. For example, add `"inventory": {}` to `plugins` and register
+the provider in your own executable:
+
+```rust
+use rusty_smithy_build::{BuildConfig, PluginContext, SmithyBuild, SmithyBuildPlugin};
+use std::path::Path;
+
+struct Inventory;
+
+impl SmithyBuildPlugin for Inventory {
+    fn name(&self) -> &str { "inventory" }
+
+    fn execute(&self, ctx: &mut PluginContext<'_>) -> Result<(), String> {
+        let ids = ctx.model.shapes.keys().map(String::as_str).collect::<Vec<_>>();
+        ctx.manifest.write("shapes.txt", ids.join("\n"))
+    }
+}
+
+fn main() -> Result<(), String> {
+    let config = BuildConfig::load(Path::new("smithy-build.json"))?;
+    let mut build = SmithyBuild::new(config);
+    build.register_plugin(Inventory);
+    build.build()?;
+    Ok(())
+}
+```
+
+Plugins can borrow the compact projected JSON with `ctx.projected_json()?`
+or the input before transforms with `ctx.original_json()?`. The build
+validates and encodes each immutable model on first use. Aliases share the
+result; projection imports and transforms get separate models. Diagnostic
+plugins can read the invalid document from `ctx.invalid`. Plugins that never
+read `ctx.prelude` can return `false` from `requires_prelude` to skip loading
+the catalog when no transform or other plugin needs it.
+
+`AssembledModel::assemble` retains successful entity graph, resource binding,
+trait conflict and ordinary selector checks, including when files repeat
+compatible declarations. `ModelSnapshot::from` reuses them when encoding JSON
+and checks entity targets against the merged definitions. Recovery and
+suppressed selector findings require a fresh selector check.
+`ModelSnapshot::inspect` retains the semantic checks from
+decoding a transformed JSON model. Both paths check mixin provenance and
+encoding constraints. Compact and pretty writers share validation on the
+same snapshot. `into_model()` discards the evidence; ordinary writers
+always validate mutable models.
+
+On multicore hosts, diagnostic assembly of at least 512 shapes can check
+selectors on one helper thread while validating aggregates and relationships.
+Only a successful selector check on a complete graph can replace the
+ordered check. Recovery and diagnostic emission stay on the caller thread.
+If spawning fails, validation runs serially.
+
+For repeated in-process builds, keep a session with a fixed configuration:
+
+```rust
+let mut session = build.session();
+let (model, warnings) = session.validate()?;
+println!("{} shapes, {} warnings", model.shapes.len(), warnings.len());
+let result = session.build()?;
+```
+
+Each call rediscovers the inputs and reads their contents, including model
+resources listed in JAR manifests. If paths, source/import roles, order,
+bytes and discovery warnings match, the session reuses the validated base
+model and its JSON encodings. Otherwise it loads and validates from scratch.
+Projection-specific imports are loaded at execution time. Transforms and
+plugins run again with fresh manifests, even if the model is unchanged.
+Reload the config and create a new build when settings or providers change.
+Separate CLI invocations do not share a session.
+
+Native builds need no JVM. Java SPI discovery, transforms and generators
+share a single JVM. Use [precompiled bridge classes](crates/rusty-smithy-build-jvm)
+with `--bridge-classes` to avoid compiling the adapter at startup.
+The reference is Java
+[`4a9450b`](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-build).
+The [live comparison](crates/rusty-smithy-cli/tests/build.rs) checks all
+five built-in plugins. Set `SMITHY_BUILD_JAVA_CP` to the absolute classpath
+including build and model resources, then run
+`cargo test -p rusty-smithy-cli compare_all_builtin -- --ignored`.
+
+Compatibility limits:
+
+- Builds run serially. A semantic error in a decoded projection skips
+  generators but allows diagnostic plugins such as `build-info`. Parsing
+  or composition failures stop the affected projection. Rust reports the
+  first projected validation error, not the full Java event list.
+  `filterSuppressions.removeUnused` requires Java validation via `--classpath`.
+- Closure metadata supports `includeNamespaces`, `includeBySelector` and
+  `rename`. Transforms use JSON ASTs; source locations and original literal syntax do not survive.
+  Projection expansion is limited to 100,000 traversal steps.
+- JAR inputs use `META-INF/smithy/manifest` only. Limits are 1 MiB for the
+  manifest, 64 MiB per model and 128 MiB of models per archive. Nested JARs
+  and empty JSON member `apply` entries are unsupported.
+
 ## Development
 
 The [generation benchmarks](benchmark/README.md) compare OpenJDK, the GraalVM

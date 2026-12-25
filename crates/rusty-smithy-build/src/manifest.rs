@@ -1,0 +1,112 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+
+pub(super) fn check_name(name: &str) -> Result<(), String> {
+    if rusty_smithy_build_config::is_name(name) {
+        Ok(())
+    } else {
+        Err(format!("invalid build name `{name}`"))
+    }
+}
+
+/// A plugin's output directory and the files written through this API.
+#[derive(Debug)]
+pub struct FileManifest {
+    base: PathBuf,
+    files: BTreeSet<PathBuf>,
+}
+
+fn create_directory(path: &Path) -> Result<(), String> {
+    if let Ok(metadata) = path.symlink_metadata() {
+        if metadata.is_dir() {
+            return Ok(());
+        }
+        if metadata.is_symlink() {
+            return Err(format!("refusing symlink in output: {}", path.display()));
+        }
+    }
+    fs::create_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+impl FileManifest {
+    pub(super) fn new(output: &Path, projection: &str, artifact: &str) -> Result<Self, String> {
+        create_directory(output)?;
+        let directory = output.join(projection);
+        create_directory(&directory)?;
+        let base = directory.join(artifact);
+        if base.is_symlink() {
+            return Err(format!("refusing symlink in output: {}", base.display()));
+        }
+        Ok(Self {
+            base,
+            files: BTreeSet::new(),
+        })
+    }
+
+    /// Absolute directory for this artifact.
+    #[must_use]
+    pub fn base_dir(&self) -> &Path {
+        &self.base
+    }
+
+    /// Files written by this manifest in the current build.
+    #[must_use]
+    pub fn files(&self) -> &BTreeSet<PathBuf> {
+        &self.files
+    }
+
+    pub(super) fn into_files(self) -> BTreeSet<PathBuf> {
+        self.files
+    }
+
+    /// Record a file written by an external provider, relative to this manifest.
+    ///
+    /// # Errors
+    /// Rejects paths outside the manifest directory.
+    pub fn add_file(&mut self, path: &Path) -> Result<(), String> {
+        check_relative(path)?;
+        let _ = self.files.insert(self.base.join(path));
+        Ok(())
+    }
+
+    /// Write a relative file, creating its parent directories.
+    ///
+    /// # Errors
+    /// Rejects absolute paths, parent traversal, symlinks and I/O failures.
+    pub fn write(
+        &mut self,
+        path: impl AsRef<Path>,
+        contents: impl AsRef<[u8]>,
+    ) -> Result<(), String> {
+        let path = path.as_ref();
+        check_relative(path)?;
+        let mut target = self.base.clone();
+        for part in path.components() {
+            create_directory(&target)?;
+            target.push(part);
+        }
+        if target.is_symlink() {
+            return Err(format!("refusing symlink in output: {}", target.display()));
+        }
+        let parent = target.parent().ok_or("missing artifact directory")?;
+        let error = |e: std::io::Error| format!("{}: {e}", target.display());
+        let mut file = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
+        file.write_all(contents.as_ref()).map_err(error)?;
+        drop(file.persist(&target).map_err(|e| error(e.error))?);
+        let _ = self.files.insert(target);
+        Ok(())
+    }
+}
+
+fn check_relative(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty()
+        || path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return Err(format!("invalid artifact path: {}", path.display()));
+    }
+    Ok(())
+}

@@ -1,0 +1,351 @@
+//! Repeated validation and builds through a single configured session.
+
+use std::cell::Cell;
+use std::fs::{self, File};
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
+
+use crate::{
+    BuildConfig, BuildResult, PluginContext, ProjectionConfig, SmithyBuild, SmithyBuildPlugin,
+    TransformConfig,
+};
+use serde_json::{Value, json};
+use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+const ORIGINAL: &str = "$version: \"2.0\"\nnamespace example\nstring Original\n";
+const IMPORTED: &str = "example#Imported";
+const DOCUMENTATION: &str = "smithy.api#documentation";
+
+fn config(root: &Path, source: PathBuf) -> BuildConfig {
+    BuildConfig {
+        sources: vec![source],
+        output_directory: Some(root.join("out")),
+        projections: [("source".into(), ProjectionConfig::default())].into(),
+        plugins: [("model".into(), json!({}))].into(),
+        ..BuildConfig::default()
+    }
+}
+
+fn built_model(result: &BuildResult) -> Value {
+    let artifact = result.artifacts["source"]["model"].first().unwrap();
+    serde_json::from_slice(&fs::read(artifact).unwrap()).unwrap()
+}
+
+fn overwrite_same_size(path: &Path, contents: impl AsRef<[u8]>) {
+    let contents = contents.as_ref();
+    let before = fs::metadata(path).unwrap();
+    assert_eq!(contents.len() as u64, before.len());
+    let modified = before.modified().unwrap();
+    let mut file = File::create(path).unwrap();
+    file.write_all(contents).unwrap();
+    file.set_modified(modified).unwrap();
+    assert_eq!(file.metadata().unwrap().modified().unwrap(), modified);
+}
+
+#[test]
+fn reloads_same_size_source_edits_and_recovers_from_parse_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("model.smithy");
+    fs::write(&source, ORIGINAL).unwrap();
+    let build = SmithyBuild::new(config(dir.path(), source.clone()));
+    let mut session = build.session();
+
+    let initial = built_model(&session.build().unwrap());
+    assert_eq!(initial["shapes"]["example#Original"]["type"], "string");
+
+    overwrite_same_size(&source, ORIGINAL.replace("Original", "Replaced"));
+    let changed = built_model(&session.build().unwrap());
+    assert_eq!(changed["shapes"]["example#Replaced"]["type"], "string");
+    assert!(changed["shapes"].get("example#Original").is_none());
+
+    overwrite_same_size(&source, ORIGINAL.replace("Original", "?eplaced"));
+    let error = session.validate().unwrap_err();
+    assert!(error.contains("model.smithy"), "{error}");
+    let error = session.build().unwrap_err();
+    assert!(error.contains("model.smithy"), "{error}");
+
+    overwrite_same_size(&source, ORIGINAL.replace("Original", "Repaired"));
+    let (model, warnings) = session.validate().unwrap();
+    assert!(model.shapes.contains_key("example#Repaired"));
+    assert!(!model.shapes.contains_key("example#Replaced"));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let repaired = built_model(&session.build().unwrap());
+    assert_eq!(repaired["shapes"]["example#Repaired"]["type"], "string");
+}
+
+#[test]
+fn detects_appended_and_truncated_imports_and_rechecks_utf8() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("model.smithy");
+    let import = dir.path().join("import.smithy");
+    fs::write(&source, ORIGINAL).unwrap();
+    let header = "$version: \"2.0\"\nnamespace example\n";
+    fs::write(&import, header).unwrap();
+    let mut config = config(dir.path(), source);
+    config.imports.push(import.clone());
+    let build = SmithyBuild::new(config);
+    let mut session = build.session();
+    assert!(!session.validate().unwrap().0.shapes.contains_key(IMPORTED));
+    fs::write(&import, format!("{header}string Imported\n")).unwrap();
+    assert!(session.validate().unwrap().0.shapes.contains_key(IMPORTED));
+    fs::write(&import, header).unwrap();
+    assert!(!session.validate().unwrap().0.shapes.contains_key(IMPORTED));
+    fs::write(&import, [header.as_bytes(), &[0xff]].concat()).unwrap();
+    assert_eq!(
+        session.validate().unwrap_err(),
+        build.validate().unwrap_err()
+    );
+}
+
+#[test]
+fn rediscovers_added_and_deleted_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let sources = dir.path().join("model");
+    fs::create_dir(&sources).unwrap();
+    fs::write(sources.join("original.smithy"), ORIGINAL).unwrap();
+    let nested = sources.join("nested");
+    let extra = nested.join("extra.smithy");
+    let build = SmithyBuild::new(config(dir.path(), sources));
+    let mut session = build.session();
+
+    let initial = built_model(&session.build().unwrap());
+    assert!(initial["shapes"].get("example#Extra").is_none());
+
+    fs::create_dir(&nested).unwrap();
+    fs::write(&extra, ORIGINAL.replace("Original", "Extra")).unwrap();
+    let added = built_model(&session.build().unwrap());
+    assert_eq!(added["shapes"]["example#Extra"]["type"], "string");
+
+    fs::remove_file(extra).unwrap();
+    let deleted = built_model(&session.build().unwrap());
+    assert!(deleted["shapes"].get("example#Extra").is_none());
+    assert_eq!(deleted["shapes"]["example#Original"]["type"], "string");
+}
+
+fn model_jar(resource: &str) -> Vec<u8> {
+    let mut jar = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    jar.start_file("META-INF/smithy/manifest", options).unwrap();
+    jar.write_all(b"model.smithy\n").unwrap();
+    jar.start_file("META-INF/smithy/model.smithy", options)
+        .unwrap();
+    jar.write_all(resource.as_bytes()).unwrap();
+    jar.finish().unwrap().into_inner()
+}
+
+#[test]
+fn reloads_changed_jar_resources() {
+    let dir = tempfile::tempdir().unwrap();
+    let jar = dir.path().join("dependency.jar");
+    fs::write(&jar, model_jar(ORIGINAL)).unwrap();
+    let source = dir.path().join("model.smithy");
+    fs::write(&source, ORIGINAL.replace("Original", "Local")).unwrap();
+    let mut config = config(dir.path(), source);
+    config.imports.push(jar.clone());
+    let build = SmithyBuild::new(config);
+    let mut session = build.session();
+
+    let initial = built_model(&session.build().unwrap());
+    assert_eq!(initial["shapes"]["example#Original"]["type"], "string");
+
+    overwrite_same_size(&jar, model_jar(&ORIGINAL.replace("Original", "Replaced")));
+    let changed = built_model(&session.build().unwrap());
+    assert_eq!(changed["shapes"]["example#Replaced"]["type"], "string");
+    assert!(changed["shapes"].get("example#Original").is_none());
+}
+
+#[cfg(unix)]
+#[test_case::test_case(r#"[true, 42, 1.200, 123456789012345678901234567890, {}, [], "é\"\\{}"]"#; "nested literals and escapes")]
+#[test_case::test_case("[-0, 2E3, 1e-2]"; "signed zero and exponents")]
+#[test_case::test_case(r#"{"$serde_json::private::Number": "123"}"#; "serde private number")]
+fn plugin_formats_match_value_round_trip(node: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("model.smithy");
+    fs::write(
+        &source,
+        ORIGINAL.replace("namespace", &format!("metadata m = {node}\nnamespace")),
+    )
+    .unwrap();
+    let mut config = config(dir.path(), source);
+    drop(config.plugins.insert(
+        "run::compact".into(),
+        json!({"command":["sh","-c","cat > input"]}),
+    ));
+    let build = SmithyBuild::new(config);
+    let (model, _) = build.validate().unwrap();
+    let raw = rusty_smithy_serialization::to_json_ast(&model).unwrap();
+    let ast: Value = serde_json::from_str(&raw).unwrap();
+    let result = build.session().build().unwrap();
+    let pretty = result.artifacts["source"]["model"].first().unwrap();
+    assert_eq!(fs::read_to_string(pretty).unwrap(), format!("{ast:#}\n"));
+    let compact = dir.path().join("out/source/compact/input");
+    assert_eq!(fs::read_to_string(compact).unwrap(), ast.to_string());
+}
+
+#[test]
+fn build_info_matches_json_classification_for_mixed_members() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("model.smithy");
+    let text = r#"$version: "2.0"
+namespace example
+@trait structure marker {}
+@mixin structure Base { @required name: String }
+structure Input with [Base] {}
+apply Input$name @marker
+operation Find { input: Input }
+service Search { version: "1", operations: [Find] }
+"#;
+    let mut config = config(dir.path(), source.clone());
+    config.plugins = [("build-info".into(), json!({}))].into();
+    let build = SmithyBuild::new(config);
+    let report = |text: &str| {
+        fs::write(&source, text).unwrap();
+        let result = build.build().unwrap();
+        let file = result.artifacts["source"]["build-info"].first().unwrap();
+        serde_json::from_slice::<Value>(&fs::read(file).unwrap()).unwrap()
+    };
+    let direct = report(text);
+    let mut parsed = report(&text.replace("namespace", "metadata force = true\nnamespace"));
+    assert_eq!(parsed["metadata"]["force"], true);
+    parsed["metadata"] = json!({});
+    assert_eq!(direct, parsed);
+    assert!(
+        direct["traitNames"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("example#marker"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn session_formats_match_fresh_outputs_after_an_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("model.smithy");
+    let mut config = config(dir.path(), source.clone());
+    config.plugins.extend([
+        ("model::full".into(), json!({"includePreludeShapes":true})),
+        (
+            "run::compact".into(),
+            json!({"command":["sh","-c","cat > input"]}),
+        ),
+        (
+            "run::all".into(),
+            json!({"command":["sh","-c","cat > input"],"sendPrelude":true}),
+        ),
+        ("build-info".into(), json!({})),
+    ]);
+    drop(
+        config
+            .projections
+            .insert("copy".into(), ProjectionConfig::default()),
+    );
+    let build = SmithyBuild::new(config);
+    let mut session = build.session();
+    let output = dir.path().join("out");
+    let collect = || {
+        let files = [
+            "source/model/model.json",
+            "source/full/model.json",
+            "source/compact/input",
+            "source/all/input",
+            "source/build-info/smithy-build-info.json",
+            "copy/build-info/smithy-build-info.json",
+        ]
+        .map(|path| fs::read(output.join(path)).unwrap());
+        fs::remove_dir_all(&output).unwrap();
+        files
+    };
+    let mut compare = |number: &str| {
+        let text = ORIGINAL.replace("namespace", &format!("metadata n = {number}\nnamespace"));
+        fs::write(&source, text).unwrap();
+        let fresh = build.build().unwrap();
+        let expected = collect();
+        assert_eq!(session.build().unwrap().artifacts, fresh.artifacts);
+        assert_eq!(collect(), expected);
+        assert_eq!(session.build().unwrap().artifacts, fresh.artifacts);
+        assert_eq!(collect(), expected);
+    };
+    compare("1E3");
+    compare("2E3");
+}
+
+#[derive(Default)]
+struct RecordProjection {
+    calls: Cell<u32>,
+}
+
+impl SmithyBuildPlugin for RecordProjection {
+    fn name(&self) -> &'static str {
+        "record"
+    }
+
+    fn execute(&self, ctx: &mut PluginContext<'_>) -> Result<(), String> {
+        let call = self.calls.get() + 1;
+        self.calls.set(call);
+        let ast: Value = serde_json::from_str(ctx.projected_json()?).map_err(|e| e.to_string())?;
+        let documentation = ast["shapes"][IMPORTED]["traits"][DOCUMENTATION]
+            .as_str()
+            .ok_or("missing transformed documentation")?;
+        ctx.manifest
+            .write("record.txt", format!("{documentation} / plugin {call}"))
+    }
+}
+
+#[test]
+fn reruns_custom_steps_with_unchanged_projection_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("model.smithy");
+    fs::write(&source, ORIGINAL).unwrap();
+    let import = dir.path().join("projection.smithy");
+    let imported =
+        "$version: \"2.0\"\nnamespace example\n@documentation(\"first\")\nstring Imported\n";
+    fs::write(&import, imported).unwrap();
+    let mut config = config(dir.path(), source);
+    drop(config.projections.insert(
+        "generated".into(),
+        ProjectionConfig {
+            imports: vec![import.clone()],
+            transforms: vec![TransformConfig {
+                name: "annotate".into(),
+                args: json!({}),
+            }],
+            plugins: [("record".into(), json!({}))].into(),
+            ..ProjectionConfig::default()
+        },
+    ));
+    let mut build = SmithyBuild::new(config);
+    build.projection = Some("generated".into());
+    build.register_plugin(RecordProjection::default());
+    let calls = Cell::new(0);
+    build.register_transform("annotate", move |ctx| {
+        let call = calls.get() + 1;
+        calls.set(call);
+        let documentation = &mut ctx.model["shapes"][IMPORTED]["traits"][DOCUMENTATION];
+        let original = documentation.as_str().ok_or("missing projection import")?;
+        *documentation = json!(format!("{original} / transform {call}"));
+        Ok(Vec::new())
+    });
+    let mut session = build.session();
+    let recorded = |result: &BuildResult| {
+        let path = result.artifacts["generated"]["record"].first().unwrap();
+        fs::read_to_string(path).unwrap()
+    };
+
+    let (base, _) = session.validate().unwrap();
+    assert!(!base.shapes.contains_key(IMPORTED));
+    assert_eq!(
+        recorded(&session.build().unwrap()),
+        "first / transform 1 / plugin 1"
+    );
+    assert_eq!(
+        recorded(&session.build().unwrap()),
+        "first / transform 2 / plugin 2"
+    );
+
+    overwrite_same_size(&import, imported.replace("first", "third"));
+    assert_eq!(
+        recorded(&session.build().unwrap()),
+        "third / transform 3 / plugin 3"
+    );
+}

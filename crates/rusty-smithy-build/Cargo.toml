@@ -1,0 +1,22 @@
+[package]
+name = "rusty-smithy-build"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rusty-smithy-ast = { path = "../rusty-smithy-ast" }
+rusty-smithy-build-config = { path = "../rusty-smithy-build-config" }
+rusty-smithy-build-transforms = { path = "../rusty-smithy-build-transforms" }
+rusty-smithy-interpreter = { path = "../rusty-smithy-interpreter" }
+rusty-smithy-parser = { path = "../rusty-smithy-parser" }
+rusty-smithy-serialization = { path = "../rusty-smithy-serialization" }
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+test-case.workspace = true
+
+[lints]
+workspace = true

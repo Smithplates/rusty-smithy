@@ -1,0 +1,300 @@
+use serde_json::{Value, json};
+use test_case::test_case;
+
+use super::{TAGS, transform};
+
+#[test_case("structure",true;"shape selector reaches dependencies")]
+#[test_case("structure > member",false;"member selector does not reach its container")]
+fn closure_selector(selector: &str, container: bool) {
+    let mut model = json!({"smithy":"2.0","metadata":{"shapeClosures":[{"id":"a#Public","includeBySelector":selector,"documentation":"Selected API"}]},"shapes":{
+        "a#Input":{"type":"structure","members":{"id":{"target":"b#Key"}}},"b#Key":{"type":"string"},"b#Other":{"type":"string"}
+    }});
+    transform(
+        "includeClosures",
+        &json!({"closures":["a#Public"]}),
+        &mut model,
+    )
+    .unwrap();
+    assert_eq!(model["shapes"].get("a#Input").is_some(), container);
+    assert!(model["shapes"].get("b#Key").is_some());
+    assert!(model["shapes"].get("b#Other").is_none());
+}
+
+#[test_case("includeShapesByTag", &json!({"tags":["public"]}); "tag include")]
+#[test_case("excludeShapesByTag", &json!({"__args":["hidden"]}); "legacy tag exclude")]
+#[test_case("excludeShapesByTrait", &json!({"traits":["internal"]}); "prelude shorthand")]
+#[test_case("includeNamespaces", &json!(["a"]); "namespace")]
+#[test_case("includeShapesBySelector", &json!({"selector":"string"}); "selector include")]
+#[test_case("excludeShapesBySelector", &json!({"selector":"boolean"}); "selector exclude")]
+fn filters_roots(name: &str, args: &Value) {
+    let mut model = json!({"smithy":"2.0","shapes":{
+        "a#Keep":{"type":"string","traits":{"smithy.api#tags":["public"]}},
+        "b#Hide":{"type":"boolean","traits":{"smithy.api#tags":["hidden"],"smithy.api#internal":{}}}
+    }});
+    transform(name, args, &mut model).unwrap();
+    assert_eq!(model["shapes"]["a#Keep"]["type"], "string");
+    assert!(model["shapes"].get("b#Hide").is_none());
+}
+
+#[test_case("excludeMetadata", &json!({"keys":["b"]}); "exclude metadata")]
+#[test_case("includeMetadata", &json!({"keys":["a"]}); "include metadata")]
+fn preserves_numbers(name: &str, args: &Value) {
+    let mut model: Value = serde_json::from_str(
+        r#"{"metadata":{"a":123456789012345678901234567890,"b":1},"shapes":{}}"#,
+    )
+    .unwrap();
+    transform(name, args, &mut model).unwrap();
+    assert_eq!(
+        model["metadata"].to_string(),
+        r#"{"a":123456789012345678901234567890}"#
+    );
+}
+
+#[test_case("excludeTags", &json!({"tags":["private"]}); "exclude tags")]
+#[test_case("includeTags", &json!({"tags":["public"]}); "include tags")]
+fn filters_member_tags(name: &str, args: &Value) {
+    let mut model = json!({"shapes":{"a#X":{"type":"list","member":{"target":"smithy.api#String","traits":{"smithy.api#tags":["private","public"]}}}}});
+    transform(name, args, &mut model).unwrap();
+    assert_eq!(
+        model["shapes"]["a#X"]["member"]["traits"][TAGS],
+        json!(["public"])
+    );
+}
+
+#[test_case("includeTraits", &json!({"traits":["smithy.api#"]}), false; "include trait namespace")]
+#[test_case("excludeTraits", &json!({"traits":["a#"]}), false; "exclude trait namespace")]
+#[test_case("excludeTraitsByTag", &json!({"tags":["hidden"]}), false; "exclude trait tag")]
+#[test_case("includeTraitsByTag", &json!({"tags":["public"]}), false; "include trait tag")]
+#[test_case("removeTraitDefinitions", &json!({}), true; "retain applications")]
+fn removes_definition(name: &str, args: &Value, retain: bool) {
+    let mut model = json!({"shapes":{
+        "a#flag":{"type":"structure","traits":{"smithy.api#trait":{},"smithy.api#tags":["hidden"]}},
+        "a#X":{"type":"structure","members":{"x":{"target":"smithy.api#String","traits":{"a#flag":{},"smithy.api#required":{}}}}}
+    }});
+    transform(name, args, &mut model).unwrap();
+    assert!(model["shapes"].get("a#flag").is_none());
+    let traits = &model["shapes"]["a#X"]["members"]["x"]["traits"];
+    assert_eq!(traits.get("a#flag").is_some(), retain);
+    assert!(traits.get("smithy.api#required").is_some());
+}
+
+#[test]
+fn prunes_after_service_selection() {
+    let mut model = json!({"shapes":{
+        "a#S":{"type":"service","operations":[{"target":"a#Op"}]},
+        "a#Other":{"type":"service"},
+        "a#Op":{"type":"operation","input":{"target":"a#In"}},
+        "a#In":{"type":"structure","members":{"x":{"target":"a#In","traits":{"a#flag":{}}}}},
+        "a#flag":{"type":"structure","traits":{"smithy.api#trait":{}}},
+        "a#Unused":{"type":"string"},
+        "a#Export":{"type":"boolean","traits":{"smithy.api#tags":["keep"]}}
+    }});
+    transform("includeServices", &json!({"services":["a#S"]}), &mut model).unwrap();
+    assert!(model["shapes"].get("a#Other").is_none());
+    assert!(model["shapes"].get("a#Unused").is_some());
+    transform(
+        "removeUnusedShapes",
+        &json!({"exportTagged":["keep"]}),
+        &mut model,
+    )
+    .unwrap();
+    assert_eq!(
+        model["shapes"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        ["a#S", "a#Op", "a#In", "a#flag", "a#Export"]
+    );
+}
+
+#[test_case("2024-02-29",true;"leap day")]
+#[test_case("2023-02-29",false;"invalid calendar date")]
+#[test_case("1.10.0",false;"equal version")]
+#[test_case("1.9.0",true;"numeric version")]
+#[test_case("1.10.0-beta",true;"prerelease")]
+fn filters_deprecated_members(since: &str, removed: bool) {
+    let mut model = json!({"shapes":{"a#S":{"type":"structure","members":{"x":{"target":"smithy.api#String","traits":{"smithy.api#deprecated":{"since":since}}}}}}});
+    transform(
+        "removeDeprecatedShapes",
+        &json!({"relativeDate":"2024-03-01","relativeVersion":"1.10.0"}),
+        &mut model,
+    )
+    .unwrap();
+    assert_eq!(
+        model["shapes"]["a#S"]["members"].get("x").is_none(),
+        removed
+    );
+}
+
+#[test]
+fn expands_member_overrides() {
+    let mut model = json!({"smithy":"2.0","shapes":{
+        "ns#Child$x":{"type":"apply","traits":{"smithy.api#documentation":"override"}},
+        "ns#Child":{"type":"structure","mixins":[{"target":"ns#Base"}]},
+        "ns#Base":{"type":"structure","traits":{"smithy.api#mixin":{}},
+            "members":{"x":{"target":"smithy.api#String","traits":{"smithy.api#documentation":"base"}}}}
+    }});
+    transform("flattenAndRemoveMixins", &json!({}), &mut model).unwrap();
+    assert_eq!(model["shapes"].as_object().unwrap().len(), 1);
+    let child = &model["shapes"]["ns#Child"];
+    assert!(child.get("mixins").is_none());
+    assert_eq!(
+        child["members"]["x"]["traits"]["smithy.api#documentation"],
+        "override"
+    );
+}
+
+#[test_case("changeTypes", &json!({"shapeTypes":{"a#X":"enum"},"synthesizeEnumNames":true}); "explicit enum conversion")]
+#[test_case("changeStringEnumsToEnumShapes", &json!({"synthesizeNames":true}); "implicit enum conversion")]
+fn synthesizes_enum_names(name: &str, args: &Value) {
+    let mut model = json!({"shapes":{"a#X":{"type":"string","traits":{"smithy.api#enum":[{"value":"foo:bar","deprecated":true}]}}}});
+    transform(name, args, &mut model).unwrap();
+    let traits = &model["shapes"]["a#X"]["members"]["foo_bar"]["traits"];
+    assert_eq!(traits["smithy.api#enumValue"], "foo:bar");
+    assert!(traits["smithy.api#deprecated"].is_object());
+}
+
+#[test]
+fn rewrites_closure_keys_and_targets() {
+    let mut model = json!({"metadata":{"shapeClosures":[{"id":"a#Shapes","includeNamespaces":["a"],"rename":{"a#X":"Y"}}]},"shapes":{
+        "a#X":{"type":"string"},"a#Z":{"type":"list","member":{"target":"a#X"}},"other#T":{"type":"string"}
+    }});
+    transform(
+        "flattenClosureNamespaces",
+        &json!({"closure":"a#Shapes","namespace":"flat"}),
+        &mut model,
+    )
+    .unwrap();
+    assert_eq!(
+        model["metadata"]["shapeClosures"][0]["rename"]["flat#Y"],
+        "Y"
+    );
+    assert_eq!(model["shapes"]["flat#Z"]["member"]["target"], "flat#Y");
+    assert!(model["shapes"].get("other#T").is_some());
+}
+
+#[test_case("renameShapes", &json!({"renamed":{"a#X":"a#Y"}}), "collision"; "rename collision")]
+#[test_case("renameShapes", &json!({"renamed":{"a#X":"Y"}}), "absolute"; "relative rename")]
+#[test_case("changeTypes", &json!({"shapeTypes":{"a#X":"boolean","a#Y":"service"}}), "unsupported"; "invalid conversion")]
+#[test_case("filterSuppressions", &json!({"removeUnused":true}), "validation events"; "missing suppression context")]
+#[test_case("includeNamespaces", &json!({"namespaces":[3]}), "strings"; "invalid list")]
+#[test_case("absent", &json!({}), "unsupported"; "unknown transform")]
+fn rejects_without_mutation(name: &str, args: &Value, reason: &str) {
+    let mut model = json!({"shapes":{"a#X":{"type":"string"},"a#Y":{"type":"structure"}}});
+    let before = model.clone();
+    let error = transform(name, args, &mut model).unwrap_err();
+    assert!(error.contains(reason), "{error}");
+    assert_eq!(model, before);
+}
+
+#[test]
+fn removes_empty_apply_when_trait_is_filtered() {
+    let mut model = json!({"smithy":"2.0","shapes":{
+        "ns#flag":{"type":"structure","traits":{"smithy.api#trait":{},"smithy.api#tags":["hide"]}},
+        "ns#Child$x":{"type":"apply","traits":{"ns#flag":{}}},
+        "ns#Child":{"type":"structure","mixins":[{"target":"ns#Base"}]},
+        "ns#Base":{"type":"structure","traits":{"smithy.api#mixin":{}},
+            "members":{"x":{"target":"smithy.api#String"}}}
+    }});
+    transform("excludeShapesByTag", &json!({"tags":["hide"]}), &mut model).unwrap();
+    assert!(model["shapes"].get("ns#Child$x").is_none());
+    let resolved = rusty_smithy_serialization::from_json_ast(&model.to_string()).unwrap();
+    assert_eq!(resolved.shapes["ns#Child"], resolved.shapes["ns#Base"]);
+}
+
+#[test]
+fn resolves_service_aliases_before_flattening() {
+    let mut model = json!({"shapes":{
+        "a#S":{"type":"service","operations":[{"target":"b#Op"}],"rename":{"c#X":"Input"}},
+        "b#Op":{"type":"operation","input":{"target":"c#X"}},
+        "c#X":{"type":"structure"},
+        "d#Extra":{"type":"string","traits":{"smithy.api#tags":["keep"]}}
+    }});
+    transform(
+        "flattenNamespaces",
+        &json!({"service":"a#S","namespace":"flat","includeTagged":["keep"]}),
+        &mut model,
+    )
+    .unwrap();
+    assert!(model["shapes"]["flat#S"].get("rename").is_none());
+    assert_eq!(model["shapes"]["flat#Op"]["input"]["target"], "flat#Input");
+    assert_eq!(model["shapes"]["flat#Extra"]["type"], "string");
+}
+
+#[test]
+fn rewrites_member_ids_and_changes_types() {
+    let mut model = json!({"metadata":{"example":"a#Y$x"},"shapes":{
+        "a#X":{"type":"string"},
+        "a#Y":{"type":"structure","members":{"x":{"target":"a#X"}}}
+    }});
+    transform(
+        "renameShapes",
+        &json!({"renamed":{"a#X":"b#T","a#Y":"b#U"}}),
+        &mut model,
+    )
+    .unwrap();
+    transform(
+        "changeTypes",
+        &json!({"shapeTypes":{"b#T":"boolean","b#U":"union"}}),
+        &mut model,
+    )
+    .unwrap();
+    assert_eq!(model["metadata"]["example"], "b#U$x");
+    assert_eq!(model["shapes"]["b#T"]["type"], "boolean");
+    assert_eq!(model["shapes"]["b#U"]["type"], "union");
+    assert_eq!(model["shapes"]["b#U"]["members"]["x"]["target"], "b#T");
+}
+
+#[test]
+fn filters_suppressions_and_reasons() {
+    let mut model = json!({"metadata":{"suppressions":[{"id":"A","reason":"why"},{"id":"B"}]},
+        "shapes":{"a#X":{"type":"string","traits":{"smithy.api#suppress":["A","B"]}}}});
+    transform(
+        "filterSuppressions",
+        &json!({"eventIdDenyList":["B"],"removeReasons":true}),
+        &mut model,
+    )
+    .unwrap();
+    assert_eq!(model["metadata"]["suppressions"], json!([{"id":"A"}]));
+    assert_eq!(
+        model["shapes"]["a#X"]["traits"]["smithy.api#suppress"],
+        json!(["A"])
+    );
+}
+
+#[test]
+fn keeps_closure_dependencies_without_renaming() {
+    let mut model = json!({"metadata":{"shapeClosures":[{"id":"a#Shapes","includeNamespaces":["a"],"rename":{"a#X":"Y"}}]},"shapes":{
+        "a#X":{"type":"list","member":{"target":"b#Z"}},"b#Z":{"type":"string"},"b#Other":{"type":"string"}
+    }});
+    transform(
+        "includeClosures",
+        &json!({"closures":["a#Shapes"]}),
+        &mut model,
+    )
+    .unwrap();
+    assert_eq!(model["shapes"]["a#X"]["member"]["target"], "b#Z");
+    assert!(model["shapes"].get("b#Other").is_none());
+}
+
+#[test]
+fn marks_required_tokens_client_optional() {
+    let mut model = json!({"shapes":{"a#In":{"type":"structure","members":{
+        "token":{"target":"smithy.api#String","traits":{"smithy.api#required":{},"smithy.api#idempotencyToken":{}}},
+        "other":{"target":"smithy.api#String","traits":{"smithy.api#required":{}}}
+    }}}});
+    transform(
+        "makeIdempotencyTokensClientOptional",
+        &json!({}),
+        &mut model,
+    )
+    .unwrap();
+    let members = &model["shapes"]["a#In"]["members"];
+    assert!(members["token"]["traits"]["smithy.api#clientOptional"].is_object());
+    assert!(
+        members["other"]["traits"]
+            .get("smithy.api#clientOptional")
+            .is_none()
+    );
+}

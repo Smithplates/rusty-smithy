@@ -1,0 +1,348 @@
+//! Native Smithy build projection transforms.
+mod graph;
+mod rewrite;
+mod suppressions;
+
+use std::collections::BTreeSet;
+
+use rusty_smithy_ast::is_valid_absolute_root_id;
+use rusty_smithy_serialization::{from_json_ast, to_json_ast};
+use semver::Version;
+use serde_json::{Map, Value, json};
+
+type Object = Map<String, Value>;
+type Ids = BTreeSet<String>;
+const TRAIT: &str = "smithy.api#trait";
+const TAGS: &str = "smithy.api#tags";
+
+/// Apply a named projection to a Smithy JSON AST.
+///
+/// # Errors
+/// Returns an error for invalid arguments, failed model conversion or unsupported transforms.
+pub fn transform(name: &str, args: &Value, model: &mut Value) -> Result<(), String> {
+    project(name, args, model).map_err(|error| format!("{name}: {error}"))?;
+    if let Some(all) = model.get_mut("shapes").and_then(Value::as_object_mut) {
+        all.retain(|_, shape| shape["type"] != "apply" || shape.get("traits").is_some());
+    }
+    Ok(())
+}
+
+/// Project the implicit prelude separately from the user model. The JSON AST
+/// decoder reserves these IDs, so they cannot be part of the reassembly input.
+///
+/// # Errors
+/// Returns the same argument errors as the corresponding trait transform.
+pub fn transform_prelude(name: &str, args: &Value, prelude: &mut Value) -> Result<(), String> {
+    let shapes = prelude
+        .as_object_mut()
+        .ok_or("expected prelude shape map")?;
+    match name {
+        "includeTraits" | "excludeTraits" => {
+            filter_traits(name, shapes, args, name == "includeTraits")?;
+        }
+        "includeTraitsByTag" | "excludeTraitsByTag" => {
+            let tags = strings(args, "tags")?;
+            let include = name == "includeTraitsByTag";
+            let removed: Ids = shapes
+                .iter()
+                .filter(|(_, s)| has_trait(s, TRAIT) && has_tag(s, &tags) != include)
+                .map(|(id, _)| id.clone())
+                .collect();
+            shapes.retain(|id, _| !removed.contains(id));
+            visit(shapes, |s| {
+                filter_object(s, "traits", |id, _| !removed.contains(id));
+            });
+        }
+        "removeTraitDefinitions" => shapes.retain(|id, _| {
+            rusty_smithy_interpreter::prelude::lookup(id)
+                .is_some_and(|s| s.is_public && !s.is_trait)
+        }),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn project(name: &str, args: &Value, model: &mut Value) -> Result<(), String> {
+    let include = name.starts_with("include");
+    match name {
+        "filterSuppressions" => suppressions::filter(model, args)?,
+        "includeMetadata" | "excludeMetadata" => {
+            let keys = strings(args, "keys")?;
+            filter_object(model, "metadata", |key, _| keys.contains(key) == include);
+        }
+        "flattenAndRemoveMixins" => {
+            check(args, &[])?;
+            let mut resolved = from_json_ast(&model.to_string())?;
+            resolved.mixins.clear();
+            resolved.inherited.clear();
+            resolved.introduced_bindings.clear();
+            resolved.overlapping_declarations.clear();
+            resolved.resource_elisions.clear();
+            let mut expanded: Value =
+                serde_json::from_str(&to_json_ast(&resolved)?).map_err(|e| e.to_string())?;
+            shapes(&mut expanded)?.retain(|_, shape| !has_trait(shape, "smithy.api#mixin"));
+            *model = expanded;
+        }
+        "includeShapesBySelector" | "excludeShapesBySelector" => {
+            check(args, &["selector"])?;
+            let selector = text(args, "selector")?;
+            let ids = from_json_ast(&model.to_string())?.select(selector)?;
+            graph::filter(shapes(model)?, |id, _| ids.contains(id) == include);
+        }
+        "includeNamespaces" => {
+            let namespaces = strings(args, "namespaces")?;
+            graph::filter(shapes(model)?, |id, _| {
+                id.split_once('#')
+                    .is_some_and(|(ns, _)| namespaces.contains(ns))
+            });
+        }
+        "includeServices" => {
+            let services = strings(args, "services")?;
+            for service in &services {
+                validate_id(service)?;
+            }
+            graph::filter(shapes(model)?, |id, s| {
+                s["type"] != "service" || services.contains(id)
+            });
+        }
+        "includeTags" | "excludeTags" | "includeShapesByTag" | "excludeShapesByTag"
+        | "includeTraitsByTag" | "excludeTraitsByTag" => {
+            let tags = strings(args, "tags")?;
+            filter_tags(name, shapes(model)?, &tags, include);
+        }
+        "includeTraits" | "excludeTraits" | "excludeShapesByTrait" => {
+            filter_traits(name, shapes(model)?, args, include)?;
+        }
+        "removeTraitDefinitions" | "removeUnusedShapes" => {
+            let tags = strings(args, "exportTagged")?;
+            if name == "removeTraitDefinitions" {
+                // Java rebuilds this projection from surviving shapes alone.
+                drop_field(model, "metadata");
+            }
+            let shapes = shapes(model)?;
+            if name == "removeTraitDefinitions" {
+                shapes.retain(|_, s| !has_trait(s, TRAIT) || has_tag(s, &tags));
+            } else {
+                graph::prune(shapes, &tags);
+            }
+        }
+        "removeDeprecatedShapes" => remove_deprecated(shapes(model)?, args)?,
+        "makeIdempotencyTokensClientOptional" => {
+            check(args, &[])?;
+            visit(shapes(model)?, |s| {
+                if has_trait(s, "smithy.api#required")
+                    && has_trait(s, "smithy.api#idempotencyToken")
+                {
+                    s["traits"]["smithy.api#clientOptional"] = json!({});
+                }
+            });
+        }
+        "renameShapes" | "flattenNamespaces" | "flattenClosureNamespaces" | "includeClosures" => {
+            rewrite::rename(name, args, model)?;
+        }
+        "changeTypes" | "changeStringEnumsToEnumShapes" => {
+            rewrite::change_types(name, args, shapes(model)?)?;
+        }
+        _ => return Err("unsupported projection transform".into()),
+    }
+    Ok(())
+}
+
+fn shapes(model: &mut Value) -> Result<&mut Object, String> {
+    model
+        .get_mut("shapes")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| "expected shapes object".into())
+}
+
+fn check(args: &Value, allowed: &[&str]) -> Result<(), String> {
+    let object = args.as_object().ok_or("expected an argument object")?;
+    if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(format!("unsupported argument: {key}"));
+    }
+    Ok(())
+}
+
+fn text<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args[key]
+        .as_str()
+        .ok_or_else(|| format!("expected string for {key}"))
+}
+
+fn strings(args: &Value, key: &str) -> Result<Ids, String> {
+    let list = if args.is_array() {
+        args
+    } else {
+        check(args, &[key, "__args"])?;
+        let Some(list) = args.get(key).or_else(|| args.get("__args")) else {
+            return Ok(Ids::new());
+        };
+        list
+    };
+    string_set(list, key)
+}
+
+fn string_set(list: &Value, key: &str) -> Result<Ids, String> {
+    list.as_array()
+        .ok_or_else(|| format!("expected array for {key}"))?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("expected strings in {key}"))
+        })
+        .collect()
+}
+
+fn validate_id(id: &str) -> Result<(), String> {
+    if is_valid_absolute_root_id(id) {
+        Ok(())
+    } else {
+        Err(format!("expected absolute shape ID: {id}"))
+    }
+}
+
+fn has_trait(shape: &Value, id: &str) -> bool {
+    shape["traits"].get(id).is_some()
+}
+
+fn has_tag(shape: &Value, tags: &Ids) -> bool {
+    shape["traits"][TAGS].as_array().is_some_and(|values| {
+        values
+            .iter()
+            .any(|v| v.as_str().is_some_and(|tag| tags.contains(tag)))
+    })
+}
+
+fn visit(shapes: &mut Object, mut f: impl FnMut(&mut Value)) {
+    for shape in shapes.values_mut() {
+        f(shape);
+        if let Some(members) = shape.get_mut("members").and_then(Value::as_object_mut) {
+            members.values_mut().for_each(&mut f);
+        }
+        for key in ["member", "key", "value"] {
+            if let Some(member) = shape.get_mut(key) {
+                f(member);
+            }
+        }
+    }
+}
+
+fn filter_object(shape: &mut Value, key: &str, mut keep: impl FnMut(&str, &mut Value) -> bool) {
+    if let Some(map) = shape.get_mut(key).and_then(Value::as_object_mut) {
+        map.retain(|k, v| keep(k, v));
+        if map.is_empty() {
+            drop_field(shape, key);
+        }
+    }
+}
+
+fn drop_field(value: &mut Value, key: &str) {
+    if let Some(map) = value.as_object_mut() {
+        drop(map.shift_remove(key));
+    }
+}
+
+fn filter_tags(name: &str, shapes: &mut Object, tags: &Ids, include: bool) {
+    if name.ends_with("Tags") {
+        visit(shapes, |s| {
+            if has_trait(s, TAGS)
+                && let Some(values) = s["traits"][TAGS].as_array_mut()
+            {
+                let mut seen = Ids::new();
+                values.retain(|v| {
+                    v.as_str().is_some_and(|tag| {
+                        tags.contains(tag) == include && seen.insert(tag.to_owned())
+                    })
+                });
+            }
+        });
+    } else {
+        let definitions = name.ends_with("TraitsByTag");
+        graph::filter(shapes, |_, s| {
+            definitions && !has_trait(s, TRAIT) || has_tag(s, tags) == include
+        });
+    }
+}
+
+fn filter_traits(
+    name: &str,
+    shapes: &mut Object,
+    args: &Value,
+    include: bool,
+) -> Result<(), String> {
+    let mut ids = Ids::new();
+    let mut namespaces = Ids::new();
+    for item in strings(args, "traits")? {
+        if let Some(ns) = item.strip_suffix('#')
+            && name != "excludeShapesByTrait"
+        {
+            let _ = namespaces.insert(ns.to_owned());
+        } else {
+            let id = if item.contains('#') {
+                item
+            } else {
+                format!("smithy.api#{item}")
+            };
+            validate_id(&id)?;
+            let _ = ids.insert(id);
+        }
+    }
+    if name == "excludeShapesByTrait" {
+        graph::filter(shapes, |_, s| !ids.iter().any(|id| has_trait(s, id)));
+    } else {
+        let keep = |id: &str| {
+            (ids.contains(id)
+                || id
+                    .split_once('#')
+                    .is_some_and(|(ns, _)| namespaces.contains(ns)))
+                == include
+                || include && id == TRAIT
+        };
+        graph::filter(shapes, |id, s| !has_trait(s, TRAIT) || keep(id));
+        shapes.retain(|id, s| !id.starts_with("smithy.api#") || !has_trait(s, TRAIT) || keep(id));
+        visit(shapes, |s| {
+            filter_object(s, "traits", |id, _| {
+                keep(id) || id == "smithy.api#enumValue"
+            });
+        });
+    }
+    Ok(())
+}
+
+fn is_date(s: &str) -> bool {
+    s.len() == 10
+        && s.parse::<chrono::NaiveDate>()
+            .is_ok_and(|date| date.to_string() == s)
+}
+
+fn remove_deprecated(shapes: &mut Object, args: &Value) -> Result<(), String> {
+    check(args, &["relativeDate", "relativeVersion"])?;
+    let date = args
+        .get("relativeDate")
+        .map(|_| text(args, "relativeDate"))
+        .transpose()?;
+    if date.is_some_and(|d| !is_date(d)) {
+        return Err("invalid relativeDate".into());
+    }
+    let version = args
+        .get("relativeVersion")
+        .map(|_| {
+            Version::parse(text(args, "relativeVersion")?)
+                .map_err(|e| format!("invalid relativeVersion: {e}"))
+        })
+        .transpose()?;
+    graph::filter(shapes, |_, s| {
+        let Some(since) = s["traits"]["smithy.api#deprecated"]["since"].as_str() else {
+            return true;
+        };
+        !date.is_some_and(|d| is_date(since) && since < d)
+            && !version.as_ref().is_some_and(|v| {
+                Version::parse(since).is_ok_and(|old| old.cmp_precedence(v).is_lt())
+            })
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,18 @@
+[package]
+name = "rusty-smithy-build-transforms"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false }
+rusty-smithy-ast = { path = "../rusty-smithy-ast" }
+rusty-smithy-interpreter = { path = "../rusty-smithy-interpreter" }
+rusty-smithy-serialization = { path = "../rusty-smithy-serialization" }
+semver = "1"
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+
+[dev-dependencies]
+test-case.workspace = true
+
+[lints]
+workspace = true
