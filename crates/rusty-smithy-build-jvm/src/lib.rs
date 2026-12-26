@@ -2,7 +2,6 @@
 
 mod session;
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::io::Write;
@@ -12,7 +11,8 @@ use std::rc::Rc;
 use std::str::FromStr;
 
 use rusty_smithy_build::{
-    PluginContext, ProjectionConfig, SmithyBuild, SmithyBuildPlugin, parse_json_value,
+    PluginContext, ProjectionConfig, ProjectionValidation, SmithyBuild, SmithyBuildPlugin,
+    parse_json_value,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -28,11 +28,20 @@ struct Provider {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Providers {
     plugins: Vec<Provider>,
     transforms: Vec<String>,
-    #[serde(default, rename = "loggingConfigured")]
+    #[serde(default)]
     logging_configured: bool,
+    #[serde(default)]
+    projection_validation: bool,
+}
+
+#[derive(Deserialize)]
+struct Validated {
+    events: Vec<Value>,
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -137,7 +146,23 @@ pub fn register_with_logging(
     if logging != JavaLogging::JvmDefault && !providers.logging_configured {
         return Err("Java plugin bridge does not support logging; recompile bridge classes".into());
     }
+    if !providers.projection_validation {
+        return Err(
+            "Java plugin bridge does not support projection validation; recompile bridge classes"
+                .into(),
+        );
+    }
     let session = Rc::new(RefCell::new(session));
+    let validator = Rc::clone(&session);
+    build.register_projection_validator(move |model, removed_traits| {
+        let input = json!({"validate":true, "model":model, "removedTraits":removed_traits});
+        let bytes = validator
+            .borrow_mut()
+            .invoke(input.to_string().as_bytes())?;
+        let Validated { events, error } = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("invalid Java validation result: {e}"))?;
+        Ok(ProjectionValidation { events, error })
+    });
     for name in providers.transforms {
         let session = Rc::clone(&session);
         build.register_transform(name.clone(), move |context| {
@@ -145,7 +170,7 @@ pub fn register_with_logging(
             let input = json!({
                 "transform":name, "settings":context.settings, "roots":roots,
                 "model":context.model.to_string(), "original":context.original_json,
-                "projectionName":context.projection_name
+                "projectionName":context.projection_name, "removedTraits":context.removed_traits
             });
             let bytes = session.borrow_mut().invoke(input.to_string().as_bytes())?;
             let result: Transformed<'_> =
@@ -216,7 +241,6 @@ struct Request<'a> {
     output: &'a Path,
     shared: &'a Path,
     shared_files: &'a std::collections::BTreeSet<PathBuf>,
-    model: Cow<'a, str>,
     sources: String,
     imports: String,
 }
@@ -249,10 +273,6 @@ fn request(name: &str, context: &PluginContext<'_>) -> Result<Vec<u8>, String> {
         output: context.manifest.base_dir(),
         shared: context.shared.base_dir(),
         shared_files: context.shared.files(),
-        model: match context.invalid {
-            Some((_, ast)) => Cow::Owned(ast.to_string()),
-            None => Cow::Borrowed(context.projected_json()?),
-        },
         sources: sources.to_string(),
         imports: imports.to_string(),
     })

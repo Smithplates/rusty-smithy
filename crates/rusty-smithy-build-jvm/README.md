@@ -95,8 +95,12 @@ the last registered adapter terminates the child. Manifest entries are passed
 between invocations, not inferred from the filesystem. Java gets the configured
 source roots, but JSON AST reconstruction loses exact file and span information.
 Original source entries use the first root for source classification. Java
-revalidates the reconstructed model for provider events and runs
-`filterSuppressions` against the original model's Java validation events.
+validates each reconstructed projection before plugins run. A broken
+projection skips valid-only plugins, including native plugins. Java providers
+and `build-info` receive the validation events from that check.
+Applications of definitions removed by `removeTraitDefinitions` remain in the
+projected model. Other unresolved traits still fail.
+`filterSuppressions` uses the original model's Java validation events.
 
 ## Local verification
 

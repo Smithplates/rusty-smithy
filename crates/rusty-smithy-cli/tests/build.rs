@@ -66,6 +66,11 @@ fn compile_logging_probe(root: &Path) -> (std::ffi::OsString, PathBuf) {
         "LoggingProbe\n",
     )
     .unwrap();
+    fs::write(
+        services.join("software.amazon.smithy.build.ProjectionTransformer"),
+        "LoggingProbe$CheckMarker\n",
+    )
+    .unwrap();
     let bridge = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../rusty-smithy-build-jvm/src/SmithyBridge.java");
     let compiled = Command::new("javac")
@@ -261,11 +266,34 @@ fn java_build(dir: &TempDir, classpath: &OsStr) -> Output {
         .unwrap()
 }
 
+fn java_build_with_logging_probe(dir: &TempDir) -> Output {
+    let pinned = std::env::var_os("SMITHY_BUILD_JAVA_CP").unwrap();
+    let classpath =
+        std::env::join_paths(std::env::split_paths(&pinned).chain([dir.path().join("classes")]))
+            .unwrap();
+    java_build(dir, &classpath)
+}
+
+const PROJECTION_GUARD_MODEL: &str = r#"$version: "2.0"
+metadata validators = [
+    {
+        name: "EmitEachSelector"
+        id: "ProjectionGuard"
+        severity: "SEVERITY"
+        message: "Guard triggered"
+        configuration: { selector: "[id='example#User']" }
+    }
+]
+metadata suppressions = [{ id: "ProjectionGuard", namespace: "example", reason: "Allow the source model" }]
+namespace example
+string User
+"#;
+
 #[test_case("WARNING", false; "warning permits generation")]
 #[test_case("DANGER", true; "danger blocks generation")]
 #[ignore = "requires JDK, SMITHY_CLI_CP, and pinned SMITHY_BUILD_JAVA_CP"]
 fn java_provider_projection_validation(severity: &str, broken: bool) {
-    let dir = project(json!({
+    let mut config = json!({
         "outputDirectory": "java",
         "plugins": {"logging-probe": {}},
         "projections": {
@@ -273,36 +301,22 @@ fn java_provider_projection_validation(severity: &str, broken: bool) {
                 {"name": "excludeMetadata", "args": {"keys": ["suppressions"]}}
             ]}
         }
-    }));
+    });
+    if cfg!(unix) {
+        config["plugins"]["run::native"] = json!({"command":["sh","-c","touch generated"]});
+    }
+    let dir = project(config);
     let root = dir.path();
     fs::write(
         root.join("model/user.smithy"),
-        format!(
-            r#"$version: "2.0"
-metadata validators = [
-    {{
-        name: "EmitEachSelector"
-        id: "ProjectionGuard"
-        severity: "{severity}"
-        message: "Guard triggered"
-        configuration: {{ selector: "[id='example#User']" }}
-    }}
-]
-metadata suppressions = [{{ id: "ProjectionGuard", namespace: "example", reason: "Allow the source model" }}]
-namespace example
-string User
-"#
-        ),
+        PROJECTION_GUARD_MODEL.replace("SEVERITY", severity),
     )
     .unwrap();
-    let (classpath, _) = compile_logging_probe(root);
-    let pinned = std::env::var_os("SMITHY_BUILD_JAVA_CP").unwrap();
-    let java_classpath =
-        std::env::join_paths(std::env::split_paths(&pinned).chain([root.join("classes")])).unwrap();
-    let reference = java_build(&dir, &java_classpath);
+    let (classpath, bridge_classes) = compile_logging_probe(root);
+    let reference = java_build_with_logging_probe(&dir);
     let rust = cli(&dir)
         .args(["build", "-o", "rust", "--classpath"])
-        .arg(classpath)
+        .arg(&classpath)
         .output()
         .unwrap();
 
@@ -316,11 +330,126 @@ string User
         let artifacts = root.join(directory);
         assert!(artifacts.join("source/logging-probe/result.txt").is_file());
         assert_eq!(
+            artifacts.join("unsuppressed/model/model.json").is_file(),
+            !broken,
+            "{directory}: {stderr}"
+        );
+        if cfg!(unix) {
+            assert!(artifacts.join("source/native/generated").is_file());
+            assert_eq!(
+                artifacts.join("unsuppressed/native/generated").exists(),
+                !broken,
+                "{directory}: {stderr}"
+            );
+        }
+        assert_eq!(
             artifacts
                 .join("unsuppressed/logging-probe/result.txt")
                 .exists(),
             !broken,
             "{directory}: {stderr}"
+        );
+    }
+    let info = artifact(&dir, "rust/unsuppressed/build-info/smithy-build-info.json");
+    assert!(
+        info["validationEvents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| {
+                event["id"] == "ProjectionGuard"
+                    && event["severity"] == severity
+                    && event["message"] == "Guard triggered"
+            }),
+        "{info}"
+    );
+    if broken {
+        let native_only = cli(&dir)
+            .args([
+                "build",
+                "-o",
+                "native-only",
+                "--projection",
+                "unsuppressed",
+                "--plugin",
+                "model",
+                "--classpath",
+            ])
+            .arg(classpath)
+            .arg("--bridge-classes")
+            .arg(bridge_classes)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&native_only.stderr);
+        assert!(
+            !native_only.status.success() && stderr.contains("ProjectionGuard"),
+            "{stderr}"
+        );
+        assert!(
+            !root
+                .join("native-only/unsuppressed/model/model.json")
+                .exists()
+        );
+    }
+}
+
+#[test_case(false; "preserves a marker without its removed definition")]
+#[test_case(true; "rejects an unrelated missing definition")]
+#[ignore = "requires JDK, SMITHY_CLI_CP, and pinned SMITHY_BUILD_JAVA_CP"]
+fn java_provider_after_removing_trait_definitions(add_unknown: bool) {
+    let dir = project(json!({
+        "outputDirectory": "java",
+        "projections": {
+            "stripped": {
+                "transforms": [
+                    {"name": "removeTraitDefinitions"},
+                    {"name": "check-marker", "args": {"addUnknown": add_unknown}},
+                    {"name": "check-marker"}
+                ],
+                "plugins": {"logging-probe": {"checkMarker": true}}
+            }
+        }
+    }));
+    fs::write(
+        dir.path().join("model/user.smithy"),
+        "$version: \"2.0\"\nnamespace example\n@trait\nstructure marker {}\n@marker\nstring User\n",
+    )
+    .unwrap();
+    let (classpath, _) = compile_logging_probe(dir.path());
+    if !add_unknown {
+        let reference = java_build_with_logging_probe(&dir);
+        assert!(reference.status.success(), "{reference:?}");
+        assert!(
+            dir.path()
+                .join("java/stripped/logging-probe/result.txt")
+                .is_file()
+        );
+    }
+    let output = cli(&dir)
+        .args([
+            "build",
+            "-o",
+            "rust",
+            "--projection",
+            "stripped",
+            "--classpath",
+        ])
+        .arg(classpath)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.success(), !add_unknown, "{stderr}");
+    assert_eq!(
+        dir.path()
+            .join("rust/stripped/logging-probe/result.txt")
+            .is_file(),
+        !add_unknown,
+        "{stderr}"
+    );
+    if add_unknown {
+        assert!(
+            stderr.contains("Unable to resolve trait `example#unexpected`"),
+            "{stderr}"
         );
     }
 }

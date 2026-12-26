@@ -36,6 +36,48 @@ fn filters_roots(name: &str, args: &Value) {
     assert!(model["shapes"].get("b#Hide").is_none());
 }
 
+#[test_case("excludeShapesByTrait", &json!({"traits":["internal"]}), &["a#Visible"]; "inherited internal")]
+#[test_case("excludeShapesByTag", &json!({"tags":["hide"]}), &["a#Visible"]; "inherited tag exclude")]
+#[test_case("includeShapesByTag", &json!({"tags":["hide"]}), &["a#Base", "a#Hidden", "a#Local"]; "inherited tag include")]
+fn filters_shapes_by_effective_traits(name: &str, args: &Value, expected: &[&str]) {
+    let mut model = json!({"smithy":"2.0","shapes":{
+        "a#Base":{"type":"structure","traits":{
+            "smithy.api#mixin":{},"smithy.api#internal":{},"smithy.api#tags":["hide"]
+        }},
+        "a#Hidden":{"type":"structure","mixins":[{"target":"a#Base"}]},
+        "a#Local":{"type":"structure","traits":{
+            "smithy.api#mixin":{"localTraits":["smithy.api#internal","smithy.api#tags"]},
+            "smithy.api#internal":{},"smithy.api#tags":["hide"]
+        }},
+        "a#Visible":{"type":"structure","mixins":[{"target":"a#Local"}]}
+    }});
+    transform(name, args, &mut model).unwrap();
+    let shapes = model["shapes"].as_object().unwrap();
+    assert_eq!(shapes.keys().collect::<Vec<_>>(), expected);
+    if let Some(hidden) = shapes.get("a#Hidden") {
+        assert!(hidden.get("traits").is_none());
+        assert_eq!(hidden["mixins"], json!([{"target":"a#Base"}]));
+    }
+    drop(rusty_smithy_serialization::from_json_ast(&model.to_string()).unwrap());
+}
+
+#[test_case("excludeTraitsByTag", "a#overridden", "a#inherited"; "inherited definition tag exclude")]
+#[test_case("includeTraitsByTag", "a#inherited", "a#overridden"; "inherited definition tag include")]
+fn filters_trait_definitions_by_effective_tags(name: &str, kept: &str, removed: &str) {
+    let mut model = json!({"smithy":"2.0","shapes":{
+        "a#TagSource":{"type":"structure","traits":{"smithy.api#mixin":{},"smithy.api#tags":["hide"]}},
+        "a#inherited":{"type":"structure","mixins":[{"target":"a#TagSource"}],
+            "traits":{"smithy.api#trait":{}}},
+        "a#overridden":{"type":"structure","mixins":[{"target":"a#TagSource"}],
+            "traits":{"smithy.api#trait":{},"smithy.api#tags":["keep"]}}
+    }});
+    let expected = model["shapes"][kept].clone();
+    transform(name, &json!({"tags":["hide"]}), &mut model).unwrap();
+    assert!(model["shapes"].get(removed).is_none());
+    assert_eq!(model["shapes"][kept], expected);
+    drop(rusty_smithy_serialization::from_json_ast(&model.to_string()).unwrap());
+}
+
 #[test_case("list", &json!({"type":"list","member":{"target":"smithy.api#String"}}); "list member")]
 #[test_case("map", &json!({"type":"map","key":{"target":"smithy.api#String"},"value":{"target":"smithy.api#String"}}); "map slots")]
 fn keeps_required_collection_slots(selector: &str, collection: &Value) {
@@ -69,6 +111,50 @@ fn removes_collections_transitively_when_target_is_filtered() {
             "a#Keep":{"type":"list","member":{"target":"smithy.api#String"}}
         })
     );
+}
+
+#[test_case("list", &json!({"member":{"target":"a#Item"}}); "inherited list member")]
+#[test_case("map", &json!({"key":{"target":"smithy.api#String"},"value":{"target":"a#Item"}}); "inherited map slots")]
+fn removes_inherited_collections_when_target_is_filtered(kind: &str, slots: &Value) {
+    let mut model = json!({"smithy":"2.0","shapes":{
+        "a#Item":{"type":"string"},
+        "a#Base":{"type":kind,"traits":{"smithy.api#mixin":{}}},
+        "a#Mid":{"type":kind,"mixins":[{"target":"a#Base"}],"traits":{"smithy.api#mixin":{}}},
+        "a#Child":{"type":kind,"mixins":[{"target":"a#Mid"}]}
+    }});
+    model["shapes"]["a#Base"]
+        .as_object_mut()
+        .unwrap()
+        .extend(slots.as_object().unwrap().clone());
+    transform(
+        "includeShapesBySelector",
+        &json!({"selector":kind}),
+        &mut model,
+    )
+    .unwrap();
+    assert_eq!(model["shapes"], json!({}));
+    drop(rusty_smithy_serialization::from_json_ast(&model.to_string()).unwrap());
+}
+
+#[test]
+fn retains_sparse_collection_with_surviving_mixin() {
+    let mut model = json!({"smithy":"2.0","shapes":{
+        "a#Removed":{"type":"list","member":{"target":"smithy.api#String"},"traits":{"smithy.api#mixin":{}}},
+        "a#Kept":{"type":"list","member":{"target":"smithy.api#String"},"traits":{"smithy.api#mixin":{}}},
+        "a#Child":{"type":"list","mixins":[{"target":"a#Removed"},{"target":"a#Kept"}]}
+    }});
+    transform(
+        "excludeShapesBySelector",
+        &json!({"selector":"[id = a#Removed]"}),
+        &mut model,
+    )
+    .unwrap();
+    assert!(model["shapes"].get("a#Removed").is_none());
+    assert_eq!(
+        model["shapes"]["a#Child"],
+        json!({"type":"list","mixins":[{"target":"a#Kept"}]})
+    );
+    drop(rusty_smithy_serialization::from_json_ast(&model.to_string()).unwrap());
 }
 
 #[test_case("excludeMetadata", &json!({"keys":["b"]}); "exclude metadata")]
@@ -258,7 +344,8 @@ fn filters_orphaned_member_applies(child: &Value, survives: bool) {
     let mut model = json!({"smithy":"2.0","shapes":{
         "ns#Child$x":{"type":"apply","traits":{"smithy.api#documentation":"override"}},
         "ns#Child":child,
-        "ns#Base":{"type":"structure","traits":{"smithy.api#mixin":{},"smithy.api#tags":["hide"]},
+        "ns#Base":{"type":"structure","traits":{
+            "smithy.api#mixin":{"localTraits":["smithy.api#tags"]},"smithy.api#tags":["hide"]},
             "members":{"x":{"target":"smithy.api#String"}}},
         "ns#Mid":{"type":"structure","traits":{"smithy.api#mixin":{}},
             "mixins":[{"target":"ns#Base"}]},

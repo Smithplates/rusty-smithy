@@ -22,10 +22,17 @@ import software.amazon.smithy.build.TransformContext;
 import software.amazon.smithy.build.SmithyBuildPlugin;
 import software.amazon.smithy.build.model.ProjectionConfig;
 import software.amazon.smithy.model.Model;
+import software.amazon.smithy.model.loader.ModelAssembler;
 import software.amazon.smithy.model.shapes.ModelSerializer;
 import software.amazon.smithy.model.node.ArrayNode;
 import software.amazon.smithy.model.node.Node;
 import software.amazon.smithy.model.node.ObjectNode;
+import software.amazon.smithy.model.node.StringNode;
+import software.amazon.smithy.model.validation.Severity;
+import software.amazon.smithy.model.validation.ValidatedResult;
+import software.amazon.smithy.model.validation.ValidatedResultException;
+import software.amazon.smithy.model.validation.ValidationEvent;
+import software.amazon.smithy.model.validation.Validator;
 
 class SmithyBridge {
     private final ServiceLoader<SmithyBuildPlugin> plugins = ServiceLoader.load(SmithyBuildPlugin.class);
@@ -34,6 +41,8 @@ class SmithyBridge {
             SmithyBuildPlugin.createServiceFactory(plugins);
     private final Function<String, Optional<ProjectionTransformer>> transformFactory =
             ProjectionTransformer.createServiceFactory(transforms);
+    // One serial projection preflight supplies the model and events to every plugin.
+    private ValidatedResult<Model> projected;
 
     public static void main(String[] args) throws IOException {
         var input = new DataInputStream(System.in);
@@ -67,8 +76,13 @@ class SmithyBridge {
             input.readFully(bytes);
             try {
                 var request = Node.parse(new String(bytes, StandardCharsets.UTF_8)).expectObjectNode();
-                success(output, request.getMember("transform").isPresent()
-                        ? bridge.transform(request) : bridge.execute(request));
+                if (request.getMember("validate").isPresent()) {
+                    success(output, bridge.validate(request));
+                } else if (request.getMember("transform").isPresent()) {
+                    success(output, bridge.transform(request));
+                } else {
+                    success(output, bridge.execute(request));
+                }
             } catch (Exception | AssertionError | ServiceConfigurationError failure) {
                 error(output, failure);
             }
@@ -134,6 +148,7 @@ class SmithyBridge {
         }
         return Node.objectNodeBuilder().withMember("plugins", list.build())
                 .withMember("transforms", transformers.build())
+                .withMember("projectionValidation", true)
                 .withMember("loggingConfigured", loggingConfigured).build();
     }
 
@@ -163,10 +178,55 @@ class SmithyBridge {
         return roots;
     }
 
-    private static Model model(ObjectNode request, String key) {
-        return Model.assembler().disableValidation()
-                .addUnparsedModel(key + ".json", request.expectStringMember(key).getValue())
-                .assemble().unwrap();
+    private static ValidatedResult<Model> projectedModel(ObjectNode request, boolean validate) {
+        var removed = new HashSet<>(request.expectArrayMember("removedTraits").getElementsAs(StringNode::getValue));
+        var assembler = Model.assembler().addUnparsedModel("model.json", request.expectStringMember("model").getValue());
+        if (!validate || !removed.isEmpty()) {
+            assembler.disableValidation();
+        }
+        if (removed.isEmpty()) {
+            return assembler.assemble();
+        }
+
+        // JSON loading reports missing trait definitions even with validation disabled.
+        // Forgive only tracked removals, then validate the in-memory model as Smithy Build does.
+        var result = assembler.putProperty(ModelAssembler.ALLOW_UNKNOWN_TRAITS, true).assemble();
+        var events = new ArrayList<ValidationEvent>();
+        String prefix = "Unable to resolve trait `";
+        for (var event : result.getValidationEvents()) {
+            if (event.getId().equals(Validator.MODEL_ERROR + ".UnresolvedTrait")) {
+                String message = event.getMessage();
+                int end = message.indexOf('`', prefix.length());
+                if (message.startsWith(prefix) && end >= 0 && removed.contains(message.substring(prefix.length(), end))) {
+                    continue;
+                }
+                event = event.toBuilder().severity(Severity.ERROR).build();
+            }
+            events.add(event);
+        }
+        var model = result.getResult().orElse(null);
+        var loaded = new ValidatedResult<>(model, events);
+        if (!validate || loaded.isBroken() || model == null) {
+            return loaded;
+        }
+        var validated = Model.assembler().addModel(model).assemble();
+        events = new ArrayList<>(events);
+        events.addAll(validated.getValidationEvents());
+        return new ValidatedResult<>(validated.getResult().orElse(null), events);
+    }
+
+    private ObjectNode validate(ObjectNode request) {
+        projected = null;
+        projected = projectedModel(request, true);
+        var events = ArrayNode.builder();
+        for (var event : projected.getValidationEvents()) {
+            events.withValue(event.toNode());
+        }
+        var response = Node.objectNodeBuilder().withMember("events", events.build());
+        if (projected.isBroken()) {
+            response.withMember("error", new ValidatedResultException(projected.getValidationEvents()).getMessage());
+        }
+        return response.build();
     }
 
     private ObjectNode transform(ObjectNode request) {
@@ -175,7 +235,7 @@ class SmithyBridge {
         var original = Model.assembler()
                 .addUnparsedModel("original.json", request.expectStringMember("original").getValue())
                 .assemble();
-        var context = TransformContext.builder().model(model(request, "model"))
+        var context = TransformContext.builder().model(projectedModel(request, false).unwrap())
                 .originalModel(original.getResult().orElseThrow())
                 .originalModelValidationEvents(original.getValidationEvents())
                 .sources(new HashSet<>(roots(request)))
@@ -187,7 +247,7 @@ class SmithyBridge {
                 .withMember("queued", Node.fromStrings(provider.getAdditionalProjections(context))).build();
     }
 
-    private static PluginContext context(ObjectNode request, boolean requiresValidModel) {
+    private PluginContext context(ObjectNode request, boolean requiresValidModel) {
         var roots = roots(request);
         String source = roots.isEmpty() ? "sources.json" : roots.get(0).toString();
         var original = Model.assembler().disableValidation()
@@ -198,10 +258,6 @@ class SmithyBridge {
         for (var path : request.expectArrayMember("sharedFiles")) {
             shared.addFile(Path.of(path.expectStringNode().getValue()));
         }
-        var projected = Model.assembler()
-                .addUnparsedModel("model.json", request.expectStringMember("model").getValue())
-                .assemble();
-        // unwrap enforces isBroken() and reports Java validation events to the caller.
         var model = requiresValidModel ? projected.unwrap() : projected.getResult().orElseThrow();
         return PluginContext.builder()
                 .model(model)

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -5,7 +6,10 @@ use std::sync::OnceLock;
 use rusty_smithy_interpreter::Model;
 use serde_json::Value;
 
-use crate::{FileManifest, ProjectionConfig, Snapshot, loader::Loaded, manifest::check_name};
+use crate::{
+    FileManifest, ProjectionConfig, ProjectionValidation, ProjectionValidator, Snapshot,
+    loader::Loaded, manifest::check_name,
+};
 
 /// Optional execution constraints, using full plugin IDs including aliases.
 #[derive(Debug, Default)]
@@ -64,6 +68,8 @@ pub struct PluginContext<'a> {
     pub prelude: &'a Value,
     /// First semantic error and the unvalidated projected JSON, for diagnostics only.
     pub invalid: Option<&'a (String, Value)>,
+    /// Events from additional projection validation.
+    pub validation_events: &'a [Value],
     /// The input including projection imports, before transforms.
     pub original_model: &'a Model,
     /// Configured source roots, excluding dependencies.
@@ -227,6 +233,7 @@ fn ordered<'a>(
 #[derive(Clone, Copy)]
 pub(super) struct Projection<'a> {
     pub invalid: Option<&'a (String, Value)>,
+    pub removed_traits: &'a BTreeSet<String>,
     pub prelude: &'a Value,
     pub name: &'a str,
     pub config: &'a ProjectionConfig,
@@ -240,9 +247,11 @@ pub(super) struct Projection<'a> {
 pub(super) fn execute(
     projection: Projection<'_>,
     plugins: &[Invocation<'_>],
+    validators: &[Box<ProjectionValidator>],
 ) -> Result<BTreeMap<String, BTreeSet<PathBuf>>, String> {
     let Projection {
         invalid,
+        removed_traits,
         prelude,
         name,
         config,
@@ -252,12 +261,27 @@ pub(super) fn execute(
         root,
         output,
     } = projection;
+    let mut validation = ProjectionValidation::default();
+    if !validators.is_empty() {
+        let ast = match invalid {
+            Some((_, ast)) => Cow::Owned(ast.to_string()),
+            None => Cow::Borrowed(snapshot.json()?),
+        };
+        for validate in validators {
+            let result = validate(&ast, removed_traits)?;
+            validation.events.extend(result.events);
+            validation.error = validation.error.or(result.error);
+        }
+    }
     let mut shared = FileManifest::new(output, name, "shared")?;
     let mut outputs = BTreeMap::new();
     let mut failures = Vec::new();
     // Keep the parsed tree only for this execution, even in a long-lived session.
     let document = OnceLock::new();
-    if let Some((error, _)) = invalid {
+    let error = invalid
+        .map(|(error, _)| error)
+        .or(validation.error.as_ref());
+    if let Some(error) = error {
         failures.push(format!("invalid projected model: {error}"));
     }
     for Invocation {
@@ -267,12 +291,13 @@ pub(super) fn execute(
         settings,
     } in plugins
     {
-        if invalid.is_some() && plugin.requires_valid_model() {
+        if error.is_some() && plugin.requires_valid_model() {
             continue;
         }
         let mut manifest = FileManifest::new(output, name, artifact)?;
         let mut context = PluginContext {
             invalid,
+            validation_events: &validation.events,
             prelude,
             root,
             projection_name: name,

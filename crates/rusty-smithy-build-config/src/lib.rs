@@ -10,6 +10,7 @@ use std::{env, fs};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use json::LiteralValue;
 pub use json::substitute_values;
 
 /// Combined configuration, including the implicit source projection and plugins.
@@ -62,6 +63,8 @@ fn empty_args() -> Value {
     json!({})
 }
 
+// File decoding uses literal JSON for opaque settings; the public config
+// types retain their format-independent Serde implementations.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ConfigFile {
@@ -72,12 +75,47 @@ struct ConfigFile {
     imports: Vec<PathBuf>,
     output_directory: Option<PathBuf>,
     #[serde(default)]
-    projections: BTreeMap<String, ProjectionConfig>,
+    projections: BTreeMap<String, ProjectionFile>,
     #[serde(default)]
-    plugins: BTreeMap<String, Value>,
+    plugins: BTreeMap<String, LiteralValue>,
     ignore_missing_plugins: Option<bool>,
     #[serde(default)]
-    maven: MavenConfig,
+    maven: MavenFile,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ProjectionFile {
+    #[serde(rename = "abstract")]
+    is_abstract: bool,
+    imports: Vec<PathBuf>,
+    transforms: Vec<TransformFile>,
+    plugins: BTreeMap<String, LiteralValue>,
+}
+
+#[derive(Deserialize)]
+struct TransformFile {
+    name: String,
+    #[serde(default = "empty_literal_args")]
+    args: LiteralValue,
+}
+
+fn empty_literal_args() -> LiteralValue {
+    LiteralValue(empty_args())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct MavenFile {
+    dependencies: Vec<String>,
+    repositories: Vec<LiteralValue>,
+}
+
+fn unwrap_plugin_settings(settings: BTreeMap<String, LiteralValue>) -> BTreeMap<String, Value> {
+    settings
+        .into_iter()
+        .map(|(id, value)| (id, value.0))
+        .collect()
 }
 
 /// Dependency request for an explicitly enabled resolver. Repository settings
@@ -152,10 +190,12 @@ impl BuildConfig {
     }
 
     fn add_file(&mut self, path: &Path, text: &str, maven: &mut MavenConfig) -> Result<(), String> {
-        let mut file: ConfigFile =
+        let file: ConfigFile =
             serde_json::from_value(json::parse(text)?).map_err(|e| e.to_string())?;
         maven.dependencies.extend(file.maven.dependencies);
-        maven.repositories.extend(file.maven.repositories);
+        maven
+            .repositories
+            .extend(file.maven.repositories.into_iter().map(|value| value.0));
         let base = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
             Some(parent) => parent.to_owned(),
             None => env::current_dir().map_err(|e| e.to_string())?,
@@ -171,7 +211,21 @@ impl BuildConfig {
         if let Some(ignore) = file.ignore_missing_plugins {
             self.ignore_missing_plugins = ignore;
         }
-        for (name, projection) in &mut file.projections {
+        let mut projections = BTreeMap::new();
+        for (name, projection) in file.projections {
+            let mut projection = ProjectionConfig {
+                is_abstract: projection.is_abstract,
+                imports: projection.imports,
+                transforms: projection
+                    .transforms
+                    .into_iter()
+                    .map(|transform| TransformConfig {
+                        name: transform.name,
+                        args: transform.args.0,
+                    })
+                    .collect(),
+                plugins: unwrap_plugin_settings(projection.plugins),
+            };
             if projection.is_abstract
                 && !(projection.imports.is_empty() && projection.plugins.is_empty())
             {
@@ -193,10 +247,12 @@ impl BuildConfig {
                 }
             }
             validate_plugins(&projection.plugins)?;
+            drop(projections.insert(name, projection));
         }
-        validate_plugins(&file.plugins)?;
-        self.projections.extend(file.projections);
-        self.plugins.extend(file.plugins);
+        let plugins = unwrap_plugin_settings(file.plugins);
+        validate_plugins(&plugins)?;
+        self.projections.extend(projections);
+        self.plugins.extend(plugins);
         Ok(())
     }
 

@@ -66,6 +66,7 @@ impl Snapshot {
 struct Projected {
     snapshot: Snapshot,
     invalid: Option<(String, Value)>,
+    removed_traits: BTreeSet<String>,
 }
 
 /// Repeated validation and generation with a fixed build configuration.
@@ -124,6 +125,8 @@ pub struct TransformContext<'a> {
     pub original_model: &'a Model,
     /// Compact JSON for the immutable input, before any transforms.
     pub original_json: &'a str,
+    /// Trait definitions deliberately removed by prior transforms.
+    pub removed_traits: &'a BTreeSet<String>,
     /// Source roots without imports.
     pub source_roots: &'a [PathBuf],
     /// Validation warnings before projection.
@@ -133,11 +136,23 @@ pub struct TransformContext<'a> {
 /// A registered transform returns additional projection names to apply immediately.
 pub type ProjectionTransformer = dyn Fn(TransformContext<'_>) -> Result<Vec<String>, String>;
 
+/// Additional validation of a projection before plugins run.
+#[derive(Debug, Default)]
+pub struct ProjectionValidation {
+    /// Structured events for diagnostic plugins.
+    pub events: Vec<Value>,
+    /// Failure to report if the events make the projection invalid.
+    pub error: Option<String>,
+}
+
+type ProjectionValidator = dyn Fn(&str, &BTreeSet<String>) -> Result<ProjectionValidation, String>;
+
 /// Configured build with its own plugin and transform registries.
 pub struct SmithyBuild {
     config: BuildConfig,
     registry: Registry,
     transforms: BTreeMap<String, Box<ProjectionTransformer>>,
+    validators: Vec<Box<ProjectionValidator>>,
     /// Only emit artifacts for this concrete projection, if set.
     pub projection: Option<String>,
     /// Only run this artifact name, if set (the suffix of `name::artifact`).
@@ -163,6 +178,7 @@ impl SmithyBuild {
             config,
             registry: plugins::standard(),
             transforms: BTreeMap::new(),
+            validators: Vec::new(),
             projection: None,
             plugin: None,
         }
@@ -180,6 +196,17 @@ impl SmithyBuild {
         transform: impl Fn(TransformContext<'_>) -> Result<Vec<String>, String> + 'static,
     ) {
         drop(self.transforms.insert(name.into(), Box::new(transform)));
+    }
+
+    /// Register validation to run on the JSON AST before any projection plugins.
+    /// Validators run in registration order, once per projection.
+    /// The second argument lists trait definitions deliberately removed by transforms.
+    /// An invalid result skips valid-only plugins; a callback error stops the projection.
+    pub fn register_projection_validator(
+        &mut self,
+        validator: impl Fn(&str, &BTreeSet<String>) -> Result<ProjectionValidation, String> + 'static,
+    ) {
+        self.validators.push(Box::new(validator));
     }
 
     fn output(&self) -> Result<PathBuf, String> {
@@ -253,6 +280,7 @@ impl SmithyBuild {
             return Err("no matching plugin artifact".into());
         }
         let mut failures = Vec::new();
+        let no_removed_traits = BTreeSet::new();
         for (name, (projection, plugins)) in plans {
             let mut run = || {
                 let imported;
@@ -295,10 +323,14 @@ impl SmithyBuild {
                             .as_ref()
                             .map_or(&original.snapshot, |p| &p.snapshot),
                         invalid: projected.as_ref().and_then(|p| p.invalid.as_ref()),
+                        removed_traits: projected
+                            .as_ref()
+                            .map_or(&no_removed_traits, |p| &p.removed_traits),
                         root: &root,
                         output,
                     },
                     &plugins,
+                    &self.validators,
                 )?;
                 drop(result.artifacts.insert(name.clone(), files));
                 Ok::<_, String>(())
@@ -332,6 +364,7 @@ impl SmithyBuild {
                         model: &mut document,
                         original_model: original.snapshot.model(),
                         original_json,
+                        removed_traits: &removed_traits,
                         source_roots: &self.config.sources,
                         warnings: &original.warnings,
                     })
@@ -359,6 +392,7 @@ impl SmithyBuild {
         Ok(Projected {
             invalid: model.error().map(|error| (error.to_owned(), document)),
             snapshot: Snapshot::new(model),
+            removed_traits,
         })
     }
 }

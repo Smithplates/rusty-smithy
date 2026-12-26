@@ -257,6 +257,9 @@ fn info(ctx: &mut PluginContext<'_>) -> Result<(), String> {
     };
     report["projectionName"] = json!(ctx.projection_name);
     report["projection"] = json!(ctx.projection);
+    if let Some(events) = report["validationEvents"].as_array_mut() {
+        events.extend_from_slice(ctx.validation_events);
+    }
     ctx.manifest
         .write("smithy-build-info.json", render(&report, true)?)
 }

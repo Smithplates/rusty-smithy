@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use super::{Ids, Object, drop_field, filter_object, has_tag, visit};
+use super::{Ids, Object, drop_field, filter_object, has_tag, has_trait, visit};
 
 const SINGLE: &[&str] = &[
     "input", "output", "create", "put", "read", "update", "delete", "list",
@@ -28,25 +28,7 @@ pub(super) fn filter(shapes: &mut Object, keep: impl Fn(&str, &Value) -> bool) {
             let _ = removed.insert(id.clone());
         }
     }
-    // Lists and maps cannot survive the loss of a required member target.
-    let mut dependents = std::collections::BTreeMap::<&str, Vec<&str>>::new();
-    for (id, s) in shapes.iter() {
-        for key in COLLECTION {
-            if let Some(target) = s[key]["target"].as_str() {
-                dependents.entry(target).or_default().push(id);
-            }
-        }
-    }
-    let mut pending: Vec<_> = removed.iter().cloned().collect();
-    while let Some(id) = pending.pop() {
-        if let Some(parents) = dependents.remove(id.as_str()) {
-            for parent in parents {
-                if removed.insert(parent.to_owned()) {
-                    pending.push(parent.to_owned());
-                }
-            }
-        }
-    }
+    remove_incomplete_collections(shapes, &mut removed);
     shapes.retain(|id, s| {
         if removed.contains(id)
             || id
@@ -85,6 +67,53 @@ pub(super) fn filter(shapes: &mut Object, keep: impl Fn(&str, &Value) -> bool) {
     }
 }
 
+fn collection_slots(shape: &Value) -> &[&str] {
+    match shape["type"].as_str() {
+        Some("list") => &["member"],
+        Some("map") => &["key", "value"],
+        _ => &[],
+    }
+}
+
+fn mixin_targets(shape: &Value) -> impl Iterator<Item = &str> {
+    shape["mixins"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|mixin| mixin["target"].as_str())
+}
+
+fn remove_incomplete_collections(shapes: &Object, removed: &mut Ids) {
+    let mut dependents = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+    for (id, shape) in shapes {
+        let slots = collection_slots(shape);
+        for key in slots {
+            if let Some(target) = shape[key]["target"].as_str() {
+                dependents.entry(target).or_default().push(id);
+            }
+        }
+        if slots.iter().any(|key| shape.get(key).is_none()) {
+            for target in mixin_targets(shape) {
+                dependents.entry(target).or_default().push(id);
+            }
+        }
+    }
+    let mut pending: Vec<_> = removed.iter().cloned().collect();
+    while let Some(id) = pending.pop() {
+        for dependent in dependents.remove(id.as_str()).into_iter().flatten() {
+            let shape = &shapes[dependent];
+            // Each surviving collection mixin supplies all required slots.
+            let missing_mixin = mixin_targets(shape).all(|target| removed.contains(target));
+            let incomplete = collection_slots(shape).iter().any(|key| {
+                is_removed(&shape[key], removed) || missing_mixin && shape.get(key).is_none()
+            });
+            if incomplete && removed.insert(dependent.to_owned()) {
+                pending.push(dependent.to_owned());
+            }
+        }
+    }
+}
+
 fn has_member(shapes: &Object, owner: &str, member: &str) -> bool {
     let mut pending = vec![owner];
     let mut seen = std::collections::BTreeSet::new();
@@ -100,9 +129,7 @@ fn has_member(shapes: &Object, owner: &str, member: &str) -> bool {
         {
             return true;
         }
-        if let Some(mixins) = shape["mixins"].as_array() {
-            pending.extend(mixins.iter().filter_map(|mixin| mixin["target"].as_str()));
-        }
+        pending.extend(mixin_targets(shape));
     }
     false
 }
@@ -128,6 +155,17 @@ fn clean_edges(s: &mut Value, removed: &Ids) {
 }
 
 pub(super) fn reachable(shapes: &Object, roots: Ids, traits: bool) -> Ids {
+    walk(shapes, roots, traits, |_, _| {})
+}
+
+mod id_refs;
+
+fn walk(
+    shapes: &Object,
+    roots: Ids,
+    traits: bool,
+    mut add_extra_edges: impl FnMut(&str, &mut Vec<String>),
+) -> Ids {
     let mut applies = std::collections::BTreeMap::<&str, Vec<&Value>>::new();
     if traits {
         for (id, shape) in shapes {
@@ -140,10 +178,12 @@ pub(super) fn reachable(shapes: &Object, roots: Ids, traits: bool) -> Ids {
     let mut reached = Ids::new();
     while let Some(id) = pending.pop() {
         let Some(s) = shapes.get(&id) else { continue };
-        let overrides = applies.remove(id.as_str());
-        if !reached.insert(id) {
+        if reached.contains(&id) {
             continue;
         }
+        add_extra_edges(&id, &mut pending);
+        let overrides = applies.remove(id.as_str());
+        let _ = reached.insert(id);
         let mut add = |r: &Value| {
             if let Some(target) = r["target"].as_str() {
                 pending.push(target.to_owned());
@@ -156,31 +196,96 @@ pub(super) fn reachable(shapes: &Object, roots: Ids, traits: bool) -> Ids {
         if let Some(members) = overrides {
             members.into_iter().for_each(&mut add);
         }
-        for key in SINGLE.iter().chain(COLLECTION) {
-            add(&s[key]);
-        }
-        for key in MANY {
-            if let Some(values) = s[key].as_array() {
-                values.iter().for_each(&mut add);
-            }
-        }
-        for key in NAMED {
-            if let Some(values) = s[key].as_object() {
-                values.values().for_each(&mut add);
-            }
-        }
+        references(s).for_each(add);
     }
     reached
 }
 
-pub(super) fn prune(shapes: &mut Object, tags: &Ids) {
+fn references(shape: &Value) -> impl Iterator<Item = &Value> {
+    SINGLE
+        .iter()
+        .chain(COLLECTION)
+        .filter_map(|key| shape.get(key))
+        .chain(
+            MANY.iter()
+                .filter_map(|key| shape[key].as_array())
+                .flatten(),
+        )
+        .chain(
+            NAMED
+                .iter()
+                .filter_map(|key| shape[key].as_object())
+                .flat_map(Object::values),
+        )
+}
+
+pub(super) fn prune(shapes: &mut Object, tags: &Ids, removed_traits: &Ids) -> Result<(), String> {
     let roots = shapes
         .iter()
-        .filter(|(_, s)| s["type"] == "service" || has_tag(s, tags))
+        .filter(|(_, s)| {
+            s["type"] == "service" || has_trait(s, "smithy.api#metadata") || has_tag(s, tags)
+        })
         .map(|(id, _)| id.clone())
         .collect();
-    let reached = reachable(shapes, roots, true);
+    let mut id_refs = id_refs::collect(shapes, removed_traits)?;
+    let reached = walk(shapes, roots, true, |id, pending| {
+        if let Some(targets) = id_refs.remove(id) {
+            pending.extend(targets);
+        }
+    });
     retain(shapes, &reached);
+    Ok(())
+}
+
+pub(super) fn scrub_trait_definitions(shapes: &mut Object, tags: &Ids, removed_traits: &mut Ids) {
+    use super::TRAIT;
+
+    let mut pending: Vec<_> = shapes
+        .iter()
+        .filter(|(_, shape)| has_trait(shape, TRAIT) && !has_tag(shape, tags))
+        .map(|(id, _)| id.as_str())
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+    // A dependency is scrubbed once all of its structural referrers are gone.
+    // A shape with no incoming edges is unrelated unless it was marked above.
+    let mut referrers = std::collections::HashMap::<&str, usize>::new();
+    for (id, shape) in &*shapes {
+        if shape["type"] != "apply" {
+            for target in structural_targets(shapes, id) {
+                *referrers.entry(target).or_default() += 1;
+            }
+        }
+    }
+    let mut removed: Ids = pending.iter().map(|id| (*id).to_owned()).collect();
+    while let Some(id) = pending.pop() {
+        if has_trait(&shapes[id], TRAIT) {
+            let _ = removed_traits.insert(id.to_owned());
+        }
+        for target in structural_targets(shapes, id) {
+            if let Some(count) = referrers.get_mut(target) {
+                *count -= 1;
+                if *count == 0
+                    && !rusty_smithy_interpreter::prelude::lookup(target)
+                        .is_some_and(|shape| shape.is_public && !shape.is_trait)
+                    && removed.insert(target.to_owned())
+                {
+                    pending.push(target);
+                }
+            }
+        }
+    }
+    // Keep surviving shapes as written, including applications of scrubbed traits.
+    shapes.retain(|id, _| {
+        !removed.contains(id.split_once('$').map_or(id.as_str(), |(root, _)| root))
+    });
+}
+
+fn structural_targets<'a>(shapes: &'a Object, id: &'a str) -> impl Iterator<Item = &'a str> {
+    references(&shapes[id])
+        .filter_map(|reference| reference["target"].as_str())
+        .filter(move |target| *target != id && shapes.contains_key(*target))
 }
 
 pub(super) fn retain(shapes: &mut Object, reached: &Ids) {
@@ -188,3 +293,6 @@ pub(super) fn retain(shapes: &mut Object, reached: &Ids) {
         reached.contains(id.split_once('$').map_or(id, |(root, _)| root))
     });
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,13 +1,79 @@
 use std::env;
+use std::fmt;
 
-use serde_json::{Map, Value};
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use serde_json::{Map, Value, value::RawValue};
 
 pub(super) fn parse(text: &str) -> Result<Value, String> {
-    let mut value = serde_json::from_str(&without_comments(text)).map_err(|e| e.to_string())?;
+    let mut value = parse_value(&without_comments(text)).map_err(|e| e.to_string())?;
     if text.contains("${") {
         expand(&mut value)?;
     }
     Ok(value)
+}
+
+fn parse_value(json: &str) -> serde_json::Result<Value> {
+    if json.contains("$serde_json::private::") || json.contains("\\u") {
+        parse_literal(json.trim_start_matches([' ', '\n', '\r', '\t']), 0)
+    } else {
+        serde_json::from_str(json)
+    }
+}
+
+fn parse_literal(json: &str, depth: usize) -> serde_json::Result<Value> {
+    // Match serde_json's default limit for nested containers.
+    if depth >= 127 && json.starts_with(['{', '[']) {
+        return Err(serde::de::Error::custom(
+            "JSON nesting exceeds 127 containers",
+        ));
+    }
+    if json.starts_with('{') {
+        let mut deserializer = serde_json::Deserializer::from_str(json);
+        let value = deserializer.deserialize_map(ReadObject(depth))?;
+        deserializer.end()?;
+        Ok(value)
+    } else if json.starts_with('[') {
+        serde_json::from_str::<Vec<&RawValue>>(json)?
+            .into_iter()
+            .map(|value| parse_literal(value.get(), depth + 1))
+            .collect::<Result<_, _>>()
+            .map(Value::Array)
+    } else {
+        serde_json::from_str(json)
+    }
+}
+
+/// Keep opaque settings out of `serde_json`'s `Value` visitor, which treats
+/// private marker keys as type tags even when deserializing an existing tree.
+pub(super) struct LiteralValue(pub(super) Value);
+
+impl<'de> Deserialize<'de> for LiteralValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        parse_value(raw.get())
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+struct ReadObject(usize);
+
+impl<'de> Visitor<'de> for ReadObject {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a JSON object at nesting depth {}", self.0)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+        let mut map = Map::new();
+        while let Some((key, raw)) = entries.next_entry::<String, &RawValue>()? {
+            let value = parse_literal(raw.get(), self.0 + 1).map_err(serde::de::Error::custom)?;
+            drop(map.insert(key, value));
+        }
+        Ok(Value::Object(map))
+    }
 }
 
 fn without_comments(text: &str) -> String {

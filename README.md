@@ -389,6 +389,9 @@ Compatibility limits:
 - Closure metadata supports `includeNamespaces`, `includeBySelector` and
   `rename`. Transforms use JSON ASTs; source locations and original literal syntax do not survive.
   Projection expansion is limited to 100,000 traversal steps.
+- Shape filters check inherited traits before pruning mixins. If filtering
+  removes a required list or map target, Rust also removes the dependent
+  collection. Java `4a9450b` can leave a dangling target in this case.
 - JAR inputs use `META-INF/smithy/manifest` only. Limits are 1 MiB for the
   manifest, 64 MiB per model and 128 MiB of models per archive. Nested JARs
   and empty JSON member `apply` entries are unsupported.

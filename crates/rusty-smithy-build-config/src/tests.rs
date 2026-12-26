@@ -65,6 +65,28 @@ fn expands_environment_after_parsing_comments() {
     );
 }
 
+#[test_case(r#""$serde_json::private::Number":"123""#, "123"; "literal number marker")]
+#[test_case(r#""\u0024serde_json::private::Number":"123""#, "123"; "escaped number marker")]
+#[test_case(r#""$serde_json::private::Number":"${SMITHY_ROOT_DIR}""#, env::current_dir().unwrap().to_str().unwrap(); "expanded marker value")]
+fn preserves_literal_settings(member: &str, expected: &str) {
+    let config = parse(&format!(
+        r#"{{"version":"1","plugins":{{"provider":{{"example":{{{member}}},"number":123456789012345678901234567890}}}},
+        "projections":{{"custom":{{"plugins":{{"provider":{{{member}}}}},
+        "transforms":[{{"name":"custom","args":{{{member}}}}},{{"name":"custom","args":[{{{member}}}]}}]}}}}}}"#
+    ))
+    .unwrap();
+    let expected = json!({"$serde_json::private::Number": expected});
+    let projection = &config.projections["custom"];
+    assert_eq!(config.plugins["provider"]["example"], expected);
+    assert_eq!(
+        config.plugins["provider"]["number"].to_string(),
+        "123456789012345678901234567890"
+    );
+    assert_eq!(projection.plugins["provider"], expected);
+    assert_eq!(projection.transforms[0].args, expected);
+    assert_eq!(projection.transforms[1].args["__args"][0], expected);
+}
+
 #[test]
 fn merges_by_full_plugin_id() {
     let config = parse(

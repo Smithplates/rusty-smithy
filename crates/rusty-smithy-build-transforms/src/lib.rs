@@ -6,8 +6,9 @@ mod suppressions;
 use std::collections::BTreeSet;
 
 use rusty_smithy_ast::is_valid_absolute_root_id;
+use rusty_smithy_interpreter::MetadataValue;
 use rusty_smithy_serialization::{
-    from_projected_json_ast, parse_json_value, to_projected_json_ast,
+    ModelSnapshot, from_projected_json_ast, parse_json_value, to_projected_json_ast,
 };
 use semver::Version;
 use serde_json::{Map, Value, json};
@@ -54,7 +55,7 @@ pub fn transform_prelude(name: &str, args: &Value, prelude: &mut Value) -> Resul
         .ok_or("expected prelude shape map")?;
     match name {
         "includeTraits" | "excludeTraits" => {
-            filter_traits(name, shapes, args, name == "includeTraits")?;
+            filter_traits(shapes, args, name == "includeTraits")?;
         }
         "includeTraitsByTag" | "excludeTraitsByTag" => {
             let tags = strings(args, "tags")?;
@@ -127,32 +128,26 @@ fn project(
                 s["type"] != "service" || services.contains(id)
             });
         }
-        "includeTags" | "excludeTags" | "includeShapesByTag" | "excludeShapesByTag"
-        | "includeTraitsByTag" | "excludeTraitsByTag" => {
+        "includeTags" | "excludeTags" => {
             let tags = strings(args, "tags")?;
-            filter_tags(name, shapes(model)?, &tags, include);
+            filter_tags(shapes(model)?, &tags, include);
         }
-        "includeTraits" | "excludeTraits" | "excludeShapesByTrait" => {
-            filter_traits(name, shapes(model)?, args, include)?;
+        "includeShapesByTag" | "excludeShapesByTag" | "includeTraitsByTag"
+        | "excludeTraitsByTag" => {
+            filter_shapes_by_tag(name, args, model, removed_traits)?;
+        }
+        "excludeShapesByTrait" => exclude_shapes_by_trait(args, model, removed_traits)?,
+        "includeTraits" | "excludeTraits" => {
+            filter_traits(shapes(model)?, args, include)?;
         }
         "removeTraitDefinitions" | "removeUnusedShapes" => {
             let tags = strings(args, "exportTagged")?;
-            if name == "removeTraitDefinitions" {
-                // Java rebuilds this projection from surviving shapes alone.
-                drop_field(model, "metadata");
+            if name == "removeUnusedShapes" {
+                return graph::prune(shapes(model)?, &tags, removed_traits);
             }
-            let shapes = shapes(model)?;
-            if name == "removeTraitDefinitions" {
-                shapes.retain(|id, s| {
-                    let keep = !has_trait(s, TRAIT) || has_tag(s, &tags);
-                    if !keep {
-                        let _ = removed_traits.insert(id.clone());
-                    }
-                    keep
-                });
-            } else {
-                graph::prune(shapes, &tags);
-            }
+            graph::scrub_trait_definitions(shapes(model)?, &tags, removed_traits);
+            // Java rebuilds this projection from surviving shapes alone.
+            drop_field(model, "metadata");
         }
         "removeDeprecatedShapes" => remove_deprecated(shapes(model)?, args)?,
         "makeIdempotencyTokensClientOptional" => {
@@ -271,39 +266,88 @@ fn drop_field(value: &mut Value, key: &str) {
     }
 }
 
-fn filter_tags(name: &str, shapes: &mut Object, tags: &Ids, include: bool) {
-    if name.ends_with("Tags") {
-        visit(shapes, |s| {
-            if has_trait(s, TAGS)
-                && let Some(values) = s["traits"][TAGS].as_array_mut()
-            {
-                let mut seen = Ids::new();
-                values.retain(|v| {
-                    v.as_str().is_some_and(|tag| {
-                        tags.contains(tag) == include && seen.insert(tag.to_owned())
-                    })
-                });
-            }
-        });
-    } else {
-        let definitions = name.ends_with("TraitsByTag");
-        graph::filter(shapes, |_, s| {
-            definitions && !has_trait(s, TRAIT) || has_tag(s, tags) == include
-        });
-    }
+fn inspect_mixins(model: &Value, removed_traits: &Ids) -> Result<Option<ModelSnapshot>, String> {
+    // Read effective traits without replacing local declarations in the sparse AST.
+    model["shapes"]
+        .as_object()
+        .is_some_and(|shapes| shapes.values().any(|shape| shape.get("mixins").is_some()))
+        .then(|| {
+            ModelSnapshot::inspect_with_removed_trait_definitions(
+                &model.to_string(),
+                removed_traits,
+            )
+        })
+        .transpose()
 }
 
-fn filter_traits(
+fn filter_tags(shapes: &mut Object, tags: &Ids, include: bool) {
+    visit(shapes, |s| {
+        if has_trait(s, TAGS)
+            && let Some(values) = s["traits"][TAGS].as_array_mut()
+        {
+            let mut seen = Ids::new();
+            values.retain(|v| {
+                v.as_str()
+                    .is_some_and(|tag| tags.contains(tag) == include && seen.insert(tag.to_owned()))
+            });
+        }
+    });
+}
+
+fn filter_shapes_by_tag(
     name: &str,
-    shapes: &mut Object,
     args: &Value,
-    include: bool,
+    model: &mut Value,
+    removed_traits: &Ids,
 ) -> Result<(), String> {
+    let tags = strings(args, "tags")?;
+    let effective = inspect_mixins(model, removed_traits)?;
+    let definitions = name.ends_with("TraitsByTag");
+    let include = name.starts_with("include");
+    graph::filter(shapes(model)?, |id, shape| {
+        if let Some(snapshot) = &effective {
+            let traits = snapshot.model().traits.get(id);
+            let tagged = matches!(
+                traits.and_then(|map| map.get(TAGS)),
+                Some(MetadataValue::Array(values)) if values.iter().any(|value| {
+                    matches!(value, MetadataValue::String(tag) if tags.contains(tag))
+                })
+            );
+            definitions && !traits.is_some_and(|map| map.contains_key(TRAIT)) || tagged == include
+        } else {
+            definitions && !has_trait(shape, TRAIT) || has_tag(shape, &tags) == include
+        }
+    });
+    Ok(())
+}
+
+fn exclude_shapes_by_trait(
+    args: &Value,
+    model: &mut Value,
+    removed_traits: &Ids,
+) -> Result<(), String> {
+    let (ids, _) = trait_filters(args, false)?;
+    let effective = inspect_mixins(model, removed_traits)?;
+    graph::filter(shapes(model)?, |id, shape| {
+        if let Some(snapshot) = &effective {
+            !snapshot
+                .model()
+                .traits
+                .get(id)
+                .is_some_and(|traits| ids.iter().any(|trait_id| traits.contains_key(trait_id)))
+        } else {
+            !ids.iter().any(|trait_id| has_trait(shape, trait_id))
+        }
+    });
+    Ok(())
+}
+
+fn trait_filters(args: &Value, allow_namespaces: bool) -> Result<(Ids, Ids), String> {
     let mut ids = Ids::new();
     let mut namespaces = Ids::new();
     for item in strings(args, "traits")? {
         if let Some(ns) = item.strip_suffix('#')
-            && name != "excludeShapesByTrait"
+            && allow_namespaces
         {
             let _ = namespaces.insert(ns.to_owned());
         } else {
@@ -316,25 +360,26 @@ fn filter_traits(
             let _ = ids.insert(id);
         }
     }
-    if name == "excludeShapesByTrait" {
-        graph::filter(shapes, |_, s| !ids.iter().any(|id| has_trait(s, id)));
-    } else {
-        let keep = |id: &str| {
-            (ids.contains(id)
-                || id
-                    .split_once('#')
-                    .is_some_and(|(ns, _)| namespaces.contains(ns)))
-                == include
-                || include && id == TRAIT
-        };
-        graph::filter(shapes, |id, s| !has_trait(s, TRAIT) || keep(id));
-        shapes.retain(|id, s| !id.starts_with("smithy.api#") || !has_trait(s, TRAIT) || keep(id));
-        visit(shapes, |s| {
-            filter_object(s, "traits", |id, _| {
-                keep(id) || id == "smithy.api#enumValue"
-            });
+    Ok((ids, namespaces))
+}
+
+fn filter_traits(shapes: &mut Object, args: &Value, include: bool) -> Result<(), String> {
+    let (ids, namespaces) = trait_filters(args, true)?;
+    let keep = |id: &str| {
+        (ids.contains(id)
+            || id
+                .split_once('#')
+                .is_some_and(|(ns, _)| namespaces.contains(ns)))
+            == include
+            || include && id == TRAIT
+    };
+    graph::filter(shapes, |id, s| !has_trait(s, TRAIT) || keep(id));
+    shapes.retain(|id, s| !id.starts_with("smithy.api#") || !has_trait(s, TRAIT) || keep(id));
+    visit(shapes, |s| {
+        filter_object(s, "traits", |id, _| {
+            keep(id) || id == "smithy.api#enumValue"
         });
-    }
+    });
     Ok(())
 }
 

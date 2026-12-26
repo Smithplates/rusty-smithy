@@ -43,6 +43,37 @@ fn overwrite_same_size(path: &Path, contents: impl AsRef<[u8]>) {
 }
 
 #[test]
+fn later_validators_preserve_prior_errors_and_report_their_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("model.smithy");
+    fs::write(&source, ORIGINAL).unwrap();
+    let mut settings = config(dir.path(), source);
+    drop(settings.plugins.insert("build-info".into(), json!({})));
+    let mut build = SmithyBuild::new(settings);
+    build.register_projection_validator(|_, _| {
+        Ok(crate::ProjectionValidation {
+            events: vec![json!({"id":"first"})],
+            error: Some("validation failed".into()),
+        })
+    });
+    build.register_projection_validator(|_, _| {
+        Ok(crate::ProjectionValidation {
+            events: vec![json!({"id":"second"})],
+            error: None,
+        })
+    });
+    assert!(build.build().unwrap_err().contains("validation failed"));
+    let root = dir.path().join("out/source");
+    assert!(!root.join("model/model.json").exists());
+    let info = fs::read(root.join("build-info/smithy-build-info.json")).unwrap();
+    let report: Value = serde_json::from_slice(&info).unwrap();
+    assert_eq!(
+        report["validationEvents"],
+        json!([{"id":"first"},{"id":"second"}])
+    );
+}
+
+#[test]
 fn reloads_same_size_source_edits_and_recovers_from_parse_errors() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("model.smithy");
