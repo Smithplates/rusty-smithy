@@ -1,12 +1,11 @@
 use std::collections::BTreeMap;
 
 use rusty_smithy_ast::{SimpleType, is_valid_identifier};
-use rusty_smithy_serialization::from_projected_json_ast;
 use serde_json::{Value, json};
 
 use super::{
-    Ids, Object, TAGS, check, drop_field, filter_object, graph, has_tag, has_trait, shapes,
-    string_set, strings, text, validate_id,
+    Ids, Object, TAGS, check, drop_field, filter_object, graph, has_tag, has_trait,
+    inspect_projection, shapes, string_set, strings, text, validate_id,
 };
 
 type Renames = BTreeMap<String, String>;
@@ -54,7 +53,8 @@ fn closure<'a>(
         .cloned()
         .collect();
     if config.get("includeBySelector").is_some() {
-        let assembled = from_projected_json_ast(&model.to_string(), removed_traits)?;
+        let snapshot = inspect_projection(model, removed_traits)?;
+        let assembled = snapshot.model();
         for selected in assembled.select(text(config, "includeBySelector")?)? {
             // A selected member reaches its target, not its containing structure.
             if let Some((root, member)) = selected.split_once('$') {

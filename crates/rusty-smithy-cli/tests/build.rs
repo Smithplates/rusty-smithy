@@ -664,6 +664,48 @@ fn rebuilding_does_not_truncate_hard_linked_files() {
     );
 }
 
+#[test_case(&json!({"name":"excludeShapesBySelector","args":{"selector":"union"}}), true; "exclude empty union")]
+#[test_case(&json!({"name":"includeClosures","args":{"closures":["example#KeptClosure"]}}), true; "include closure without empty union")]
+#[test_case(&json!({"name":"excludeShapesBySelector","args":{"selector":"boolean"}}), false; "reject unrepaired empty union")]
+fn selectors_can_inspect_an_empty_intermediate_union(next: &Value, repaired: bool) {
+    let dir = project(json!({"projections":{"filtered":{"transforms":[
+        {"name":"excludeShapesBySelector","args":{"selector":"[id|name = Text]"}},
+        next
+    ]}}}));
+    fs::write(
+        dir.path().join("model/user.smithy"),
+        r#"$version: "2.0"
+metadata shapeClosures = [{id: "example#KeptClosure", includeBySelector: "[id|name = Kept]"}]
+namespace example
+string Text
+union Choice { value: Text }
+string Kept
+"#,
+    )
+    .unwrap();
+    let output = cli(&dir)
+        .args(["build", "--projection", "filtered"])
+        .output()
+        .unwrap();
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    let model_path = "build/smithy/filtered/model/model.json";
+    assert_eq!(output.status.success(), repaired, "{diagnostic}");
+    if repaired {
+        assert_eq!(
+            artifact(&dir, model_path)["shapes"],
+            json!({"example#Kept":{"type":"string"}})
+        );
+    } else {
+        assert!(
+            diagnostic.contains(
+                "invalid projected model: union example#Choice requires at least one member"
+            ),
+            "{diagnostic}"
+        );
+        assert!(!dir.path().join(model_path).exists());
+    }
+}
+
 #[test]
 fn broken_projection_runs_only_diagnostic_plugins() {
     let dir = project(json!({"projections":{"broken":{"transforms":[

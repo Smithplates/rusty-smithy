@@ -108,8 +108,8 @@ fn project(
         "includeShapesBySelector" | "excludeShapesBySelector" => {
             check(args, &["selector"])?;
             let selector = text(args, "selector")?;
-            let ids =
-                from_projected_json_ast(&model.to_string(), removed_traits)?.select(selector)?;
+            let snapshot = inspect_projection(model, removed_traits)?;
+            let ids = snapshot.model().select(selector)?;
             graph::filter(shapes(model)?, |id, _| ids.contains(id) == include);
         }
         "includeNamespaces" => {
@@ -288,17 +288,17 @@ fn drop_field(value: &mut Value, key: &str) {
     }
 }
 
+fn inspect_projection(model: &Value, removed_traits: &Ids) -> Result<ModelSnapshot, String> {
+    // Later transforms can repair semantic errors before final projection validation.
+    ModelSnapshot::inspect_with_removed_trait_definitions(&model.to_string(), removed_traits)
+}
+
 fn inspect_mixins(model: &Value, removed_traits: &Ids) -> Result<Option<ModelSnapshot>, String> {
     // Read effective traits without replacing local declarations in the sparse AST.
     model["shapes"]
         .as_object()
         .is_some_and(|shapes| shapes.values().any(|shape| shape.get("mixins").is_some()))
-        .then(|| {
-            ModelSnapshot::inspect_with_removed_trait_definitions(
-                &model.to_string(),
-                removed_traits,
-            )
-        })
+        .then(|| inspect_projection(model, removed_traits))
         .transpose()
 }
 
