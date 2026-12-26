@@ -392,6 +392,10 @@ Compatibility limits:
 - Shape filters check inherited traits before pruning mixins. If filtering
   removes a required list or map target, Rust also removes the dependent
   collection. Java `4a9450b` can leave a dangling target in this case.
+- Rust's `flattenAndRemoveMixins` requires a semantically valid intermediate
+  projection. Java `4a9450b` can flatten between excluding a union's only
+  member target and excluding the union. In Rust, flatten before either
+  exclusion or after both.
 - JAR inputs use `META-INF/smithy/manifest` only. Limits are 1 MiB for the
   manifest, 64 MiB per model and 128 MiB of models per archive. Nested JARs
   and empty JSON member `apply` entries are unsupported.
