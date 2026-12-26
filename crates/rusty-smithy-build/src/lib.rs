@@ -22,6 +22,7 @@ use serde_json::Value;
 pub use manifest::FileManifest;
 pub use registry::{PluginContext, PluginOrder, SmithyBuildPlugin};
 pub use rusty_smithy_build_config::{BuildConfig, MavenConfig, ProjectionConfig, TransformConfig};
+pub use rusty_smithy_serialization::parse_json_value;
 
 /// Paths written through plugin manifests, grouped by projection and artifact.
 #[derive(Debug, Default)]
@@ -320,7 +321,8 @@ impl SmithyBuild {
         prelude: &mut Value,
     ) -> Result<Projected, String> {
         let original_json = original.snapshot.json()?;
-        let mut document = serde_json::from_str(original_json).map_err(|e| e.to_string())?;
+        let mut document = parse_json_value(original_json)?;
+        let mut removed_traits = BTreeSet::new();
         self.config
             .visit_transforms(name, |projection_name, transform| {
                 if let Some(custom) = self.transforms.get(&transform.name) {
@@ -335,10 +337,11 @@ impl SmithyBuild {
                     })
                     .map_err(|e| format!("transform {}: {e}", transform.name))
                 } else {
-                    rusty_smithy_build_transforms::transform(
+                    rusty_smithy_build_transforms::transform_recording_removed_traits(
                         &transform.name,
                         &transform.args,
                         &mut document,
+                        &mut removed_traits,
                     )?;
                     rusty_smithy_build_transforms::transform_prelude(
                         &transform.name,
@@ -348,8 +351,11 @@ impl SmithyBuild {
                     Ok(Vec::new())
                 }
             })?;
-        let model = ModelSnapshot::inspect(&document.to_string())
-            .map_err(|e| format!("invalid projected model: {e}"))?;
+        let model = ModelSnapshot::inspect_with_removed_trait_definitions(
+            &document.to_string(),
+            &removed_traits,
+        )
+        .map_err(|e| format!("invalid projected model: {e}"))?;
         Ok(Projected {
             invalid: model.error().map(|error| (error.to_owned(), document)),
             snapshot: Snapshot::new(model),

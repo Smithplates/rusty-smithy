@@ -139,10 +139,10 @@ class SmithyBridge {
 
     private ObjectNode execute(ObjectNode request) {
         var name = request.expectStringMember("plugin").getValue();
-        var context = context(request);
-        pluginFactory.apply(name)
-                .orElseThrow(() -> new IllegalArgumentException("Missing plugin: " + name))
-                .execute(context);
+        var plugin = pluginFactory.apply(name)
+                .orElseThrow(() -> new IllegalArgumentException("Missing plugin: " + name));
+        var context = context(request, plugin.requiresValidModel());
+        plugin.execute(context);
         return Node.objectNodeBuilder().withMember("files", files(context.getFileManifest()))
                 .withMember("shared", files(context.getSharedFileManifest())).build();
     }
@@ -187,7 +187,7 @@ class SmithyBridge {
                 .withMember("queued", Node.fromStrings(provider.getAdditionalProjections(context))).build();
     }
 
-    private static PluginContext context(ObjectNode request) {
+    private static PluginContext context(ObjectNode request, boolean requiresValidModel) {
         var roots = roots(request);
         String source = roots.isEmpty() ? "sources.json" : roots.get(0).toString();
         var original = Model.assembler().disableValidation()
@@ -201,8 +201,10 @@ class SmithyBridge {
         var projected = Model.assembler()
                 .addUnparsedModel("model.json", request.expectStringMember("model").getValue())
                 .assemble();
+        // unwrap enforces isBroken() and reports Java validation events to the caller.
+        var model = requiresValidModel ? projected.unwrap() : projected.getResult().orElseThrow();
         return PluginContext.builder()
-                .model(projected.getResult().orElseThrow())
+                .model(model)
                 .events(projected.getValidationEvents())
                 .originalModel(original)
                 .sources(roots)

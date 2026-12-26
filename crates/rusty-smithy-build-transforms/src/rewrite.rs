@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use rusty_smithy_ast::{SimpleType, is_valid_identifier};
+use rusty_smithy_serialization::from_projected_json_ast;
 use serde_json::{Value, json};
 
 use super::{
@@ -17,7 +18,11 @@ fn mapping<'a>(args: &'a Value, key: &str) -> Result<&'a Object, String> {
         .ok_or_else(|| format!("expected non-empty {key} object"))
 }
 
-fn closure<'a>(model: &'a Value, id: &str) -> Result<(Ids, &'a Value), String> {
+fn closure<'a>(
+    model: &'a Value,
+    id: &str,
+    removed_traits: &Ids,
+) -> Result<(Ids, &'a Value), String> {
     let config = model["metadata"]["shapeClosures"]
         .as_array()
         .and_then(|entries| entries.iter().find(|entry| entry["id"] == id))
@@ -49,7 +54,7 @@ fn closure<'a>(model: &'a Value, id: &str) -> Result<(Ids, &'a Value), String> {
         .cloned()
         .collect();
     if config.get("includeBySelector").is_some() {
-        let assembled = rusty_smithy_serialization::from_json_ast(&model.to_string())?;
+        let assembled = from_projected_json_ast(&model.to_string(), removed_traits)?;
         for selected in assembled.select(text(config, "includeBySelector")?)? {
             // A selected member reaches its target, not its containing structure.
             if let Some((root, member)) = selected.split_once('$') {
@@ -68,7 +73,12 @@ fn closure<'a>(model: &'a Value, id: &str) -> Result<(Ids, &'a Value), String> {
     Ok((graph::reachable(all, roots, false), &config["rename"]))
 }
 
-pub(super) fn rename(name: &str, args: &Value, model: &mut Value) -> Result<(), String> {
+pub(super) fn rename(
+    name: &str,
+    args: &Value,
+    model: &mut Value,
+    removed_traits: &Ids,
+) -> Result<(), String> {
     if name == "includeClosures" {
         let ids = strings(args, "closures")?;
         if ids.is_empty() {
@@ -76,7 +86,7 @@ pub(super) fn rename(name: &str, args: &Value, model: &mut Value) -> Result<(), 
         }
         let mut reached = Ids::new();
         for id in ids {
-            reached.extend(closure(model, &id)?.0);
+            reached.extend(closure(model, &id, removed_traits)?.0);
         }
         graph::retain(shapes(model)?, &reached);
         return Ok(());
@@ -95,7 +105,7 @@ pub(super) fn rename(name: &str, args: &Value, model: &mut Value) -> Result<(), 
         }
         names
     } else {
-        namespace_names(name, args, model)?
+        namespace_names(name, args, model, removed_traits)?
     };
     let mut output = model.clone();
     replace(&mut output, &names, 0)?;
@@ -108,7 +118,12 @@ pub(super) fn rename(name: &str, args: &Value, model: &mut Value) -> Result<(), 
     Ok(())
 }
 
-fn namespace_names(name: &str, args: &Value, model: &Value) -> Result<Renames, String> {
+fn namespace_names(
+    name: &str,
+    args: &Value,
+    model: &Value,
+    removed_traits: &Ids,
+) -> Result<Renames, String> {
     let all = model["shapes"]
         .as_object()
         .ok_or("expected shapes object")?;
@@ -127,7 +142,7 @@ fn namespace_names(name: &str, args: &Value, model: &Value) -> Result<Renames, S
         )
     } else {
         check(args, &["namespace", "closure"])?;
-        closure(model, text(args, "closure")?)?
+        closure(model, text(args, "closure")?, removed_traits)?
     };
     let tags = args
         .get("includeTagged")
@@ -287,4 +302,25 @@ fn convert_enum(shape: &mut Value, synthesize: bool) -> bool {
     shape["members"] = Value::Object(members);
     filter_object(shape, "traits", |id, _| id != ENUM);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use test_case::test_case;
+
+    use crate::{Ids, transform_recording_removed_traits};
+
+    #[test_case("includeClosures", &json!({"closures":["marked"]}), "ns#Name"; "include")]
+    #[test_case("flattenClosureNamespaces", &json!({"closure":"marked","namespace":"public"}), "public#Name"; "flatten")]
+    fn closure_selects_by_retained_trait(name: &str, args: &Value, selected: &str) {
+        let mut model = json!({
+            "smithy":"2.0",
+            "metadata":{"shapeClosures":[{"id":"marked","includeBySelector":"[trait|ns#Marker]"}]},
+            "shapes":{"ns#Name":{"type":"string","traits":{"ns#Marker":{}}}}
+        });
+        let mut removed_traits = Ids::from(["ns#Marker".into()]);
+        transform_recording_removed_traits(name, args, &mut model, &mut removed_traits).unwrap();
+        assert_eq!(model["shapes"][selected]["traits"]["ns#Marker"], json!({}));
+    }
 }

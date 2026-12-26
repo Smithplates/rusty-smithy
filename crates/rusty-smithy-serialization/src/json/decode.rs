@@ -10,38 +10,33 @@ use rusty_smithy_interpreter::{
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::{InputObject, Object, VERSION};
+use super::{InputObject, Object, VERSION, parse};
 use crate::idl::MemberApplies;
-
-pub(super) fn read(json: &str) -> Result<Model, String> {
-    let report = inspect_json_ast(json)?;
-    if let Some(error) = report.error {
-        return Err(error);
-    }
-    Ok(report.model)
-}
 
 /// A decoded model and its first semantic error, for diagnostic plugins.
 #[derive(Debug)]
-pub struct JsonModelReport {
+pub(super) struct JsonModelReport {
     /// Expanded but not necessarily valid. Check `error` before generation.
     pub model: Model,
     /// Semantic validation failure, if any.
     pub error: Option<String>,
 }
 
-/// Retain a broken projected model for diagnostics. Normal consumers should
-/// use [`crate::from_json_ast`], which rejects all validation failures.
-///
-/// # Errors
-/// Fails when decoding or composition cannot produce an inspectable model.
-pub fn inspect_json_ast(json: &str) -> Result<JsonModelReport, String> {
+pub(super) fn inspect(
+    json: &str,
+    removed_traits: &BTreeSet<String>,
+) -> Result<JsonModelReport, String> {
     let (mut model, empty_applies) = decode(json, None)?;
     let parents = std::mem::take(&mut model.mixins);
     let model = model
         .into_expanded_mixins(&parents)
         .map_err(|e| e.to_string())?;
-    let error = crate::validate_model(crate::ValidationInput::Model(&model), &empty_applies).err();
+    let error = crate::validate_model(
+        crate::ValidationInput::Model(&model),
+        &empty_applies,
+        removed_traits,
+    )
+    .err();
     Ok(JsonModelReport { model, error })
 }
 
@@ -334,10 +329,6 @@ fn read_node(json: &str, depth: usize) -> Result<MetadataValue, String> {
         Some(b'-' | b'0'..=b'9') => MetadataValue::Number(json.to_owned()),
         _ => return Err("invalid node value".into()),
     })
-}
-
-fn parse<'a, T: Deserialize<'a>>(json: &'a str) -> Result<T, String> {
-    serde_json::from_str(json).map_err(|error| error.to_string())
 }
 
 impl<'a> InputObject<'a> {

@@ -6,7 +6,9 @@ mod suppressions;
 use std::collections::BTreeSet;
 
 use rusty_smithy_ast::is_valid_absolute_root_id;
-use rusty_smithy_serialization::{from_json_ast, to_json_ast};
+use rusty_smithy_serialization::{
+    from_projected_json_ast, parse_json_value, to_projected_json_ast,
+};
 use semver::Version;
 use serde_json::{Map, Value, json};
 
@@ -20,7 +22,21 @@ const TAGS: &str = "smithy.api#tags";
 /// # Errors
 /// Returns an error for invalid arguments, failed model conversion or unsupported transforms.
 pub fn transform(name: &str, args: &Value, model: &mut Value) -> Result<(), String> {
-    project(name, args, model).map_err(|error| format!("{name}: {error}"))?;
+    transform_recording_removed_traits(name, args, model, &mut Ids::new())
+}
+
+/// Apply a projection transform and record trait definitions intentionally removed
+/// while retaining their applications. Reuse the set for subsequent transforms.
+///
+/// # Errors
+/// Returns the same failures as [`transform`].
+pub fn transform_recording_removed_traits(
+    name: &str,
+    args: &Value,
+    model: &mut Value,
+    removed_traits: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    project(name, args, model, removed_traits).map_err(|error| format!("{name}: {error}"))?;
     if let Some(all) = model.get_mut("shapes").and_then(Value::as_object_mut) {
         all.retain(|_, shape| shape["type"] != "apply" || shape.get("traits").is_some());
     }
@@ -62,7 +78,12 @@ pub fn transform_prelude(name: &str, args: &Value, prelude: &mut Value) -> Resul
     Ok(())
 }
 
-fn project(name: &str, args: &Value, model: &mut Value) -> Result<(), String> {
+fn project(
+    name: &str,
+    args: &Value,
+    model: &mut Value,
+    removed_traits: &mut Ids,
+) -> Result<(), String> {
     let include = name.starts_with("include");
     match name {
         "filterSuppressions" => suppressions::filter(model, args)?,
@@ -72,21 +93,22 @@ fn project(name: &str, args: &Value, model: &mut Value) -> Result<(), String> {
         }
         "flattenAndRemoveMixins" => {
             check(args, &[])?;
-            let mut resolved = from_json_ast(&model.to_string())?;
+            let mut resolved = from_projected_json_ast(&model.to_string(), removed_traits)?;
             resolved.mixins.clear();
             resolved.inherited.clear();
             resolved.introduced_bindings.clear();
             resolved.overlapping_declarations.clear();
             resolved.resource_elisions.clear();
-            let mut expanded: Value =
-                serde_json::from_str(&to_json_ast(&resolved)?).map_err(|e| e.to_string())?;
+            let mut expanded =
+                parse_json_value(&to_projected_json_ast(&resolved, removed_traits)?)?;
             shapes(&mut expanded)?.retain(|_, shape| !has_trait(shape, "smithy.api#mixin"));
             *model = expanded;
         }
         "includeShapesBySelector" | "excludeShapesBySelector" => {
             check(args, &["selector"])?;
             let selector = text(args, "selector")?;
-            let ids = from_json_ast(&model.to_string())?.select(selector)?;
+            let ids =
+                from_projected_json_ast(&model.to_string(), removed_traits)?.select(selector)?;
             graph::filter(shapes(model)?, |id, _| ids.contains(id) == include);
         }
         "includeNamespaces" => {
@@ -121,7 +143,13 @@ fn project(name: &str, args: &Value, model: &mut Value) -> Result<(), String> {
             }
             let shapes = shapes(model)?;
             if name == "removeTraitDefinitions" {
-                shapes.retain(|_, s| !has_trait(s, TRAIT) || has_tag(s, &tags));
+                shapes.retain(|id, s| {
+                    let keep = !has_trait(s, TRAIT) || has_tag(s, &tags);
+                    if !keep {
+                        let _ = removed_traits.insert(id.clone());
+                    }
+                    keep
+                });
             } else {
                 graph::prune(shapes, &tags);
             }
@@ -138,7 +166,7 @@ fn project(name: &str, args: &Value, model: &mut Value) -> Result<(), String> {
             });
         }
         "renameShapes" | "flattenNamespaces" | "flattenClosureNamespaces" | "includeClosures" => {
-            rewrite::rename(name, args, model)?;
+            rewrite::rename(name, args, model, removed_traits)?;
         }
         "changeTypes" | "changeStringEnumsToEnumShapes" => {
             rewrite::change_types(name, args, shapes(model)?)?;

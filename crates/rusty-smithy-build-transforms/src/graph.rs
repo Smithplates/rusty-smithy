@@ -24,14 +24,7 @@ fn is_removed(reference: &Value, removed: &Ids) -> bool {
 pub(super) fn filter(shapes: &mut Object, keep: impl Fn(&str, &Value) -> bool) {
     let mut removed = Ids::new();
     for (id, s) in shapes.iter() {
-        if id.starts_with("smithy.api#") {
-            continue;
-        }
-        if !keep(id, s)
-            || COLLECTION
-                .iter()
-                .any(|key| s.get(key).is_some_and(|m| !keep(&format!("{id}${key}"), m)))
-        {
+        if !id.starts_with("smithy.api#") && !keep(id, s) {
             let _ = removed.insert(id.clone());
         }
     }
@@ -73,11 +66,45 @@ pub(super) fn filter(shapes: &mut Object, keep: impl Fn(&str, &Value) -> bool) {
         }
         true
     });
+    // An apply can outlive its owner but lose its member when a mixin is removed.
+    let orphaned_applies: Ids = shapes
+        .iter()
+        .filter(|(_, shape)| shape["type"] == "apply")
+        .filter_map(|(id, _)| {
+            let (owner, member) = id.split_once('$')?;
+            (!has_member(shapes, owner, member)).then(|| id.clone())
+        })
+        .collect();
+    if !orphaned_applies.is_empty() {
+        shapes.retain(|id, _| !orphaned_applies.contains(id));
+    }
     if !removed.is_empty() {
         visit(shapes, |s| {
             filter_object(s, "traits", |id, _| !removed.contains(id));
         });
     }
+}
+
+fn has_member(shapes: &Object, owner: &str, member: &str) -> bool {
+    let mut pending = vec![owner];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(shape) = shapes.get(id) else {
+            continue;
+        };
+        if shape["members"].get(member).is_some()
+            || COLLECTION.contains(&member) && shape.get(member).is_some()
+        {
+            return true;
+        }
+        if let Some(mixins) = shape["mixins"].as_array() {
+            pending.extend(mixins.iter().filter_map(|mixin| mixin["target"].as_str()));
+        }
+    }
+    false
 }
 
 fn clean_edges(s: &mut Value, removed: &Ids) {

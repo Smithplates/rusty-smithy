@@ -1,8 +1,9 @@
 //! Executable contract: configuration discovery, projections and plugin outputs.
 use serde_json::{Value, json};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use tempfile::TempDir;
 use test_case::test_case;
 
@@ -249,6 +250,81 @@ fn artifact(dir: &TempDir, path: &str) -> Value {
     serde_json::from_slice(&fs::read(dir.path().join(path)).unwrap()).unwrap()
 }
 
+fn java_build(dir: &TempDir, classpath: &OsStr) -> Output {
+    fs::write(dir.path().join("Probe.java"), include_str!("Probe.java")).unwrap();
+    Command::new("java")
+        .current_dir(dir.path())
+        .arg("-cp")
+        .arg(classpath)
+        .arg("Probe.java")
+        .output()
+        .unwrap()
+}
+
+#[test_case("WARNING", false; "warning permits generation")]
+#[test_case("DANGER", true; "danger blocks generation")]
+#[ignore = "requires JDK, SMITHY_CLI_CP, and pinned SMITHY_BUILD_JAVA_CP"]
+fn java_provider_projection_validation(severity: &str, broken: bool) {
+    let dir = project(json!({
+        "outputDirectory": "java",
+        "plugins": {"logging-probe": {}},
+        "projections": {
+            "unsuppressed": {"transforms": [
+                {"name": "excludeMetadata", "args": {"keys": ["suppressions"]}}
+            ]}
+        }
+    }));
+    let root = dir.path();
+    fs::write(
+        root.join("model/user.smithy"),
+        format!(
+            r#"$version: "2.0"
+metadata validators = [
+    {{
+        name: "EmitEachSelector"
+        id: "ProjectionGuard"
+        severity: "{severity}"
+        message: "Guard triggered"
+        configuration: {{ selector: "[id='example#User']" }}
+    }}
+]
+metadata suppressions = [{{ id: "ProjectionGuard", namespace: "example", reason: "Allow the source model" }}]
+namespace example
+string User
+"#
+        ),
+    )
+    .unwrap();
+    let (classpath, _) = compile_logging_probe(root);
+    let pinned = std::env::var_os("SMITHY_BUILD_JAVA_CP").unwrap();
+    let java_classpath =
+        std::env::join_paths(std::env::split_paths(&pinned).chain([root.join("classes")])).unwrap();
+    let reference = java_build(&dir, &java_classpath);
+    let rust = cli(&dir)
+        .args(["build", "-o", "rust", "--classpath"])
+        .arg(classpath)
+        .output()
+        .unwrap();
+
+    for (output, directory) in [(reference, "java"), (rust, "rust")] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), !broken, "{directory}: {stderr}");
+        if broken {
+            assert!(stderr.contains("ProjectionGuard"), "{directory}: {stderr}");
+            assert!(stderr.contains("Guard triggered"), "{directory}: {stderr}");
+        }
+        let artifacts = root.join(directory);
+        assert!(artifacts.join("source/logging-probe/result.txt").is_file());
+        assert_eq!(
+            artifacts
+                .join("unsuppressed/logging-probe/result.txt")
+                .exists(),
+            !broken,
+            "{directory}: {stderr}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 #[ignore = "requires SMITHY_BUILD_JAVA_CP with pinned smithy-build and model resources"]
@@ -266,14 +342,7 @@ fn compare_all_builtin_plugins_with_java() {
             "plain":{"transforms":[{"name":"removeTraitDefinitions"}]}
         }
     }));
-    fs::write(dir.path().join("Probe.java"), include_str!("Probe.java")).unwrap();
-    let result = Command::new("java")
-        .current_dir(dir.path())
-        .arg("-cp")
-        .arg(std::env::var_os("SMITHY_BUILD_JAVA_CP").unwrap())
-        .arg("Probe.java")
-        .output()
-        .unwrap();
+    let result = java_build(&dir, &std::env::var_os("SMITHY_BUILD_JAVA_CP").unwrap());
     assert!(
         result.status.success(),
         "{}",

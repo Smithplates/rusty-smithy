@@ -7,7 +7,7 @@ edition.workspace = true
 rusty-smithy-ast = { path = "../rusty-smithy-ast" }
 rusty-smithy-interpreter = { path = "../rusty-smithy-interpreter" }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order", "raw_value"] }
 
 [dev-dependencies]
 rusty-smithy-parser = { path = "../rusty-smithy-parser" }

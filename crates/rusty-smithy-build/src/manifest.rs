@@ -32,7 +32,15 @@ fn create_directory(path: &Path) -> Result<(), String> {
 
 impl FileManifest {
     pub(super) fn new(output: &Path, projection: &str, artifact: &str) -> Result<Self, String> {
-        create_directory(output)?;
+        // Check each prefix before descending; checking only the full path
+        // would let create_dir_all follow a symlink in an ancestor.
+        let mut prefix = PathBuf::new();
+        for component in output.components() {
+            prefix.push(component);
+            if matches!(component, Component::Normal(_)) {
+                create_directory(&prefix)?;
+            }
+        }
         let directory = output.join(projection);
         create_directory(&directory)?;
         let base = directory.join(artifact);
@@ -109,4 +117,24 @@ fn check_relative(path: &Path) -> Result<(), String> {
         return Err(format!("invalid artifact path: {}", path.display()));
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::FileManifest;
+
+    #[test]
+    fn rejects_symlink_parent_of_missing_output() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let linked_parent = root.path().canonicalize().unwrap().join("linked-parent");
+        std::os::unix::fs::symlink(destination.path(), &linked_parent).unwrap();
+
+        let error = FileManifest::new(&linked_parent.join("out"), "source", "model").unwrap_err();
+        assert_eq!(
+            error,
+            format!("refusing symlink in output: {}", linked_parent.display())
+        );
+        assert!(!destination.path().join("out").exists());
+    }
 }

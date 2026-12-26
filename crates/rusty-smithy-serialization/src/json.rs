@@ -1,17 +1,19 @@
 //! Smithy JSON AST interchange for the supported model subset.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::OnceLock;
 use std::{fmt, io};
 
 use rusty_smithy_interpreter::{AssembledModel, Model};
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 use serde_json::value::RawValue;
 
 mod decode;
 mod encode;
-pub use decode::{JsonModelReport, inspect_json_ast, json_ast_to_idl};
+use decode::JsonModelReport;
+pub use decode::json_ast_to_idl;
 pub(crate) use encode::{JsonNode, sort_metadata_keys};
 
 const VERSION: &str = "2.0";
@@ -48,7 +50,19 @@ impl ModelSnapshot {
     /// # Errors
     /// Fails when decoding or composition cannot produce an inspectable model.
     pub fn inspect(json: &str) -> Result<Self, String> {
-        inspect_json_ast(json).map(|report| Self::new(Source::Inspected(report)))
+        Self::inspect_with_removed_trait_definitions(json, &BTreeSet::new())
+    }
+
+    /// Inspect a projection that intentionally removed the given trait definitions
+    /// while retaining their applications. All other model checks still apply.
+    ///
+    /// # Errors
+    /// Returns the same decoding and composition failures as [`Self::inspect`].
+    pub fn inspect_with_removed_trait_definitions(
+        json: &str,
+        removed_traits: &BTreeSet<String>,
+    ) -> Result<Self, String> {
+        decode::inspect(json, removed_traits).map(|report| Self::new(Source::Inspected(report)))
     }
 
     /// First semantic failure reported by JSON inspection, if any.
@@ -104,9 +118,11 @@ impl ModelSnapshot {
         let model = self.model();
         model.validate_mixins().map_err(|error| error.to_string())?;
         match &self.source {
-            Source::Assembly(assembled) => {
-                crate::validate_model(crate::ValidationInput::Assembled(assembled), &[])
-            }
+            Source::Assembly(assembled) => crate::validate_model(
+                crate::ValidationInput::Assembled(assembled),
+                &[],
+                &BTreeSet::new(),
+            ),
             // Decoding already ran validate_model with the additional empty
             // apply targets. Only successful inspection proves the writer subset.
             Source::Inspected(report) => report.error.clone().map_or(Ok(()), Err),
@@ -133,7 +149,19 @@ fn check_key(key: &str) -> Result<(), String> {
 /// Returns an error if the model is invalid or cannot be serialized.
 /// The raw JSON codec reserves the key `$serde_json::private::RawValue`.
 pub fn to_json_ast(model: &Model) -> Result<String, String> {
-    crate::validate_for_write(model)?;
+    to_projected_json_ast(model, &BTreeSet::new())
+}
+
+/// Write a projection whose given trait definitions were intentionally removed.
+///
+/// # Errors
+/// Returns the same failures as [`to_json_ast`], except that applications of
+/// the given traits are allowed when their definition shapes are absent.
+pub fn to_projected_json_ast(
+    model: &Model,
+    removed_traits: &BTreeSet<String>,
+) -> Result<String, String> {
+    crate::validate_projection_for_write(model, removed_traits)?;
     encode_validated(model)
 }
 
@@ -168,7 +196,20 @@ fn invalid_data(message: String) -> io::Error {
 /// Returns an error for invalid JSON, duplicate keys, unsupported model
 /// syntax, invalid shape IDs or targets, or the raw JSON codec's reserved key.
 pub fn from_json_ast(json: &str) -> Result<Model, String> {
-    decode::read(json)
+    from_projected_json_ast(json, &BTreeSet::new())
+}
+
+/// Read a projection whose given trait definitions were intentionally removed.
+///
+/// # Errors
+/// Returns the same failures as [`from_json_ast`], except that applications of
+/// the given traits are allowed when their definition shapes are absent.
+pub fn from_projected_json_ast(
+    json: &str,
+    removed_traits: &BTreeSet<String>,
+) -> Result<Model, String> {
+    let report = decode::inspect(json, removed_traits)?;
+    report.error.map_or(Ok(report.model), Err)
 }
 
 /// Read a complete UTF-8 JSON AST into memory and decode it with [`from_json_ast`].
@@ -178,6 +219,49 @@ pub fn from_json_ast(json: &str) -> Result<Model, String> {
 /// Preserves read errors and reports invalid input as [`io::ErrorKind::InvalidData`].
 pub fn from_json_reader(reader: impl io::Read) -> io::Result<Model> {
     from_json_ast(&io::read_to_string(reader)?).map_err(invalid_data)
+}
+
+// Match the default serde_json limit, including the enclosing AST objects.
+const MAX_JSON_DEPTH: usize = 127;
+
+/// Parse JSON into a mutable value, preserving literal keys such as
+/// `$serde_json::private::Number`, object order and arbitrary-precision numbers.
+///
+/// # Errors
+/// Returns an error for malformed or excessively nested JSON. When decoding
+/// possible private markers, the Smithy object reader also checks duplicate
+/// keys and rejects the key `$serde_json::private::RawValue`.
+pub fn parse_json_value(json: &str) -> Result<Value, String> {
+    // Java and other JSON writers can spell any character in a key as \uXXXX.
+    if json.contains("$serde_json::private::") || json.contains("\\u") {
+        read_literal_value(json.trim_start_matches([' ', '\n', '\r', '\t']), 0)
+    } else {
+        parse(json)
+    }
+}
+
+fn read_literal_value(json: &str, depth: usize) -> Result<Value, String> {
+    match json.as_bytes().first() {
+        Some(b'[' | b'{') if depth >= MAX_JSON_DEPTH => {
+            Err(format!("JSON nesting exceeds {MAX_JSON_DEPTH} containers"))
+        }
+        Some(b'[') => parse::<Vec<&RawValue>>(json)?
+            .into_iter()
+            .map(|value| read_literal_value(value.get(), depth + 1))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array),
+        Some(b'{') => parse::<InputObject<'_>>(json)?
+            .0
+            .into_iter()
+            .map(|(key, value)| Ok((key, read_literal_value(value.get(), depth + 1)?)))
+            .collect::<Result<_, String>>()
+            .map(Value::Object),
+        _ => parse(json),
+    }
+}
+
+fn parse<'a, T: Deserialize<'a>>(json: &'a str) -> Result<T, String> {
+    serde_json::from_str(json).map_err(|error| error.to_string())
 }
 
 struct Object<K, V>(Vec<(K, V)>);
@@ -223,11 +307,35 @@ impl<'de> Deserialize<'de> for InputObject<'de> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::io::{self, ErrorKind};
 
-    use super::{from_json_ast, from_json_reader, json_ast_to_idl, to_json_ast, to_json_writer};
+    use super::{
+        ModelSnapshot, from_json_ast, from_json_reader, json_ast_to_idl, parse_json_value,
+        to_json_ast, to_json_writer,
+    };
     use rusty_smithy_interpreter::MetadataValue;
     use test_case::test_case;
+
+    #[test_case(r#" {"$serde_json::private::Number":"123"}"#; "literal key")]
+    #[test_case(r#" {"\u0024serde_json::private::Nu\u006dber":"123"}"#; "escaped key")]
+    fn preserves_literal_number_keys(input: &str) {
+        assert_eq!(
+            parse_json_value(input).unwrap()["$serde_json::private::Number"],
+            "123"
+        );
+    }
+
+    #[test_case(126, true; "at the JSON nesting limit")]
+    #[test_case(127, false; "above the JSON nesting limit")]
+    fn bounds_literal_value_nesting(arrays: usize, valid: bool) {
+        let json = format!(
+            r#"{}{{"$serde_json::private::Number":"123"}}{}"#,
+            "[".repeat(arrays),
+            "]".repeat(arrays)
+        );
+        assert_eq!(parse_json_value(&json).is_ok(), valid);
+    }
 
     #[test]
     fn defers_external_targets_traits_and_mixin_overrides_to_assembly() {
@@ -300,6 +408,21 @@ structure Base { x: String }
         );
         let error = from_json_ast(&json).unwrap_err();
         assert!(error.contains(reason), "{error}");
+    }
+
+    #[test]
+    fn projected_validation_rejects_traits_not_removed_by_the_transform() {
+        let json = r#"{"smithy":"2","shapes":{"ns#S":{"type":"string",
+            "traits":{"ns#Marker":{},"ns#Missing":{}}}}}"#;
+        let projected = ModelSnapshot::inspect_with_removed_trait_definitions(
+            json,
+            &BTreeSet::from(["ns#Marker".into()]),
+        )
+        .unwrap();
+        assert_eq!(
+            projected.error(),
+            Some("invalid trait ID ns#Missing on ns#S")
+        );
     }
 
     #[test]

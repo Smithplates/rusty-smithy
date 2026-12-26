@@ -14,8 +14,8 @@ use rusty_smithy_interpreter::{
 
 pub use idl::to_idl;
 pub use json::{
-    JsonModelReport, ModelSnapshot, from_json_ast, from_json_reader, inspect_json_ast,
-    json_ast_to_idl, to_json_ast, to_json_writer,
+    ModelSnapshot, from_json_ast, from_json_reader, from_projected_json_ast, json_ast_to_idl,
+    parse_json_value, to_json_ast, to_json_writer, to_projected_json_ast,
 };
 
 // Java ShapeId.compareTo folds ASCII case, then breaks ties by spelling.
@@ -127,8 +127,15 @@ fn validate_names<'a>(id: &'a str, shape: &ResolvedShape) -> Result<&'a str, Str
 }
 
 fn validate_for_write(model: &Model) -> Result<(), String> {
+    validate_projection_for_write(model, &BTreeSet::new())
+}
+
+fn validate_projection_for_write(
+    model: &Model,
+    removed_traits: &BTreeSet<String>,
+) -> Result<(), String> {
     model.validate_mixins().map_err(|error| error.to_string())?;
-    validate_model(ValidationInput::Model(model), &[])
+    validate_model(ValidationInput::Model(model), &[], removed_traits)
 }
 
 #[derive(Clone, Copy)]
@@ -137,7 +144,11 @@ enum ValidationInput<'a> {
     Assembled(&'a AssembledModel),
 }
 
-fn validate_model(input: ValidationInput<'_>, empty_applies: &[String]) -> Result<(), String> {
+fn validate_model(
+    input: ValidationInput<'_>,
+    empty_applies: &[String],
+    removed_traits: &BTreeSet<String>,
+) -> Result<(), String> {
     let model = match input {
         ValidationInput::Model(model) => model,
         ValidationInput::Assembled(assembled) => assembled.model(),
@@ -206,7 +217,7 @@ fn validate_model(input: ValidationInput<'_>, empty_applies: &[String]) -> Resul
     let enums = model
         .validate_enum_values()
         .map_err(|error| error.to_string())?;
-    validate_applications(model, &member_ids, empty_applies)?;
+    validate_applications(model, &member_ids, empty_applies, removed_traits)?;
     enums
         .validate_defaults()
         .and_then(|()| model.validate_indexes())
@@ -229,6 +240,7 @@ fn validate_applications(
     model: &Model,
     member_ids: &HashSet<(&str, &str)>,
     empty_applies: &[String],
+    removed_traits: &BTreeSet<String>,
 ) -> Result<(), String> {
     let applications = model
         .traits
@@ -260,7 +272,9 @@ fn validate_applications(
         }
         for (id, value) in traits {
             if checked_traits.insert(id.as_str()) {
-                if !model.is_trait(id) {
+                if !(model.is_trait(id)
+                    || removed_traits.contains(id) && !model.shapes.contains_key(id))
+                {
                     return Err(format!("invalid trait ID {id} on {target}"));
                 }
                 if model.is_mixin(id) {

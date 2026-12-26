@@ -157,7 +157,6 @@ fn reloads_changed_jar_resources() {
 #[cfg(unix)]
 #[test_case::test_case(r#"[true, 42, 1.200, 123456789012345678901234567890, {}, [], "é\"\\{}"]"#; "nested literals and escapes")]
 #[test_case::test_case("[-0, 2E3, 1e-2]"; "signed zero and exponents")]
-#[test_case::test_case(r#"{"$serde_json::private::Number": "123"}"#; "serde private number")]
 fn plugin_formats_match_value_round_trip(node: &str) {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("model.smithy");
@@ -180,6 +179,79 @@ fn plugin_formats_match_value_round_trip(node: &str) {
     assert_eq!(fs::read_to_string(pretty).unwrap(), format!("{ast:#}\n"));
     let compact = dir.path().join("out/source/compact/input");
     assert_eq!(fs::read_to_string(compact).unwrap(), ast.to_string());
+}
+
+#[cfg(unix)]
+#[test_case::test_case(false, false; "source")]
+#[test_case::test_case(false, true; "source with prelude")]
+#[test_case::test_case(true, false; "no op transform")]
+fn plugin_formats_preserve_literal_private_number_key(transform: bool, include_prelude: bool) {
+    use std::collections::BTreeMap;
+
+    #[derive(serde::Deserialize)]
+    struct Output {
+        metadata: BTreeMap<String, Vec<BTreeMap<String, String>>>,
+    }
+
+    const KEY: &str = "$serde_json::private::Number";
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("model.smithy");
+    fs::write(
+        &source,
+        ORIGINAL.replace(
+            "namespace",
+            &format!("metadata m = [{{\"{KEY}\": \"123\"}}]\nnamespace"),
+        ),
+    )
+    .unwrap();
+    let mut config = config(dir.path(), source);
+    config.plugins = [
+        (
+            "model".into(),
+            json!({"includePreludeShapes":include_prelude}),
+        ),
+        (
+            "run::compact".into(),
+            json!({"command":["sh","-c","cat > input"],"sendPrelude":include_prelude}),
+        ),
+    ]
+    .into();
+    let projection = if transform {
+        drop(config.projections.insert(
+            "transformed".into(),
+            ProjectionConfig {
+                transforms: vec![TransformConfig {
+                    name: "noop".into(),
+                    args: json!({}),
+                }],
+                ..ProjectionConfig::default()
+            },
+        ));
+        "transformed"
+    } else {
+        "source"
+    };
+    let mut build = SmithyBuild::new(config);
+    build.projection = Some(projection.into());
+    build.register_transform("noop", |ctx| {
+        assert_eq!(ctx.model["metadata"]["m"][0][KEY], "123");
+        Ok(Vec::new())
+    });
+
+    let result = build.session().build().unwrap();
+    let pretty = result.artifacts[projection]["model"].first().unwrap();
+    let compact = dir
+        .path()
+        .join("out")
+        .join(projection)
+        .join("compact/input");
+    let read = |path: &Path| {
+        let output: Output = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        output.metadata
+    };
+    let expected = [("m".into(), vec![[(KEY.into(), "123".into())].into()])].into();
+    assert_eq!(read(pretty), expected);
+    assert_eq!(read(&compact), expected);
 }
 
 #[test]

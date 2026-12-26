@@ -1,7 +1,6 @@
 """Compare two release CLIs on one local service. Put benchmark/ on PYTHONPATH."""
 
 import argparse
-import hashlib
 import json
 import os
 import random
@@ -12,6 +11,7 @@ from pathlib import Path
 from statistics import median
 
 from measure import measure
+from native_image import checksum
 from smoke import memory_parent
 from workloads import digest
 
@@ -30,11 +30,6 @@ def ratio(samples):
     return {"median": median(ratios), "ci95": [bootstrap[249], bootstrap[9749]]}
 
 
-def sha256(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
 def compare(args):
     config = args.config.resolve(strict=True)
     cwd = Path.cwd()
@@ -42,8 +37,8 @@ def compare(args):
         "before": args.before.resolve(strict=True),
         "after": args.after.resolve(strict=True),
     }
-    hashes = {k: sha256(v) for k, v in binaries.items()}
-    config_hash = sha256(config)
+    hashes = {k: checksum(v) for k, v in binaries.items()}
+    config_hash = checksum(config)
     parent = memory_parent() if args.peak else None
     command = [args.command, "--config", str(config)]
     if args.projection:
@@ -89,7 +84,9 @@ def compare(args):
                     raise ValueError(f"artifact mismatch: {key}, pair {index}")
         if index >= 0:
             samples.append(pair)
-    if config_hash != sha256(config) or any(sha256(v) != hashes[k] for k, v in binaries.items()):
+    if config_hash != checksum(config) or any(
+        checksum(v) != hashes[k] for k, v in binaries.items()
+    ):
         raise ValueError("configuration or executable changed during measurement")
     medians = {
         k: {

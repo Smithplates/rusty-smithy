@@ -6,6 +6,14 @@ import software.amazon.smithy.model.Model;
 class Probe {
     public static void main(String[] args) {
         Model model = Model.assembler().addImport(Path.of("model")).assemble().unwrap();
-        new SmithyBuild().config(Path.of("smithy-build.json")).model(model).build();
+        var result = new SmithyBuild().config(Path.of("smithy-build.json")).model(model).build();
+        if (result.anyBroken()) {
+            for (var projection : result.getProjectionResults()) {
+                if (projection.isBroken()) {
+                    projection.getEvents().forEach(System.err::println);
+                }
+            }
+            System.exit(1);
+        }
     }
 }

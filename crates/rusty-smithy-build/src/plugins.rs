@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
+use rusty_smithy_serialization::parse_json_value;
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Map, Value, json};
 
@@ -50,7 +51,7 @@ fn document<'a>(ctx: &PluginContext<'a>) -> Result<&'a Value, String> {
         return Ok(ast);
     }
     ctx.document
-        .get_or_init(|| serde_json::from_str(ctx.projected_json()?).map_err(|e| e.to_string()))
+        .get_or_init(|| parse_json_value(ctx.projected_json()?))
         .as_ref()
         .map_err(Clone::clone)
 }
@@ -122,8 +123,8 @@ pub(super) struct Formats {
 }
 
 // The validated writer limits node nesting to 64 and emits unique keys in
-// output order. Value can still normalize exponents or signed zero, or
-// interpret private keys. False positives inside strings just use Value.
+// output order. Value can still normalize exponents or signed zero; the
+// round trip also uses explicit container parsing around private markers.
 fn needs_value_round_trip(text: &str) -> bool {
     text.contains("$serde_json::private::")
         || text.as_bytes().windows(3).any(|bytes| {

@@ -36,6 +36,41 @@ fn filters_roots(name: &str, args: &Value) {
     assert!(model["shapes"].get("b#Hide").is_none());
 }
 
+#[test_case("list", &json!({"type":"list","member":{"target":"smithy.api#String"}}); "list member")]
+#[test_case("map", &json!({"type":"map","key":{"target":"smithy.api#String"},"value":{"target":"smithy.api#String"}}); "map slots")]
+fn keeps_required_collection_slots(selector: &str, collection: &Value) {
+    let mut model = json!({"smithy":"2.0","shapes":{"a#Collection":collection}});
+    transform(
+        "includeShapesBySelector",
+        &json!({"selector":selector}),
+        &mut model,
+    )
+    .unwrap();
+    assert_eq!(&model["shapes"]["a#Collection"], collection);
+}
+
+#[test]
+fn removes_collections_transitively_when_target_is_filtered() {
+    let mut model = json!({"smithy":"2.0","shapes":{
+        "a#Item":{"type":"string"},
+        "a#Inner":{"type":"list","member":{"target":"a#Item"}},
+        "a#Outer":{"type":"list","member":{"target":"a#Inner"}},
+        "a#Keep":{"type":"list","member":{"target":"smithy.api#String"}}
+    }});
+    transform(
+        "includeShapesBySelector",
+        &json!({"selector":"list"}),
+        &mut model,
+    )
+    .unwrap();
+    assert_eq!(
+        model["shapes"],
+        json!({
+            "a#Keep":{"type":"list","member":{"target":"smithy.api#String"}}
+        })
+    );
+}
+
 #[test_case("excludeMetadata", &json!({"keys":["b"]}); "exclude metadata")]
 #[test_case("includeMetadata", &json!({"keys":["a"]}); "include metadata")]
 fn preserves_numbers(name: &str, args: &Value) {
@@ -128,6 +163,17 @@ fn filters_deprecated_members(since: &str, removed: bool) {
 }
 
 #[test]
+fn flatten_preserves_literal_metadata_keys() {
+    let mut model = json!({"smithy":"2.0","shapes":{},
+        "metadata":{"example":{"$serde_json::private::Number":"123"}}});
+    transform("flattenAndRemoveMixins", &json!({}), &mut model).unwrap();
+    assert_eq!(
+        model["metadata"]["example"]["$serde_json::private::Number"],
+        "123"
+    );
+}
+
+#[test]
 fn expands_member_overrides() {
     let mut model = json!({"smithy":"2.0","shapes":{
         "ns#Child$x":{"type":"apply","traits":{"smithy.api#documentation":"override"}},
@@ -201,6 +247,35 @@ fn removes_empty_apply_when_trait_is_filtered() {
     assert!(model["shapes"].get("ns#Child$x").is_none());
     let resolved = rusty_smithy_serialization::from_json_ast(&model.to_string()).unwrap();
     assert_eq!(resolved.shapes["ns#Child"], resolved.shapes["ns#Base"]);
+}
+
+#[test_case(&json!({"type":"structure","mixins":[{"target":"ns#Base"}]}), false; "removed direct supplier")]
+#[test_case(&json!({"type":"structure","mixins":[{"target":"ns#Mid"}]}), false; "removed transitive supplier")]
+#[test_case(&json!({"type":"structure","mixins":[{"target":"ns#Base"},{"target":"ns#Other"}]}), true; "surviving direct supplier")]
+#[test_case(&json!({"type":"structure","mixins":[{"target":"ns#Mid"},{"target":"ns#OtherMid"}]}), true; "surviving transitive supplier")]
+#[test_case(&json!({"type":"structure","mixins":[{"target":"ns#Base"}],"members":{"x":{"target":"smithy.api#String"}}}), true; "surviving local member")]
+fn filters_orphaned_member_applies(child: &Value, survives: bool) {
+    let mut model = json!({"smithy":"2.0","shapes":{
+        "ns#Child$x":{"type":"apply","traits":{"smithy.api#documentation":"override"}},
+        "ns#Child":child,
+        "ns#Base":{"type":"structure","traits":{"smithy.api#mixin":{},"smithy.api#tags":["hide"]},
+            "members":{"x":{"target":"smithy.api#String"}}},
+        "ns#Mid":{"type":"structure","traits":{"smithy.api#mixin":{}},
+            "mixins":[{"target":"ns#Base"}]},
+        "ns#Other":{"type":"structure","traits":{"smithy.api#mixin":{}},
+            "members":{"x":{"target":"smithy.api#String"}}},
+        "ns#OtherMid":{"type":"structure","traits":{"smithy.api#mixin":{}},
+            "mixins":[{"target":"ns#Other"}]}
+    }});
+    transform("excludeShapesByTag", &json!({"tags":["hide"]}), &mut model).unwrap();
+    assert!(model["shapes"].get("ns#Base").is_none());
+    assert_eq!(model["shapes"].get("ns#Child$x").is_some(), survives);
+    let resolved = rusty_smithy_serialization::from_json_ast(&model.to_string()).unwrap();
+    let documentation = resolved
+        .traits
+        .get("ns#Child$x")
+        .and_then(|traits| traits.get("smithy.api#documentation"));
+    assert_eq!(documentation.is_some(), survives);
 }
 
 #[test]

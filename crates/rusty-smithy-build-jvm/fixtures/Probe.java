@@ -60,10 +60,11 @@ public final class Probe implements SmithyBuildPlugin {
         var local = ShapeId.from("test#Local");
         var imported = ShapeId.from("test#Imported");
         var dir = context.getFileManifest().getBaseDir();
+        var original = context.getOriginalModel().orElseThrow();
         if (!context.getProjectionName().equals("sample")
                 || context.getProjection().orElseThrow().getTransforms().size() != 1
                 || !context.getArtifactName().orElseThrow().equals("alias")
-                || !context.getOriginalModel().orElseThrow().getShape(imported).isPresent()
+                || !original.getShape(imported).isPresent()
                 || context.getModel().getShape(imported).isPresent()
                 || !context.getModel().getShape(local).isPresent()
                 || !context.isSourceShape(local) || context.isSourceShape(imported)
@@ -72,6 +73,12 @@ public final class Probe implements SmithyBuildPlugin {
                 || Files.exists(dir.resolveSibling("build-info").resolve("smithy-build-info.json"))
                 || !Files.exists(dir.resolveSibling("model").resolve("model.json"))) {
             throw new AssertionError("incorrect context or ordering");
+        }
+        var key = "$serde_json::private::Number";
+        if (!original.getMetadata().get("tag").expectObjectNode().expectStringMember(key).getValue().equals("123")
+                || !original.getMetadata().get("importedTag").expectObjectNode().expectStringMember(key).getValue().equals("456")
+                || !context.getModel().getMetadata().get("tag").expectObjectNode().expectStringMember(key).getValue().equals("123")) {
+            throw new AssertionError("literal number key was not preserved");
         }
         var message = context.getSettings().expectStringMember("message").getValue();
         if (message.equals("fail")) {

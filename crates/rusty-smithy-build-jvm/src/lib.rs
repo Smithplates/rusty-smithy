@@ -11,8 +11,11 @@ use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::str::FromStr;
 
-use rusty_smithy_build::{PluginContext, ProjectionConfig, SmithyBuild, SmithyBuildPlugin};
+use rusty_smithy_build::{
+    PluginContext, ProjectionConfig, SmithyBuild, SmithyBuildPlugin, parse_json_value,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use session::Session;
 
@@ -33,8 +36,9 @@ struct Providers {
 }
 
 #[derive(Deserialize)]
-struct Transformed {
-    model: Value,
+struct Transformed<'a> {
+    #[serde(borrow)]
+    model: &'a RawValue,
     queued: Vec<String>,
 }
 
@@ -144,8 +148,9 @@ pub fn register_with_logging(
                 "projectionName":context.projection_name
             });
             let bytes = session.borrow_mut().invoke(input.to_string().as_bytes())?;
-            let result: Transformed = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            *context.model = result.model;
+            let result: Transformed<'_> =
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            *context.model = parse_json_value(result.model.get())?;
             Ok(result.queued)
         });
     }
@@ -217,8 +222,7 @@ struct Request<'a> {
 }
 
 fn request(name: &str, context: &PluginContext<'_>) -> Result<Vec<u8>, String> {
-    let mut imports: Value =
-        serde_json::from_str(context.original_json()?).map_err(|e| e.to_string())?;
+    let mut imports = parse_json_value(context.original_json()?)?;
     let mut sources = json!({"smithy": imports["smithy"], "shapes": {}, "metadata": {}});
     for (section, keys) in [
         ("shapes", context.source_ids),
@@ -371,12 +375,14 @@ mod tests {
         let import = root.join("import.smithy");
         fs::write(
             &source,
-            "$version: \"2\"\nmetadata tag = \"local\"\nnamespace test\nstring Local\n",
+            "$version: \"2\"\nmetadata tag = {\"$serde_json::private::Number\": \"123\"}\n\
+             namespace test\nstring Local\n",
         )
         .unwrap();
         fs::write(
             &import,
-            "$version: \"2\"\nnamespace test\nboolean Imported\n",
+            "$version: \"2\"\nmetadata importedTag = {\"$serde_json::private::Number\": \"456\"}\n\
+             namespace test\nboolean Imported\n",
         )
         .unwrap();
         let projection = ProjectionConfig {
