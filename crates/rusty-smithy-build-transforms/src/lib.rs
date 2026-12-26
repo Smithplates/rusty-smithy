@@ -149,7 +149,7 @@ fn project(
             // Java rebuilds this projection from surviving shapes alone.
             drop_field(model, "metadata");
         }
-        "removeDeprecatedShapes" => remove_deprecated(shapes(model)?, args)?,
+        "removeDeprecatedShapes" => remove_deprecated(args, model, removed_traits)?,
         "makeIdempotencyTokensClientOptional" => {
             check(args, &[])?;
             visit(shapes(model)?, |s| {
@@ -389,7 +389,8 @@ fn is_date(s: &str) -> bool {
             .is_ok_and(|date| date.to_string() == s)
 }
 
-fn remove_deprecated(shapes: &mut Object, args: &Value) -> Result<(), String> {
+fn remove_deprecated(args: &Value, model: &mut Value, removed_traits: &Ids) -> Result<(), String> {
+    const DEPRECATED: &str = "smithy.api#deprecated";
     check(args, &["relativeDate", "relativeVersion"])?;
     let date = args
         .get("relativeDate")
@@ -405,8 +406,25 @@ fn remove_deprecated(shapes: &mut Object, args: &Value) -> Result<(), String> {
                 .map_err(|e| format!("invalid relativeVersion: {e}"))
         })
         .transpose()?;
-    graph::filter(shapes, |_, s| {
-        let Some(since) = s["traits"]["smithy.api#deprecated"]["since"].as_str() else {
+    let effective = inspect_mixins(model, removed_traits)?;
+    graph::filter(shapes(model)?, |id, shape| {
+        let since = if let Some(snapshot) = &effective {
+            match snapshot
+                .model()
+                .traits
+                .get(id)
+                .and_then(|traits| traits.get(DEPRECATED))
+            {
+                Some(MetadataValue::Object(fields)) => match fields.get("since") {
+                    Some(MetadataValue::String(since)) => Some(since.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else {
+            shape["traits"][DEPRECATED]["since"].as_str()
+        };
+        let Some(since) = since else {
             return true;
         };
         !date.is_some_and(|d| is_date(since) && since < d)

@@ -152,6 +152,17 @@ fn clean_edges(s: &mut Value, removed: &Ids) {
         filter_object(s, key, |_, r| !is_removed(r, removed));
     }
     filter_object(s, "rename", |id, _| !removed.contains(id));
+    for id in ["smithy.api#protocolDefinition", "smithy.api#authDefinition"] {
+        if let Some(definition) = s.get_mut("traits").and_then(|traits| traits.get_mut(id))
+            && let Some(entries) = definition.get_mut("traits").and_then(Value::as_array_mut)
+            && !entries.is_empty()
+        {
+            entries.retain(|entry| !entry.as_str().is_some_and(|id| removed.contains(id)));
+            if entries.is_empty() {
+                drop_field(definition, "traits");
+            }
+        }
+    }
 }
 
 pub(super) fn reachable(shapes: &Object, roots: Ids, traits: bool) -> Ids {

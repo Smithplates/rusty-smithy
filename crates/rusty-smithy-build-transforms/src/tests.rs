@@ -199,6 +199,35 @@ fn removes_definition(name: &str, args: &Value, retain: bool) {
     assert!(traits.get("smithy.api#required").is_some());
 }
 
+#[test_case("protocolDefinition", "service", &["a#first", "a#hidden", "a#last"], &json!({"traits":["a#first","a#last"]}); "protocol retains other entries")]
+#[test_case("authDefinition", ":is(service, operation)", &["a#last", "a#hidden", "a#first"], &json!({"traits":["a#last","a#first"]}); "auth retains other entries")]
+#[test_case("protocolDefinition", "service", &["a#hidden"], &json!({}); "protocol omits emptied list")]
+#[test_case("authDefinition", ":is(service, operation)", &["a#hidden"], &json!({}); "auth omits emptied list")]
+fn cleans_definition_trait_lists(kind: &str, selector: &str, entries: &[&str], expected: &Value) {
+    let definition = format!("smithy.api#{kind}");
+    let mut model = json!({"smithy":"2.0","shapes":{
+        "a#hidden":{"type":"structure","traits":{"smithy.api#trait":{},"smithy.api#internal":{}}},
+        "a#first":{"type":"structure","traits":{"smithy.api#trait":{}}},
+        "a#last":{"type":"structure","traits":{"smithy.api#trait":{}}},
+        "a#definition":{"type":"structure","traits":{
+            "smithy.api#trait":{"selector":selector}, (&definition):{"traits":entries}
+        }}
+    }});
+    drop(rusty_smithy_serialization::from_json_ast(&model.to_string()).unwrap());
+    transform(
+        "excludeShapesByTrait",
+        &json!({"traits":["internal"]}),
+        &mut model,
+    )
+    .unwrap();
+    drop(rusty_smithy_serialization::from_json_ast(&model.to_string()).unwrap());
+    assert!(model["shapes"].get("a#hidden").is_none());
+    assert_eq!(
+        &model["shapes"]["a#definition"]["traits"][definition],
+        expected
+    );
+}
+
 #[test]
 fn prunes_after_service_selection() {
     let mut model = json!({"shapes":{
@@ -246,6 +275,36 @@ fn filters_deprecated_members(since: &str, removed: bool) {
         model["shapes"]["a#S"]["members"].get("x").is_none(),
         removed
     );
+}
+
+#[test_case(&json!({}), &json!({}), false; "inherited deprecation removes consumer")]
+#[test_case(&json!({"localTraits":["smithy.api#deprecated"]}), &json!({}), true; "local deprecation keeps consumer")]
+#[test_case(&json!({}), &json!({"smithy.api#deprecated":{"since":"3.0.0"}}), true; "override keeps consumer")]
+fn filters_effective_deprecation(mixin: &Value, traits: &Value, survives: bool) {
+    let mut model = json!({"smithy":"2.0","shapes":{
+        "a#Old":{"type":"structure","traits":{
+            "smithy.api#mixin":mixin,"smithy.api#deprecated":{"since":"1.0.0"}
+        }},
+        "a#Consumer":{"type":"structure","mixins":[{"target":"a#Old"}],"traits":traits}
+    }});
+    drop(rusty_smithy_serialization::from_json_ast(&model.to_string()).unwrap());
+    transform(
+        "removeDeprecatedShapes",
+        &json!({"relativeVersion":"2.0.0"}),
+        &mut model,
+    )
+    .unwrap();
+    assert!(model["shapes"].get("a#Old").is_none());
+    let consumer = model["shapes"].get("a#Consumer");
+    assert_eq!(consumer.is_some(), survives);
+    if let Some(consumer) = consumer {
+        assert!(consumer.get("mixins").is_none());
+        assert_eq!(
+            consumer["traits"].get("smithy.api#deprecated"),
+            traits.get("smithy.api#deprecated")
+        );
+    }
+    drop(rusty_smithy_serialization::from_json_ast(&model.to_string()).unwrap());
 }
 
 #[test]
