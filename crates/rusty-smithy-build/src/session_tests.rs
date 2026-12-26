@@ -73,6 +73,71 @@ fn later_validators_preserve_prior_errors_and_report_their_events() {
     );
 }
 
+#[test_case::test_case(false; "dangling auth skips generation")]
+#[test_case::test_case(true; "later transform repairs auth")]
+fn validates_auth_after_all_transforms(repair: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("model.smithy");
+    fs::write(
+        &source,
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "service") @authDefinition @internal
+structure privateScheme {}
+@trait(selector: "service") @authDefinition
+structure publicScheme {}
+@privateScheme @publicScheme @auth([privateScheme, publicScheme])
+service Example { version: "1" }
+"#,
+    )
+    .unwrap();
+    let mut settings = config(dir.path(), source);
+    drop(settings.plugins.insert("build-info".into(), json!({})));
+    let transforms = &mut settings.projections.get_mut("source").unwrap().transforms;
+    transforms.push(TransformConfig {
+        name: "excludeShapesByTrait".into(),
+        args: json!({"traits":["internal"]}),
+    });
+    if repair {
+        transforms.push(TransformConfig {
+            name: "excludeShapesBySelector".into(),
+            args: json!({"selector":"blob"}),
+        });
+        transforms.push(TransformConfig {
+            name: "excludeTraits".into(),
+            args: json!({"traits":["auth"]}),
+        });
+    }
+    let build = SmithyBuild::new(settings);
+    assert!(build.validate().is_ok());
+    let result = build.build();
+    if repair {
+        let model = built_model(&result.unwrap());
+        assert!(model["shapes"].get("example#privateScheme").is_none());
+        assert!(
+            model["shapes"]["example#Example"]["traits"]
+                .get("smithy.api#auth")
+                .is_none()
+        );
+    } else {
+        let error = result.unwrap_err();
+        assert!(
+            error.contains("AuthTrait") && error.contains("example#privateScheme"),
+            "{error}"
+        );
+        let output = dir.path().join("out/source");
+        assert!(!output.join("model/model.json").exists());
+        let info = fs::read(output.join("build-info/smithy-build-info.json")).unwrap();
+        let report: Value = serde_json::from_slice(&info).unwrap();
+        assert!(
+            report["validationEvents"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("AuthTrait")
+        );
+    }
+}
+
 #[test]
 fn reloads_same_size_source_edits_and_recovers_from_parse_errors() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,6 +1,8 @@
+use rusty_smithy_interpreter::Model;
+use rusty_smithy_serialization::ModelSnapshot;
 use serde_json::Value;
 
-use super::{Ids, Object, drop_field, filter_object, has_tag, has_trait, visit};
+use super::{Ids, Object, drop_field, filter_object, has_effective_tag, has_trait, visit};
 
 const SINGLE: &[&str] = &[
     "input", "output", "create", "put", "read", "update", "delete", "list",
@@ -231,14 +233,23 @@ fn references(shape: &Value) -> impl Iterator<Item = &Value> {
 }
 
 pub(super) fn prune(shapes: &mut Object, tags: &Ids, removed_traits: &Ids) -> Result<(), String> {
+    // Inspect effective members and traits even if the projection is temporarily invalid.
+    let json = serde_json::to_string(shapes).map_err(|error| error.to_string())?;
+    let snapshot = ModelSnapshot::inspect_with_removed_trait_definitions(
+        &format!(r#"{{"smithy":"2.0","shapes":{json}}}"#),
+        removed_traits,
+    )?;
+    let model = snapshot.model();
     let roots = shapes
         .iter()
-        .filter(|(_, s)| {
-            s["type"] == "service" || has_trait(s, "smithy.api#metadata") || has_tag(s, tags)
+        .filter(|(id, s)| {
+            s["type"] == "service"
+                || has_trait(s, "smithy.api#metadata")
+                || has_effective_tag(Some(model), id, s, tags)
         })
         .map(|(id, _)| id.clone())
         .collect();
-    let mut id_refs = id_refs::collect(shapes, removed_traits)?;
+    let mut id_refs = id_refs::collect(model)?;
     let reached = walk(shapes, roots, true, |id, pending| {
         if let Some(targets) = id_refs.remove(id) {
             pending.extend(targets);
@@ -248,12 +259,19 @@ pub(super) fn prune(shapes: &mut Object, tags: &Ids, removed_traits: &Ids) -> Re
     Ok(())
 }
 
-pub(super) fn scrub_trait_definitions(shapes: &mut Object, tags: &Ids, removed_traits: &mut Ids) {
+pub(super) fn scrub_trait_definitions(
+    shapes: &mut Object,
+    tags: &Ids,
+    effective: Option<&Model>,
+    removed_traits: &mut Ids,
+) {
     use super::TRAIT;
 
     let mut pending: Vec<_> = shapes
         .iter()
-        .filter(|(_, shape)| has_trait(shape, TRAIT) && !has_tag(shape, tags))
+        .filter(|(id, shape)| {
+            has_trait(shape, TRAIT) && !has_effective_tag(effective, id, shape, tags)
+        })
         .map(|(id, _)| id.as_str())
         .collect();
     if pending.is_empty() {

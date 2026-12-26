@@ -15,7 +15,7 @@ use std::sync::{LazyLock, OnceLock};
 
 use loader::Loaded;
 use registry::Registry;
-use rusty_smithy_interpreter::Model;
+use rusty_smithy_interpreter::{MetadataValue, Model};
 use rusty_smithy_serialization::ModelSnapshot;
 use serde_json::Value;
 
@@ -389,12 +389,36 @@ impl SmithyBuild {
             &removed_traits,
         )
         .map_err(|e| format!("invalid projected model: {e}"))?;
+        let error = model
+            .error()
+            .map(str::to_owned)
+            .or_else(|| dangling_auth_reference(model.model()));
         Ok(Projected {
-            invalid: model.error().map(|error| (error.to_owned(), document)),
+            invalid: error.map(|error| (error, document)),
             snapshot: Snapshot::new(model),
             removed_traits,
         })
     }
+}
+
+fn dangling_auth_reference(model: &Model) -> Option<String> {
+    // A shape filter can remove auth schemes while retaining references to them.
+    // Check the effective projection so later transforms can repair the reference.
+    for (id, traits) in &model.traits {
+        if let Some(MetadataValue::Array(schemes)) = traits.get("smithy.api#auth") {
+            for scheme in schemes {
+                if let MetadataValue::String(scheme) = scheme
+                    && !model.shapes.contains_key(scheme)
+                    && rusty_smithy_interpreter::prelude::lookup(scheme).is_none()
+                {
+                    return Some(format!(
+                        "AuthTrait: {id} references missing auth scheme `{scheme}`"
+                    ));
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

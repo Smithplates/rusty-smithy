@@ -249,11 +249,15 @@ pub(super) fn change_types(name: &str, args: &Value, all: &mut Object) -> Result
             if !convert_enum(&mut shape, synthesize) {
                 return Err(format!("cannot convert {id} to enum"));
             }
+        } else if matches!((from, to), ("list" | "set", "set")) {
+            // Smithy 2.0 serializes legacy sets as lists with unique items.
+            shape["type"] = json!("list");
+            shape["traits"]["smithy.api#uniqueItems"] = json!({});
         } else if from == to
             || SimpleType::from_keyword(from).is_some() && SimpleType::from_keyword(to).is_some()
             || matches!(
                 (from, to),
-                ("structure", "union") | ("union", "structure") | ("list", "set") | ("set", "list")
+                ("structure", "union") | ("union", "structure") | ("set", "list")
             )
         {
             shape["type"] = target.clone();

@@ -1,26 +1,13 @@
 use std::collections::HashMap;
 
 use rusty_smithy_interpreter::{MetadataValue, Model, prelude};
-use rusty_smithy_serialization::ModelSnapshot;
 use serde_json::Value;
 
-use crate::{Ids, Object, has_trait};
+use crate::{Ids, has_trait};
 
 const ID_REF: &str = "smithy.api#idRef";
 
-pub(super) fn collect(
-    shapes: &Object,
-    removed_traits: &Ids,
-) -> Result<HashMap<String, Ids>, String> {
-    // Inspect effective members and traits, including mixins and member applies.
-    // Projections can temporarily be invalid, so use the decoded model even
-    // when inspection reports a semantic error.
-    let json = serde_json::to_string(shapes).map_err(|error| error.to_string())?;
-    let snapshot = ModelSnapshot::inspect_with_removed_trait_definitions(
-        &format!(r#"{{"smithy":"2.0","shapes":{json}}}"#),
-        removed_traits,
-    )?;
-    let model = snapshot.model();
+pub(super) fn collect(model: &Model) -> Result<HashMap<String, Ids>, String> {
     let schemas = Schemas {
         model,
         prelude: &prelude::json_shapes()?,

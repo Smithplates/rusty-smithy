@@ -78,6 +78,54 @@ fn filters_trait_definitions_by_effective_tags(name: &str, kept: &str, removed: 
     drop(rusty_smithy_serialization::from_json_ast(&model.to_string()).unwrap());
 }
 
+#[test_case("removeUnusedShapes", "A"; "shapes")]
+#[test_case("removeTraitDefinitions", "a"; "trait definitions")]
+fn export_tagged_uses_effective_tags(name: &str, prefix: &str) {
+    let inherited = format!("a#{prefix}Inherited");
+    let local = format!("a#{prefix}Local");
+    let overridden = format!("a#{prefix}Overridden");
+    let traits = if name == "removeTraitDefinitions" {
+        json!({"smithy.api#trait":{}})
+    } else {
+        json!({})
+    };
+    let mut model = json!({"smithy":"2.0","shapes":{
+        "a#TagSource":{"type":"structure","traits":{"smithy.api#mixin":{},"smithy.api#tags":["export"]}},
+        "a#LocalSource":{"type":"structure","traits":{
+            "smithy.api#mixin":{"localTraits":["smithy.api#tags"]},"smithy.api#tags":["export"]
+        }},
+        (&inherited):{"type":"structure","mixins":[{"target":"a#TagSource"}],"traits":traits},
+        (&local):{"type":"structure","mixins":[{"target":"a#LocalSource"}],"traits":traits},
+        (&overridden):{"type":"structure","mixins":[{"target":"a#TagSource"}],"traits":traits}
+    }});
+    model["shapes"][&overridden]["traits"][TAGS] = json!(["other"]);
+    transform(name, &json!({"exportTagged":["export"]}), &mut model).unwrap();
+    let retained = &model["shapes"][&inherited];
+    assert_eq!(retained["mixins"], json!([{"target":"a#TagSource"}]));
+    assert!(retained["traits"].get(TAGS).is_none());
+    assert!(model["shapes"].get(&local).is_none());
+    assert!(model["shapes"].get(&overridden).is_none());
+    drop(rusty_smithy_serialization::from_json_ast(&model.to_string()).unwrap());
+}
+
+#[test]
+fn change_list_to_set_emits_a_unique_list() {
+    let mut model = json!({"smithy":"2.0","shapes":{"a#Names":{
+        "type":"list","member":{"target":"smithy.api#String"},
+        "traits":{"smithy.api#documentation":"Names"}
+    }}});
+    let mut expected = model.clone();
+    expected["shapes"]["a#Names"]["traits"]["smithy.api#uniqueItems"] = json!({});
+    transform(
+        "changeTypes",
+        &json!({"shapeTypes":{"a#Names":"set"}}),
+        &mut model,
+    )
+    .unwrap();
+    assert_eq!(model, expected);
+    drop(rusty_smithy_serialization::from_json_ast(&model.to_string()).unwrap());
+}
+
 #[test_case("list", &json!({"type":"list","member":{"target":"smithy.api#String"}}); "list member")]
 #[test_case("map", &json!({"type":"map","key":{"target":"smithy.api#String"},"value":{"target":"smithy.api#String"}}); "map slots")]
 fn keeps_required_collection_slots(selector: &str, collection: &Value) {

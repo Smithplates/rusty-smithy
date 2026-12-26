@@ -6,7 +6,7 @@ mod suppressions;
 use std::collections::BTreeSet;
 
 use rusty_smithy_ast::is_valid_absolute_root_id;
-use rusty_smithy_interpreter::MetadataValue;
+use rusty_smithy_interpreter::{MetadataValue, Model};
 use rusty_smithy_serialization::{
     ModelSnapshot, from_projected_json_ast, parse_json_value, to_projected_json_ast,
 };
@@ -145,7 +145,17 @@ fn project(
             if name == "removeUnusedShapes" {
                 return graph::prune(shapes(model)?, &tags, removed_traits);
             }
-            graph::scrub_trait_definitions(shapes(model)?, &tags, removed_traits);
+            let effective = if tags.is_empty() {
+                None
+            } else {
+                inspect_mixins(model, removed_traits)?
+            };
+            graph::scrub_trait_definitions(
+                shapes(model)?,
+                &tags,
+                effective.as_ref().map(ModelSnapshot::model),
+                removed_traits,
+            );
             // Java rebuilds this projection from surviving shapes alone.
             drop_field(model, "metadata");
         }
@@ -237,6 +247,18 @@ fn has_tag(shape: &Value, tags: &Ids) -> bool {
     })
 }
 
+fn has_effective_tag(model: Option<&Model>, id: &str, shape: &Value, tags: &Ids) -> bool {
+    let Some(model) = model else {
+        return has_tag(shape, tags);
+    };
+    matches!(
+        model.traits.get(id).and_then(|traits| traits.get(TAGS)),
+        Some(MetadataValue::Array(values)) if values.iter().any(|value| {
+            matches!(value, MetadataValue::String(tag) if tags.contains(tag))
+        })
+    )
+}
+
 fn visit(shapes: &mut Object, mut f: impl FnMut(&mut Value)) {
     for shape in shapes.values_mut() {
         f(shape);
@@ -302,21 +324,22 @@ fn filter_shapes_by_tag(
 ) -> Result<(), String> {
     let tags = strings(args, "tags")?;
     let effective = inspect_mixins(model, removed_traits)?;
+    let effective = effective.as_ref().map(ModelSnapshot::model);
     let definitions = name.ends_with("TraitsByTag");
     let include = name.starts_with("include");
     graph::filter(shapes(model)?, |id, shape| {
-        if let Some(snapshot) = &effective {
-            let traits = snapshot.model().traits.get(id);
-            let tagged = matches!(
-                traits.and_then(|map| map.get(TAGS)),
-                Some(MetadataValue::Array(values)) if values.iter().any(|value| {
-                    matches!(value, MetadataValue::String(tag) if tags.contains(tag))
-                })
-            );
-            definitions && !traits.is_some_and(|map| map.contains_key(TRAIT)) || tagged == include
-        } else {
-            definitions && !has_trait(shape, TRAIT) || has_tag(shape, &tags) == include
-        }
+        let is_definition = || {
+            effective.map_or_else(
+                || has_trait(shape, TRAIT),
+                |model| {
+                    model
+                        .traits
+                        .get(id)
+                        .is_some_and(|traits| traits.contains_key(TRAIT))
+                },
+            )
+        };
+        definitions && !is_definition() || has_effective_tag(effective, id, shape, &tags) == include
     });
     Ok(())
 }
