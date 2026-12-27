@@ -12,8 +12,12 @@ from urllib.parse import unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 FENCE = re.compile(r"^```([^\n]*)\n(.*?)^```[ \t]*$", re.MULTILINE | re.DOTALL)
 INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
-LINK = re.compile(r"\]\(\s*<?([^\s)>]+)|^ {0,3}\[([^]]+)\]:\s*<?([^\s>]+)")
-REFERENCE = re.compile(r"\]\[([^\[\]]+)\]")
+LINK = re.compile(
+    r"\]\([ \t]*(?:\n[ \t]*)?<?([^\s)>]+)"
+    r"|^ {0,3}\[([^\]\n]+)\]:[ \t]*(?:\n[ \t]*)?<?([^\s>]+)",
+    re.MULTILINE,
+)
+REFERENCE = re.compile(r"\]\[([^\[\]\n]+)\]")
 
 
 def blank_code(match):
@@ -74,19 +78,19 @@ def check_links():
 
     for page, text in pages.items():
         definitions = set()
-        references = []
-        lines = INLINE_CODE.sub(blank_code, text).splitlines()
-        for number, line in enumerate(lines, 1):
-            for match in LINK.finditer(line):
-                inline_url, name, destination = match.groups()
-                if name:
-                    definitions.add(label(name))
-                url = inline_url or destination
-                if not valid(page, url):
-                    raise SystemExit(f"{page}:{number}: broken link: {url}")
-            references.extend((number, ref) for ref in REFERENCE.findall(line))
-        for number, ref in references:
+        text = INLINE_CODE.sub(blank_code, text)
+        for match in LINK.finditer(text):
+            inline_url, name, destination = match.groups()
+            if name:
+                definitions.add(label(name))
+            url = inline_url or destination
+            if not valid(page, url):
+                number = text.count("\n", 0, match.start()) + 1
+                raise SystemExit(f"{page}:{number}: broken link: {url}")
+        for match in REFERENCE.finditer(text):
+            ref = match[1]
             if label(ref) not in definitions:
+                number = text.count("\n", 0, match.start()) + 1
                 raise SystemExit(f"{page}:{number}: undefined reference: [{ref}]")
     print(f"Checked links in {len(pages)} Markdown files", flush=True)
 

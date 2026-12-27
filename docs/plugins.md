@@ -153,7 +153,12 @@ impl SmithyBuildPlugin for Inventory {
     }
 
     fn execute(&self, ctx: &mut PluginContext<'_>) -> Result<(), String> {
-        let ids = ctx.model.shapes.keys().map(String::as_str).collect::<Vec<_>>();
+        let ids = ctx
+            .model
+            .shapes
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
         ctx.manifest.write("shapes.txt", ids.join("\n"))
     }
 }

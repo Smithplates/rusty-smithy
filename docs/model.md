@@ -85,7 +85,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let location = &error.primary;
     assert_eq!(location.source, "weather.smithy");
     assert_eq!(source.get(location.span.clone()), Some("City"));
-    println!("{}: {:?} at {:?}", location.source, error.kind, location.span);
+    println!(
+        "{}: {:?} at {:?}",
+        location.source, error.kind, location.span
+    );
 
     let places = parse_document(&fs::read_to_string("places.smithy")?)?;
     let files = [("weather.smithy", &weather), ("places.smithy", &places)];

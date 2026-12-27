@@ -25,7 +25,7 @@ Use `-h` or `--help` at the top level or after a command. Use
 | --- | --- |
 | `-c, --config FILE` | Repeat to merge files in order. With no flag, load `smithy-build.json` in the invocation directory. Explicit files replace that default list. |
 | `[SOURCES]...` | Append files or directories to configured sources. A config file is still required. |
-| `--quiet` | Hide CLI warnings and set Java provider logging to `SEVERE`. Errors still reach stderr. |
+| `--quiet` | Hide CLI warnings on success and set Java provider logging to `SEVERE`. |
 | `--logging LEVEL` | Set the Java Util Logging (JUL) threshold. Native diagnostics are unchanged. |
 
 | `build` only | Meaning |
@@ -40,9 +40,10 @@ Use `-h` or `--help` at the top level or after a command. Use
 ### Diagnostics
 
 `--quiet` and `--logging` can precede or follow the command. The last of
-these flags sets the Java threshold. Any `--quiet` keeps CLI warnings
-hidden, even with a later `--logging FINE`. The CLI prints warnings on
-success and errors on failure to stderr. A failed build returns nonzero.
+these flags sets the Java threshold. On success, the CLI prints warnings
+to stderr by default. `--quiet` suppresses them even if `--logging FINE`
+follows it. On failure, the CLI prints errors to stderr and exits nonzero.
+Failed validation can include warnings alongside errors even with `--quiet`.
 
 The CLI defaults to `WARNING` unless the JVM has an explicit JUL config
 file, config class or log manager. Levels are `OFF`, `SEVERE`, `WARNING`,
