@@ -19,7 +19,7 @@ use rusty_smithy_interpreter::{MetadataValue, Model};
 use rusty_smithy_serialization::ModelSnapshot;
 use serde_json::Value;
 
-pub use manifest::FileManifest;
+pub use manifest::{FileManifest, is_portable_output_name, output_name_key};
 pub use registry::{PluginContext, PluginOrder, SmithyBuildPlugin};
 pub use rusty_smithy_build_config::{BuildConfig, MavenConfig, ProjectionConfig, TransformConfig};
 pub use rusty_smithy_serialization::parse_json_value;

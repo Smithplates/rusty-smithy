@@ -11,6 +11,32 @@ pub(super) fn check_name(name: &str) -> Result<(), String> {
     }
 }
 
+/// Whether a single output component avoids nonportable characters and Windows device names.
+#[must_use]
+pub fn is_portable_output_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    !name.is_empty()
+        && !name.ends_with(['.', ' '])
+        && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        && !name.chars().any(char::is_control)
+        && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !matches!(
+            stem.strip_suffix(|digit| matches!(digit, '1'..='9' | '¹' | '²' | '³')),
+            Some("COM" | "LPT")
+        )
+}
+
+/// Compare output components without case or trailing Win32 dots and spaces.
+#[must_use]
+pub fn output_name_key(name: &str) -> String {
+    name.trim_end_matches(['.', ' ']).to_lowercase()
+}
+
 /// A plugin's output directory and the files written through this API.
 #[derive(Debug)]
 pub struct FileManifest {

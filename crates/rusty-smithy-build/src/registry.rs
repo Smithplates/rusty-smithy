@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::{
     FileManifest, ProjectionConfig, ProjectionValidation, ProjectionValidator, Snapshot,
-    loader::Loaded, manifest::check_name,
+    is_portable_output_name, loader::Loaded, manifest::check_name, output_name_key,
 };
 
 const SHARED_ARTIFACT: &str = "shared";
@@ -39,8 +39,10 @@ pub trait SmithyBuildPlugin {
     fn requires_prelude(&self, _settings: &Value) -> bool {
         true
     }
-    /// Reject ASCII case-only collisions involving this artifact or its projection.
+    /// Require portable artifact and projection directory names before execution.
     ///
+    /// Reject conflicts with selected siblings after ignoring case and trailing dots
+    /// and spaces.
     /// This also reserves `shared` (in any ASCII case) for the shared manifest.
     fn requires_portable_output_names(&self) -> bool {
         false
@@ -279,25 +281,35 @@ pub(super) fn check_output_names<'a>(
                     "projection {projection}: artifact `{artifact}` conflicts with reserved shared output"
                 ));
             }
-            check_case_collision(&mut artifacts, artifact, portable)
-                .map_err(|error| format!("projection {projection}: artifact {error}"))?;
+            check_output_name(&mut artifacts, artifact, portable, "artifact")
+                .map_err(|error| format!("projection {projection}: {error}"))?;
         }
-        check_case_collision(&mut projections, projection, portable_projection)
-            .map_err(|error| format!("projection {error}"))?;
+        check_output_name(
+            &mut projections,
+            projection,
+            portable_projection,
+            "projection",
+        )?;
     }
     Ok(())
 }
 
-fn check_case_collision<'a>(
+fn check_output_name<'a>(
     names: &mut BTreeMap<String, (&'a str, bool)>,
     name: &'a str,
     portable: bool,
+    kind: &str,
 ) -> Result<(), String> {
+    if portable && !is_portable_output_name(name) {
+        return Err(format!("invalid {kind} name `{name}`"));
+    }
     if let Some((previous, previous_portable)) =
-        names.insert(name.to_ascii_lowercase(), (name, portable))
+        names.insert(output_name_key(name), (name, portable))
         && (portable || previous_portable)
     {
-        return Err(format!("`{name}` differs only in case from `{previous}`"));
+        return Err(format!(
+            "{kind} output name collision: `{name}` and `{previous}`"
+        ));
     }
     Ok(())
 }

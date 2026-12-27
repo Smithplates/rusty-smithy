@@ -51,20 +51,23 @@ can access files and the network directly. Staging is not a sandbox. Finish
 all writes and join any subprocesses before exiting. Keep the staging and
 destination trees free of concurrent writers.
 
-Before execution, the build rejects selected artifacts within a projection
-that differ only in ASCII case if either uses an executable provider.
-The same rule applies to selected projection names if either projection
-runs an executable provider. Executable artifacts cannot use `shared` in any
-ASCII case; that name is reserved for the shared manifest.
+Before creating output, the build rejects nonportable executable artifact
+and projection directory names, including Windows device names and trailing
+dots. Selected artifact siblings within a projection, and selected projection
+siblings, conflict if their names match after ignoring ASCII case and trailing
+dots, and either side runs an executable provider. Builds without an opt-in
+provider keep their existing naming rules. Executable artifacts cannot use
+`shared` in any ASCII case; that name is reserved for the shared manifest.
 
 After a successful exit the adapter checks the entire staged tree and
 destination paths, buffering up to 128 MiB across at most 16,384 entries.
 Use UTF-8 names without control characters, Windows device names (including
 `COM¹`–`COM³` and `LPT¹`–`LPT³`), trailing dots or spaces, or `\ / : * ? " < > |`.
-At each level, staged names must differ after lowercasing. A staged name can
-match an existing destination sibling only with the same spelling. Links,
-special files and file/directory conflicts fail the invocation. Empty
-directories produce no artifacts.
+At each level, staged names must differ after lowercasing. For projection,
+artifact and staged names, an existing destination sibling that matches after
+lowercasing and dropping trailing dots and spaces must have the exact same
+spelling. Links, special files and file/directory conflicts fail the invocation.
+Empty directories produce no artifacts.
 
 Process and validation failures publish nothing through `FileManifest`.
 Publication replaces regular files in path order. Each write uses a temporary

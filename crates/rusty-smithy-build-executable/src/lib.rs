@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use rusty_smithy_build::{PluginContext, PluginOrder, SmithyBuildPlugin};
+use rusty_smithy_build::{PluginContext, PluginOrder, SmithyBuildPlugin, is_portable_output_name};
 use rusty_smithy_build_config::is_name;
 use serde_json::Value;
 
@@ -45,7 +45,7 @@ impl ExecutablePlugin {
         if input.protocol != "smithy-run-v1" {
             return Err("unsupported executable protocol: expected smithy-run-v1".into());
         }
-        if !is_name(&input.name) || !output::is_portable(&input.name) {
+        if !is_name(&input.name) || !is_portable_output_name(&input.name) {
             return Err(format!("invalid executable plugin name `{}`", input.name));
         }
         for order in [&input.before, &input.after] {
@@ -143,9 +143,6 @@ impl SmithyBuildPlugin for ExecutablePlugin {
     }
 
     fn execute(&self, ctx: &mut PluginContext<'_>) -> Result<(), String> {
-        if !output::is_portable(ctx.artifact_name) {
-            return Err(format!("invalid artifact name `{}`", ctx.artifact_name));
-        }
         let mut builder = tempfile::Builder::new();
         #[cfg(unix)]
         {

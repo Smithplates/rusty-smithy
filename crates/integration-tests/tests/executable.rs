@@ -27,6 +27,11 @@ string Retained
 blob Removed
 "#;
 
+fn fixture_root() -> tempfile::TempDir {
+    // Output manifests reject symlink ancestors; the system temp path may have one.
+    tempfile::tempdir_in(env::temp_dir().canonicalize().unwrap()).unwrap()
+}
+
 fn build_config(root: &Path) -> BuildConfig {
     let source = root.join("model.smithy");
     fs::write(&source, MODEL).unwrap();
@@ -73,7 +78,7 @@ fn aliases_receive_the_effective_projection() {
         return;
     }
 
-    let root = tempfile::tempdir().unwrap();
+    let root = fixture_root();
     let log = root.path().join("order");
     let log_arg = log.to_str().unwrap();
     let mut config = build_config(root.path());
@@ -165,7 +170,7 @@ fn assert_projected_model(document: &str) {
 
 #[test]
 fn publishes_from_the_working_directory_without_placeholders() {
-    let root = tempfile::tempdir().unwrap();
+    let root = fixture_root();
     let result = single_provider(root.path(), &["implicit"]).build().unwrap();
     let path = root.path().join("out/projected/check/a-valid.txt");
     assert_eq!(
@@ -184,14 +189,14 @@ fn publishes_from_the_working_directory_without_placeholders() {
 #[test_case("parent", "outside staging"; "parent traversal")]
 #[test_case("fifo", "special file"; "named pipe")]
 fn rejects_invalid_staged_output(mode: &str, diagnostic: &str) {
-    let root = tempfile::tempdir().unwrap();
+    let root = fixture_root();
     assert_rejected_output(root.path(), &[mode], diagnostic);
 }
 
 #[test]
 fn rejects_case_colliding_staged_files() {
     // Like executable staging, this probe uses the system temporary directory.
-    let root = tempfile::tempdir().unwrap();
+    let root = fixture_root();
     fs::write(root.path().join("Z-case.txt"), "").unwrap();
     if !root.path().join("z-case.txt").try_exists().unwrap() {
         assert_rejected_output(root.path(), &["collision"], "case.txt");
@@ -201,8 +206,9 @@ fn rejects_case_colliding_staged_files() {
 #[test_case("Report.txt", "report.txt"; "file name")]
 #[test_case("nested/Report.txt", "nested/report.txt"; "nested file name")]
 #[test_case("nested/Reports/new.txt", "nested/reports/old.txt"; "nested directory name")]
-fn rejects_case_colliding_destination(staged: &str, existing: &str) {
-    let root = tempfile::tempdir().unwrap();
+#[test_case("nested/Report.txt", "nested/report.txt."; "dotted existing file name")]
+fn rejects_colliding_destination(staged: &str, existing: &str) {
+    let root = fixture_root();
     let path = root.path().join("out/projected/check").join(existing);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, "original").unwrap();
@@ -211,37 +217,49 @@ fn rejects_case_colliding_destination(staged: &str, existing: &str) {
     assert_eq!(fs::read_to_string(path).unwrap(), "original");
 }
 
-#[test_case("projected/Check"; "artifact directory")]
-#[test_case("Projected/check"; "projection directory")]
-fn rejects_case_colliding_existing_output_roots(existing: &str) {
-    let root = tempfile::tempdir().unwrap();
+#[test_case("projected/Check"; "case variant of artifact directory")]
+#[test_case("Projected/check"; "case variant of projection directory")]
+#[test_case("projected/Check."; "dotted artifact directory")]
+#[test_case("projected./check"; "dotted projection directory")]
+#[test_case("projected /check"; "projection directory with trailing space")]
+fn rejects_colliding_existing_output_roots(existing: &str) {
+    let root = fixture_root();
     let directory = root.path().join("out").join(existing);
     fs::create_dir_all(&directory).unwrap();
     let file = directory.join("original.txt");
     fs::write(&file, "original").unwrap();
-    assert_rejected_output(root.path(), &["named", "new.txt"], "differs in case");
+    assert_rejected_output(root.path(), &["named", "new.txt"], "output collision");
     assert_eq!(fs::read_to_string(file).unwrap(), "original");
 }
 
-#[test_case("adapter::Model", true, "differs only in case"; "builtin runs later")]
-#[test_case("adapter::Model", false, "differs only in case"; "builtin runs first")]
-#[test_case("adapter::shared", true, "reserved shared output"; "exact shared")]
-#[test_case("adapter::Shared", true, "reserved shared output"; "case variant of shared")]
-#[test_case("adapter::model", true, "multiple plugins use artifact `model`"; "exact duplicate")]
-fn rejects_colliding_artifact_plan(adapter: &str, before_builtin: bool, diagnostic: &str) {
-    let root = tempfile::tempdir().unwrap();
+#[test_case("adapter::Model", "model", true, "output name collision"; "builtin runs later")]
+#[test_case("adapter::Model", "model", false, "output name collision"; "builtin runs first")]
+#[test_case("adapter::Model", "model::model.", true, "output name collision"; "dotted builtin runs later")]
+#[test_case("adapter::model", "model::Model..", false, "output name collision"; "dotted builtin runs first")]
+#[test_case("adapter::model.", "model", true, "invalid artifact name `model.`"; "dotted executable alias")]
+#[test_case("adapter::Nul.txt", "model", true, "invalid artifact name `Nul.txt`"; "device name alias")]
+#[test_case("adapter::shared", "model", true, "reserved shared output"; "exact shared")]
+#[test_case("adapter::Shared", "model", true, "reserved shared output"; "case variant of shared")]
+#[test_case("adapter::model", "model", true, "multiple plugins use artifact `model`"; "exact duplicate")]
+fn rejects_colliding_artifact_plan(
+    adapter: &str,
+    builtin: &str,
+    before_builtin: bool,
+    diagnostic: &str,
+) {
+    let root = fixture_root();
     let trace = root.path().join("trace.json");
     let mut config = build_config(root.path());
-    config.plugins = [(adapter.into(), json!({})), ("model".into(), json!({}))].into();
+    config.plugins = [(adapter.into(), json!({})), (builtin.into(), json!({}))].into();
     let mut build = SmithyBuild::new(config);
     let mut provider = fixture(
         "adapter",
         &["named", "model.json", trace.to_str().unwrap(), "{settings}"],
     );
     if before_builtin {
-        provider.before.push("model".into());
+        provider.before.push(builtin.into());
     } else {
-        provider.after.push("model".into());
+        provider.after.push(builtin.into());
     }
     build.register_plugin(ExecutablePlugin::new(provider).unwrap());
 
@@ -251,28 +269,36 @@ fn rejects_colliding_artifact_plan(adapter: &str, before_builtin: bool, diagnost
     assert!(!root.path().join("out").exists());
 }
 
-#[test_case("Projected", "projected"; "portable projection first")]
-#[test_case("projected", "Projected"; "portable projection last")]
-fn rejects_colliding_projection_plan(portable: &str, builtin: &str) {
-    let root = tempfile::tempdir().unwrap();
-    let log = root.path().join("order");
+#[test_case("Projected", "projected", "output name collision"; "executable projection first")]
+#[test_case("projected", "Projected", "output name collision"; "executable projection last")]
+#[test_case("Projected", "projected..", "output name collision"; "dotted builtin projection last")]
+#[test_case("projected", "Projected.", "output name collision"; "dotted builtin projection first")]
+#[test_case("Projected.", "Projected", "invalid projection name `Projected.`"; "dotted executable projection")]
+#[test_case("COM9.txt", "Projected", "invalid projection name `COM9.txt`"; "device name projection")]
+fn rejects_colliding_projection_plan(portable: &str, builtin: &str, diagnostic: &str) {
+    let root = fixture_root();
+    let trace = root.path().join("trace.json");
     let mut config = build_config(root.path());
     config.projections = [
-        (portable.into(), projection_with("adapter")),
+        (portable.into(), projection_with("adapter::model")),
         (builtin.into(), projection_with("model")),
     ]
     .into();
     let mut build = SmithyBuild::new(config);
     build.register_plugin(
-        ExecutablePlugin::new(fixture("adapter", &["mark", log.to_str().unwrap()])).unwrap(),
+        ExecutablePlugin::new(fixture(
+            "adapter",
+            &["named", "model.json", trace.to_str().unwrap(), "{settings}"],
+        ))
+        .unwrap(),
     );
 
     let error = build.build().unwrap_err();
     assert!(
-        error.contains("projection") && error.contains("differs only in case"),
+        error.contains("projection") && error.contains(diagnostic),
         "{error}"
     );
-    assert!(!log.exists());
+    assert!(!trace.exists());
     assert!(!root.path().join("out").exists());
 }
 
@@ -285,7 +311,7 @@ fn projection_with(plugin: &str) -> ProjectionConfig {
 
 #[test]
 fn checks_only_selected_output_names() {
-    let root = tempfile::tempdir().unwrap();
+    let root = fixture_root();
     let mut config = build_config(root.path());
     drop(
         config
@@ -309,7 +335,7 @@ fn checks_only_selected_output_names() {
 
 #[test]
 fn allows_case_variants_and_shared_without_opt_in() {
-    let root = tempfile::tempdir().unwrap();
+    let root = fixture_root();
     let mut config = build_config(root.path());
     drop(
         config
@@ -329,6 +355,36 @@ fn allows_case_variants_and_shared_without_opt_in() {
     assert_eq!(result.artifacts["projected"].len(), 3);
 }
 
+#[test]
+fn run_only_build_accepts_dotted_output_names() {
+    let root = fixture_root();
+    let mut config = build_config(root.path());
+    let provider = fixture("unused", &["implicit"]);
+    config.plugins = [
+        (
+            "run::report".into(),
+            json!({"command": [provider.executable, "implicit"]}),
+        ),
+        (
+            "run::Report.".into(),
+            json!({"command": [provider.executable, "implicit"]}),
+        ),
+    ]
+    .into();
+    drop(
+        config
+            .projections
+            .insert("Projected.".into(), ProjectionConfig::default()),
+    );
+
+    drop(SmithyBuild::new(config).build().unwrap());
+    assert!(
+        root.path()
+            .join("out/Projected./Report./a-valid.txt")
+            .is_file()
+    );
+}
+
 #[test_case("COM¹.txt"; "com superscript one")]
 #[test_case("com².TXT"; "com superscript two")]
 #[test_case("COM³.txt"; "com superscript three")]
@@ -336,13 +392,13 @@ fn allows_case_variants_and_shared_without_opt_in() {
 #[test_case("LPT².txt"; "lpt superscript two")]
 #[test_case("lpt³.TXT"; "lpt superscript three")]
 fn rejects_superscript_device_name(staged: &str) {
-    let root = tempfile::tempdir().unwrap();
+    let root = fixture_root();
     assert_rejected_output(root.path(), &["named", staged], "invalid output path");
 }
 
 #[test]
 fn replaces_exact_destination_on_rebuild() {
-    let root = tempfile::tempdir().unwrap();
+    let root = fixture_root();
     let name = "Reports/COM⁴.txt";
     let build = single_provider(root.path(), &["named", name]);
     let artifact = root.path().join("out/projected/check");
@@ -358,7 +414,7 @@ fn replaces_exact_destination_on_rebuild() {
 
 #[test]
 fn rejects_linked_destination_before_publishing_other_files() {
-    let root = tempfile::tempdir().unwrap();
+    let root = fixture_root();
     let artifact = root.path().join("out/projected/check");
     let external = root.path().join("external");
     fs::create_dir_all(&artifact).unwrap();

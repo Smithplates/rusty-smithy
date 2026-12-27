@@ -3,28 +3,10 @@ use std::fs::{self, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use rusty_smithy_build::FileManifest;
+use rusty_smithy_build::{FileManifest, is_portable_output_name, output_name_key};
 
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ENTRIES: usize = 16_384;
-
-pub(super) fn is_portable(name: &str) -> bool {
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_ascii_uppercase();
-    !name.is_empty()
-        && !name.ends_with(['.', ' '])
-        && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
-        && !name.chars().any(char::is_control)
-        && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        && !matches!(
-            stem.strip_suffix(|digit| matches!(digit, '1'..='9' | '¹' | '²' | '³')),
-            Some("COM" | "LPT")
-        )
-}
 
 fn check_file(path: &Path, metadata: &Metadata) -> io::Result<()> {
     let invalid = || {
@@ -103,11 +85,11 @@ fn check_destination_names(path: &Path, staged: &BTreeMap<String, String>) -> io
     for entry in entries {
         let existing = entry?.file_name();
         if let Some(existing) = existing.to_str()
-            && let Some(name) = staged.get(&existing.to_lowercase())
+            && let Some(name) = staged.get(&output_name_key(existing))
             && name != existing
         {
             return Err(io::Error::other(format!(
-                "output collision: {} differs in case from {existing}",
+                "output collision: {} conflicts with existing `{existing}`",
                 path.join(name).display()
             )));
         }
@@ -127,7 +109,7 @@ fn collect(stage: &Path, base: &Path) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> 
         {
             check_destination_names(
                 parent,
-                &BTreeMap::from([(name.to_lowercase(), name.into())]),
+                &BTreeMap::from([(output_name_key(name), name.into())]),
             )?;
         }
     }
@@ -150,11 +132,11 @@ fn collect(stage: &Path, base: &Path) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> 
                 .file_name()
                 .into_string()
                 .map_err(|_| io::Error::other("non-UTF-8 output path"))?;
-            if !is_portable(&name) {
+            if !is_portable_output_name(&name) {
                 return Err(io::Error::other(format!("invalid output path: {name}")));
             }
             let relative = directory.join(&name);
-            if let Some(previous) = names.insert(name.to_lowercase(), name) {
+            if let Some(previous) = names.insert(output_name_key(&name), name) {
                 return Err(io::Error::other(format!("output collision: {previous}")));
             }
             let metadata = entry.metadata()?;
