@@ -6,22 +6,61 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, value::RawValue};
 
 pub(super) fn parse(text: &str) -> Result<Value, String> {
-    let mut value = parse_value(&without_comments(text)).map_err(|e| e.to_string())?;
-    if text.contains("${") {
-        expand(&mut value)?;
+    let should_expand = text.contains("${");
+    let scope = Scope::Config { should_expand };
+    let mut value = parse_value(&without_comments(text), scope).map_err(|e| e.to_string())?;
+    if should_expand {
+        expand(&mut value, scope)?;
     }
     Ok(value)
 }
 
-fn parse_value(json: &str) -> serde_json::Result<Value> {
-    if json.contains("$serde_json::private::") || json.contains("\\u") {
-        parse_literal(json.trim_start_matches([' ', '\n', '\r', '\t']), 0)
+#[derive(Clone, Copy)]
+enum Scope {
+    Config { should_expand: bool },
+    Github,
+    Literal,
+}
+
+impl Scope {
+    fn child(self, key: &str) -> Self {
+        let Self::Config { should_expand } = self else {
+            return self;
+        };
+        // Only preview variable provider names. The expansion pass visits
+        // children before reporting errors in keys or coalescing them.
+        if key == "github"
+            || (should_expand
+                && key.contains("${")
+                && expand_string(key).is_ok_and(|s| s == "github"))
+        {
+            Self::Github
+        } else {
+            Self::Literal
+        }
+    }
+
+    fn check_key(self, map: &Map<String, Value>, key: &str) -> Result<(), &'static str> {
+        if matches!(self, Self::Github) && map.contains_key(key) {
+            return Err("Duplicate github key");
+        }
+        Ok(())
+    }
+}
+
+fn parse_value(json: &str, scope: Scope) -> serde_json::Result<Value> {
+    if json.contains("$serde_json::private::")
+        || json.contains("\\u")
+        || (matches!(scope, Scope::Config { .. })
+            && (json.contains("\"github\"") || json.contains("${")))
+    {
+        parse_literal(json.trim_start_matches([' ', '\n', '\r', '\t']), 0, scope)
     } else {
         serde_json::from_str(json)
     }
 }
 
-fn parse_literal(json: &str, depth: usize) -> serde_json::Result<Value> {
+fn parse_literal(json: &str, depth: usize, scope: Scope) -> serde_json::Result<Value> {
     // Match serde_json's default limit for nested containers.
     if depth >= 127 && json.starts_with(['{', '[']) {
         return Err(serde::de::Error::custom(
@@ -30,13 +69,13 @@ fn parse_literal(json: &str, depth: usize) -> serde_json::Result<Value> {
     }
     if json.starts_with('{') {
         let mut deserializer = serde_json::Deserializer::from_str(json);
-        let value = deserializer.deserialize_map(ReadObject(depth))?;
+        let value = deserializer.deserialize_map(ReadObject { depth, scope })?;
         deserializer.end()?;
         Ok(value)
     } else if json.starts_with('[') {
         serde_json::from_str::<Vec<&RawValue>>(json)?
             .into_iter()
-            .map(|value| parse_literal(value.get(), depth + 1))
+            .map(|value| parse_literal(value.get(), depth + 1, scope))
             .collect::<Result<_, _>>()
             .map(Value::Array)
     } else {
@@ -51,25 +90,33 @@ pub(super) struct LiteralValue(pub(super) Value);
 impl<'de> Deserialize<'de> for LiteralValue {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = Box::<RawValue>::deserialize(deserializer)?;
-        parse_value(raw.get())
+        parse_value(raw.get(), Scope::Literal)
             .map(Self)
             .map_err(serde::de::Error::custom)
     }
 }
 
-struct ReadObject(usize);
+struct ReadObject {
+    depth: usize,
+    scope: Scope,
+}
 
 impl<'de> Visitor<'de> for ReadObject {
     type Value = Value;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "a JSON object at nesting depth {}", self.0)
+        write!(f, "a JSON object at nesting depth {}", self.depth)
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
         let mut map = Map::new();
         while let Some((key, raw)) = entries.next_entry::<String, &RawValue>()? {
-            let value = parse_literal(raw.get(), self.0 + 1).map_err(serde::de::Error::custom)?;
+            let scope = self.scope.child(&key);
+            scope
+                .check_key(&map, &key)
+                .map_err(serde::de::Error::custom)?;
+            let value = parse_literal(raw.get(), self.depth + 1, scope)
+                .map_err(serde::de::Error::custom)?;
             drop(map.insert(key, value));
         }
         Ok(Value::Object(map))
@@ -96,15 +143,20 @@ fn without_comments(text: &str) -> String {
     result
 }
 
-fn expand(value: &mut Value) -> Result<(), String> {
+fn expand(value: &mut Value, scope: Scope) -> Result<(), String> {
     match value {
         Value::Object(map) => {
             for (key, mut child) in std::mem::take(map) {
-                expand(&mut child)?;
-                drop(map.insert(expand_string(&key)?, child));
+                let scope = scope.child(&key);
+                expand(&mut child, scope)?;
+                let expanded = expand_string(&key)?;
+                scope.check_key(map, &expanded)?;
+                drop(map.insert(expanded, child));
             }
         }
-        Value::Array(array) => array.iter_mut().try_for_each(expand)?,
+        Value::Array(array) => array
+            .iter_mut()
+            .try_for_each(|child| expand(child, scope))?,
         Value::String(s) => *s = expand_string(s)?,
         _ => {}
     }

@@ -1,0 +1,123 @@
+use std::collections::BTreeMap;
+use std::io::{self, Error, ErrorKind, Read, Write};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tempfile::NamedTempFile;
+
+use crate::storage::{UnlockOnDrop, anchored, directory, publish, regular_file};
+
+const NAME: &str = "rusty-smithy.lock";
+const MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Exact package coordinates and provider-defined pins. Contains no consent.
+/// Pins must round-trip through JSON. Providers validate their own semantics.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Lock<T> {
+    /// Only version 1 can be loaded or written.
+    pub schema_version: u32,
+    /// Pins keyed by exact coordinate.
+    pub packages: BTreeMap<String, T>,
+}
+
+fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let _ = regular_file(path)?
+        .take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    check_size(&bytes)?;
+    Ok(bytes)
+}
+
+fn check_size(bytes: &[u8]) -> io::Result<()> {
+    if bytes.len() > MAX_BYTES {
+        return Err(Error::new(ErrorKind::InvalidData, "lock exceeds 16 MiB"));
+    }
+    Ok(())
+}
+
+impl<T: Serialize> Lock<T> {
+    fn encode(&self) -> io::Result<Vec<u8>> {
+        if self.schema_version != 1 {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "unsupported lock schema",
+            ));
+        }
+        let mut json = serde_json::to_value(self)?;
+        json.sort_all_objects();
+        let mut bytes = serde_json::to_vec_pretty(&json)?;
+        bytes.push(b'\n');
+        check_size(&bytes)?;
+        Ok(bytes)
+    }
+
+    fn check(&self, bytes: &[u8]) -> io::Result<()> {
+        if self.encode()? != bytes {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "stale or noncanonical lock",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<T: Serialize + DeserializeOwned> Lock<T> {
+    fn decode(bytes: &[u8]) -> io::Result<Self> {
+        let lock: Self = serde_json::from_slice(bytes)?;
+        lock.check(bytes)?;
+        Ok(lock)
+    }
+
+    /// Check the exact expected pins without writing, resolving or fetching.
+    ///
+    /// # Errors
+    /// Fails for missing, stale, noncanonical or inaccessible locks.
+    pub fn require_locked(&self, project: &Path) -> io::Result<()> {
+        let dir = directory(project, false)?;
+        let bytes = read_bytes(&anchored(&dir).join(NAME))?;
+        self.check(&bytes)?;
+        drop(Self::decode(&bytes)?);
+        Ok(())
+    }
+
+    /// Atomically replace `previous` or create a missing lock with `None`.
+    /// Writers serialize on the project directory across file replacement.
+    ///
+    /// # Errors
+    /// Fails for stale input, locks that cannot round-trip as canonical v1 JSON,
+    /// or filesystem errors.
+    pub fn write(&self, project: &Path, previous: Option<&Self>) -> io::Result<()> {
+        let bytes = self.encode()?;
+        drop(Self::decode(&bytes)?);
+        let dir = directory(project, false)?;
+        dir.lock()?;
+        let _lock = UnlockOnDrop(&dir);
+        let parent = anchored(&dir);
+        let path = parent.join(NAME);
+        match (previous, read_bytes(&path)) {
+            (Some(old), Ok(current)) => old.check(&current)?,
+            (None, Err(error)) if error.kind() == ErrorKind::NotFound => {}
+            (_, Err(error)) => return Err(error),
+            (None, Ok(_)) => return Err(Error::new(ErrorKind::AlreadyExists, "lock exists")),
+        }
+        let mut staged = NamedTempFile::new_in(parent)?;
+        staged.write_all(&bytes)?;
+        publish(&dir, staged, &path)
+    }
+
+    /// Read `rusty-smithy.lock` from the project directory without changing it.
+    ///
+    /// # Errors
+    /// Requires canonical v1 JSON (including nested key order and final LF).
+    /// Re-encoding rejects duplicate keys and fields silently discarded by a pin.
+    pub fn load(project: &Path) -> io::Result<Self> {
+        let dir = directory(project, false)?;
+        Self::decode(&read_bytes(&anchored(&dir).join(NAME))?)
+    }
+}
+
+#[cfg(test)]
+mod tests;

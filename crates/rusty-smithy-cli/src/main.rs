@@ -72,6 +72,7 @@ enum Action {
         #[arg(long, requires = "classpath")]
         bridge_classes: Option<PathBuf>,
         /// Resolve Maven dependencies and load their executable providers.
+        /// GitHub release resolution is unavailable.
         #[arg(long, requires = "classpath")]
         resolve_maven: bool,
     },
