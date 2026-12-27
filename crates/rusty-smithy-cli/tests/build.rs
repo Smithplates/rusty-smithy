@@ -619,6 +619,27 @@ fn executable_receives_only_selected_transformed_model() {
     assert_eq!(input["shapes"]["example#User"]["type"], "structure");
 }
 
+#[test_case(&["validate"]; "validation")]
+#[test_case(&["build"]; "native build")]
+#[test_case(&["build", "--classpath", "missing"]; "before JVM discovery")]
+#[test_case(&["build", "--resolve-maven", "--classpath", "missing"]; "before Maven resolution")]
+fn refuses_unresolved_github_dependencies(args: &[&str]) {
+    let dir = project(json!({
+        "github":{"dependencies":["owner/repo:v1.2.3"]},
+        "maven":{"dependencies":["example:model:1"], "repositories":[{"httpCredentials":"secret"}]}
+    }));
+    let output = cli(&dir).args(args).env("PATH", "").output().unwrap();
+    assert!(!output.status.success());
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        message.contains("GitHub dependencies are unresolved"),
+        "{message}"
+    );
+    assert!(!message.contains("secret"));
+    assert!(!dir.path().join("build").exists());
+}
+
+#[test_case(json!({"github":{"dependencies":["owner/repo:v1.2.3"]}}),"GitHub dependencies are unresolved";"github only")]
 #[test_case(json!({"outputDirectory":"."}),"inside the build output";"overlap must not discard inputs")]
 #[test_case(json!({"maven":{"dependencies":["example:untrusted:1"]}}),"--resolve-maven";"maven requires explicit authorization")]
 #[test_case(json!({"plugins":{"absent":{}}}),"unknown plugin";"missing plugin")]

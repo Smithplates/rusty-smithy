@@ -288,6 +288,55 @@ contribute to assembly but are not copied. Paths in `sources` and `imports`
 are relative to their declaring config. `outputDirectory` or `--output` is
 relative to the invocation directory. Repeat `--config` to merge files.
 
+### Dependency requests
+
+Group dependencies and repositories under their provider in `smithy-build.json`.
+`maven` follows Java Smithy. `github` is a Rust extension for declaring exact
+release tags and selecting trusted catalogs. This example is for configuration
+inspection; the CLI cannot resolve GitHub releases yet.
+
+```json
+{
+  "version": "1.0",
+  "maven": { "dependencies": ["example:model:1.0"] },
+  "github": {
+    "dependencies": ["owner/repo:v1.2.3", "team/generator:rust-v0.1.0"],
+    "repositories": [{ "id": "team", "repository": "team/catalog", "ref": "db" }]
+  }
+}
+```
+
+- `github.dependencies` appends in file order. Omitted and empty lists add
+  nothing. Repository names are case-insensitive. Repeating a coordinate keeps
+  its first spelling and position. Different tags for one repository conflict,
+  including case-only differences.
+- Use `owner/repo:tag`. Owners accept up to 39 ASCII letters and digits
+  separated by single hyphens. Repository names allow up to 100 ASCII letters,
+  digits, dots, underscores and hyphens. Omit the `.git` clone suffix.
+  Tags must match `[A-Za-z0-9][A-Za-z0-9._+-]*` within
+  255 bytes. URLs, `latest`, ranges, `..`, trailing dots and `.lock` suffixes
+  are rejected. Unknown GitHub and registry fields are errors.
+- Omitting `github.repositories` everywhere selects the resolver default,
+  `Jacoby6000/rusty-smithy-plugin-registry` at `db`. Explicit lists replace
+  that default and append in file order. `[]` contributes no registries;
+  by itself it disables the default. Registry declarations alone request no
+  downloads.
+- Each registry needs an `id` and `repository`. IDs start with an ASCII
+  letter or digit and may also contain `.`, `_` and `-`. The case-sensitive
+  `ref` defaults to `db`. Refs allow slash-separated components using the
+  same character and Git naming rules as tags, up to 255 bytes total.
+  Identical entries coalesce. Reusing an ID with different casing,
+  repository or ref fails.
+
+`BuildConfig::load_with_requests` returns the merged config and both requests
+without contacting either provider. Embedders must handle every dependency
+and obtain explicit authorization before downloading or running code.
+`BuildConfig::load`, `load_many`, `load_with_resolver`, `validate` and `build`
+reject GitHub dependencies before Maven resolution or JVM startup.
+For Maven-only builds, `build --resolve-maven --classpath ...` opts into
+[Maven resolution and executable providers](crates/rusty-smithy-build-jvm).
+This permission covers Maven only.
+
 ### Embedding and compatibility
 
 | Crate | Responsibility |
