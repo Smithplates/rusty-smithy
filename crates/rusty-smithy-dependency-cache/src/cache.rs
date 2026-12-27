@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest as _, Sha256};
 use tempfile::{Builder, TempDir};
 
-use crate::storage::{anchored, directory, publish, regular_file};
+use crate::storage::{UnlockOnDrop, anchored, directory, publish, regular_file};
 use crate::{Blob, Digest};
 
 const STAGING: &str = ".download-";
@@ -110,6 +110,7 @@ impl Cache {
     pub fn put_verified(&self, blob: Blob, input: impl Read) -> io::Result<()> {
         let dir = self.open_root(false)?;
         dir.lock_shared()?;
+        let _lock = UnlockOnDrop(&dir);
         let root = anchored(&dir);
         let path = root.join(blob.sha256.to_string());
         match object(&path) {
@@ -128,6 +129,7 @@ impl Cache {
     fn copy_object(&self, blob: Blob, output: &mut File) -> io::Result<()> {
         let dir = self.open_root(false)?;
         dir.lock_shared()?;
+        let _lock = UnlockOnDrop(&dir);
         let file = object(&anchored(&dir).join(blob.sha256.to_string()))?;
         copy_verified(blob, file, output)
     }
@@ -200,6 +202,7 @@ impl Cache {
     pub fn prune(&self, keep: &BTreeSet<Digest>) -> io::Result<usize> {
         let dir = self.open_root(false)?;
         dir.try_lock()?;
+        let _lock = UnlockOnDrop(&dir);
         let mut removed = 0;
         for entry in fs::read_dir(anchored(&dir))? {
             let entry = entry?;

@@ -5,7 +5,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
 
-use crate::storage::{anchored, directory, publish, regular_file};
+use crate::storage::{UnlockOnDrop, anchored, directory, publish, regular_file};
 
 const NAME: &str = "rusty-smithy.lock";
 const MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -81,6 +81,7 @@ impl<T: Serialize> Lock<T> {
         let bytes = self.encode()?;
         let dir = directory(project, false)?;
         dir.lock()?;
+        let _lock = UnlockOnDrop(&dir);
         let parent = anchored(&dir);
         let path = parent.join(NAME);
         match (previous, read_bytes(&path)) {

@@ -7,6 +7,16 @@ use rustix::fs::{Mode, OFlags, fchmod, mkdirat, open, openat};
 use rustix::io::Errno;
 use tempfile::NamedTempFile;
 
+// A child can hold a duplicate descriptor between fork and exec, delaying
+// release of the lock if we rely on close alone.
+pub(super) struct UnlockOnDrop<'a>(pub(super) &'a File);
+
+impl Drop for UnlockOnDrop<'_> {
+    fn drop(&mut self) {
+        drop(self.0.unlock());
+    }
+}
+
 // Walk by descriptor so a renamed ancestor can't redirect a later operation.
 pub(super) fn directory(path: &Path, create: bool) -> io::Result<File> {
     let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -50,4 +60,23 @@ pub(super) fn publish(dir: &File, staged: NamedTempFile, path: &Path) -> io::Res
     staged.as_file().sync_all()?;
     drop(staged.persist(path).map_err(|error| error.error)?);
     dir.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UnlockOnDrop, directory};
+
+    #[test]
+    fn releases_lock_while_inherited_descriptor_is_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let inherited = {
+            let dir = directory(temp.path(), false).unwrap();
+            dir.lock_shared().unwrap();
+            let _lock = UnlockOnDrop(&dir);
+            dir.try_clone().unwrap()
+        };
+        let other = directory(temp.path(), false).unwrap();
+        other.try_lock().unwrap();
+        drop(inherited);
+    }
 }
