@@ -257,51 +257,36 @@ impl Model {
     /// Rejects operation trait definitions, malformed mixin markers, non-Unit mixin I/O,
     /// missing or ineligible targets, duplicate errors, and shared dedicated I/O.
     pub fn validate_operation_targets(&self) -> Result<(), DiagnosticKind> {
-        self.visit_operation_target_errors(Err)
+        self.check_operation_targets(&mut Err)
     }
 
-    /// Visit operation relationship failures in validation order.
-    ///
-    /// # Errors
-    /// Stops at the first error returned by `report`.
-    pub fn visit_operation_target_errors<E>(
+    pub(super) fn check_operation_targets(
         &self,
-        mut report: impl FnMut(DiagnosticKind) -> Result<(), E>,
-    ) -> Result<(), E> {
+        report: &mut impl FnMut(DiagnosticKind) -> Result<(), DiagnosticKind>,
+    ) -> Result<(), DiagnosticKind> {
         let mut used = BTreeSet::new();
         for (id, shape) in &self.shapes {
             let ResolvedShape::Operation(operation) = shape else {
                 continue;
             };
             if has_trait_definition(&self.traits, id) {
-                report(DiagnosticKind::InvalidOperationTraitDefinition(id.clone()))?;
+                return Err(DiagnosticKind::InvalidOperationTraitDefinition(id.clone()));
             }
             let mixin = self
                 .traits
                 .get(id)
                 .and_then(|traits| traits.get(MIXIN))
                 .map(TraitValue::of_value);
-            let is_mixin = match is_operation_mixin(id, mixin) {
-                Ok(value) => value,
-                Err(kind) => {
-                    report(kind)?;
-                    continue;
-                }
-            };
+            let is_mixin = is_operation_mixin(id, mixin)?;
             let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
             let mut errors = HashSet::new();
             for (property, target) in operation.relationships() {
-                if let Err(kind) =
-                    self.check_operation_target(namespace, property, target, is_mixin, None)
-                {
-                    report(kind)?;
-                    continue;
-                }
+                self.check_operation_target(namespace, property, target, is_mixin, None)?;
                 if property == "errors" && !errors.insert(target) {
-                    report(DiagnosticKind::DuplicateOperationError {
+                    return Err(DiagnosticKind::DuplicateOperationError {
                         operation: id.clone(),
                         target: target.into(),
-                    })?;
+                    });
                 }
                 let trait_value = self.operation_target_traits(target);
                 if is_io(|id| trait_value(id).is_some()) && !used.insert(target) {

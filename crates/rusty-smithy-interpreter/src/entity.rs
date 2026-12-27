@@ -335,18 +335,23 @@ impl Model {
     /// # Errors
     /// Returns the first invalid trait definition, relationship or closure.
     pub fn validate_entities(&self) -> Result<(), DiagnosticKind> {
-        self.visit_entity_errors(Err)
+        self.check_entities(&mut |_, _, kind| Err(kind))
     }
 
-    /// Visit service and resource failures in validation order.
+    /// Validate operation, service and resource relationships in a decoded model.
+    /// The callback can defer I/O reuse and graph errors for diagnostic plugins.
     ///
     /// # Errors
-    /// Stops at the first error returned by `emit`.
-    pub fn visit_entity_errors<E>(
+    /// Returns invalid operation targets and the first error returned by `report`.
+    pub fn validate_relationships(
         &self,
-        mut emit: impl FnMut(DiagnosticKind) -> Result<(), E>,
-    ) -> Result<(), E> {
-        let report: &mut Report<'_, _> = &mut |_, _, kind| emit(kind);
+        mut report: impl FnMut(DiagnosticKind) -> Result<(), DiagnosticKind>,
+    ) -> Result<(), DiagnosticKind> {
+        self.check_operation_targets(&mut report)?;
+        self.check_entities(&mut |_, _, kind| report(kind))
+    }
+
+    fn check_entities<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
         self.check_entity_targets(None, report)?;
         self.check_entity_graph(None, report)?;
         self.check_resource_bindings(None, ResourceBindingReport::Diagnostics(report))

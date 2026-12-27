@@ -154,13 +154,13 @@ fn validate_model(
         ValidationInput::Model(model) => model,
         ValidationInput::Assembled(assembled) => assembled.model(),
     };
-    model
-        .visit_operation_target_errors(&mut report)
-        .and_then(|()| match input {
-            ValidationInput::Model(model) => model.visit_entity_errors(&mut report),
-            ValidationInput::Assembled(assembled) => assembled.validate_entities(),
-        })
-        .map_err(|error| error.to_string())?;
+    match input {
+        ValidationInput::Model(model) => model.validate_relationships(&mut report),
+        ValidationInput::Assembled(assembled) => model
+            .validate_operation_targets()
+            .and_then(|()| assembled.validate_entities()),
+    }
+    .map_err(|error| error.to_string())?;
     let mut member_ids = HashSet::new();
     let mut checked_targets = HashSet::new();
     for (id, shape) in &model.shapes {
@@ -221,7 +221,7 @@ fn validate_model(
     validate_applications(model, &member_ids, empty_applies, removed_traits)?;
     enums
         .validate_defaults()
-        .and_then(|()| model.visit_protocol_index_errors(report))
+        .and_then(|()| model.visit_protocol_index_errors(|_, kind| report(kind)))
         .and_then(|()| model.validate_trait_values())
         .and_then(|()| match input {
             ValidationInput::Model(model) => model
