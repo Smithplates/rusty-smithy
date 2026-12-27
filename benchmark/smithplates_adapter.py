@@ -11,7 +11,7 @@ from dependencies import HERE
 from measure import measure
 from native_image import checksum
 from smoke import compare, memory_parent
-from workloads import catalog_files, digest, verify_smithplates
+from workloads import catalog_files, digest, tree, verify_smithplates
 
 CATALOG = HERE.parent / "crates/rusty-smithy-smithplates/examples/catalog"
 HTTP_OPERATIONS = 300
@@ -223,12 +223,7 @@ def invoke(host, smithplates, inputs, cgroup):
         wall, peak = measure(
             [str(host), str(build)], cwd, cgroup, env={"PATH": "", "TMPDIR": str(cwd)}
         )
-        output = cwd / "out"
-        files = {
-            path.relative_to(output).as_posix(): path.read_bytes()
-            for path in output.rglob("*")
-            if path.is_file()
-        }
+        files = tree(cwd / "out")
         sample = {"wall_ns": wall}
         if peak is not None:
             sample["peak_bytes"] = peak

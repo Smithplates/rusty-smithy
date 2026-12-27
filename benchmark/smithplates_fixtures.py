@@ -8,14 +8,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from smoke import compare
-
-
-def tree(root):
-    return {
-        file.relative_to(root).as_posix(): file.read_bytes()
-        for file in root.rglob("*")
-        if file.is_file()
-    }
+from workloads import tree
 
 
 def check(host, binary, root, key, validator):

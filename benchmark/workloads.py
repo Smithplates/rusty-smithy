@@ -115,6 +115,14 @@ def commands(
     return hosts
 
 
+def tree(root):
+    return {
+        file.relative_to(root).as_posix(): file.read_bytes()
+        for file in root.rglob("*")
+        if file.is_file()
+    }
+
+
 def digest(files):
     entries = [(name, sha256(data).hexdigest()) for name, data in sorted(files.items())]
     return sha256(json.dumps(entries).encode()).hexdigest()
