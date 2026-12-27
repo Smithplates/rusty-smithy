@@ -49,6 +49,29 @@ fn aliases_publish_separate_manifests_for_the_projected_model() {
     assert!(!client.join(SCHEMA).exists());
     assert!(!storage.join(CLIENT).exists());
 
+    let client_code = fs::read_to_string(client.join(CLIENT)).unwrap();
+    assert!(client_code.contains("from example.item import Item"));
+    assert!(client.join("src/example/item.py").is_file());
+    let bindings =
+        fs::read_to_string(client.join("src/example/catalog/client/operation_bindings.py"))
+            .unwrap();
+    assert!(bindings.contains("from smithplates.codegen.http.bindings import"));
+    assert!(
+        client
+            .join("src/smithplates/codegen/http/bindings.py")
+            .is_file()
+    );
+    let repository = fs::read_to_string(storage.join(REPOSITORY)).unwrap();
+    assert!(
+        repository
+            .contains("from example.item_repository_protocol import ItemRepositoryServiceProtocol")
+    );
+    assert!(
+        storage
+            .join("src/example/item_repository_protocol.py")
+            .is_file()
+    );
+
     let source = output.path().join("source");
     assert!(result.artifacts["source"]["client"].contains(&source.join("client").join(INTERNAL)));
     assert!(!client.join(INTERNAL).exists());

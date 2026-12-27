@@ -24,6 +24,10 @@ projection excludes the `internal` operation and table. Under
 - `storage/db/v1_initial_schema.sql` — SQLite DDL for `items`.
 - `storage/src/example/sqlite/item_repository_aiosqlite.py` — repository.
 
+Each alias is a separate Python project. Put that alias's `src/` on
+`PYTHONPATH`. Both settings use an empty `rootNamespace` to match the
+`example` package directly under `src/`.
+
 ## Register the provider
 
 Add path dependencies on `rusty-smithy-build` and `rusty-smithy-smithplates`
@@ -89,8 +93,8 @@ On Linux x86-64 (Core Ultra 9 285H, Rust 1.100.1, Smithplates preview
 
 | Mode | Median elapsed | Median peak |
 | --- | ---: | ---: |
-| In process | 56.8 ms | 3.0 MiB |
-| Two stdin invocations | 59.3 ms | 6.9 MiB |
+| In process | 37.3 ms | 3.0 MiB |
+| Two stdin invocations | 39.6 ms | 4.4 MiB |
 
-Timing ranges overlapped (34–99 ms and 42–94 ms). This small example
+Timing ranges overlapped (27–40 ms and 34–47 ms). This small example
 establishes output equivalence; measure your own model before estimating savings.

@@ -11,6 +11,7 @@
         "smithplates::client": {
           "python": {
             "http": {
+              "rootNamespace": "",
               "client": {"httpLibrary": "httpx"},
               "outputs": [{"sourceOutputDir": "src", "testOutputDir": "tests"}]
             }
@@ -19,6 +20,7 @@
         "smithplates::storage": {
           "python": {
             "sql": {
+              "rootNamespace": "",
               "sqlite": {"enable": true, "migrationLocation": "db"},
               "outputs": [{"sourceOutputDir": "src", "testOutputDir": "tests"}]
             }
