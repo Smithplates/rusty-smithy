@@ -313,9 +313,14 @@ inspection; the CLI cannot resolve GitHub releases yet.
 - Use `owner/repo:tag`. Owners accept up to 39 ASCII letters and digits
   separated by single hyphens. Repository names allow up to 100 ASCII letters,
   digits, dots, underscores and hyphens. Omit the `.git` clone suffix.
+  Neither the owner nor the repository name before its first dot can be
+  `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9` or `LPT1`–`LPT9`, in any case.
+  This also applies to registry repositories.
   Tags must match `[A-Za-z0-9][A-Za-z0-9._+-]*` within
   255 bytes. URLs, `latest`, ranges, `..`, trailing dots and `.lock` suffixes
-  are rejected. Unknown GitHub and registry fields are errors. Each file
+  are rejected. For example, `1.3+` and `rust-vX` are ranges;
+  `1.2.3+build.x` and `x-v1.2.3` are exact tags.
+  Unknown GitHub and registry fields are errors. Each file
   may contain only one `github` key. Keys inside it must also be unique,
   including after environment expansion.
 - Omitting `github.repositories` everywhere selects the resolver default,
@@ -329,6 +334,10 @@ inspection; the CLI cannot resolve GitHub releases yet.
   same character and Git naming rules as tags, up to 255 bytes total.
   Identical entries coalesce. Reusing an ID with different casing,
   repository or ref fails.
+
+In `rusty_smithy_build_config`, parse `owner/repo:tag` with
+`str::parse::<GitHubDependency>()`. Use `validate_github_coordinate(repository, tag)`
+for separate fields and `is_github_repository(repository)` for a catalog.
 
 `BuildConfig::load_with_requests` returns the merged config and both requests
 without contacting either provider. Embedders must handle every dependency

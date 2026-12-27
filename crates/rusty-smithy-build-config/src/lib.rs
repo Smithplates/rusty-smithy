@@ -11,7 +11,10 @@ use std::{env, fs};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub use github::{GitHubConfig, GitHubDependency, GitHubRegistry};
+pub use github::{
+    GitHubConfig, GitHubDependency, GitHubRegistry, is_github_repository,
+    validate_github_coordinate,
+};
 use json::LiteralValue;
 pub use json::substitute_values;
 
@@ -203,7 +206,8 @@ impl BuildConfig {
         paths: &[impl AsRef<Path>],
     ) -> Result<(Self, DependencyRequests), String> {
         let mut result = Self::default();
-        let mut requests = DependencyRequests::default();
+        let mut maven = MavenConfig::default();
+        let mut github = github::GitHubMerge::default();
         let Some(first) = paths.first() else {
             return Err("Expected at least one configuration file".into());
         };
@@ -211,27 +215,33 @@ impl BuildConfig {
             let path = path.as_ref();
             let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
             result
-                .add_file(path, &text, &mut requests)
+                .add_file(path, &text, &mut maven, &mut github)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
         }
         result
             .finish()
             .map_err(|e| format!("{}: {e}", first.as_ref().display()))?;
-        Ok((result, requests))
+        Ok((
+            result,
+            DependencyRequests {
+                maven,
+                github: github.config,
+            },
+        ))
     }
 
     fn add_file(
         &mut self,
         path: &Path,
         text: &str,
-        requests: &mut DependencyRequests,
+        maven: &mut MavenConfig,
+        github: &mut github::GitHubMerge,
     ) -> Result<(), String> {
         let document = json::parse(text)?;
-        if let Some(github) = document.get("github") {
-            requests.github.merge(github)?;
+        if let Some(settings) = document.get("github") {
+            github.merge(settings)?;
         }
         let file: ConfigFile = serde_json::from_value(document).map_err(|e| e.to_string())?;
-        let maven = &mut requests.maven;
         maven.dependencies.extend(file.maven.dependencies);
         maven
             .repositories
