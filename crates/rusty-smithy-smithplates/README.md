@@ -1,8 +1,8 @@
 # Generate a client and repository in process
 
-The `smithplates` provider links the [Rust generator and trait definitions](https://github.com/Jacoby6000/Smithplates/tree/b57f08574181b5063244de5bc3b02d215492b0d9/rust)
+The `smithplates` provider links the [Rust generator and trait definitions](https://github.com/Jacoby6000/Smithplates/tree/119be6587f55234e02433ea1d69fa3dafc8bcd3e/rust)
 into your own Rust host. The stock CLI does not register this provider.
-Java Smithy projects use the [stdin command](https://github.com/Jacoby6000/Smithplates/blob/b57f08574181b5063244de5bc3b02d215492b0d9/docs/usage/rust-run.md).
+Java Smithy projects use the [stdin command](https://github.com/Jacoby6000/Smithplates/blob/119be6587f55234e02433ea1d69fa3dafc8bcd3e/docs/usage/rust-run.md).
 
 ## Run the example
 
@@ -70,7 +70,7 @@ each build when removing shapes or changing output paths.
 ## Compare against stdin
 
 Use Python 3.11+, Linux with cgroup v2 and a matching
-[Smithplates executable](https://github.com/Jacoby6000/Smithplates/blob/b57f08574181b5063244de5bc3b02d215492b0d9/docs/usage/rust-install.md).
+[Smithplates executable](https://github.com/Jacoby6000/Smithplates/blob/119be6587f55234e02433ea1d69fa3dafc8bcd3e/docs/usage/rust-install.md).
 From the workspace root, after building the release example:
 
 ```sh
@@ -127,7 +127,7 @@ systemd-run --user --wait --pipe --quiet --same-dir \
 
 The script runs the native provider and stdin with each source mode.
 For runtime sources it sets `python.enableExternalTemplates` and
-[`python.templateSourcesDirectory`](https://github.com/Jacoby6000/Smithplates/blob/b57f08574181b5063244de5bc3b02d215492b0d9/docs/usage/rust-custom-templates.md#edit-the-python-template-sources)
+[`python.templateSourcesDirectory`](https://github.com/Jacoby6000/Smithplates/blob/119be6587f55234e02433ea1d69fa3dafc8bcd3e/docs/usage/rust-custom-templates.md#edit-renderer-sources)
 per alias. The generator checks and interprets the Python pages and fragments
 in process. DDL, static deck files, typed view construction and repository
 assembly stay the same. No compiler runs during generation.
@@ -155,21 +155,67 @@ measured 1.05× and 1.04× on this workload. Other jobs ran concurrently.
 Small differences varied with load, especially on the catalog. All five
 input and output hashes matched the earlier bundled runs.
 
+### Paired rerun on the current pin
+
+Rust host `95fae4bdf1df9d87f0ef40aac165d9223291bcb9`, Smithplates
+`119be6587f55234e02433ea1d69fa3dafc8bcd3e` for the linked generator,
+traits, release CLI and supplied pages. Same CPU, Rust 1.100.1, CPU 4,
+workspace disk for temporary files. Median wall milliseconds over 48
+catalog rounds and 16 per other workload. Ratios are runtime / bundled
+within each round. All four modes matched byte for byte on every run.
+
+| Workload | Provider bundled | Provider runtime | Ratio | Stdin bundled | Stdin runtime | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Catalog | 28.89 | 32.12 | 1.14× | 32.99 | 37.60 | 1.14× |
+| HTTP 300 | 183.69 | 187.05 | 1.00× | 174.88 | 182.16 | 0.99× |
+| HTTP 1,000 | 709.35 | 667.07 | 0.96× | 733.11 | 676.32 | 0.97× |
+| SQL | 172.51 | 186.36 | 1.21× | 170.39 | 179.82 | 1.06× |
+| Combined 300 | 362.77 | 380.96 | 1.09× | 346.83 | 454.07 | 1.22× |
+
+At 1,000 operations, median peak memory was 62.7/62.6 MiB in process
+and 79.9/80.2 MiB over stdin (bundled/runtime). CPU affinity did not
+reserve the core. During each workload the runner's cgroup spent 17–27%
+of elapsed time waiting for CPU (`cpu.pressure` `some`). The middle half
+of paired HTTP 1,000 ratios spanned 0.85–1.02 in process and 0.80–1.15
+over stdin. These runs verify output parity under load. Repeat on an idle
+host before drawing timing conclusions.
+
+A separate 24-round combined run measured child CPU time by taking the
+change in `getrusage(RUSAGE_CHILDREN)` user plus system time around each
+`invoke` call. Median CPU milliseconds were 267/299 in process and 290/321
+over stdin. Paired CPU ratios were 1.10× and 1.11×; wall ratios were 1.04×
+and 1.09×. CPU time excludes scheduling waits but still depends on clock
+speed and shared resources.
+
 ## Check the Scala fixtures
 
-Use a Smithplates checkout at the pinned revision. Follow its
-[parity guide](https://github.com/Jacoby6000/Smithplates/blob/b57f08574181b5063244de5bc3b02d215492b0d9/docs/contributing/rust-parity.md)
-to audit and assemble the original projections and compare the CLI against
-all 55 Scala cases. From this workspace run:
+Use a trusted Smithplates checkout at `119be6587f55234e02433ea1d69fa3dafc8bcd3e`.
+Follow its [parity guide](https://github.com/Jacoby6000/Smithplates/blob/119be6587f55234e02433ea1d69fa3dafc8bcd3e/docs/contributing/rust-parity.md)
+to audit the v0.12.1 references, assemble all 55 historical projections and
+compare the matching CLI against the 1,050 tracked files and expected
+collision. Keep the original IDLs, Scala references and reviewed exceptions.
+From this workspace run:
 
 ```sh
-python3 benchmark/smithplates_fixtures.py --host target/release/examples/catalog \
-  --smithplates /absolute/path/to/smithplates --checkout /path/to/Smithplates
+SP=/path/to/Smithplates
+PAGES="$SP/rust/generator/templates"
+uv run --locked --project "$SP/language-test-harnesses/python" \
+  python benchmark/smithplates_fixtures.py --host target/release/examples/catalog \
+  --smithplates "$SP/rust/target/debug/smithplates" --checkout "$SP" --check-queries
 ```
 
-Repeat with `--template-sources "$PAGES"` to compare Python runtime sources
-against the same bundled reference. This also checks raw CLI diagnostics and
-outputs on the preassembled projections, including invalid historical IDLs.
+Repeat with `--template-sources "$PAGES"` to compare Python, TypeScript and
+Rust runtime sources against the bundled reference. This checks raw CLI
+diagnostics and bytes even for projections whose IDLs fail validation.
+Each language must render a disposable page edit for a public client.
+Authenticated clients must reject the edited page without writing files.
+All generator processes run with an empty `PATH`.
+
+`--check-queries` runs the checkout's [Python transport tests](https://github.com/Jacoby6000/Smithplates/blob/119be6587f55234e02433ea1d69fa3dafc8bcd3e/rust/generator/tests/query_timestamps.py)
+on clients generated by both hosts. Mock requests check ordered repeated
+timestamps, list member format precedence, target formats and defaults for
+sync and async HTTPX and HTTPX2. Only use trusted templates: this executes
+generated code. Omit the flag to run with plain Python 3.11+ and no `uv`.
 
 The script assembles each original IDL with validation enabled and checks
 both host modes against raw stdin output from the preassembled projection.
