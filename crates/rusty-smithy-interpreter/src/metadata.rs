@@ -71,7 +71,11 @@ pub(super) fn assemble_metadata<E>(
                 value,
                 Scope::Metadata,
                 shapes,
-                IdContext::Required,
+                if is_event_rule_key(&key.value) {
+                    IdContext::EventRule
+                } else {
+                    IdContext::Required
+                },
                 emit,
             )?
             else {
@@ -125,6 +129,10 @@ impl Model {
     }
 }
 
+fn is_event_rule_key(key: &str) -> bool {
+    matches!(key, "suppressions" | "severityOverrides")
+}
+
 fn check_event_rules<E>(
     key: &str,
     value: &MetadataValue,
@@ -132,7 +140,7 @@ fn check_event_rules<E>(
 ) -> Result<(), E> {
     use MetadataValue::{Array, Object, String};
 
-    if !matches!(key, "suppressions" | "severityOverrides") {
+    if !is_event_rule_key(key) {
         return Ok(());
     }
     let invalid = |reason| DiagnosticKind::InvalidEventRule(key.into(), reason);
@@ -249,6 +257,8 @@ pub(super) enum IdContext {
     TraitDefinition,
     Conflicts,
     ConflictId,
+    // Java checks rules with the resolved spelling even for missing shapes.
+    EventRule,
 }
 
 impl IdContext {
@@ -260,8 +270,13 @@ impl IdContext {
         }
     }
 
+    fn retains_unresolved_id(self) -> bool {
+        matches!(self, Self::ConflictId | Self::EventRule)
+    }
+
     fn descend(self, field: Option<&str>) -> Self {
         match (self, field) {
+            (Self::EventRule, _) => Self::EventRule,
             (Self::TraitDefinition, Some("conflicts")) => Self::Conflicts,
             (Self::Conflicts, None) => Self::ConflictId,
             _ => Self::Required,
@@ -371,7 +386,7 @@ impl<E> NodeResolver<'_, '_, E> {
                 Scope::File(_) => DiagnosticKind::UnknownTraitValueTarget(id.clone()),
             };
             self.reject(kind, &node.span, import.map(|target| &target.span))?;
-            if !matches!(context, IdContext::ConflictId) {
+            if !context.retains_unresolved_id() {
                 self.gaps.push(path.to_vec());
                 return Ok(MetadataValue::Null);
             }
@@ -447,7 +462,7 @@ pub(super) fn can_lower_trait_node(
     match &node.kind {
         _ if exceeds_node_depth(node, depth) => false,
         NodeKind::ShapeId(value) => {
-            matches!(context, IdContext::ConflictId) || shape_id::resolve(value, scope, shapes).1
+            context.retains_unresolved_id() || shape_id::resolve(value, scope, shapes).1
         }
         NodeKind::Array(values) => values.iter().all(|value| {
             can_lower_trait_node(value, scope, shapes, context.descend(None), depth + 1)

@@ -207,3 +207,33 @@ namespace example
     assert_eq!(name, key);
     assert!(message.contains(reason), "{message}");
 }
+
+#[test_case(r#"{id:"HttpResponseCodeSemantics", namespace:"*"}, {id:example#Missing, namespace:"*"}"#, false; "earlier suppression")]
+#[test_case(r#"{id:"HttpResponseCodeSemantics", namespace:"*", reason:example#Missing}"#, false; "same rule suppression")]
+#[test_case(r#"{id:example#Missing, namespace:"*", reason:false}"#, true; "malformed sibling field")]
+fn unresolved_suppression_reference(rules: &str, malformed: bool) {
+    let report = assemble(&format!(
+        r#"$version: "2"
+metadata suppressions = [{rules}]
+namespace example
+@http(method: "POST", uri: "/", code: 302) operation Read {{}}
+"#
+    ));
+    assert!(report.model.is_none());
+    let [missing, rest @ ..] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        missing.kind,
+        DiagnosticKind::UnknownMetadataTarget("example#Missing".into())
+    );
+    if malformed {
+        assert!(
+            matches!(rest, [error] if matches!(&error.kind,
+            DiagnosticKind::InvalidEventRule(_, reason) if reason.contains("reason"))),
+            "{rest:?}"
+        );
+    } else {
+        assert!(rest.is_empty(), "{rest:?}");
+    }
+}
