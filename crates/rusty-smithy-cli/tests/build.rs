@@ -619,19 +619,33 @@ fn executable_receives_only_selected_transformed_model() {
     assert_eq!(input["shapes"]["example#User"]["type"], "structure");
 }
 
-#[test_case(json!({"${PROVIDER}":{"dependencies":["a/b:v1"]},"github":{}}); "provider")]
-#[test_case(json!({"${PROVIDER}":{"${FIELD}":["a/b:v1"],"dependencies":[]}}); "nested field")]
-fn rejects_expanded_github_key_collisions(config: Value) {
-    let dir = project(config);
+#[test_case(r#""${PROVIDER}":{"dependencies":["a/b:v1"]},"github":{}"#, "Duplicate github key"; "expanded provider")]
+#[test_case(r#""${PROVIDER}":{"${FIELD}":["a/b:v1"],"dependencies":[]}"#, "Duplicate github key"; "expanded field")]
+#[test_case(r#""${PROVIDER}":{"dependencies":["a/b:v1"]},"${PROVIDER}":{}"#, "Duplicate github key"; "repeated variable provider")]
+#[test_case(r#""${PROVIDER}":{"dependencies":["a/b:v1"],"dependencies":[]}"#, "Duplicate github key"; "raw duplicate under variable provider")]
+#[test_case(r#""maven":{"dependencies":["a:b:1"]},"\u0024{M}":{}"#, "--resolve-maven"; "escaped dollar does not activate expansion")]
+#[test_case(r#""${M}":{"dependencies":["${MISSING_CHILD}"]},"maven":{}"#, "MISSING_CHILD"; "visit overwritten Maven child")]
+#[test_case(r#""${M}":{},"maven":{"dependencies":["a:b:1"]},"${M}":{}"#, "--resolve-maven"; "coalesce raw keys before expansion")]
+#[test_case(r#""${MISSING_KEY}":{"setting":"${MISSING_CHILD}"}"#, "MISSING_CHILD"; "expand opaque child before key")]
+fn validates_expanded_config_keys(fields: &str, expected: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("smithy-build.json"),
+        format!(r#"{{"version":"1",{fields}}}"#),
+    )
+    .unwrap();
     let output = cli(&dir)
         .arg("validate")
         .env("PROVIDER", "github")
         .env("FIELD", "dependencies")
+        .env("M", "maven")
+        .env_remove("MISSING_CHILD")
+        .env_remove("MISSING_KEY")
         .output()
         .unwrap();
     assert!(!output.status.success());
     let message = String::from_utf8(output.stderr).unwrap();
-    assert!(message.contains("Duplicate github key"), "{message}");
+    assert!(message.contains(expected), "{message}");
 }
 
 #[test_case(&["validate"]; "validation")]

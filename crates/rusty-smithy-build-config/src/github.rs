@@ -163,16 +163,25 @@ fn is_ref_component(value: &str) -> bool {
 }
 
 fn is_version_range(tag: &str) -> bool {
+    let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let is_wildcard = |s: &str| matches!(s, "x" | "X");
     // Skip package prefixes, then stop at the first version's prerelease or metadata.
     for part in tag.split('-') {
         let version = part.strip_prefix(['v', 'V']).unwrap_or(part);
         let core = version.split_once('+').map_or(version, |(core, _)| core);
-        if let Some((major, rest)) = core.split_once('.')
-            && !major.is_empty()
-            && major.bytes().all(|b| b.is_ascii_digit())
-        {
-            return (core.ends_with('.') && core != version)
-                || rest.split('.').any(|n| matches!(n, "x" | "X"));
+        if let Some((major, rest)) = core.split_once('.') {
+            if is_number(major) {
+                return (core.ends_with('.') && core != version)
+                    || rest.split('.').any(is_wildcard);
+            }
+            if is_wildcard(major) && rest.split('.').all(|n| is_number(n) || is_wildcard(n)) {
+                return true;
+            }
+        } else if part == tag && is_wildcard(core) {
+            return true;
+        }
+        if core != version {
+            break;
         }
     }
     false
@@ -188,6 +197,9 @@ mod tests {
     #[test_case("rust-v0.1.0"; "package prefix")]
     #[test_case("1.2.3+build.x"; "metadata ending in x")]
     #[test_case("rust-core-v1.2.3-rc.x"; "prerelease ending in x")]
+    #[test_case("1.2.3-x.x.x"; "wildcard text in prerelease")]
+    #[test_case("x-v1.2.3"; "x package name")]
+    #[test_case("x.tools-v1.2.3"; "dotted package name")]
     #[test_case("Release_1.0-RC2+Build"; "mixed case and metadata")]
     #[test_case("v1.LOCK"; "git suffix is case sensitive")]
     #[test_case(&"a".repeat(255); "maximum length")]
@@ -203,6 +215,10 @@ mod tests {
     #[test_case("owner/repo:"; "empty tag")]
     #[test_case("owner/repo:LaTeSt"; "floating latest")]
     #[test_case("owner/repo:^1.2"; "caret range")]
+    #[test_case("owner/repo:x"; "bare wildcard")]
+    #[test_case("owner/repo:x.x.x"; "major wildcard")]
+    #[test_case("owner/repo:vX.X.X"; "uppercase major wildcard")]
+    #[test_case("owner/repo:rust-x.1.2"; "prefixed wildcard major with numbers")]
     #[test_case("owner/repo:1.x"; "minor wildcard")]
     #[test_case("owner/repo:v1.2.X"; "patch wildcard")]
     #[test_case("owner/repo:rust-v1.2.x"; "prefixed wildcard")]

@@ -6,32 +6,53 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, value::RawValue};
 
 pub(super) fn parse(text: &str) -> Result<Value, String> {
-    let json = without_comments(text);
-    let mut value = parse_value(&json, Scope::Config).map_err(|e| e.to_string())?;
-    // Other providers and opaque settings still expand after duplicate keys coalesce.
-    if text.contains("${")
-        && let Value::Object(fields) = &mut value
-    {
-        for (key, child) in fields {
-            if key != "github" {
-                expand(child)?;
-            }
-        }
+    let should_expand = text.contains("${");
+    let scope = Scope::Config { should_expand };
+    let mut value = parse_value(&without_comments(text), scope).map_err(|e| e.to_string())?;
+    if should_expand {
+        expand(&mut value, scope)?;
     }
     Ok(value)
 }
 
 #[derive(Clone, Copy)]
 enum Scope {
-    Config,
+    Config { should_expand: bool },
     Github,
     Literal,
+}
+
+impl Scope {
+    fn child(self, key: &str) -> Self {
+        let Self::Config { should_expand } = self else {
+            return self;
+        };
+        // Only preview variable provider names. The expansion pass visits
+        // children before reporting errors in keys or coalescing them.
+        if key == "github"
+            || (should_expand
+                && key.contains("${")
+                && expand_string(key).is_ok_and(|s| s == "github"))
+        {
+            Self::Github
+        } else {
+            Self::Literal
+        }
+    }
+
+    fn check_key(self, map: &Map<String, Value>, key: &str) -> Result<(), &'static str> {
+        if matches!(self, Self::Github) && map.contains_key(key) {
+            return Err("Duplicate github key");
+        }
+        Ok(())
+    }
 }
 
 fn parse_value(json: &str, scope: Scope) -> serde_json::Result<Value> {
     if json.contains("$serde_json::private::")
         || json.contains("\\u")
-        || (matches!(scope, Scope::Config) && (json.contains("\"github\"") || json.contains("${")))
+        || (matches!(scope, Scope::Config { .. })
+            && (json.contains("\"github\"") || json.contains("${")))
     {
         parse_literal(json.trim_start_matches([' ', '\n', '\r', '\t']), 0, scope)
     } else {
@@ -57,10 +78,6 @@ fn parse_literal(json: &str, depth: usize, scope: Scope) -> serde_json::Result<V
             .map(|value| parse_literal(value.get(), depth + 1, scope))
             .collect::<Result<_, _>>()
             .map(Value::Array)
-    } else if matches!(scope, Scope::Github) && json.starts_with('"') {
-        expand_string(&serde_json::from_str::<String>(json)?)
-            .map(Value::String)
-            .map_err(serde::de::Error::custom)
     } else {
         serde_json::from_str(json)
     }
@@ -93,18 +110,11 @@ impl<'de> Visitor<'de> for ReadObject {
 
     fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
         let mut map = Map::new();
-        while let Some((mut key, raw)) = entries.next_entry::<String, &RawValue>()? {
-            if !matches!(self.scope, Scope::Literal) && key.contains("${") {
-                key = expand_string(&key).map_err(serde::de::Error::custom)?;
-            }
-            let scope = match self.scope {
-                Scope::Config if key == "github" => Scope::Github,
-                Scope::Config => Scope::Literal,
-                scope => scope,
-            };
-            if matches!(scope, Scope::Github) && map.contains_key(&key) {
-                return Err(serde::de::Error::custom("Duplicate github key"));
-            }
+        while let Some((key, raw)) = entries.next_entry::<String, &RawValue>()? {
+            let scope = self.scope.child(&key);
+            scope
+                .check_key(&map, &key)
+                .map_err(serde::de::Error::custom)?;
             let value = parse_literal(raw.get(), self.depth + 1, scope)
                 .map_err(serde::de::Error::custom)?;
             drop(map.insert(key, value));
@@ -133,15 +143,20 @@ fn without_comments(text: &str) -> String {
     result
 }
 
-fn expand(value: &mut Value) -> Result<(), String> {
+fn expand(value: &mut Value, scope: Scope) -> Result<(), String> {
     match value {
         Value::Object(map) => {
             for (key, mut child) in std::mem::take(map) {
-                expand(&mut child)?;
-                drop(map.insert(expand_string(&key)?, child));
+                let scope = scope.child(&key);
+                expand(&mut child, scope)?;
+                let expanded = expand_string(&key)?;
+                scope.check_key(map, &expanded)?;
+                drop(map.insert(expanded, child));
             }
         }
-        Value::Array(array) => array.iter_mut().try_for_each(expand)?,
+        Value::Array(array) => array
+            .iter_mut()
+            .try_for_each(|child| expand(child, scope))?,
         Value::String(s) => *s = expand_string(s)?,
         _ => {}
     }
