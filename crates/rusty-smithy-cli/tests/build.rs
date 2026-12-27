@@ -619,6 +619,21 @@ fn executable_receives_only_selected_transformed_model() {
     assert_eq!(input["shapes"]["example#User"]["type"], "structure");
 }
 
+#[test_case(json!({"${PROVIDER}":{"dependencies":["a/b:v1"]},"github":{}}); "provider")]
+#[test_case(json!({"${PROVIDER}":{"${FIELD}":["a/b:v1"],"dependencies":[]}}); "nested field")]
+fn rejects_expanded_github_key_collisions(config: Value) {
+    let dir = project(config);
+    let output = cli(&dir)
+        .arg("validate")
+        .env("PROVIDER", "github")
+        .env("FIELD", "dependencies")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("Duplicate github key"), "{message}");
+}
+
 #[test_case(&["validate"]; "validation")]
 #[test_case(&["build"]; "native build")]
 #[test_case(&["build", "--classpath", "missing"]; "before JVM discovery")]

@@ -163,13 +163,19 @@ fn is_ref_component(value: &str) -> bool {
 }
 
 fn is_version_range(tag: &str) -> bool {
-    let suffix = tag.rsplit_once('-').map_or(tag, |(_, suffix)| suffix);
-    let version = suffix.strip_prefix(['v', 'V']).unwrap_or(suffix);
-    version.split_once('.').is_some_and(|(major, rest)| {
-        !major.is_empty()
+    // Skip package prefixes, then stop at the first version's prerelease or metadata.
+    for part in tag.split('-') {
+        let version = part.strip_prefix(['v', 'V']).unwrap_or(part);
+        let core = version.split_once('+').map_or(version, |(core, _)| core);
+        if let Some((major, rest)) = core.split_once('.')
+            && !major.is_empty()
             && major.bytes().all(|b| b.is_ascii_digit())
-            && rest.split('.').any(|part| matches!(part, "x" | "X" | "+"))
-    })
+        {
+            return (core.ends_with('.') && core != version)
+                || rest.split('.').any(|n| matches!(n, "x" | "X"));
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -180,6 +186,8 @@ mod tests {
 
     #[test_case("v1.2.3"; "version")]
     #[test_case("rust-v0.1.0"; "package prefix")]
+    #[test_case("1.2.3+build.x"; "metadata ending in x")]
+    #[test_case("rust-core-v1.2.3-rc.x"; "prerelease ending in x")]
     #[test_case("Release_1.0-RC2+Build"; "mixed case and metadata")]
     #[test_case("v1.LOCK"; "git suffix is case sensitive")]
     #[test_case(&"a".repeat(255); "maximum length")]
@@ -198,6 +206,9 @@ mod tests {
     #[test_case("owner/repo:1.x"; "minor wildcard")]
     #[test_case("owner/repo:v1.2.X"; "patch wildcard")]
     #[test_case("owner/repo:rust-v1.2.x"; "prefixed wildcard")]
+    #[test_case("owner/repo:1.2.x-beta"; "wildcard with prerelease")]
+    #[test_case("owner/repo:1.2.x+build"; "wildcard with metadata")]
+    #[test_case("owner/repo:rust-core-v1.X-rc.1+build"; "prefixed wildcard with suffixes")]
     #[test_case("owner/repo:1.+"; "dynamic range")]
     #[test_case("owner/repo:[1,2)"; "Maven range")]
     #[test_case("owner/repo:v1..v2"; "git range")]

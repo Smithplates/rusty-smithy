@@ -315,7 +315,9 @@ inspection; the CLI cannot resolve GitHub releases yet.
   digits, dots, underscores and hyphens. Omit the `.git` clone suffix.
   Tags must match `[A-Za-z0-9][A-Za-z0-9._+-]*` within
   255 bytes. URLs, `latest`, ranges, `..`, trailing dots and `.lock` suffixes
-  are rejected. Unknown GitHub and registry fields are errors.
+  are rejected. Unknown GitHub and registry fields are errors. Each file
+  may contain only one `github` key. Keys inside it must also be unique,
+  including after environment expansion.
 - Omitting `github.repositories` everywhere selects the resolver default,
   `Jacoby6000/rusty-smithy-plugin-registry` at `db`. Explicit lists replace
   that default and append in file order. `[]` contributes no registries;

@@ -97,6 +97,40 @@ fn resolves_only_maven_imports_after_merging() {
     assert_eq!(build.imports, [dir.path().join("local"), jar]);
 }
 
+#[test_case(r#""github":{"dependencies":["a/b:v1"]},"github":{}"#; "provider")]
+#[test_case(r#""github":{"dependencies":["a/b:v1"],"dependencies":[]}"#; "dependencies")]
+#[test_case(r#""github":{"repositories":[],"repositories":[]}"#; "repositories")]
+#[test_case(r#""github":{"repositories":[{"id":"team","repository":"secret","repo\u0073itory":"a/catalog"}]}"#; "escaped registry field")]
+#[test_case(r#""github":{"secret":true,"secret":false}"#; "redacted unknown key")]
+fn rejects_duplicate_github_keys_before_maven(fields: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    fs::write(
+        &path,
+        format!(r#"{{"version":"1","maven":{{"dependencies":["a:b:1"]}},{fields}}}"#),
+    )
+    .unwrap();
+    let error = BuildConfig::load_with_resolver(&[path], |_| panic!("unexpected Maven resolution"))
+        .unwrap_err();
+    assert!(error.contains("Duplicate github key"), "{error}");
+    assert!(!error.contains("secret"));
+}
+
+#[test]
+fn preserves_opaque_duplicates_outside_github() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    fs::write(&path, r#"{
+        "version":"1","github":{},
+        "maven":{"dependencies":[],"dependencies":["a:b:1"],"repositories":[{"github":1,"github":2}]},
+        "plugins":{"github":{"dependencies":"${RUSTY_SMITHY_UNKNOWN_ENV_098623}","dependencies":2}}
+    }"#).unwrap();
+    let (config, requests) = BuildConfig::load_with_requests(&[path]).unwrap();
+    assert_eq!(requests.maven.dependencies, ["a:b:1"]);
+    assert_eq!(requests.maven.repositories[0]["github"], 2);
+    assert_eq!(config.plugins["github"]["dependencies"], 2);
+}
+
 #[test_case(&json!({}), "GitHub dependencies are unresolved"; "unresolved GitHub")]
 #[test_case(&json!({"dependencies":["A/B:V1"]}), "conflicting GitHub release tags"; "case sensitive tags")]
 #[test_case(&json!({"dependencies":["a/b:v2"]}), "conflicting GitHub release tags"; "different tags")]

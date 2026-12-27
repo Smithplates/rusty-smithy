@@ -6,22 +6,40 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, value::RawValue};
 
 pub(super) fn parse(text: &str) -> Result<Value, String> {
-    let mut value = parse_value(&without_comments(text)).map_err(|e| e.to_string())?;
-    if text.contains("${") {
-        expand(&mut value)?;
+    let json = without_comments(text);
+    let mut value = parse_value(&json, Scope::Config).map_err(|e| e.to_string())?;
+    // Other providers and opaque settings still expand after duplicate keys coalesce.
+    if text.contains("${")
+        && let Value::Object(fields) = &mut value
+    {
+        for (key, child) in fields {
+            if key != "github" {
+                expand(child)?;
+            }
+        }
     }
     Ok(value)
 }
 
-fn parse_value(json: &str) -> serde_json::Result<Value> {
-    if json.contains("$serde_json::private::") || json.contains("\\u") {
-        parse_literal(json.trim_start_matches([' ', '\n', '\r', '\t']), 0)
+#[derive(Clone, Copy)]
+enum Scope {
+    Config,
+    Github,
+    Literal,
+}
+
+fn parse_value(json: &str, scope: Scope) -> serde_json::Result<Value> {
+    if json.contains("$serde_json::private::")
+        || json.contains("\\u")
+        || (matches!(scope, Scope::Config) && (json.contains("\"github\"") || json.contains("${")))
+    {
+        parse_literal(json.trim_start_matches([' ', '\n', '\r', '\t']), 0, scope)
     } else {
         serde_json::from_str(json)
     }
 }
 
-fn parse_literal(json: &str, depth: usize) -> serde_json::Result<Value> {
+fn parse_literal(json: &str, depth: usize, scope: Scope) -> serde_json::Result<Value> {
     // Match serde_json's default limit for nested containers.
     if depth >= 127 && json.starts_with(['{', '[']) {
         return Err(serde::de::Error::custom(
@@ -30,15 +48,19 @@ fn parse_literal(json: &str, depth: usize) -> serde_json::Result<Value> {
     }
     if json.starts_with('{') {
         let mut deserializer = serde_json::Deserializer::from_str(json);
-        let value = deserializer.deserialize_map(ReadObject(depth))?;
+        let value = deserializer.deserialize_map(ReadObject { depth, scope })?;
         deserializer.end()?;
         Ok(value)
     } else if json.starts_with('[') {
         serde_json::from_str::<Vec<&RawValue>>(json)?
             .into_iter()
-            .map(|value| parse_literal(value.get(), depth + 1))
+            .map(|value| parse_literal(value.get(), depth + 1, scope))
             .collect::<Result<_, _>>()
             .map(Value::Array)
+    } else if matches!(scope, Scope::Github) && json.starts_with('"') {
+        expand_string(&serde_json::from_str::<String>(json)?)
+            .map(Value::String)
+            .map_err(serde::de::Error::custom)
     } else {
         serde_json::from_str(json)
     }
@@ -51,25 +73,40 @@ pub(super) struct LiteralValue(pub(super) Value);
 impl<'de> Deserialize<'de> for LiteralValue {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = Box::<RawValue>::deserialize(deserializer)?;
-        parse_value(raw.get())
+        parse_value(raw.get(), Scope::Literal)
             .map(Self)
             .map_err(serde::de::Error::custom)
     }
 }
 
-struct ReadObject(usize);
+struct ReadObject {
+    depth: usize,
+    scope: Scope,
+}
 
 impl<'de> Visitor<'de> for ReadObject {
     type Value = Value;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "a JSON object at nesting depth {}", self.0)
+        write!(f, "a JSON object at nesting depth {}", self.depth)
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
         let mut map = Map::new();
-        while let Some((key, raw)) = entries.next_entry::<String, &RawValue>()? {
-            let value = parse_literal(raw.get(), self.0 + 1).map_err(serde::de::Error::custom)?;
+        while let Some((mut key, raw)) = entries.next_entry::<String, &RawValue>()? {
+            if !matches!(self.scope, Scope::Literal) && key.contains("${") {
+                key = expand_string(&key).map_err(serde::de::Error::custom)?;
+            }
+            let scope = match self.scope {
+                Scope::Config if key == "github" => Scope::Github,
+                Scope::Config => Scope::Literal,
+                scope => scope,
+            };
+            if matches!(scope, Scope::Github) && map.contains_key(&key) {
+                return Err(serde::de::Error::custom("Duplicate github key"));
+            }
+            let value = parse_literal(raw.get(), self.depth + 1, scope)
+                .map_err(serde::de::Error::custom)?;
             drop(map.insert(key, value));
         }
         Ok(Value::Object(map))
