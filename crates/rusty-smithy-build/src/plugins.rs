@@ -37,11 +37,11 @@ impl SmithyBuildPlugin for Builtin {
 
 pub(super) fn standard() -> Registry {
     let mut registry = Registry::default();
-    registry.register(Builtin("model", model));
-    registry.register(Builtin("sources", sources));
-    registry.register(Builtin("build-info", info));
-    registry.register(Builtin("nullabilityReport", nullability_report));
-    registry.register(Builtin("run", run::execute));
+    registry.replace("built-in", Builtin("model", model));
+    registry.replace("built-in", Builtin("sources", sources));
+    registry.replace("built-in", Builtin("build-info", info));
+    registry.replace("built-in", Builtin("nullabilityReport", nullability_report));
+    registry.replace("built-in", Builtin("run", run::execute));
     registry
 }
 

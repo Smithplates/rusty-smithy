@@ -42,7 +42,7 @@ fn main() -> Result<(), String> {
     let mut config = BuildConfig::load(Path::new("smithy-build.json"))?;
     let _traits = import_traits(&mut config).map_err(|e| e.to_string())?;
     let mut host = SmithyBuild::new(config);
-    host.register_plugin(Smithplates);
+    host.try_register_plugin("rusty-smithy-smithplates", Smithplates)?;
     let result = host.build()?;
     for warning in result.warnings {
         eprintln!("{warning}");

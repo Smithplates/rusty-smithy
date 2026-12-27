@@ -288,6 +288,66 @@ contribute to assembly but are not copied. Paths in `sources` and `imports`
 are relative to their declaring config. `outputDirectory` or `--output` is
 relative to the invocation directory. Repeat `--config` to merge files.
 
+### Dependency requests
+
+Group dependencies and repositories under their provider in `smithy-build.json`.
+`maven` follows Java Smithy. `github` is a Rust extension for declaring exact
+release tags and selecting trusted catalogs. This example is for configuration
+inspection; the CLI cannot resolve GitHub releases yet.
+
+```json
+{
+  "version": "1.0",
+  "maven": { "dependencies": ["example:model:1.0"] },
+  "github": {
+    "dependencies": ["owner/repo:v1.2.3", "team/generator:rust-v0.1.0"],
+    "repositories": [{ "id": "team", "repository": "team/catalog", "ref": "db" }]
+  }
+}
+```
+
+- `github.dependencies` appends in file order. Omitted and empty lists add
+  nothing. Repository names are case-insensitive. Repeating a coordinate keeps
+  its first spelling and position. Different tags for one repository conflict,
+  including case-only differences.
+- Use `owner/repo:tag`. Owners accept up to 39 ASCII letters and digits
+  separated by single hyphens. Repository names allow up to 100 ASCII letters,
+  digits, dots, underscores and hyphens. Omit the `.git` clone suffix.
+  Neither the owner nor the repository name before its first dot can be
+  `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9` or `LPT1`–`LPT9`, in any case.
+  This also applies to registry repositories.
+  Tags must match `[A-Za-z0-9][A-Za-z0-9._+-]*` within
+  255 bytes. URLs, `latest`, ranges, `..`, trailing dots and `.lock` suffixes
+  are rejected. For example, `1.3+` and `rust-vX` are ranges;
+  `1.2.3+build.x` and `x-v1.2.3` are exact tags.
+  Unknown GitHub and registry fields are errors. Each file
+  may contain only one `github` key. Keys inside it must also be unique,
+  including after environment expansion.
+- Omitting `github.repositories` everywhere selects the resolver default,
+  `Jacoby6000/rusty-smithy-plugin-registry` at `db`. Explicit lists replace
+  that default and append in file order. `[]` contributes no registries;
+  by itself it disables the default. Registry declarations alone request no
+  downloads.
+- Each registry needs an `id` and `repository`. IDs start with an ASCII
+  letter or digit and may also contain `.`, `_` and `-`. The case-sensitive
+  `ref` defaults to `db`. Refs allow slash-separated components using the
+  same character and Git naming rules as tags, up to 255 bytes total.
+  Identical entries coalesce. Reusing an ID with different casing,
+  repository or ref fails.
+
+In `rusty_smithy_build_config`, parse `owner/repo:tag` with
+`str::parse::<GitHubDependency>()`. Use `validate_github_coordinate(repository, tag)`
+for separate fields and `is_github_repository(repository)` for a catalog.
+
+`BuildConfig::load_with_requests` returns the merged config and both requests
+without contacting either provider. Embedders must handle every dependency
+and obtain explicit authorization before downloading or running code.
+`BuildConfig::load`, `load_many`, `load_with_resolver`, `validate` and `build`
+reject GitHub dependencies before Maven resolution or JVM startup.
+For Maven-only builds, `build --resolve-maven --classpath ...` opts into
+[Maven resolution and executable providers](crates/rusty-smithy-build-jvm).
+This permission covers Maven only.
+
 ### Embedding and compatibility
 
 | Crate | Responsibility |
@@ -300,7 +360,7 @@ relative to the invocation directory. Repeat `--config` to merge files.
 | `rusty-smithy-build-github` | [Exact release verification and offline replay](crates/rusty-smithy-build-github) |
 | `rusty-smithy-cli` | `validate` and `build` commands |
 
-Use `SmithyBuild::register_plugin` and `register_transform` to extend a
+Use `SmithyBuild::try_register_plugin` and `register_transform` to extend a
 build in Rust. For example, add `"inventory": {}` to `plugins` and register
 the provider in your own executable:
 
@@ -322,11 +382,24 @@ impl SmithyBuildPlugin for Inventory {
 fn main() -> Result<(), String> {
     let config = BuildConfig::load(Path::new("smithy-build.json"))?;
     let mut build = SmithyBuild::new(config);
-    build.register_plugin(Inventory);
+    build.try_register_plugin("inventory crate", Inventory)?;
     build.build()?;
     Ok(())
 }
 ```
+
+Register each provider once by base name. Supply a source label for errors
+such as ``duplicate plugin `model`: provided by `built-in` and `inventory crate` ``.
+`try_register_plugins` takes `(source, plugin)` pairs and rejects the whole
+batch on an invalid or duplicate name, including collisions within the batch.
+For compatibility, `register_plugin` still replaces any provider of the same
+name, including a built-in. Checked registrations identify those replacements
+by Rust type.
+
+Configure aliases such as `inventory::client` and `inventory::server` with
+separate settings. Ordering uses the full IDs. Each alias gets its own
+manifest. Reusing an output name in one projection fails during planning
+with ``multiple plugins use artifact `client` ``.
 
 Use `ctx.projected_document()?` to borrow the projected Smithy AST as a
 `serde_json::Value` directly from the validated model. Use `ctx.warn(message)`
@@ -525,11 +598,38 @@ and unprivileged user namespaces. The script builds with default features
 and `--release --locked`. An optional tag argument must match
 `scripts/release-tag.py`.
 
-The script verifies the archive, rejects a damaged copy and checks the
-extracted binary in a temporary root with only runtime libraries, `dd`
-and local fixtures. It checks `--version`, validates an imported shape
-and checks the JSON sent to `run::record`. No checkout, Rust tools or
-Java are needed there.
+The script checks the native Rust host, verifies the archive checksum and
+rejects a damaged copy. It installs the extracted CLI and a local `dd`
+recorder under `/installed tools/` and `/plugin tools/` in a temporary
+root with only runtime libraries and local fixtures. It checks `--version`,
+validates an imported shape and checks the JSON sent to `run::record`.
+No checkout, Rust tools or Java are needed there.
+
+The packager checks execute permission, ELF class, machine and loader on
+both binaries. It looks for `record-<target>` by exact name. It rejects a
+missing GNU recorder when only the musl name exists, a renamed copy with
+a substituted musl loader, an invalid machine and a missing execute bit.
+Each error names the requested target and leaves no `build/` directory.
+These checks cover local packaging; `run::` still executes the configured
+command.
+
+### Native CLI and recorder coverage
+
+| Target | Dry-run evidence or reason deferred |
+| --- | --- |
+| `x86_64-unknown-linux-gnu` | Passed locally with Rust 1.100.1 and glibc 2.44 (`GLIBC_2.39` highest): checksum, isolated startup, all four rejections and generation through both paths with spaces. |
+| `aarch64-unknown-linux-gnu` | Deferred: no verified arm64 Linux runner and recorder pair. |
+| `aarch64-apple-darwin` | Deferred: no verified Apple silicon macOS runner and recorder pair. |
+| `x86_64-apple-darwin` | Deferred: no verified Intel macOS runner and recorder pair. |
+| `x86_64-pc-windows-msvc` | Deferred: no verified x64 Windows runner and MSVC fixture pair. |
+
+On 2026-12-27 the repository's `actions/runners` query returned `[]`.
+The [CI job](.forgejo/workflows/ci.yml) uses `docker` with `rust:1-bookworm`;
+[the previous dry run](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/pulls/63)
+verified Linux amd64. Require a native run with a matching executable
+before adding a target. Cross-compilation alone cannot verify startup.
+
+### Install the staged Linux CLI
 
 The CI target is `x86_64-unknown-linux-gnu` on Debian 12 (glibc 2.36),
 with `/lib64/ld-linux-x86-64.so.2`, `libc.so.6` and `libgcc_s.so.1`.
