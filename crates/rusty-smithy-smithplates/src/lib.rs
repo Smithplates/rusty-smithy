@@ -21,7 +21,7 @@ pub fn import_traits(config: &mut BuildConfig) -> io::Result<TempDir> {
     Ok(directory)
 }
 
-/// Register with `SmithyBuild::register_plugin` to handle `smithplates::alias`.
+/// Register with `SmithyBuild::try_register_plugin` to handle `smithplates::alias`.
 #[derive(Clone, Copy, Debug)]
 pub struct Smithplates;
 

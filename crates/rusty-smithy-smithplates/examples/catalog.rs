@@ -13,7 +13,7 @@ fn main() -> Result<(), String> {
     let _traits = import_traits(&mut config).map_err(|error| error.to_string())?;
     let mut build = SmithyBuild::new(config);
     build.projection = Some("public".into());
-    build.register_plugin(Smithplates);
+    build.try_register_plugin("rusty-smithy-smithplates", Smithplates)?;
     for warning in build.build()?.warnings {
         eprintln!("{warning}");
     }

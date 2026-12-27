@@ -17,6 +17,11 @@ public final class Probe implements SmithyBuildPlugin {
         System.err.println("provider stderr");
     }
 
+    public static final class Duplicate implements SmithyBuildPlugin {
+        public String getName() { return "fixture"; }
+        public void execute(PluginContext context) { throw new AssertionError("duplicate executed"); }
+    }
+
     public static final class Reader implements SmithyBuildPlugin {
         public String getName() { return "reader"; }
         public List<String> runAfter() { return List.of("fixture::alias"); }

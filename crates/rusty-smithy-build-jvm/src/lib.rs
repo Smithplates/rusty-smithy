@@ -22,6 +22,7 @@ use session::Session;
 #[derive(Deserialize)]
 struct Provider {
     name: String,
+    class: String,
     valid: bool,
     after: Vec<String>,
     before: Vec<String>,
@@ -107,7 +108,7 @@ impl JavaLogging {
 /// Smithy, the plugins and their dependencies. Standard plugins stay native.
 ///
 /// # Errors
-/// Returns JDK startup, compilation, SPI discovery and protocol errors.
+/// Returns JDK startup, compilation, SPI discovery, registration and protocol errors.
 pub fn register(build: &mut SmithyBuild, classpath: &OsStr) -> Result<(), String> {
     register_with_classes(build, classpath, None)
 }
@@ -116,7 +117,7 @@ pub fn register(build: &mut SmithyBuild, classpath: &OsStr) -> Result<(), String
 /// Discovery, transforms and plugins share a JVM until their registration is dropped.
 ///
 /// # Errors
-/// Returns launch, discovery and protocol errors, including missing bridge classes.
+/// Returns launch, discovery, registration and protocol errors, including missing bridge classes.
 pub fn register_with_classes(
     build: &mut SmithyBuild,
     classpath: &OsStr,
@@ -127,9 +128,10 @@ pub fn register_with_classes(
 
 /// Register providers with an optional precompiled bridge and a JUL logging policy.
 /// The policy applies before discovery and to all invocations in this JVM.
+/// Invalid or duplicate plugin names leave all build registrations unchanged.
 ///
 /// # Errors
-/// Returns launch, discovery and protocol errors, including bridge classes
+/// Returns launch, discovery, registration and protocol errors, including bridge classes
 /// that do not support the selected logging policy.
 pub fn register_with_logging(
     build: &mut SmithyBuild,
@@ -141,8 +143,8 @@ pub fn register_with_logging(
         return Err("expected an explicit Java classpath".into());
     }
     let (session, output) = Session::start(classpath, classes, logging)?;
-    let providers: Providers =
-        serde_json::from_slice(&output).map_err(|e| format!("invalid Java plugin list: {e}"))?;
+    let providers: Providers = serde_json::from_slice(&output)
+        .map_err(|e| format!("invalid Java plugin list: {e}; recompile bridge classes"))?;
     if logging != JavaLogging::JvmDefault && !providers.logging_configured {
         return Err("Java plugin bridge does not support logging; recompile bridge classes".into());
     }
@@ -153,6 +155,21 @@ pub fn register_with_logging(
         );
     }
     let session = Rc::new(RefCell::new(session));
+    let plugins = providers.plugins.into_iter().filter_map(|provider| {
+        if matches!(
+            provider.name.as_str(),
+            "model" | "sources" | "build-info" | "nullabilityReport" | "run"
+        ) {
+            return None;
+        }
+        let source = format!("Java {}", provider.class);
+        let plugin = JavaPlugin {
+            session: Rc::clone(&session),
+            provider,
+        };
+        Some((source, plugin))
+    });
+    build.try_register_plugins(plugins)?;
     let validator = Rc::clone(&session);
     build.register_projection_validator(move |model, removed_traits| {
         let input = json!({"validate":true, "model":model, "removedTraits":removed_traits});
@@ -177,18 +194,6 @@ pub fn register_with_logging(
                 serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
             *context.model = parse_json_value(result.model.get())?;
             Ok(result.queued)
-        });
-    }
-    for provider in providers.plugins {
-        if matches!(
-            provider.name.as_str(),
-            "model" | "sources" | "build-info" | "nullabilityReport" | "run"
-        ) {
-            continue;
-        }
-        build.register_plugin(JavaPlugin {
-            session: Rc::clone(&session),
-            provider,
         });
     }
     Ok(())
@@ -348,7 +353,8 @@ mod tests {
         );
     }
 
-    fn compile_probe(root: &Path, cp: &OsStr) -> PathBuf {
+    fn compile_probe(root: &Path, plugins: &str) -> (std::ffi::OsString, PathBuf) {
+        let cp = env::var_os("SMITHY_TEST_CLASSPATH").expect("missing test classpath");
         let services = root.join("META-INF/services");
         fs::create_dir_all(&services).unwrap();
         fs::write(
@@ -358,13 +364,13 @@ mod tests {
         .unwrap();
         fs::write(
             services.join("software.amazon.smithy.build.SmithyBuildPlugin"),
-            "Probe\nProbe$Reader\n",
+            plugins,
         )
         .unwrap();
         assert!(
             Command::new("javac")
                 .arg("-cp")
-                .arg(cp)
+                .arg(&cp)
                 .arg("-d")
                 .arg(root)
                 .arg("fixtures/Probe.java")
@@ -380,17 +386,88 @@ mod tests {
             classes.join("SmithyBridge.class"),
         )
         .unwrap();
-        classes
+        let classpath = env::join_paths(env::split_paths(&cp).chain([root.to_owned()])).unwrap();
+        (classpath, classes)
+    }
+
+    struct Embedded {
+        name: &'static str,
+    }
+
+    impl SmithyBuildPlugin for Embedded {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn execute(&self, _: &mut PluginContext<'_>) -> Result<(), String> {
+            panic!("unexpected embedded plugin execution")
+        }
+    }
+
+    #[test]
+    #[ignore = "requires JDK and SMITHY_TEST_CLASSPATH"]
+    fn duplicate_java_names_report_both_classes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (classpath, classes) = compile_probe(tmp.path(), "Probe\nProbe$Duplicate\n");
+        let mut build = SmithyBuild::new(BuildConfig::default());
+        let error = register_with_classes(&mut build, &classpath, Some(&classes)).unwrap_err();
+        assert_eq!(
+            error,
+            "duplicate plugin `fixture`: provided by `Java Probe` and `Java Probe$Duplicate`"
+        );
+        build
+            .try_register_plugin("host", Embedded { name: "fixture" })
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires JDK and SMITHY_TEST_CLASSPATH"]
+    fn java_conflict_preserves_native_build() -> Result<(), String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let (classpath, classes) = compile_probe(tmp.path(), "Probe\nProbe$Reader\n");
+        let source = tmp.path().join("native.smithy");
+        // A leaked Java validator would reject this otherwise valid native model.
+        fs::write(
+            &source,
+            r#"$version: "2"
+metadata validators = [{name: "EmitEachSelector", id: "Guard", severity: "DANGER",
+    message: "unexpected Java validation", configuration: {selector: "[id='test#Local']"}}]
+namespace test
+string Local
+"#,
+        )
+        .unwrap();
+        let projection = ProjectionConfig {
+            transforms: vec![TransformConfig {
+                name: "queue".into(),
+                args: json!({}),
+            }],
+            ..ProjectionConfig::default()
+        };
+        let mut build = SmithyBuild::new(BuildConfig {
+            sources: vec![source],
+            projections: [("sample".into(), projection)].into(),
+            output_directory: Some(tmp.path().join("out")),
+            ..BuildConfig::default()
+        });
+        build.register_transform("queue", |_| Ok(Vec::new()));
+        build.try_register_plugin("host", Embedded { name: "reader" })?;
+        let error = register_with_classes(&mut build, &classpath, Some(&classes)).unwrap_err();
+        assert_eq!(
+            error,
+            "duplicate plugin `reader`: provided by `host` and `Java Probe$Reader`"
+        );
+        build.try_register_plugin("host", Embedded { name: "fixture" })?;
+        let _result = build.build()?;
+        Ok(())
     }
 
     #[test]
     #[ignore = "requires JDK and SMITHY_TEST_CLASSPATH"]
     fn java_service_provider() -> Result<(), String> {
-        let cp = env::var_os("SMITHY_TEST_CLASSPATH").ok_or("missing test classpath")?;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let classes = compile_probe(root, &cp);
-        let classpath = env::join_paths(env::split_paths(&cp).chain([root.to_owned()])).unwrap();
+        let (classpath, classes) = compile_probe(root, "Probe\nProbe$Reader\n");
         let source = root.join("local.smithy");
         let import = root.join("import.smithy");
         fs::write(
@@ -445,6 +522,13 @@ mod tests {
         failing.plugins.get_mut("fixture::alias").unwrap()["message"] = json!("fail");
         let mut build = SmithyBuild::new(config);
         register(&mut build, &classpath)?;
+        let error = build
+            .try_register_plugin("host", Embedded { name: "reader" })
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "duplicate plugin `reader`: provided by `Java Probe$Reader` and `host`"
+        );
         let result = build.build()?;
         assert_eq!(result.artifacts["sample"]["model"].len(), 1);
         assert_eq!(result.artifacts["sample"]["reader"].len(), 1);

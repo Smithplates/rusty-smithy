@@ -128,16 +128,14 @@ class SmithyBridge {
 
     private ObjectNode discover(boolean loggingConfigured) {
         var list = ArrayNode.builder();
-        var names = new HashSet<String>();
         for (var plugin : plugins) {
-            if (names.add(plugin.getName())) {
-                list.withValue(Node.objectNodeBuilder()
-                        .withMember("name", plugin.getName())
-                        .withMember("valid", plugin.requiresValidModel())
-                        .withMember("after", Node.fromStrings(plugin.runAfter()))
-                        .withMember("before", Node.fromStrings(plugin.runBefore()))
-                        .build());
-            }
+            list.withValue(Node.objectNodeBuilder()
+                    .withMember("name", plugin.getName())
+                    .withMember("class", plugin.getClass().getName())
+                    .withMember("valid", plugin.requiresValidModel())
+                    .withMember("after", Node.fromStrings(plugin.runAfter()))
+                    .withMember("before", Node.fromStrings(plugin.runBefore()))
+                    .build());
         }
         var transformers = ArrayNode.builder();
         for (var transform : transforms) {
