@@ -1,0 +1,231 @@
+# CLI and build configuration reference
+
+Applies to `ac763b76`. See [Install from source](../README.md#install-from-source),
+[Build your first model](../README.md#build-your-first-model) and the
+[plugin guide](plugins.md).
+
+The CLI uses the system allocator by default. For large projects, append
+`--features mimalloc` to the installation command to try mimalloc v2.
+It requires a C compiler and can trade higher peak memory for shorter builds.
+
+## Commands
+
+| Usage | Behavior |
+| --- | --- |
+| `rusty-smithy validate [OPTIONS] [SOURCES]...` | Load and check the configuration, then assemble and validate sources and shared imports. Skips projection imports, transforms and plugins. |
+| `rusty-smithy build [OPTIONS] [SOURCES]...` | Validate the base model, then build the selected concrete projections serially. |
+
+**Build only trusted projects.** Commands and providers execute with your
+privileges. Java discovery can run code before plugin selection.
+
+Use `-h` or `--help` at the top level or after a command. Use
+`rusty-smithy --version` (`-V`) for the installed version.
+
+| Both commands | Meaning |
+| --- | --- |
+| `-c, --config FILE` | Repeat to merge files in order. With no flag, load `smithy-build.json` in the invocation directory. Explicit files replace that default list. |
+| `[SOURCES]...` | Append files or directories to configured sources. A config file is still required. |
+| `--quiet` | Hide CLI warnings and set Java provider logging to `SEVERE`. Errors still reach stderr. |
+| `--logging LEVEL` | Set the Java Util Logging (JUL) threshold. Native diagnostics are unchanged. |
+
+| `build` only | Meaning |
+| --- | --- |
+| `--projection NAME` | Select one concrete projection. Defaults to all concrete projections. |
+| `--plugin ARTIFACT` | Run only plugins with this output name across the selected projections. For `run::client`, use `--plugin client`. |
+| `-o, --output DIR` | Override `outputDirectory`. Defaults to `build/smithy` if neither is set. |
+| `--classpath PATHS` | Discover Java SPI providers and enable Java projection validation. |
+| `--bridge-classes DIR` | Load a precompiled `SmithyBridge.class` from a trusted directory. Requires `--classpath`. |
+| `--resolve-maven` | Resolve configured Maven dependencies as imports and add them to the provider classpath. Requires `--classpath`. |
+
+### Diagnostics
+
+`--quiet` and `--logging` can precede or follow the command. The last of
+these flags sets the Java threshold. Any `--quiet` keeps CLI warnings
+hidden, even with a later `--logging FINE`. The CLI prints warnings on
+success and errors on failure to stderr. A failed build returns nonzero.
+
+The CLI defaults to `WARNING` unless the JVM has an explicit JUL config
+file, config class or log manager. Levels are `OFF`, `SEVERE`, `WARNING`,
+`INFO`, `CONFIG`, `FINE`, `FINER`, `FINEST`, `ALL` or a signed 32-bit
+integer. `OFF` disables root JUL output. These controls affect the root
+logger and its handlers; direct output and other logging frameworks can
+still emit messages. Java provider stdout goes to stderr. See
+[JVM logging](../crates/rusty-smithy-build-jvm/README.md#logging).
+
+## Configuration and paths
+
+Each [smithy-build.json](https://smithy.io/2.0/guides/smithy-build-json.html)
+file requires a string `version`. The build format version (`"1.0"` in
+the examples) is independent of the Smithy IDL version.
+
+| Key | Default and merge rule |
+| --- | --- |
+| `version` | Required in each file. Last value wins. |
+| `sources`, `imports` | Empty lists. Append paths in file order. |
+| `outputDirectory` | Last supplied directory wins. An empty string is invalid. |
+| `ignoreMissingPlugins` | `false`. Last supplied boolean wins. |
+| `projections` | Replace the entire definition by projection name. Add `source` if absent. |
+| `plugins` | Replace the entire settings object by full plugin ID. See [precedence](#plugin-precedence-and-selection). |
+| `maven.dependencies`, `maven.repositories` | Append coordinate strings and repository objects respectively. Resolve once after merging if there are dependencies. |
+
+Relative `sources` and `imports`, including projection imports, start at
+the directory of the file declaring them. Relative `--config` paths,
+positional sources, `outputDirectory` and `--output` start at the directory
+where you invoke the CLI.
+
+**Illustrative merge:** `rusty-smithy build -c a/base.json -c b/public.json extra`
+with `"sources":["model"]` in both files reads `a/model`, `b/model`, then
+`extra`. If `b/public.json` sets `"outputDirectory":"out"`, output goes
+to `out/` alongside `a/` and `b/`.
+
+The [config reader](../crates/rusty-smithy-build-config/src/json.rs)
+accepts `//` line comments. It expands `${NAME}` in keys and string values
+from the environment. Missing variables fail loading. `${SMITHY_ROOT_DIR}`
+means the invocation directory. Write `"\\${NAME}"` in JSON for a literal
+`${NAME}`. Separate adjacent substitutions: in `${A}${B}` the second
+expression stays literal.
+
+Nonempty `maven.dependencies` requires `build --classpath PATHS --resolve-maven`.
+For `validate` or an offline native build, use local `imports` instead.
+See [Java setup](plugins.md#use-java-providers).
+
+## Input discovery
+
+- The [loader](../crates/rusty-smithy-build/src/loader.rs) visits sources
+  before imports. It resolves explicit roots, walks directories recursively
+  in sorted depth-first order and skips symlinks within them. Repeated
+  paths count once. Conflicting relative source output paths fail assembly.
+- Recognized extensions are `.smithy` (IDL), `.json` (Smithy JSON AST)
+  and `.jar`. An unsupported explicit file produces a warning. Other files
+  encountered during traversal are skipped. Keep unrelated JSON, including
+  the build config, outside model directories.
+- The loader skips the existing output tree during traversal. An explicit
+  input root at or beneath that output directory is an error.
+- JARs contribute only `.smithy` and `.json` resources listed relative to
+  `META-INF/smithy/` in `META-INF/smithy/manifest`. A source JAR needs the
+  manifest; imports without one are skipped. Limits: 1 MiB per manifest,
+  64 MiB per model and 128 MiB of models per archive. Nested JARs and
+  empty JSON member `apply` entries are unsupported.
+
+## Projections and transforms
+
+`source` keeps the untransformed model and rejects transforms. Each
+concrete projection starts from the base inputs plus its own `imports`.
+The builder runs `transforms` in array order on the JSON AST, validates
+the result and invokes plugins. Source locations and original literal
+syntax do not survive the AST round trip.
+
+An `abstract: true` projection supplies reusable transforms. It cannot
+declare nonempty imports or plugins, emit artifacts or be selected alone.
+`apply` expands another projection's transforms in place, without its
+imports or plugins. Targets can be abstract or concrete. Order and
+repetitions matter. The [planner](../crates/rusty-smithy-build-config/src/plan.rs)
+checks references and cycles after merging. Expansion is limited to
+100,000 traversal steps.
+
+**Illustrative config:** `public` removes shapes marked `@internal` and
+writes the result to `build/smithy/public/client/model.json`. Select it
+with `rusty-smithy build --projection public --plugin client`.
+
+```json
+{
+  "version": "1.0",
+  "sources": ["model"],
+  "projections": {
+    "strip": {
+      "abstract": true,
+      "transforms": [
+        {"name": "excludeShapesByTrait", "args": {"traits": ["internal"]}}
+      ]
+    },
+    "public": {
+      "transforms": [{"name": "apply", "args": {"projections": ["strip"]}}],
+      "plugins": {"model::client": {}}
+    }
+  }
+}
+```
+
+Each transform requires a `name`. `args` defaults to `{}`. The loader
+wraps legacy arrays as `{"__args":[...]}`; `apply` also accepts this form.
+The [native transforms](../crates/rusty-smithy-build-transforms/src/lib.rs)
+include:
+
+| Purpose | Names |
+| --- | --- |
+| Select shapes | `includeNamespaces`, `includeServices`, `includeClosures`, `includeShapesBySelector`, `excludeShapesBySelector`, `includeShapesByTag`, `excludeShapesByTag`, `excludeShapesByTrait` |
+| Filter traits and tags | `includeTraits`, `excludeTraits`, `includeTraitsByTag`, `excludeTraitsByTag`, `includeTags`, `excludeTags`, `removeTraitDefinitions` |
+| Filter metadata and diagnostics | `includeMetadata`, `excludeMetadata`, `filterSuppressions` |
+| Prune shapes | `removeUnusedShapes`, `removeDeprecatedShapes` |
+| Rewrite the model | `renameShapes`, `flattenNamespaces`, `flattenClosureNamespaces`, `flattenAndRemoveMixins`, `changeTypes`, `changeStringEnumsToEnumShapes`, `makeIdempotencyTokensClientOptional` |
+
+Closure metadata (`shapeClosures`) supports `includeNamespaces`,
+`includeBySelector` and `rename`. `filterSuppressions` with `removeUnused`
+set to `true` needs original Java validation events via `--classpath`.
+
+## Plugin precedence and selection
+
+Projection, transform, plugin and artifact names match
+`[A-Za-z0-9][A-Za-z0-9_.-]*`. Plugin IDs take the form `name` or
+`name::artifact`. Settings must be objects. The artifact defaults to the
+provider name. `run` requires an explicit alias.
+
+1. After merging files, the loader sets global `model`, `build-info` and
+   `sources` to `{}`, replacing even explicit settings for those exact IDs.
+2. Each concrete projection inherits global plugins. Local settings
+   replace whole objects by full ID. To include prelude shapes, set
+   `model` locally or add a separate global `model::full` alias with
+   `{"includePreludeShapes":true}`.
+3. The [registry](../crates/rusty-smithy-build/src/registry.rs) checks
+   artifact uniqueness within each projection. `model::sources` collides
+   with the default `sources`. Unknown plugins fail unless
+   `ignoreMissingPlugins` is `true`, which skips them with a warning.
+4. Provider `before` and `after` constraints refer to full IDs. The
+   builder resolves ordering and checks for cycles before filtering by
+   artifact. `--plugin` leaves projection imports and transforms active.
+   No matching concrete projection or no matching artifact across the
+   selected projections is an error.
+
+## Output layout
+
+Paths below are relative to `<output>/<projection>/` and assume unaliased
+defaults. An alias replaces the artifact directory name.
+
+| Plugin ID | Files and contents |
+| --- | --- |
+| `model` | `model/model.json`: projected AST including imports. `includePreludeShapes` defaults to `false`. |
+| `build-info` | `build-info/smithy-build-info.json`: projection settings, metadata, shape and trait IDs, validation events. |
+| `sources` | `sources/manifest` plus original source files on `source`; on other projections, the manifest and `sources/model.json` with source and newly created shapes and metadata. Import files are never copied. |
+| `nullabilityReport` (opt in) | `nullabilityReport/nullability-report.json`: member nullability for source shapes. |
+| `run::client` (opt in) | `client/`: working directory for the command. The command writes its own files. |
+
+## Failure and compatibility notes
+
+- A base model error stops the build. Parsing or composition errors during
+  projection stop that projection. A decoded projection with a semantic
+  error skips valid-only plugins but can still produce `build-info`. Rust
+  reports the first projected validation error. A failed build can leave
+  artifacts on disk. See [model semantics](semantics.md).
+- Shape filters check inherited traits before pruning mixins. Removing a
+  required list or map target also removes the dependent collection. The
+  [Java reference at `4a9450b`](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-build)
+  can leave a dangling target.
+- Rust's `flattenAndRemoveMixins` requires a valid intermediate model.
+  Java `4a9450b` can flatten between removing a union's sole member target
+  and removing the union. In Rust, flatten before or after both exclusions.
+- The [live comparison](../crates/rusty-smithy-cli/tests/build.rs) covers
+  all five standard plugins. With a compatible JDK, set `SMITHY_BUILD_JAVA_CP`
+  to the absolute classpath including Smithy Build and model resources.
+  Illustrative workspace command:
+  `cargo test -p rusty-smithy-cli compare_all_builtin -- --ignored`.
+
+## Build crates
+
+| Crate | Responsibility |
+| --- | --- |
+| [rusty-smithy-cli](../crates/rusty-smithy-cli/src/main.rs) | Commands, flags and diagnostics |
+| [rusty-smithy-build-config](../crates/rusty-smithy-build-config/src/lib.rs) | Config parsing, path resolution and projection planning |
+| [rusty-smithy-build-transforms](../crates/rusty-smithy-build-transforms/src/lib.rs) | Native transforms |
+| [rusty-smithy-build](../crates/rusty-smithy-build/src/lib.rs) | Discovery, `SmithyBuild`, plugin contexts, manifests and standard plugins |
+| [rusty-smithy-smithplates](../crates/rusty-smithy-smithplates/README.md) | Opt-in native Smithplates generator |
+| [rusty-smithy-build-jvm](../crates/rusty-smithy-build-jvm/README.md) | Opt-in Java SPI providers and Maven resolution |

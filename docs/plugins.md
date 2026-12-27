@@ -1,0 +1,236 @@
+# Choose and run a build plugin
+
+Applies to `ac763b76`. Start with the [CLI installation](../README.md#install-from-source)
+and [weather project](../README.md#build-your-first-model).
+
+| If you need… | Use |
+| --- | --- |
+| A JSON model, original sources, build diagnostics or member nullability | [Built-in artifacts](#use-built-in-artifacts) |
+| An executable that reads a Smithy JSON AST | [A subprocess](#run-a-subprocess) |
+| Direct access to Rust model types and file manifests | [A native provider](#register-a-native-rust-provider) |
+| An existing Java SPI plugin or transformer | [The JVM adapter](#use-java-providers) |
+
+**Build only trusted projects.** Commands, linked Rust providers and Java
+providers run with your privileges, without a sandbox. Java discovery
+executes constructors even before plugin selection. Maven can download
+executable code. Use `validate` to check local base inputs without running
+plugins. Native builds need no JVM.
+
+## Use built-in artifacts
+
+The weather project's first build already wrote three artifacts under
+`build/smithy/source/`:
+
+- `model/model.json` contains the assembled model, including dependencies.
+- `sources/manifest` lists the copied sources, including `weather.smithy`.
+- `build-info/smithy-build-info.json` records projection and validation details.
+
+For member nullability, add `"plugins":{"nullabilityReport":{}}` at the
+top level. Illustrative selection: `rusty-smithy build --plugin nullabilityReport`
+writes `build/smithy/source/nullabilityReport/nullability-report.json`.
+See [output layout](reference.md#output-layout) for other projections.
+
+## Run a subprocess
+
+Start **inside the finished weather project** with `rusty-smithy` on
+`PATH` and a POSIX shell at `/bin/sh`. `model/weather.smithy` declares
+`example.weather#Forecast` with `city: String`. Leave `smithy-build.json`
+as `{"version":"1.0","sources":["model"]}`.
+
+This walkthrough adds a second config and a script. The `public`
+projection renames `Forecast` to `PublicForecast`. The `client` command
+saves stdin and records its environment. A separate `broken` command
+demonstrates failure. Select one alias at a time.
+
+```sh
+(
+set -eu
+cat > weather-client.sh <<'SCRIPT'
+set -eu
+test "$SMITHY_PLUGIN_DIR" = "$(pwd -P)"
+test -f "$SMITHY_ROOT_DIR/model/weather.smithy"
+cat > input.json
+printf '%s\n' "$SMITHY_PROJECTION_NAME" "$SMITHY_ARTIFACT_NAME" \
+  "$SMITHY_INCLUDES_PRELUDE" "$WEATHER_FORMAT" > context.txt
+SCRIPT
+
+cat > weather-plugins.json <<'JSON'
+{
+  "version": "1.0",
+  "projections": {
+    "public": {
+      "transforms": [
+        {
+          "name": "renameShapes",
+          "args": {
+            "renamed": {"example.weather#Forecast": "example.weather#PublicForecast"}
+          }
+        }
+      ],
+      "plugins": {
+        "run::client": {
+          "command": ["/bin/sh", "${SMITHY_ROOT_DIR}/weather-client.sh"],
+          "env": {"WEATHER_FORMAT": "compact"},
+          "sendPrelude": false
+        },
+        "run::broken": {"command": ["/bin/sh", "-c", "exit 7"]}
+      }
+    }
+  }
+}
+JSON
+
+rusty-smithy build -c smithy-build.json -c weather-plugins.json \
+  --projection public --plugin client
+dir=build/smithy/public/client
+grep -Fq '"example.weather#PublicForecast"' "$dir/input.json"
+grep -Fq '"city"' "$dir/input.json"
+test "$(cat "$dir/context.txt")" = "$(printf '%s\n' public client false compact)"
+
+if rusty-smithy build -c smithy-build.json -c weather-plugins.json \
+  --projection public --plugin broken 2> broken.stderr
+then
+  echo 'Expected the broken command to fail' >&2
+  exit 1
+fi
+grep -Fx 'projection public: plugin run::broken: /bin/sh: exit status: 7' broken.stderr
+)
+```
+
+Expect `input.json` and `context.txt` in `build/smithy/public/client/`.
+The final `grep` prints the expected error. The child exits with 7; the
+CLI reports build failure. Remove `run::broken` before building both
+configs without an artifact filter.
+
+### Subprocess contract
+
+- Use `run::name` and select `--plugin name`. `command` is an argument
+  array with a nonempty executable name. The [runner](../crates/rusty-smithy-build/src/plugins/run.rs)
+  prefers an executable relative to the invocation directory, then uses
+  normal process lookup. It starts no implicit shell. The walkthrough
+  invokes `/bin/sh` explicitly.
+- Stdin carries the compact projected Smithy JSON AST. `sendPrelude`
+  defaults to `false`; set it to `true` to include prelude shapes.
+  Stdout and stderr are inherited. Write files in the artifact directory;
+  the runner does not record subprocess files in the Rust manifest.
+- `SMITHY_ROOT_DIR` is the invocation directory. `SMITHY_PLUGIN_DIR` is
+  the child's working directory. `SMITHY_PROJECTION_NAME`,
+  `SMITHY_ARTIFACT_NAME` and `SMITHY_INCLUDES_PRELUDE` identify the
+  projection, alias and prelude setting. `env` supplies string overrides
+  after these variables are set. Unknown settings fail the invocation.
+
+## Register a native Rust provider
+
+Link `rusty-smithy-build` in your executable. Implement `SmithyBuildPlugin`
+and register the provider before calling `build()`. Registration replaces
+any implementation with that name in this build. The stock CLI cannot
+discover a Rust implementation from the config alone.
+
+Start in `build-demo` from the [embedded build tutorial](embedded.md).
+Keep its `Cargo.toml` and `places.smithy`. Add the plugin to the config:
+
+```sh
+cat > smithy-build.json <<'JSON'
+{
+  "version": "1.0",
+  "sources": ["places.smithy"],
+  "plugins": {"inventory": {}}
+}
+JSON
+```
+
+Replace `src/main.rs` with this host:
+
+```rust
+use rusty_smithy_build::{BuildConfig, PluginContext, SmithyBuild, SmithyBuildPlugin};
+use std::path::Path;
+
+struct Inventory;
+
+impl SmithyBuildPlugin for Inventory {
+    fn name(&self) -> &str {
+        "inventory"
+    }
+
+    fn execute(&self, ctx: &mut PluginContext<'_>) -> Result<(), String> {
+        let ids = ctx.model.shapes.keys().map(String::as_str).collect::<Vec<_>>();
+        ctx.manifest.write("shapes.txt", ids.join("\n"))
+    }
+}
+
+fn main() -> Result<(), String> {
+    let config = BuildConfig::load(Path::new("smithy-build.json"))?;
+    let mut build = SmithyBuild::new(config);
+    build.register_plugin(Inventory);
+    build.build()?;
+    Ok(())
+}
+```
+
+Run the host and verify the shape ID in its inventory:
+
+```sh
+cargo run
+grep -Fx 'example.places#City' build/smithy/source/inventory/shapes.txt
+```
+
+- `ctx.projected_document()?` borrows the projected `serde_json::Value`
+  shared by aliases. `ctx.projected_json()?` returns compact JSON;
+  `ctx.original_json()?` gives the input including projection imports
+  before transforms.
+- `ctx.warn(message)` adds a warning tagged with projection and full
+  plugin ID to `BuildResult`. Return `Err` to fail the build.
+- Diagnostic plugins can override `requires_valid_model` to return
+  `false` and inspect `ctx.invalid` for a native semantic error and its
+  unvalidated document. If a plugin never reads `ctx.prelude`, returning
+  `false` from `requires_prelude` lets the builder skip loading the
+  catalog when no other plugin or transform needs it.
+- Use `SmithyBuild::register_transform` for a custom transform. See
+  [embedding](embedded.md) and the [Smithplates catalog example](../crates/rusty-smithy-smithplates/README.md)
+  for a working host with two aliases.
+
+## Use Java providers
+
+Both modes need a compatible JDK with `java` on `PATH`. Use absolute
+classpath entries and include service descriptors and model resources.
+The following commands and provider names are illustrative.
+
+### Discover providers already on the classpath
+
+1. Assemble `cp` from trusted JARs and directories containing Smithy Build,
+   its dependencies, your providers and their `META-INF/services` entries.
+2. Configure a discovered `SmithyBuildPlugin` by name, for example
+   `"plugins":{"my-plugin::client":{}}`. Put a `ProjectionTransformer`
+   in a projection's `transforms` list.
+3. Run `rusty-smithy build --classpath "$cp" --plugin client`.
+   Classpath discovery alone does not resolve Maven dependencies or add
+   classpath JARs to native model imports.
+
+### Resolve Maven dependencies explicitly
+
+1. Supply a bootstrap classpath `smithy_cli_cp` containing the Smithy CLI,
+   Smithy Build and their dependencies, including `MavenDependencyResolver`.
+2. Configure coordinates under `maven.dependencies` and any repository
+   objects under `maven.repositories`. Configure the desired provider
+   under `plugins` or `transforms`.
+3. Run `rusty-smithy build --classpath "$smithy_cli_cp" --resolve-maven`.
+   A separate JVM resolves dependencies first. The CLI adds resolved JARs
+   to shared imports and the classpath before discovery.
+
+`SMITHY_MAVEN_CACHE` selects the cache. `SMITHY_MAVEN_REPOS` supplies
+pipe-separated repository URLs before configured repositories. Maven
+Central is the default when neither source supplies repositories.
+
+### Bridge and validation
+
+Discovery, transforms, projection validation and plugins share one JVM
+per registration. The five standard plugins stay native. Java validates
+each reconstructed projection before plugins run. A broken projection
+skips valid-only plugins, including native generators.
+
+By default the JDK compiles the bridge at startup. To reuse compiled
+classes, pass `--bridge-classes DIR` alongside `--classpath`. The trusted
+directory containing `SmithyBridge.class` precedes the supplied classpath.
+Recompile when the bridge or dependencies change. See the
+[JVM adapter](../crates/rusty-smithy-build-jvm/README.md) for compilation,
+logging, protocol limits and local verification.

@@ -48,12 +48,15 @@ jobs:
         run: cargo test --locked --workspace --all-features --all-targets
       - name: Run doc tests
         run: cargo test --locked --workspace --all-features --doc
-      - name: Package and smoke-test the stock Linux CLI
+      - name: Check documentation examples and links
         run: |
           if ! command -v python3 >/dev/null; then
             apt-get update
             apt-get install -y --no-install-recommends python3
           fi
+          python3 scripts/check-docs.py
+      - name: Package and smoke-test the stock Linux CLI
+        run: |
           # Debian regular users omit sbin from PATH.
           export PATH="$CARGO_HOME/bin:/usr/bin:/bin"
           if bash scripts/package-linux-cli.sh v-invalid; then

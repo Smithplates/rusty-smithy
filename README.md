@@ -1,571 +1,88 @@
 # rusty-smithy
 
-A Rust implementation of [Smithy IDL](https://smithy.io/2.0/spec/idl.html)
-in early development. `rusty_smithy_parser::parse_document` parses controls,
-`metadata`, `namespace`, `use`, all 13 simple shape types, `enum`, `intEnum`,
-services, resources, operations, structures, lists, maps and unions into an
-owned, unresolved AST. See the [design](DESIGN.md),
-[2.1 delivery plan](PLAN.md)
-and [implementation backlog](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues/1).
+Validate [Smithy](https://smithy.io/2.0/spec/idl.html) models and build
+projections from the command line or your Rust application. The first build
+below turns a Smithy file into a JSON model with the built-in plugins.
+You need neither Java nor a separate generator.
 
-Develop on [Forgejo](https://git.jacoby6000.com/JayKobe6k/rusty-smithy).
-GitHub mirrors Git branches and tags. Open issues and pull requests on Forgejo.
+## Install from source
 
-`$version: "2.1"` and `"2"` select Smithy 2.1. Explicit `"2.0"` and an
-omitted directive select 2.0. `Document::effective_version` applies per file;
-`StatementKind::Version` retains the decoded declaration and its byte span.
-Version text blocks must decode to an accepted value without a trailing
-newline. The version applies even to [earlier controls](crates/integration-tests/fixtures/controls).
-Controls precede metadata and namespace. Keys are unique
-after decoding. `Document::operation_input_suffix()` and `operation_output_suffix()`
-read `$operationInputSuffix` and `$operationOutputSuffix` per file, defaulting
-to `Input` and `Output`. Unknown controls remain in the syntax tree only.
-The parser retains shape and member annotations, leading documentation and
-single or block `apply` statements. Assembly merges them into `Model::traits`,
-keyed by absolute shape or member ID, then by trait ID. Unattached
-documentation groups produce warnings.
-Assembly and interchange check merged trait values against user definitions
-and the generated prelude, including required fields, enum values, unions,
-sparse collections, length and range. Unknown structure fields warn;
-unknown union members fail. Assembly and interchange also check declared
-trait conflicts and [trait selectors](crates/integration-tests/fixtures/selectors)
-against effective shapes and members after mixin expansion and reconciliation.
-See the [trait value comparison](crates/integration-tests/fixtures/traits#trait-values)
-and [recursive service validation corpus](crates/integration-tests/fixtures/graph).
-`@pattern` uses a backtracking ECMAScript engine without a match-time limit.
-When processing untrusted models, run validation in a process with a time limit.
-Enum members target `smithy.api#Unit`. Assembly infers missing string values
-from member names after merging applications. Integer values must be explicit
-signed 32-bit integers. String enums can be map keys.
-See the [Java comparison](crates/integration-tests/fixtures/enums).
-`with` clauses preserve mixin order. Assembly expands inherited members,
-traits and service relationships before validation. Member-qualified
-aggregate targets are unsupported. Statements, imports and aggregate
-documentation remain in source order. Statements,
-values and errors use half-open UTF-8 byte spans. Use LF or CRLF between
-statements; the final line break is optional.
+Use Git, a POSIX shell, a native linker and current stable Rust with Cargo
+(tested with Rust 1.100.1). Allow Cargo to fetch dependencies and put its
+install directory, usually `$HOME/.cargo/bin`, on `PATH`.
 
-Load the [protocol model](crates/integration-tests/fixtures/protocol-index)
-as a separate document for `smithy.protocols#idx` and `#indexed`.
-Indexes belong on consuming members, including `$name`, never on mixins.
-Assembly checks effective indexes for gaps, duplicates and the 1–65535 range.
-Smithy 2.1 accepts index shorthand such as `1. name: String`.
+Keep this README open on Forgejo or in your documentation checkout. The
+revision tested here predates `docs/`, `CONTRIBUTING.md` and the documentation
+checker. From an empty directory outside that checkout, make a separate
+clone of the [repository](https://git.jacoby6000.com/JayKobe6k/rusty-smithy):
 
-Smithy 2.1 also supports [tagged literals](crates/integration-tests/fixtures/tagged)
-(`#re`, `#b`, `#hex`, `#timestamp`) and [inline collections](crates/integration-tests/fixtures/inline)
-(`[T]` and `{K: V}`) nested up to three levels. Assembly adds
-`smithy.api#synthetic` lists and maps to `Model::shapes`. Avoid `_Synthetic`
-names: assembly reserves generated IDs in the declaring namespace. The suffix
-is private. Use a named collection for shape-level traits.
+```sh
+git clone https://git.jacoby6000.com/JayKobe6k/rusty-smithy.git
+cd rusty-smithy
+git checkout --detach ac763b7620e75db72c865f8401ba07124dfe4f95
+cargo install --locked --path crates/rusty-smithy-cli
+rusty-smithy --version
+```
 
-JSON AST input accepts `"2"`, `"2.0"` and `"2.1"`. Both writers emit
-explicit 2.0 definitions. See the [mixed-version checks](crates/integration-tests/fixtures/compatibility).
+For an optional allocator, add `--features mimalloc` to `cargo install`.
+It needs a C compiler and can trade higher peak memory for shorter builds.
+To stage and test a local Linux archive, see the
+[Linux CLI dry run](CONTRIBUTING.md#linux-cli-dry-run).
 
-```smithy
+## Build your first model
+
+From the checkout, create a new project beside it. Run the block in order.
+The model uses Smithy IDL 2.0. The separate `version` in `smithy-build.json`
+selects the build configuration format.
+
+```sh
+mkdir ../weather
+cd ../weather
+mkdir model
+cat > model/weather.smithy <<'SMITHY'
 $version: "2.0"
-metadata examples = [example.weather#Forecast, "Forecast"]
 namespace example.weather
 
 structure Forecast {
-    city: City
-    temperature: smithy.api#Double
+    city: String
 }
-string City
-```
+SMITHY
 
-The parser preserves `City` as a relative target and `smithy.api#Double` as
-an absolute target. It accepts forward and unknown references. A repeated
-member name is a syntax error at the second name.
-
-## Assemble a model
-
-Pass each parsed document and its source name to `rusty_smithy_interpreter::assemble`.
-The interpreter indexes all declarations before resolving members, so file
-order does not affect target lookup.
-
-Across files, matching IDs must have the same kind, ordered mixin parents and
-effective relationships. Aggregate members match by name and resolved target.
-An elided `$id` matches an explicit `id: Key` when both resolve to the same
-shape. A `for` binding alone does not change identity.
-Assembly keeps the first declaration's member order and merges traits, including
-defaults and protocol indexes, from all files. Inline input or output
-structures can repeat when generated by the same operation for the same role.
-Same-file duplicates, other generated name collisions, case-only ID conflicts
-and collisions with built-in prelude shapes are errors. See the
-[Java comparison](crates/integration-tests/fixtures/reconcile).
-
-Assembly checks every declaration locally and rejects incompatible definitions.
-For rejected models, additional graph diagnostics require a concrete selection
-of definitions. See the [selection policy and limits](crates/integration-tests/fixtures/reconcile#graph-diagnostics).
-
-Metadata may stand alone or precede the namespace. Keys are literal.
-Unquoted IDs resolve in `smithy.api` unless explicitly qualified, while
-quoted strings and text blocks stay literal. The example above produces
-`["example.weather#Forecast", "Forecast"]`. Values also support numbers
-without rounding, booleans, null, arrays and objects (64 nested containers).
-Repeated top-level arrays concatenate in input order. Equal non-array
-values coalesce; conflicts identify both definitions.
-
-```rust
-use rusty_smithy_interpreter::assemble;
-use rusty_smithy_parser::parse_document;
-
-let weather = parse_document("namespace weather\nuse places#City\nstructure Forecast { city: City }")?;
-let places = parse_document("namespace places\nstring City")?;
-let model = assemble(&[("weather.smithy", &weather), ("places.smithy", &places)])?;
-assert!(model.shapes.contains_key("weather#Forecast"));
-```
-
-Relative targets use file-local imports, then the current namespace across
-all files, then the supported prelude. Absolute targets bypass lookup.
-Private prelude shapes can be imported or targeted only within `smithy.api`.
-Metadata cannot reference private prelude IDs. Absolute metadata IDs can
-reference user-defined shapes and members. Trait definitions cannot be
-member targets.
-The model contains assembled shapes with absolute member targets. Errors
-identify the source file and byte range. See the [Java parity fixture](crates/integration-tests/fixtures/assembly).
-
-Lists require `member`; maps require `key` targeting a string or string enum
-(including visible catalog enums), and `value`. Shape and member IDs cannot differ only
-in case. Unions require at least one alternative and may target
-`smithy.api#Unit`. Collection recursion must pass through a
-structure or union. A union needs a terminating alternative; a structure needs
-all of its required targets to terminate. See the [aggregate fixtures](crates/integration-tests/fixtures/aggregates).
-
-Structure member assignments (`enabled: Boolean = true` followed by a line
-break) merge with explicit `@default` and `apply` traits. A structure member
-targeting a shape with a root default must repeat it or use `= null`. This
-includes prelude primitive aliases and inline operation I/O. Defaults support
-simple types and empty lists and maps. Enum defaults must match an effective
-enum value. See the [default fixtures](crates/integration-tests/fixtures/defaults).
-
-### Operations
-
-`ShapeKind::Operation` retains property order, named references and inline
-structures. `input := { ... }` and `output := { ... }` generate file-local
-names using the configured suffixes. Assembly indexes these structures with
-ordinary declarations and applies `smithy.api#input` or `smithy.api#output`.
-Named references add no traits. Omitted I/O resolves to `smithy.api#Unit`.
-`ResolvedOperation` stores absolute IDs and retains distinct `@error` structures
-in first-seen order. Both writers reject repeated errors in constructed models.
-IDL output uses named structures and explicit I/O. See the
-[Java comparison](crates/integration-tests/fixtures/operations).
-
-### Services and resources
-
-Aggregates and inline operation I/O can bind a resource with `for Item`.
-Each `$id` takes the target of a resource identifier, property or inherited
-member with the same case-sensitive name. All candidates must agree.
-Explicit targets are independent of the resource. `Shape::resource`
-retains the clause and ID spans; `Target::Elided` covers `$` and the name.
-Both serializers write explicit targets. See the [Java comparison](crates/integration-tests/fixtures/bindings).
-
-`ShapeKind::Service` and `ShapeKind::Resource` retain ordered, typed
-properties and reference spans. Assembly resolves direct bindings, shared
-errors, resource fields and lifecycle operations. `ResolvedService::rename`
-maps absolute IDs to contextual names without changing targets. Shared errors
-stay on the service. `ModelVisitor::visit_entity` borrows either definition.
-
-Service mixins combine operation, resource and error sets. Later parents
-override earlier renames and defined versions, including `""`; local values
-take precedence.
-Resource mixins contribute traits only. Ordinary relationships cannot target
-mixins. IDL and JSON writers preserve direct mixins and emit only locally
-introduced applications on inherited members. They also preserve local
-service properties and operation errors, including explicit repeats of inherited
-values. Operation input and output are local and can be edited directly on
-`ResolvedOperation` before re-expansion or serialization.
-
-Assembly and interchange check relationship kinds, identifier and property
-bindings, lifecycle traits, containment cycles and case-insensitive collisions
-across the service closure. See the [Java comparison](crates/integration-tests/fixtures/entities)
-for coverage and limits.
-
-### Collect diagnostics
-
-`assemble` stops at the first finding, including an undefined import.
-`assemble_with_diagnostics` checks all files and returns an `AssemblyReport`.
-Inspect `diagnostic.kind`, `diagnostic.severity()`, `diagnostic.primary`
-and `diagnostic.related` without parsing messages. A warning alone permits
-`report.model`; `Danger` or `Error` leaves it `None`. Both APIs use the
-same resolver. A missing import never falls back to a local or prelude shape.
-
-## Exchange assembled models
-
-When upgrading hand-built models, add `..Model::default()` to struct literals
-to initialize the new `introduced_bindings` field. For models with mixins,
-start with local declarations and call `model.expand_mixins(&parents)?`.
-This records local service bindings and operation errors before inheritance.
-Setting `model.mixins` on already expanded shapes cannot recover that information.
-
-`Model::visit` lends metadata and all assembled shapes, including synthetic
-collections, to a fallible visitor. The writers in `rusty_smithy_serialization`
-use `Model::visit_introduced_bindings` to borrow local service bindings and
-operation errors. `ModelVisitor::visit_operation_bindings` receives either
-error list according to the traversal, along with the current input and output:
-
-```rust
-use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
-
-let json = to_json_ast(&model)?;
-let restored = from_json_ast(&json)?;
-assert_eq!(model, restored);
-let files = to_idl(&restored)?; // filename -> Smithy 2.0 source
-```
-
-The interchange contract covers the supported semantic model, not original
-file layout, comments or imports. Shapes are ordered by absolute ID. Members
-and arrays retain their order. JSON input rejects unsupported fields and
-duplicates. The raw JSON decoder reserves `$serde_json::private::RawValue`
-as an object key; both JSON directions reject it. IDL has no such restriction.
-
-## Build projections and run generators
-
-Install a [staged Linux CLI](#linux-cli-dry-run) or build from the workspace root:
-
-```sh
-cargo install --locked --path crates/rusty-smithy-cli
-```
-
-For large projects, append `--features mimalloc` to try the CLI with
-mimalloc v2. It needs a C compiler and can trade higher peak memory for
-shorter builds. The default CLI uses the system allocator.
-
-In a project with a `model/` directory, create
-[`smithy-build.json`](https://smithy.io/2.0/guides/smithy-build-json.html).
-The build format version is independent of the IDL version.
-
-```json
+cat > smithy-build.json <<'JSON'
 {
   "version": "1.0",
-  "sources": ["model"],
-  "projections": {
-    "public": {
-      "transforms": [
-        {"name": "excludeShapesByTrait", "args": {"traits": ["internal"]}}
-      ],
-      "plugins": {
-        "run::client": {"command": ["my-generator", "--client"]}
-      }
-    }
-  }
+  "sources": ["model"]
 }
-```
+JSON
 
-Replace `my-generator` with your executable. **Only build trusted projects.**
-Commands and Java providers run with your privileges, not in a sandbox.
-
-```sh
 rusty-smithy validate
 rusty-smithy build
-rusty-smithy build --projection public --plugin client
+grep -F '"example.weather#Forecast"' build/smithy/source/model/model.json
 ```
 
-Use `--quiet` to hide CLI warnings while retaining errors. Java provider
-logging defaults to JUL `WARNING` (or an explicit JVM logging configuration);
-`--quiet` sets it to `SEVERE`. Use `--logging FINE` for more Java detail or
-`--logging OFF` to disable root JUL output. `--logging` by itself leaves
-native diagnostics unchanged. See the [JVM adapter](crates/rusty-smithy-build-jvm)
-for logging controls and output routing.
+`validate` checks the model without running plugins. Both commands can
+succeed silently. Look for `"example.weather#Forecast"` in the `shapes`
+object of `build/smithy/source/model/model.json`. Its `city` member now
+targets `smithy.api#String`. The `source` projection also contains build
+details in `build-info/` and copies of the inputs in `sources/`.
 
-`validate` assembles sources and shared imports without running plugins.
-`build` applies transforms in order, validates the result and runs plugins.
-The `source` projection keeps the original model. `apply` runs another
-projection's transforms in place, without its imports or plugins. Abstract
-projections never emit artifacts. Global plugins run on each concrete
-projection; local settings replace global settings by full plugin ID.
+**Build only trusted projects.** A build can run commands and load providers
+with your permissions. For untrusted models, limit validation time:
+`@pattern` uses a backtracking engine without a match timeout.
 
-`run::client` receives the projected JSON AST on stdin and runs in
-`build/smithy/public/client/`. No implicit shell is used. The plugin accepts
-`env` and `sendPrelude` and provides `SMITHY_ROOT_DIR`, `SMITHY_PLUGIN_DIR`,
-`SMITHY_PROJECTION_NAME`, `SMITHY_ARTIFACT_NAME` and `SMITHY_INCLUDES_PRELUDE`.
-Nonzero exits fail the build. Use `--plugin` with the artifact alias, not `run`.
+## Next steps
 
-`model`, `build-info` and `sources` run by default. Add `nullabilityReport`
-to request member nullability. `sources` copies original source files for
-`source` and writes source-only `model.json` for other projections. Imports
-contribute to assembly but are not copied. Paths in `sources` and `imports`
-are relative to their declaring config. `outputDirectory` or `--output` is
-relative to the invocation directory. Repeat `--config` to merge files.
+- [Parse and assemble multiple files in Rust](docs/model.md) or
+  [run a build in your application](docs/embedded.md).
+- [Look up CLI flags and build settings](docs/reference.md) or
+  [choose and run a plugin](docs/plugins.md).
+- Check [current Smithy support and Java differences](docs/semantics.md),
+  [architecture](DESIGN.md) and the [historical delivery plan](PLAN.md).
+- [Contribute](CONTRIBUTING.md), including [local checks](CONTRIBUTING.md#checks),
+  [code search](CONTRIBUTING.md#local-code-search) and [releases](CONTRIBUTING.md#forgejo-releases).
+  Return to the root of the checkout containing this README.
+  Run `python3 scripts/check-docs.py` there to check
+  the examples and links. CI runs the same check on the commit under test.
 
-### Embedding and compatibility
-
-| Crate | Responsibility |
-| --- | --- |
-| `rusty-smithy-build-config` | Config parsing, environment substitution, projection traversal |
-| `rusty-smithy-build-transforms` | Built-in model transforms |
-| `rusty-smithy-build` | Model discovery, `SmithyBuild`, `SmithyBuildPlugin`, contexts, manifests and standard plugins |
-| `rusty-smithy-smithplates` | [Opt-in native Smithplates generator and runnable catalog example](crates/rusty-smithy-smithplates) |
-| `rusty-smithy-build-jvm` | [Opt-in Java SPI providers and Maven resolution](crates/rusty-smithy-build-jvm) |
-| `rusty-smithy-cli` | `validate` and `build` commands |
-
-Use `SmithyBuild::register_plugin` and `register_transform` to extend a
-build in Rust. For example, add `"inventory": {}` to `plugins` and register
-the provider in your own executable:
-
-```rust
-use rusty_smithy_build::{BuildConfig, PluginContext, SmithyBuild, SmithyBuildPlugin};
-use std::path::Path;
-
-struct Inventory;
-
-impl SmithyBuildPlugin for Inventory {
-    fn name(&self) -> &str { "inventory" }
-
-    fn execute(&self, ctx: &mut PluginContext<'_>) -> Result<(), String> {
-        let ids = ctx.model.shapes.keys().map(String::as_str).collect::<Vec<_>>();
-        ctx.manifest.write("shapes.txt", ids.join("\n"))
-    }
-}
-
-fn main() -> Result<(), String> {
-    let config = BuildConfig::load(Path::new("smithy-build.json"))?;
-    let mut build = SmithyBuild::new(config);
-    build.register_plugin(Inventory);
-    build.build()?;
-    Ok(())
-}
-```
-
-Use `ctx.projected_document()?` to borrow the projected Smithy AST as a
-`serde_json::Value` directly from the validated model. Use `ctx.warn(message)`
-to report a warning with the projection and plugin ID in `BuildResult`.
-For compact JSON text, use `ctx.projected_json()?` or, before transforms,
-`ctx.original_json()?`. The build
-validates and encodes each immutable model on first use. Aliases share the
-result; projection imports and transforms get separate models. Diagnostic
-plugins can read the invalid document from `ctx.invalid`. Plugins that never
-read `ctx.prelude` can return `false` from `requires_prelude` to skip loading
-the catalog when no transform or other plugin needs it.
-
-`AssembledModel::assemble` retains successful entity graph, resource binding,
-trait conflict and ordinary selector checks, including when files repeat
-compatible declarations. `ModelSnapshot::from` reuses them when encoding JSON
-and checks entity targets against the merged definitions. Recovery and
-suppressed selector findings require a fresh selector check.
-`ModelSnapshot::inspect` retains the semantic checks from
-decoding a transformed JSON model. Both paths check mixin provenance and
-encoding constraints. Compact and pretty writers share validation on the
-same snapshot. `into_model()` discards the evidence; ordinary writers
-always validate mutable models.
-
-On multicore hosts, diagnostic assembly of at least 512 shapes can check
-selectors on one helper thread while validating aggregates and relationships.
-Only a successful selector check on a complete graph can replace the
-ordered check. Recovery and diagnostic emission stay on the caller thread.
-If spawning fails, validation runs serially.
-
-For repeated in-process builds, keep a session with a fixed configuration:
-
-```rust
-let mut session = build.session();
-let (model, warnings) = session.validate()?;
-println!("{} shapes, {} warnings", model.shapes.len(), warnings.len());
-let result = session.build()?;
-```
-
-Each call rediscovers the inputs and reads their contents, including model
-resources listed in JAR manifests. If paths, source/import roles, order,
-bytes and discovery warnings match, the session reuses the validated base
-model and its JSON encodings. Otherwise it loads and validates from scratch.
-Projection-specific imports are loaded at execution time. Transforms and
-plugins run again with fresh manifests, even if the model is unchanged.
-Reload the config and create a new build when settings or providers change.
-Separate CLI invocations do not share a session.
-
-Native builds need no JVM. Java SPI discovery, transforms and generators
-share a single JVM. Use [precompiled bridge classes](crates/rusty-smithy-build-jvm)
-with `--bridge-classes` to avoid compiling the adapter at startup.
-The reference is Java
-[`4a9450b`](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-build).
-The [live comparison](crates/rusty-smithy-cli/tests/build.rs) checks all
-five built-in plugins. Set `SMITHY_BUILD_JAVA_CP` to the absolute classpath
-including build and model resources, then run
-`cargo test -p rusty-smithy-cli compare_all_builtin -- --ignored`.
-
-Compatibility limits:
-
-- Builds run serially. A semantic error in a decoded projection skips
-  generators but allows diagnostic plugins such as `build-info`. Parsing
-  or composition failures stop the affected projection. Rust reports the
-  first projected validation error, not the full Java event list.
-  `filterSuppressions.removeUnused` requires Java validation via `--classpath`.
-- Closure metadata supports `includeNamespaces`, `includeBySelector` and
-  `rename`. Transforms use JSON ASTs; source locations and original literal syntax do not survive.
-  Projection expansion is limited to 100,000 traversal steps.
-- Shape filters check inherited traits before pruning mixins. If filtering
-  removes a required list or map target, Rust also removes the dependent
-  collection. Java `4a9450b` can leave a dangling target in this case.
-- Rust's `flattenAndRemoveMixins` requires a semantically valid intermediate
-  projection. Java `4a9450b` can flatten between excluding a union's only
-  member target and excluding the union. In Rust, flatten before either
-  exclusion or after both.
-- JAR inputs use `META-INF/smithy/manifest` only. Limits are 1 MiB for the
-  manifest, 64 MiB per model and 128 MiB of models per archive. Nested JARs
-  and empty JSON member `apply` entries are unsupported.
-
-## Development
-
-The [generation benchmarks](benchmark/README.md) compare OpenJDK, the GraalVM
-JVM, GraalVM Native Image and Rust. They include Smithplates HTTP client
-generation for Python, Rust and TypeScript.
-
-Use stable Rust with rustfmt and Clippy. From the workspace root:
-
-```sh
-cargo fmt --all
-cargo fmt --all --check
-cargo xtask code-search duplicates --base origin/main --threshold 1 --ignore-matches ignore-matches.txt --fail-on-match
-cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
-cargo test --locked --workspace --all-features --all-targets
-cargo test --locked --workspace --all-features --doc
-```
-
-See [AGENTS.md](AGENTS.md) for the contribution workflow.
-
-## Local code search
-
-From the workspace root:
-
-```sh
-cargo xtask code-search find "validate a Smithy identifier" --exclude-tests
-cargo xtask code-search semantic-similarity --symbol Extractor::record --module xtask::extract
-cargo xtask code-search duplicates --delta origin/main..HEAD --format json
-cargo xtask code-search semantic-similarity --delta HEAD~1..HEAD --threshold 0.75
-```
-
-`duplicates` compares Rust token structure without a model. It ignores
-formatting and comments, numbers identifiers in first-use order, and preserves
-keywords, delimiters, operators and literal spelling. A score of 1 means
-identical normalized tokens. Near matches use the Dice similarity of token
-triples. Renamed types and calls can look identical even when behavior differs.
-
-`semantic-similarity` compares functions using code embeddings. `find` embeds
-a description or snippet to search the working tree. The two embedding
-commands require [uv](https://docs.astral.sh/uv/) for local CPU inference.
-
-Both comparison modes scan all functions by default. Narrow the query sources:
-
-- `--delta A..B` compares the two commits directly, without checking them out.
-  Only functions added or changed in B are queries. Candidates include unchanged
-  functions in B, so a new copy of an old helper is discoverable. Deleted
-  functions, the working tree and the index are excluded.
-- `--base REV` instead compares the working tree to the merge base of `HEAD`
-  and `REV`. This includes staged, unstaged and nonignored untracked changes.
-- `--symbol NAME` selects one function. Combine with either revision option
-  to query it only if it changed. Use a unique bare name, `Type::method`,
-  a qualified symbol or the printed `path:line:column`.
-
-All three commands accept:
-
-- `--module xtask::extract`: limit both sources and candidates to a module
-  and its descendants. Names follow `crates/<package>/src`, conventional
-  Rust file paths and inline modules. Package hyphens become underscores.
-  These are search labels; custom `#[path]` mappings are not resolved.
-- `--exclude-tests`: skip modules named `tests`, `crates/integration-tests`
-  and functions under `#[test]` or simple `#[cfg(test)]` attributes in the
-  same file (file, inline module, trait, impl or function). No compound `cfg`
-  evaluation. `#[cfg(test)] mod support;` does not exclude `support.rs`.
-- `--threshold`: inclusive minimum score. Structural scores range from 0 to 1
-  (default cutoff 0.8). Cosine scores range from -1 to 1 (default no cutoff).
-- `--limit`: neighbors per query before mirrored pairs are removed (default 5).
-- `--format text|json`: JSON returns `candidate`, `score` and, for pairs,
-  `source`. Locations include file, one-based start line and column including attributes, module
-  and qualified symbol.
-
-The scanner reads UTF-8 Rust
-sources, including methods, nested functions and tests. It skips symlinks,
-reports and skips non-UTF-8 paths, and does not expand macros.
-
-For change detection, each function matches at most one identical function
-at the same file path in the earlier snapshot. The comparison includes attributes,
-comments and whitespace within the function span, inline module, simple
-owner name and test scope. Reordering functions is unchanged; extra copies
-count as changed. All functions in
-new, renamed or untracked files count as changed, as do those whose previous
-file was binary, non-UTF-8 or unparseable.
-
-CI checks new and changed functions, including tests, against every function
-in the tested revision. Existing pairs outside the diff do not block CI.
-PRs compare the base branch tip to the tested merge result. Pushes to `main`
-compare the previous tip to the new one. Tags check the tagged commit
-against its first parent.
-Near matches and embedding scores are advisory. Check contracts before reusing code.
-`duplicates --fail-on-match` prints results and exits with status 3 if any
-meet the selected threshold. Searches without this flag remain advisory.
-
-For an intentional exception, copy one fully qualified symbol from the output
-into [ignore-matches.txt](ignore-matches.txt), for example `xtask::extract::Extractor::record`.
-Use one name per line. `--ignore-matches FILE` excludes a function with
-that exact name from both sides before ranking. If a name matches multiple
-functions, the command reports the ambiguous name and fails. Blank lines,
-repeated names and stale entries have no effect. An unreadable file is an error.
-
-The first embedding search downloads Python dependencies and about 164 MB of pinned,
-checksum-verified [Jina model assets](https://huggingface.co/jinaai/jina-embeddings-v2-base-code/tree/516f4baf13dec4ddddda8631e019b5737c8bc250).
-Source and queries stay local. Each input is capped at 32,768 characters
-then 512 tokens. Model files and vectors are cached by revision and content
-under `$XDG_CACHE_HOME/rusty-smithy` (default `~/.cache/rusty-smithy`).
-Ordinary workspace tests require neither uv nor model downloads.
-Run `cargo test -p xtask -- --ignored` for the real-model retrieval check.
-
-## Linux CLI dry run
-
-From the workspace root on x86-64 GNU/Linux, build and check the stock CLI:
-
-```sh
-bash scripts/package-linux-cli.sh
-```
-
-The builder needs the workspace Rust toolchain, Bash, Python 3.11+, GNU
-coreutils and tar, gzip, binutils, `ldd` and `cmp`. Run in a disposable
-container with `chroot` permission or as a regular user with `unshare`
-and unprivileged user namespaces. The script builds with default features
-and `--release --locked`. An optional tag argument must match
-`scripts/release-tag.py`.
-
-The script verifies the archive, rejects a damaged copy and checks the
-extracted binary in a temporary root with only runtime libraries, `dd`
-and local fixtures. It checks `--version`, validates an imported shape
-and checks the JSON sent to `run::record`. No checkout, Rust tools or
-Java are needed there.
-
-The CI target is `x86_64-unknown-linux-gnu` on Debian 12 (glibc 2.36),
-with `/lib64/ld-linux-x86-64.so.2`, `libc.so.6` and `libgcc_s.so.1`.
-Use that builder for the supported baseline. Local builds can require a
-newer glibc. The log shows the compiler, builder glibc, highest referenced
-`GLIBC_*` symbol version and `ldd` output.
-
-Copy the `.tar.gz` and `.tar.gz.sha256` from `target/dist/` to an empty
-directory on the target. Use a trusted source for both files. The checksum
-detects corruption; it cannot authenticate the publisher. For version
-`0.1.0`, run there with a free install path:
-
-```sh
-set -eu
-name=rusty-smithy-v0.1.0-x86_64-unknown-linux-gnu
-sha256sum --check "$name.tar.gz.sha256"
-tar -xzf "$name.tar.gz"
-install -Dm755 "$name/rusty-smithy" "$HOME/.local/bin/rusty-smithy"
-"$HOME/.local/bin/rusty-smithy" --version
-```
-
-Add `$HOME/.local/bin` to `PATH` to use `rusty-smithy` by name. Remove
-the extracted directory and both archive files after installation.
-Uninstall with `rm "$HOME/.local/bin/rusty-smithy"`.
-
-## Forgejo releases
-
-Update `workspace.package.version` in `Cargo.toml` and regenerate `Cargo.lock`
-in a PR. From a clean checkout of the merged `main`, use Python 3.11+ to
-derive and push the release tag:
-
-```sh
-tag=$(python3 scripts/release-tag.py) && git tag "$tag" && git push origin "refs/tags/$tag"
-```
-
-CI stages and tests the Linux archive on PRs, manual runs, `main` and tag
-pushes. Only a push of `v<workspace.package.version>` can publish a Forgejo
-release with commit notes after all checks pass. CI does not upload the
-archive or checksum. Public distribution awaits the license and notice
-review in [#62](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues/62).
+Open [issues](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues)
+and pull requests on Forgejo. GitHub mirrors branches and tags.
