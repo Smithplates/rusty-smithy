@@ -33,7 +33,11 @@ PROBES = {
         "py_bindings/operation_bindings.py",
         "httpx/client_registry.txt",
     ),
-    "storage": ("sql_models/protocol.py.askama", "sql_repo/method.py.askama"),
+    "storage": (
+        "sql_models/protocol.py.askama",
+        "sql_repo/method.py.askama",
+        "sql_support/sqlite_transaction.py.askama",
+    ),
 }
 CRUD = {
     "Insert": "id: Integer",
@@ -297,9 +301,21 @@ def template_files(root):
     }
 
 
-def check_runtime_sources(host, smithplates, inputs, templates):
+def selected_probes(inputs):
     config = json.loads(inputs["smithy-build.json"])
     plugins = config["projections"]["public"]["plugins"]
+    for key, options in plugins.items():
+        alias = key.removeprefix("smithplates::")
+        python = options["python"]
+        for name in PROBES[alias]:
+            yield alias, name
+        if "server" in python.get("http", {}):
+            yield alias, "fastapi/app_factory.py"
+        if python.get("sql", {}).get("postgres", {}).get("enable"):
+            yield alias, "sql_support/postgres_transaction.py.askama"
+
+
+def check_runtime_sources(host, smithplates, inputs, templates, probes):
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         for name, data in templates.items():
@@ -307,15 +323,10 @@ def check_runtime_sources(host, smithplates, inputs, templates):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
         markers = {}
-        for key, options in plugins.items():
-            alias = key.removeprefix("smithplates::")
-            names = PROBES[alias]
-            if "server" in options["python"].get("http", {}):
-                names += ("fastapi/app_factory.py",)
-            for name in names:
-                marker = f"# {alias} {token_hex(16)}".encode()
-                (root / name).write_bytes(templates[name] + b"\n" + marker + b"\n")
-                markers[alias, name] = marker
+        for alias, name in probes:
+            marker = f"# {alias} {token_hex(16)}".encode()
+            (root / name).write_bytes(templates[name] + b"\n" + marker + b"\n")
+            markers[alias, name] = marker
         for mode, binary in (("adapter", None), ("stdin", smithplates)):
             files, _ = invoke(host, binary, inputs, None, root, silent_mode=mode)
             for (alias, page), marker in markers.items():
@@ -394,10 +405,15 @@ def main():
     if sources is not None:
         sources = sources.resolve(strict=True)
         templates = template_files(sources)
-        if not all(name in templates for pages in PROBES.values() for name in pages):
-            parser.error("--template-sources must point to rust/generator/templates")
+        probes = tuple(selected_probes(inputs))
+        missing = [name for _, name in probes if name not in templates]
+        if missing:
+            parser.error(
+                "--template-sources is missing selected template pages: "
+                + ", ".join(missing)
+            )
         sources_hash = digest(templates)
-        check_runtime_sources(host, smithplates, inputs, templates)
+        check_runtime_sources(host, smithplates, inputs, templates, probes)
         modes["adapter_external"] = (None, sources)
         modes["stdin_external"] = (smithplates, sources)
         warmups = 2

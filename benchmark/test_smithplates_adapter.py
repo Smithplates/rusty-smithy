@@ -1,9 +1,11 @@
 """Check the paired Rust host workloads without launching binaries."""
 
 import json
+import re
 import subprocess
 import sys
 import unittest
+from io import StringIO
 from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -98,12 +100,15 @@ class RuntimeSourceTests(unittest.TestCase):
             "py_models/structure.py": b"http",
             "py_bindings/operation_bindings.py": b"bindings",
             "httpx/client_registry.txt": b"registry",
+            "fastapi/app_factory.py": b"server",
             "sql_models/protocol.py.askama": b"sql",
             "sql_repo/method.py.askama": b"method",
+            "sql_support/sqlite_transaction.py.askama": b"sqlite support",
+            "sql_support/postgres_transaction.py.askama": b"postgres support",
         }
         for name, data in self.templates.items():
             path = self.root / name
-            path.parent.mkdir()
+            path.parent.mkdir(exist_ok=True)
             path.write_bytes(data)
         self.calls = []
         self.probes = []
@@ -117,14 +122,12 @@ class RuntimeSourceTests(unittest.TestCase):
     def settings(self, command):
         config = json.loads(Path(command[1]).read_bytes())
         plugins = config["projections"]["public"]["plugins"]
-        stdin = "run::client" in plugins
+        stdin = next(iter(plugins)).startswith("run::")
         roots = set()
-        for alias in ("client", "storage"):
+        for settings in plugins.values():
             if stdin:
-                path = plugins[f"run::{alias}"]["command"][2]
+                path = settings["command"][2]
                 settings = json.loads(Path(path).read_bytes())
-            else:
-                settings = plugins[f"smithplates::{alias}"]
             python = settings["python"]
             directory = python.get("templateSourcesDirectory")
             self.assertIs(
@@ -137,13 +140,16 @@ class RuntimeSourceTests(unittest.TestCase):
     def probe(self, mode, root, cwd):
         self.assertTrue(root.is_absolute())
         self.probes.append((mode, root))
-        for alias, names in adapter.PROBES.items():
-            for name in names:
-                if (mode, name) != self.ignore:
-                    marker = (root / name).read_bytes().splitlines()[-1]
-                    path = cwd / "out/public" / alias / "src" / name
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_bytes(marker)
+        for name, original in self.templates.items():
+            page = root / name
+            if not page.is_file() or (mode, name) == self.ignore:
+                continue
+            data = page.read_bytes()
+            if data != original:
+                alias = "storage" if name.startswith("sql_") else "client"
+                path = cwd / "out/public" / alias / "src" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data.splitlines()[-1])
 
     def measure(self, command, cwd, parent, *, env, **streams):
         mode, root = self.settings(command)
@@ -203,12 +209,53 @@ class RuntimeSourceTests(unittest.TestCase):
         ratios = report["median_ratios"]
         self.assertEqual(ratios["adapter/stdin"], {"wall_ns": (22 / 24 + 16 / 15) / 2})
 
-    def test_missing_sql_marker_in_stdin_stops_before_sampling(self):
-        self.ignore = ("stdin", "sql_models/protocol.py.askama")
-        with self.assertRaisesRegex(ValueError, "stdin.*sql_models/protocol"):
-            self.benchmark("--template-sources", str(self.root))
+    def test_ignored_selected_page_stops_before_sampling(self):
+        for page in self.templates:
+            for mode in ("adapter", "stdin"):
+                with self.subTest(page=page, mode=mode):
+                    self.ignore = (mode, page)
+                    message = f"{mode} ignored external template: {page}"
+                    with self.assertRaisesRegex(ValueError, re.escape(message)):
+                        self.benchmark(
+                            "--template-sources",
+                            str(self.root),
+                            "--workload",
+                            "combined",
+                        )
+                    self.assertFalse(self.probes[-1][1].exists())
         self.assertEqual(self.calls, [])
-        self.assertFalse(self.probes[-1][1].exists())
+
+    def test_missing_selected_pages_are_reported_before_running(self):
+        pages = ("fastapi/app_factory.py", "sql_support/postgres_transaction.py.askama")
+        for page in pages:
+            (self.root / page).unlink()
+        with (
+            patch.object(sys, "stderr", StringIO()) as stderr,
+            self.assertRaises(SystemExit) as error,
+        ):
+            self.benchmark(
+                "--template-sources", str(self.root), "--workload", "combined"
+            )
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("--template-sources", stderr.getvalue())
+        for page in pages:
+            self.assertIn(page, stderr.getvalue())
+        self.assertEqual(self.probes, [])
+        self.assertEqual(self.calls, [])
+
+    def test_only_selected_pages_are_required(self):
+        sql = {name for name in self.templates if name.startswith("sql_")}
+        http = self.templates.keys() - sql
+        catalog = self.templates.keys() - {
+            "fastapi/app_factory.py",
+            "sql_support/postgres_transaction.py.askama",
+        }
+        for workload, expected in (("catalog", catalog), ("http", http), ("sql", sql)):
+            with self.subTest(workload=workload):
+                inputs = adapter.inputs_for(workload)
+                self.assertEqual(
+                    {p for _, p in adapter.selected_probes(inputs)}, expected
+                )
 
     def test_probe_rejects_stderr_before_sampling(self):
         def noisy_probe(command, cwd, parent, **kwargs):
