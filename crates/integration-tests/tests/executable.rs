@@ -186,7 +186,47 @@ fn publishes_from_the_working_directory_without_placeholders() {
 #[test_case("collision", "case.txt"; "case collision")]
 fn rejects_invalid_staged_output(mode: &str, diagnostic: &str) {
     let root = tempfile::tempdir().unwrap();
-    assert_rejected_output(root.path(), mode, diagnostic);
+    assert_rejected_output(root.path(), &[mode], diagnostic);
+}
+
+#[test_case("Report.txt", "report.txt"; "file name")]
+#[test_case("nested/Report.txt", "nested/report.txt"; "nested file name")]
+#[test_case("nested/Reports/new.txt", "nested/reports/old.txt"; "nested directory name")]
+fn rejects_case_colliding_destination(staged: &str, existing: &str) {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("out/projected/check").join(existing);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "original").unwrap();
+
+    assert_rejected_output(root.path(), &["named", staged], "output collision");
+    assert_eq!(fs::read_to_string(path).unwrap(), "original");
+}
+
+#[test_case("COM¹.txt"; "com superscript one")]
+#[test_case("com².TXT"; "com superscript two")]
+#[test_case("COM³.txt"; "com superscript three")]
+#[test_case("LPT¹.txt"; "lpt superscript one")]
+#[test_case("LPT².txt"; "lpt superscript two")]
+#[test_case("lpt³.TXT"; "lpt superscript three")]
+fn rejects_superscript_device_name(staged: &str) {
+    let root = tempfile::tempdir().unwrap();
+    assert_rejected_output(root.path(), &["named", staged], "invalid output path");
+}
+
+#[test]
+fn replaces_exact_destination_on_rebuild() {
+    let root = tempfile::tempdir().unwrap();
+    let name = "Reports/COM⁴.txt";
+    let build = single_provider(root.path(), &["named", name]);
+    let artifact = root.path().join("out/projected/check");
+    let path = artifact.join(name);
+    drop(build.build().unwrap());
+    let original = fs::read(&path).unwrap();
+    fs::write(&path, "stale").unwrap();
+
+    let result = build.build().unwrap();
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert!(result.artifacts["projected"]["check"].contains(&path));
 }
 
 #[test]
@@ -199,7 +239,7 @@ fn rejects_linked_destination_before_publishing_other_files() {
     fs::write(external.join("untouched.txt"), "original").unwrap();
     symlink(&external, artifact.join("z-linked")).unwrap();
 
-    assert_rejected_output(root.path(), "destination-link", "z-linked");
+    assert_rejected_output(root.path(), &["destination-link"], "z-linked");
     assert_eq!(
         fs::read_to_string(external.join("untouched.txt")).unwrap(),
         "original"
@@ -214,9 +254,9 @@ fn single_provider(root: &Path, args: &[&str]) -> SmithyBuild {
     build
 }
 
-fn assert_rejected_output(root: &Path, mode: &str, diagnostic: &str) {
+fn assert_rejected_output(root: &Path, args: &[&str], diagnostic: &str) {
     let trace = root.join("trace.json");
-    let args = [mode, trace.to_str().unwrap(), "{settings}"];
+    let args = [args, &[trace.to_str().unwrap(), "{settings}"]].concat();
     let error = single_provider(root, &args).build().unwrap_err();
     assert!(error.contains("provider::check"), "{error}");
     assert!(error.to_ascii_lowercase().contains(diagnostic), "{error}");

@@ -53,10 +53,12 @@ destination trees free of concurrent writers.
 
 After a successful exit the adapter checks the entire staged tree and
 destination paths, buffering up to 128 MiB across at most 16,384 entries.
-Use UTF-8 names without control characters, Windows device names, trailing
-dots or spaces, or `\ / : * ? " < > |`. Sibling names must differ after
-lowercasing. Links, special files and file/directory conflicts fail the
-invocation. Empty directories produce no artifacts.
+Use UTF-8 names without control characters, Windows device names (including
+`COM¹`–`COM³` and `LPT¹`–`LPT³`), trailing dots or spaces, or `\ / : * ? " < > |`.
+At each level, staged names must differ after lowercasing. A staged name can
+match an existing destination sibling only with the same spelling. Links,
+special files and file/directory conflicts fail the invocation. Empty
+directories produce no artifacts.
 
 Process and validation failures publish nothing through `FileManifest`.
 Publication replaces regular files in path order. Each write uses a temporary

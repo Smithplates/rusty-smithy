@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -21,8 +21,8 @@ pub(super) fn is_portable(name: &str) -> bool {
         && !name.chars().any(char::is_control)
         && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         && !matches!(
-            stem.as_bytes(),
-            [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+            stem.strip_suffix(|digit| matches!(digit, '1'..='9' | '¹' | '²' | '³')),
+            Some("COM" | "LPT")
         )
 }
 
@@ -94,6 +94,27 @@ fn check_destination(path: &Path, directory: bool) -> io::Result<()> {
     }
 }
 
+fn check_destination_names(path: &Path, staged: &BTreeMap<String, String>) -> io::Result<()> {
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let existing = entry?.file_name();
+        if let Some(existing) = existing.to_str()
+            && let Some(name) = staged.get(&existing.to_lowercase())
+            && name != existing
+        {
+            return Err(io::Error::other(format!(
+                "output collision: {} differs in case from {existing}",
+                path.join(name).display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn collect(stage: &Path, base: &Path) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
     // Recheck roots after the provider has exited, before descending into either tree.
     for prefix in base.ancestors() {
@@ -107,7 +128,7 @@ fn collect(stage: &Path, base: &Path) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> 
     let mut files = BTreeMap::new();
     let mut pending = vec![PathBuf::new()];
     while let Some(directory) = pending.pop() {
-        let mut names = BTreeSet::new();
+        let mut names = BTreeMap::new();
         for entry in fs::read_dir(stage.join(&directory))? {
             let entry = entry?;
             count += 1;
@@ -121,10 +142,10 @@ fn collect(stage: &Path, base: &Path) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> 
             if !is_portable(&name) {
                 return Err(io::Error::other(format!("invalid output path: {name}")));
             }
-            if !names.insert(name.to_lowercase()) {
-                return Err(io::Error::other(format!("output collision: {name}")));
+            let relative = directory.join(&name);
+            if let Some(previous) = names.insert(name.to_lowercase(), name) {
+                return Err(io::Error::other(format!("output collision: {previous}")));
             }
-            let relative = directory.join(name);
             let metadata = entry.metadata()?;
             let destination = base.join(&relative);
             if is_directory(&metadata) {
@@ -143,6 +164,9 @@ fn collect(stage: &Path, base: &Path) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> 
                     .ok_or_else(|| io::Error::other("staged output exceeds 128 MiB"))?;
                 drop(files.insert(relative, bytes));
             }
+        }
+        if !names.is_empty() {
+            check_destination_names(&base.join(directory), &names)?;
         }
     }
     Ok(files)

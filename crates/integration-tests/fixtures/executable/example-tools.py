@@ -47,6 +47,14 @@ if mode == "implicit":
     assert not args
     sys.exit(0)
 
+if mode == "named":
+    name, *args = args
+    path = Path(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(model, encoding="utf-8")
+    if not args:
+        sys.exit(0)
+
 trace, settings = args
 if mode == "staged-file-link":
     Path("z-link").symlink_to("a-valid.txt")
@@ -68,7 +76,7 @@ elif mode == "destination-link":
     Path("z-linked").mkdir()
     Path("z-linked/untouched.txt").write_text("changed", encoding="utf-8")
 else:
-    assert mode == "exit"
+    assert mode in ("exit", "named")
 
 Path(trace).write_text(json.dumps([str(stage), settings]), encoding="utf-8")
 if mode == "exit":
