@@ -137,11 +137,38 @@ and unprivileged user namespaces. The script builds with default features
 and `--release --locked`. An optional tag argument must match
 `scripts/release-tag.py`.
 
-The script verifies the archive, rejects a damaged copy and checks the
-extracted binary in a temporary root with only runtime libraries, `dd`
-and local fixtures. It checks `--version`, validates an imported shape
-and checks the JSON sent to `run::record`. No checkout, Rust tools or
-Java are needed there.
+The script checks the native Rust host, verifies the archive checksum and
+rejects a damaged copy. It installs the extracted CLI and a local `dd`
+recorder under `/installed tools/` and `/plugin tools/` in a temporary
+root with only runtime libraries and local fixtures. It checks `--version`,
+validates an imported shape and checks the JSON sent to `run::record`.
+No checkout, Rust tools or Java are needed there.
+
+The packager checks execute permission, ELF class, machine and loader on
+both binaries. It looks for `record-<target>` by exact name. It rejects a
+missing GNU recorder when only the musl name exists, a renamed copy with
+a substituted musl loader, an invalid machine and a missing execute bit.
+Each error names the requested target and leaves no `build/` directory.
+These checks cover local packaging; `run::` still executes the configured
+command.
+
+### Native CLI and recorder coverage
+
+| Target | Dry-run evidence or reason deferred |
+| --- | --- |
+| `x86_64-unknown-linux-gnu` | Passed locally with Rust 1.100.1 and glibc 2.44 (`GLIBC_2.39` highest): checksum, isolated startup, all four rejections and generation through both paths with spaces. |
+| `aarch64-unknown-linux-gnu` | Deferred: no verified arm64 Linux runner and recorder pair. |
+| `aarch64-apple-darwin` | Deferred: no verified Apple silicon macOS runner and recorder pair. |
+| `x86_64-apple-darwin` | Deferred: no verified Intel macOS runner and recorder pair. |
+| `x86_64-pc-windows-msvc` | Deferred: no verified x64 Windows runner and MSVC fixture pair. |
+
+On 2026-12-27 the repository's `actions/runners` query returned `[]`.
+The [CI job](.forgejo/workflows/ci.yml) uses `docker` with `rust:1-bookworm`;
+[the previous dry run](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/pulls/63)
+verified Linux amd64. Require a native run with a matching executable
+before adding a target. Cross-compilation alone cannot verify startup.
+
+### Install the staged Linux CLI
 
 The CI target is `x86_64-unknown-linux-gnu` on Debian 12 (glibc 2.36),
 with `/lib64/ld-linux-x86-64.so.2`, `libc.so.6` and `libgcc_s.so.1`.

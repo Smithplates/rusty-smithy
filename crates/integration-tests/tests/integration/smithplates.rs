@@ -22,7 +22,9 @@ fn catalog(output: &Path, configure: impl FnOnce(&mut BuildConfig)) -> (SmithyBu
     configure(&mut config);
     let traits = import_traits(&mut config).unwrap();
     let mut build = SmithyBuild::new(config);
-    build.register_plugin(Smithplates);
+    build
+        .try_register_plugin("rusty-smithy-smithplates", Smithplates)
+        .unwrap();
     (build, traits)
 }
 

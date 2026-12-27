@@ -19,7 +19,7 @@ clone of the [repository](https://git.jacoby6000.com/JayKobe6k/rusty-smithy):
 ```sh
 git clone https://git.jacoby6000.com/JayKobe6k/rusty-smithy.git
 cd rusty-smithy
-git checkout --detach ac763b7620e75db72c865f8401ba07124dfe4f95
+git checkout --detach c581401f8e4078f40e8156871fadfc1d3755d462
 cargo install --locked --path crates/rusty-smithy-cli
 rusty-smithy --version
 ```
@@ -74,7 +74,8 @@ with your permissions. For untrusted models, limit validation time:
 
 - [Parse and assemble multiple files in Rust](docs/model.md) or
   [run a build in your application](docs/embedded.md).
-- [Look up CLI flags and build settings](docs/reference.md) or
+- [Look up CLI flags and build settings](docs/reference.md), check
+  [GitHub and Maven dependency support](docs/reference.md#dependency-requests) or
   [choose and run a plugin](docs/plugins.md).
 - Check [current Smithy support and Java differences](docs/semantics.md),
   [architecture](DESIGN.md) and the [historical delivery plan](PLAN.md).

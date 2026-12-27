@@ -1,6 +1,6 @@
 # Choose and run a build plugin
 
-Applies to `ac763b76`. Start with the [CLI installation](../README.md#install-from-source)
+Applies to `c581401f`. Start with the [CLI installation](../README.md#install-from-source)
 and [weather project](../README.md#build-your-first-model).
 
 | If you need… | Use |
@@ -122,8 +122,8 @@ configs without an artifact filter.
 ## Register a native Rust provider
 
 Link `rusty-smithy-build` in your executable. Implement `SmithyBuildPlugin`
-and register the provider before calling `build()`. Registration replaces
-any implementation with that name in this build. The stock CLI cannot
+and call `try_register_plugin` before `build()`. Supply a source label
+so that a name conflict identifies both providers. The stock CLI cannot
 discover a Rust implementation from the config alone.
 
 Start in `build-demo` from the [embedded build tutorial](embedded.md).
@@ -161,7 +161,7 @@ impl SmithyBuildPlugin for Inventory {
 fn main() -> Result<(), String> {
     let config = BuildConfig::load(Path::new("smithy-build.json"))?;
     let mut build = SmithyBuild::new(config);
-    build.register_plugin(Inventory);
+    build.try_register_plugin("inventory crate", Inventory)?;
     build.build()?;
     Ok(())
 }
@@ -173,6 +173,23 @@ Run the host and verify the shape ID in its inventory:
 cargo run
 grep -Fx 'example.places#City' build/smithy/source/inventory/shapes.txt
 ```
+
+### Registration and aliases
+
+Register a provider once by base name. Checked registration rejects invalid
+names and collisions, including a conflict with a built-in such as
+``duplicate plugin `model`: provided by `built-in` and `inventory crate` ``.
+`try_register_plugins` takes `(source, plugin)` pairs and rejects the entire
+batch on any error, including duplicates within the batch.
+For compatibility, `register_plugin` replaces an existing provider, even
+a built-in. A later checked registration identifies the replacement by Rust type.
+
+Configure `inventory::client` and `inventory::server` to run the same provider
+with separate settings and manifests. Ordering uses the full IDs. Reusing
+an output name in a projection fails during planning with
+``multiple plugins use artifact `client` ``.
+
+### Inside the plugin
 
 - `ctx.projected_document()?` borrows the projected `serde_json::Value`
   shared by aliases. `ctx.projected_json()?` returns compact JSON;
@@ -215,7 +232,9 @@ The following commands and provider names are illustrative.
    under `plugins` or `transforms`.
 3. Run `rusty-smithy build --classpath "$smithy_cli_cp" --resolve-maven`.
    A separate JVM resolves dependencies first. The CLI adds resolved JARs
-   to shared imports and the classpath before discovery.
+   to shared imports and the classpath before discovery. This flag only
+   authorizes Maven. [GitHub requests](reference.md#dependency-requests)
+   with dependencies fail before resolution.
 
 `SMITHY_MAVEN_CACHE` selects the cache. `SMITHY_MAVEN_REPOS` supplies
 pipe-separated repository URLs before configured repositories. Maven
@@ -224,7 +243,11 @@ Central is the default when neither source supplies repositories.
 ### Bridge and validation
 
 Discovery, transforms, projection validation and plugins share one JVM
-per registration. The five standard plugins stay native. Java validates
+per registration. The five standard plugins stay native. Discovery skips
+Java plugins with those names. For other names, Rust checks every provider
+class and rejects duplicates before installing any plugins, transforms or
+validators from that JVM. Recompile bridges that omit provider class names.
+Java validates
 each reconstructed projection before plugins run. A broken projection
 skips valid-only plugins, including native generators.
 

@@ -1,6 +1,6 @@
 # CLI and build configuration reference
 
-Applies to `ac763b76`. See [Install from source](../README.md#install-from-source),
+Applies to `c581401f`. See [Install from source](../README.md#install-from-source),
 [Build your first model](../README.md#build-your-first-model) and the
 [plugin guide](plugins.md).
 
@@ -35,7 +35,7 @@ Use `-h` or `--help` at the top level or after a command. Use
 | `-o, --output DIR` | Override `outputDirectory`. Defaults to `build/smithy` if neither is set. |
 | `--classpath PATHS` | Discover Java SPI providers and enable Java projection validation. |
 | `--bridge-classes DIR` | Load a precompiled `SmithyBridge.class` from a trusted directory. Requires `--classpath`. |
-| `--resolve-maven` | Resolve configured Maven dependencies as imports and add them to the provider classpath. Requires `--classpath`. |
+| `--resolve-maven` | Resolve configured Maven dependencies as imports and add them to the provider classpath. Requires `--classpath`. GitHub release resolution is unavailable. |
 
 ### Diagnostics
 
@@ -66,7 +66,8 @@ the examples) is independent of the Smithy IDL version.
 | `ignoreMissingPlugins` | `false`. Last supplied boolean wins. |
 | `projections` | Replace the entire definition by projection name. Add `source` if absent. |
 | `plugins` | Replace the entire settings object by full plugin ID. See [precedence](#plugin-precedence-and-selection). |
-| `maven.dependencies`, `maven.repositories` | Append coordinate strings and repository objects respectively. Resolve once after merging if there are dependencies. |
+| `maven.dependencies`, `maven.repositories` | Append coordinate strings and repository objects respectively. Resolution requires explicit opt-in. |
+| `github.dependencies`, `github.repositories` | Exact release coordinates and catalog selection. [Parsing only](#dependency-requests). |
 
 Relative `sources` and `imports`, including projection imports, start at
 the directory of the file declaring them. Relative `--config` paths,
@@ -85,9 +86,75 @@ means the invocation directory. Write `"\\${NAME}"` in JSON for a literal
 `${NAME}`. Separate adjacent substitutions: in `${A}${B}` the second
 expression stays literal.
 
-Nonempty `maven.dependencies` requires `build --classpath PATHS --resolve-maven`.
-For `validate` or an offline native build, use local `imports` instead.
-See [Java setup](plugins.md#use-java-providers).
+## Dependency requests
+
+Group dependencies and repositories under their provider in `smithy-build.json`.
+`maven` follows Java Smithy. `github` is a Rust extension for declaring exact
+release tags and selecting trusted catalogs. This example is for configuration
+inspection with `BuildConfig::load_with_requests`:
+
+```json
+{
+  "version": "1.0",
+  "maven": { "dependencies": ["example:model:1.0"] },
+  "github": {
+    "dependencies": ["owner/repo:v1.2.3", "team/generator:rust-v0.1.0"],
+    "repositories": [{ "id": "team", "repository": "team/catalog", "ref": "db" }]
+  }
+}
+```
+
+The [loader](../crates/rusty-smithy-build-config/src/lib.rs) returns the
+merged configuration and both requests without contacting either provider.
+Embedders must handle every dependency and obtain authorization before
+downloading or running code. `BuildConfig::load`, `load_many`,
+`load_with_resolver` and the CLI commands `validate` and `build` reject
+GitHub dependencies before Maven resolution or JVM startup.
+
+### Maven
+
+For `validate` or an offline native build, use local `imports`. With nonempty
+`maven.dependencies`, remove any GitHub dependencies and run
+`rusty-smithy build --classpath "$smithy_cli_cp" --resolve-maven` with the
+[required Java dependencies](plugins.md#resolve-maven-dependencies-explicitly).
+Resolution runs once after merging. The returned JARs become shared imports
+and can load executable providers. `--classpath` alone enables discovery
+without Maven resolution.
+
+### GitHub
+
+- `github.dependencies` appends in file order. Omitted and empty lists add
+  nothing. Repository names are case-insensitive. Repeating a coordinate keeps
+  its first spelling and position. Different tags for one repository conflict,
+  including case-only differences.
+- Use `owner/repo:tag`. Owners accept up to 39 ASCII letters and digits
+  separated by single hyphens. Repository names allow up to 100 ASCII letters,
+  digits, dots, underscores and hyphens. Omit the `.git` clone suffix.
+  Neither the owner nor the repository name before its first dot can be
+  `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9` or `LPT1`–`LPT9`, in any case.
+  This also applies to registry repositories.
+- Tags must match `[A-Za-z0-9][A-Za-z0-9._+-]*` within 255 bytes. URLs,
+  `latest`, ranges, `..`, trailing dots and `.lock` suffixes are rejected.
+  For example, `1.3+` and `rust-vX` are ranges; `1.2.3+build.x` and
+  `x-v1.2.3` are exact tags. Unknown GitHub and registry fields are errors.
+  Each file may contain only one `github` key. Keys inside it must also be
+  unique, including after environment expansion.
+- Omitting `github.repositories` everywhere selects the resolver default,
+  `Jacoby6000/rusty-smithy-plugin-registry` at `db`. Explicit lists replace
+  that default and append in file order. `[]` contributes no registries;
+  by itself it disables the default. Registry declarations alone request no
+  downloads.
+- Each registry needs an `id` and `repository`. IDs start with an ASCII
+  letter or digit and may also contain `.`, `_` and `-`. The case-sensitive
+  `ref` defaults to `db`. Refs allow slash-separated components using the
+  same character and Git naming rules as tags, up to 255 bytes total.
+  Identical entries coalesce. Reusing an ID with different casing,
+  repository or ref fails.
+
+In [rusty_smithy_build_config](../crates/rusty-smithy-build-config/src/github.rs),
+parse `owner/repo:tag` with `str::parse::<GitHubDependency>()`. Use
+`validate_github_coordinate(repository, tag)` for separate fields and
+`is_github_repository(repository)` for a catalog.
 
 ## Input discovery
 

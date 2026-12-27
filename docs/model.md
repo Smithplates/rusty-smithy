@@ -3,7 +3,7 @@
 Resolve the `city` member of `example.weather#Forecast` across two files, then
 round-trip the model through the Smithy JSON AST and print canonical IDL.
 
-Use Rust 1.100.1 and [check out revision `ac763b76`](../README.md#install-from-source)
+Use Rust 1.100.1 and [check out revision `c581401f`](../README.md#install-from-source)
 in a directory named `rusty-smithy`. Start in its parent directory.
 
 ## Create the project and inputs
@@ -36,6 +36,8 @@ SMITHY
 Save this as `Cargo.toml` in `model-demo`:
 
 ```toml
+[workspace]
+
 [package]
 name = "model-demo"
 version = "0.1.0"
