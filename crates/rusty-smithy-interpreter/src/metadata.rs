@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rusty_smithy_ast::{Document, MAX_NODE_DEPTH, Node, NodeKind, SpannedText, StatementKind};
 use rusty_smithy_parser::is_valid_number;
 
-use crate::{Declarations, Diagnostic, DiagnosticKind, Emit, Scope, SourceRange, shape_id};
+use crate::{Declarations, Diagnostic, DiagnosticKind, Emit, Model, Scope, SourceRange, shape_id};
 
 /// A resolved node in metadata or a trait application.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +78,17 @@ pub(super) fn assemble_metadata<E>(
                 // An invalid value cannot establish a definition or cause a conflict.
                 continue;
             };
+            check_event_rules(&key.value, &resolved, |index, kind| {
+                let span = match &value.kind {
+                    NodeKind::Array(items) => items.get(index).map(|item| &item.span),
+                    _ => None,
+                };
+                emit(Diagnostic {
+                    kind,
+                    primary: SourceRange::new(source, span.unwrap_or(&value.span)),
+                    related: None,
+                })
+            })?;
             match metadata.entry(key.value.as_str()) {
                 Entry::Vacant(entry) => {
                     let _ = entry.insert((resolved, source, &value.span));
@@ -99,6 +110,59 @@ pub(super) fn assemble_metadata<E>(
         .into_iter()
         .map(|(key, (value, _, _))| (key.to_owned(), value))
         .collect())
+}
+
+impl Model {
+    /// Check suppression and severity override metadata after projection transforms.
+    ///
+    /// # Errors
+    /// Returns the first malformed rule, including rules for other validators.
+    pub fn validate_event_rules(&self) -> Result<(), DiagnosticKind> {
+        for (key, value) in &self.metadata {
+            check_event_rules(key, value, |_, kind| Err(kind))?;
+        }
+        Ok(())
+    }
+}
+
+fn check_event_rules<E>(
+    key: &str,
+    value: &MetadataValue,
+    mut emit: impl FnMut(usize, DiagnosticKind) -> Result<(), E>,
+) -> Result<(), E> {
+    use MetadataValue::{Array, Object, String};
+
+    if !matches!(key, "suppressions" | "severityOverrides") {
+        return Ok(());
+    }
+    let invalid = |reason| DiagnosticKind::InvalidEventRule(key.into(), reason);
+    let Array(rules) = value else {
+        return emit(0, invalid("expected an array".into()));
+    };
+    if let Some(index) = rules.iter().position(|rule| !matches!(rule, Object(_))) {
+        return emit(
+            index,
+            invalid(format!("expected an object at index {index}")),
+        );
+    }
+    for (index, rule) in rules.iter().enumerate() {
+        let Object(fields) = rule else { continue };
+        let reason = if !matches!(fields.get("id"), Some(String(_))) {
+            "expected a string `id`"
+        } else if !matches!(fields.get("namespace"), Some(String(_))) {
+            "expected a string `namespace`"
+        } else if key == "suppressions" && !matches!(fields.get("reason"), None | Some(String(_))) {
+            "expected a string `reason`"
+        } else if key == "severityOverrides"
+            && !matches!(fields.get("severity"), Some(String(s)) if matches!(s.as_str(), "WARNING" | "DANGER"))
+        {
+            "expected `severity` to be WARNING or DANGER"
+        } else {
+            continue;
+        };
+        emit(index, invalid(format!("rule {index}: {reason}")))?;
+    }
+    Ok(())
 }
 
 impl MetadataValue {

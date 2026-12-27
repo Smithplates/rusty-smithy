@@ -49,10 +49,10 @@ fn operation(code: &str, invalid: bool) {
     );
 }
 
-#[test_case("metadata test = example#Missing", "", DiagnosticKind::UnknownMetadataTarget("example#Missing".into()); "unresolved metadata")]
-#[test_case("", "structure Bad { @required next: Bad }", DiagnosticKind::InvalidRecursion("example#Bad".into()); "required cycle")]
-#[test_case("", "union Bad {}", DiagnosticKind::EmptyUnion("example#Bad".into()); "empty union")]
-fn independent_redirect(metadata: &str, shape: &str, expected: DiagnosticKind) {
+#[test_case("metadata test = example#Missing", "", &DiagnosticKind::UnknownMetadataTarget("example#Missing".into()); "unresolved metadata")]
+#[test_case("", "structure Bad { @required next: Bad }", &DiagnosticKind::InvalidRecursion("example#Bad".into()); "required cycle")]
+#[test_case("", "union Bad {}", &DiagnosticKind::EmptyUnion("example#Bad".into()); "empty union")]
+fn independent_redirect(metadata: &str, shape: &str, expected: &DiagnosticKind) {
     let report = assemble(&format!(
         r#"$version: "2"
 {metadata}
@@ -64,7 +64,7 @@ namespace example
     let [other, redirect] = report.diagnostics.as_slice() else {
         panic!("{report:?}")
     };
-    assert_eq!(other.kind, expected);
+    assert_eq!(&other.kind, expected);
     assert_eq!(redirect.severity(), Severity::Danger);
     assert!(
         matches!(&redirect.kind, DiagnosticKind::HttpResponseCodeSemantics(event)
@@ -181,4 +181,30 @@ operation Read {{ output := {{ value: String }} }}
         expected,
         &code.to_string(),
     );
+}
+
+#[test_case("suppressions", r#"[{id:"HttpResponseCodeSemantics", namespace:"*", reason:false}]"#, "reason"; "boolean reason")]
+#[test_case("suppressions", r#"[{id:"HttpResponseCodeSemantics", namespace:"*"}, 1]"#, "object"; "trailing number after match")]
+#[test_case("suppressions", r#"[{id:"Other"}]"#, "namespace"; "unrelated rule missing namespace")]
+#[test_case("severityOverrides", "{}", "array"; "non array overrides")]
+#[test_case("severityOverrides", r#"[{id:1, namespace:"*", severity:"WARNING"}]"#, "id"; "numeric id")]
+#[test_case("severityOverrides", r#"[{id:"HttpResponseCodeSemantics", namespace:"*", severity:"ERROR"}]"#, "severity"; "unsupported severity")]
+fn malformed_metadata(key: &str, rules: &str, reason: &str) {
+    let report = assemble(&format!(
+        r#"$version: "2"
+metadata {key} = {rules}
+namespace example
+@http(method: "POST", uri: "/", code: 302) operation Read {{}}
+"#
+    ));
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert!(report.model.is_none());
+    assert_eq!(error.severity(), Severity::Error);
+    let DiagnosticKind::InvalidEventRule(name, message) = &error.kind else {
+        panic!("{error:?}")
+    };
+    assert_eq!(name, key);
+    assert!(message.contains(reason), "{message}");
 }

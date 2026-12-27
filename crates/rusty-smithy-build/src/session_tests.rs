@@ -233,6 +233,52 @@ operation Read {{}}
     assert!(!dir.path().join("out/source/model/model.json").exists());
 }
 
+#[test_case::test_case("suppressions", "reason", json!(false); "invalid reason")]
+#[test_case::test_case("severityOverrides", "severity", json!("NOTE"); "invalid severity despite suppression")]
+fn malformed_projected_rule_blocks_generation(
+    key: &'static str,
+    field: &'static str,
+    value: Value,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("model.smithy");
+    fs::write(
+        &source,
+        r#"$version: "2"
+metadata suppressions = [{id: "HttpResponseCodeSemantics", namespace: "*"}]
+namespace example
+@http(method: "POST", uri: "/", code: 302) operation Read {}
+"#,
+    )
+    .unwrap();
+    let mut settings = config(dir.path(), source);
+    drop(settings.plugins.insert("build-info".into(), json!({})));
+    settings
+        .projections
+        .get_mut("source")
+        .unwrap()
+        .transforms
+        .push(TransformConfig {
+            name: "breakRule".into(),
+            args: json!({}),
+        });
+    let mut build = SmithyBuild::new(settings);
+    build.register_transform("breakRule", move |ctx| {
+        let mut rule = ctx.model["metadata"]["suppressions"][0].clone();
+        rule[field] = value.clone();
+        ctx.model["metadata"][key] = json!([rule]);
+        Ok(Vec::new())
+    });
+    assert!(build.validate().is_ok());
+    let error = build.build().unwrap_err();
+    assert!(error.contains(key) && error.contains(field), "{error}");
+    let root = dir.path().join("out/source");
+    assert!(!root.join("model/model.json").exists());
+    let info = fs::read(root.join("build-info/smithy-build-info.json")).unwrap();
+    let report: Value = serde_json::from_slice(&info).unwrap();
+    assert_eq!(report["validationEvents"][0]["severity"], "ERROR");
+}
+
 #[test]
 fn reloads_same_size_source_edits_and_recovers_from_parse_errors() {
     let dir = tempfile::tempdir().unwrap();

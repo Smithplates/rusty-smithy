@@ -43,7 +43,7 @@ impl Diagnostic {
 }
 
 impl Model {
-    /// Check effective HTTP bindings after composition and trait validation.
+    /// Check effective HTTP bindings after trait validation and [`Self::validate_event_rules`].
     /// Suppressed events are omitted.
     pub fn http_response_code_events(&self) -> impl Iterator<Item = HttpResponseCodeEvent> {
         self.traits.iter().filter_map(|(target, traits)| {
