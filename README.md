@@ -477,6 +477,12 @@ Compatibility limits:
   manifest, 64 MiB per model and 128 MiB of models per archive. Nested JARs
   and empty JSON member `apply` entries are unsupported.
 
+## Dependency storage
+
+The [dependency cache library](crates/rusty-smithy-dependency-cache)
+stores project pins and revalidates local assets for offline replay.
+The CLI does not yet download GitHub release assets or ask for permission to run them.
+
 ## Development
 
 The [generation benchmarks](benchmark/README.md) compare OpenJDK, the GraalVM
