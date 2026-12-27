@@ -184,9 +184,35 @@ impl SmithyBuild {
         }
     }
 
+    /// Register one provider by its base name. `source` identifies it in diagnostics.
+    ///
+    /// # Errors
+    /// Rejects invalid names, artifact suffixes and conflicts with any registered plugin.
+    pub fn try_register_plugin(
+        &mut self,
+        source: impl Into<String>,
+        plugin: impl SmithyBuildPlugin + 'static,
+    ) -> Result<(), String> {
+        self.try_register_plugins([(source, plugin)])
+    }
+
+    /// Register a batch of `(source, plugin)` pairs together.
+    ///
+    /// # Errors
+    /// Returns the first invalid name or conflict, including duplicates within the
+    /// batch. No plugin in the batch is registered on error.
+    pub fn try_register_plugins<S: Into<String>, P: SmithyBuildPlugin + 'static>(
+        &mut self,
+        plugins: impl IntoIterator<Item = (S, P)>,
+    ) -> Result<(), String> {
+        self.registry.try_register(plugins)
+    }
+
     /// Register a plugin by name, replacing any previous implementation.
+    /// Use [`Self::try_register_plugin`] unless replacement is intentional.
     pub fn register_plugin(&mut self, plugin: impl SmithyBuildPlugin + 'static) {
-        self.registry.register(plugin);
+        self.registry
+            .replace(std::any::type_name_of_val(&plugin), plugin);
     }
 
     /// Register a transform by name. `apply` is expanded by the configuration layer.
