@@ -159,3 +159,29 @@ operation Read { input := { data: String } }
         DiagnosticKind::HttpResponseCodeSemantics(_)
     ));
 }
+
+#[test]
+fn empty_union_preserves_both_http_findings() {
+    let document = parse_document(
+        r#"$version: "2"
+namespace example
+@readonly @http(method: "GET", uri: "/", code: 302)
+operation Read { input := { data: String } }
+union Bad {}
+"#,
+    )
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("model", &document)]);
+    let [union, response, request] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert!(matches!(union.kind, DiagnosticKind::EmptyUnion(_)));
+    assert!(matches!(
+        response.kind,
+        DiagnosticKind::HttpResponseCodeSemantics(_)
+    ));
+    assert!(matches!(
+        request.kind,
+        DiagnosticKind::UnexpectedHttpPayload(_)
+    ));
+}

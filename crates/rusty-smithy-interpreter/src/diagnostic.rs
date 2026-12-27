@@ -311,6 +311,8 @@ pub enum DiagnosticKind {
     },
     /// Literal key with incompatible metadata values.
     MetadataConflict(String),
+    /// Malformed suppression or severity override metadata.
+    InvalidEventRule(String, String),
 }
 
 impl Diagnostic {
@@ -506,6 +508,7 @@ impl fmt::Display for DiagnosticKind {
                 write!(f, "{id} must repeat its target's default or use null")
             }
             Self::MetadataConflict(key) => write!(f, "metadata conflict for key `{key}`"),
+            Self::InvalidEventRule(key, reason) => write!(f, "invalid metadata `{key}`: {reason}"),
         }
     }
 }

@@ -54,8 +54,19 @@ pub(super) fn write_event(
     write!(f, "{id} on {target}: {message}")
 }
 
+impl Diagnostic {
+    pub(super) fn blocks_http_checks(&self) -> bool {
+        // Java runs ShapeRecursion and Union alongside HTTP validation.
+        self.severity() == Severity::Error
+            && !matches!(
+                self.kind,
+                DiagnosticKind::InvalidRecursion(_) | DiagnosticKind::EmptyUnion(_)
+            )
+    }
+}
+
 impl Model {
-    /// Check effective HTTP bindings after composition and trait validation.
+    /// Check effective HTTP bindings after trait validation and [`Self::validate_event_rules`].
     /// Suppressed events are omitted.
     pub fn http_response_code_events(&self) -> impl Iterator<Item = HttpResponseCodeEvent> {
         self.traits.iter().filter_map(|(target, traits)| {
@@ -115,6 +126,7 @@ impl Model {
     }
 
     /// Return unsuppressed `DANGER` findings for effective request bindings.
+    /// Run after trait validation and [`Self::validate_event_rules`].
     pub fn unexpected_payload_events(&self) -> impl Iterator<Item = UnexpectedPayloadEvent> {
         self.traits.iter().filter_map(|(target, traits)| {
             let Value::Object(http) = traits.get(HTTP)? else {
@@ -141,13 +153,13 @@ impl Model {
     }
 
     fn request_payload_message(&self, method: &str, input: &str) -> Option<String> {
-        let ResolvedShape::Structure(members) = self.shapes.get(input)? else {
+        let shape @ ResolvedShape::Structure(_) = self.shapes.get(input)? else {
             return None;
         };
         let mut document = Vec::new();
-        for member in members {
+        for (member, traits) in self.members_with_traits(input, shape) {
             let name = member.name.as_str();
-            if let Some(traits) = self.traits.get(&format!("{input}${name}")) {
+            if let Some(traits) = traits {
                 if [
                     "smithy.api#httpHeader",
                     "smithy.api#httpPrefixHeaders",
@@ -223,12 +235,11 @@ impl Model {
     }
 
     fn has_response_body(&self, output: &str) -> bool {
-        let Some(ResolvedShape::Structure(members)) = self.shapes.get(output) else {
+        let Some(shape @ ResolvedShape::Structure(_)) = self.shapes.get(output) else {
             return false;
         };
-        members.iter().any(|member| {
-            let id = format!("{output}${}", member.name);
-            self.traits.get(&id).is_none_or(|traits| {
+        self.members_with_traits(output, shape).any(|(_, traits)| {
+            traits.is_none_or(|traits| {
                 ![
                     "smithy.api#httpHeader",
                     "smithy.api#httpPrefixHeaders",
