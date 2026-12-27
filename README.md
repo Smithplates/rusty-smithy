@@ -295,6 +295,7 @@ relative to the invocation directory. Repeat `--config` to merge files.
 | `rusty-smithy-build-config` | Config parsing, environment substitution, projection traversal |
 | `rusty-smithy-build-transforms` | Built-in model transforms |
 | `rusty-smithy-build` | Model discovery, `SmithyBuild`, `SmithyBuildPlugin`, contexts, manifests and standard plugins |
+| `rusty-smithy-smithplates` | [Opt-in native Smithplates generator and runnable catalog example](crates/rusty-smithy-smithplates) |
 | `rusty-smithy-build-jvm` | [Opt-in Java SPI providers and Maven resolution](crates/rusty-smithy-build-jvm) |
 | `rusty-smithy-cli` | `validate` and `build` commands |
 
@@ -326,8 +327,11 @@ fn main() -> Result<(), String> {
 }
 ```
 
-Plugins can borrow the compact projected JSON with `ctx.projected_json()?`
-or the input before transforms with `ctx.original_json()?`. The build
+Use `ctx.projected_document()?` to borrow the projected Smithy AST as a
+`serde_json::Value` directly from the validated model. Use `ctx.warn(message)`
+to report a warning with the projection and plugin ID in `BuildResult`.
+For compact JSON text, use `ctx.projected_json()?` or, before transforms,
+`ctx.original_json()?`. The build
 validates and encodes each immutable model on first use. Aliases share the
 result; projection imports and transforms get separate models. Diagnostic
 plugins can read the invalid document from `ctx.invalid`. Plugins that never

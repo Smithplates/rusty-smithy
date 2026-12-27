@@ -5,13 +5,16 @@ use std::fmt::Write;
 use std::fs;
 
 use rusty_smithy_ast::{ShapeKind, SimpleType, StatementKind};
+use rusty_smithy_build as _;
 use rusty_smithy_interpreter::{
     DiagnosticKind, MetadataValue, Model, ModelVisitor, ResolvedMember, ResolvedShape, Traits,
     assemble, assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
+use rusty_smithy_smithplates as _;
 use serde_json as _;
+use tempfile as _;
 use test_case::test_case;
 
 const EXPECTED: &str = include_str!("../fixtures/aggregates/expected/model.json");

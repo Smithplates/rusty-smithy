@@ -3,13 +3,16 @@
 use std::fmt::Write as _;
 
 use rusty_smithy_ast::{Node, NodeKind, ShapeKind, StatementKind};
+use rusty_smithy_build as _;
 use rusty_smithy_interpreter::{
     DiagnosticKind as Kind, ENUM_VALUE, MetadataValue, Model, Severity, assemble,
     assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
+use rusty_smithy_smithplates as _;
 use serde_json as _;
+use tempfile as _;
 use test_case::test_case;
 
 const DATA: &str = include_str!("../fixtures/defaults/data.smithy");

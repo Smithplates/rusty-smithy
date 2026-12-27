@@ -1,0 +1,15 @@
+[package]
+name = "rusty-smithy-smithplates"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+rusty-smithy-build = { path = "../rusty-smithy-build" }
+serde_json = "1"
+smithplates = { git = "https://github.com/Jacoby6000/Smithplates.git", rev = "689ccbb8d7da0ed024e095c184ec2df99612adc8" }
+smithplates-traits = { git = "https://github.com/Jacoby6000/Smithplates.git", rev = "689ccbb8d7da0ed024e095c184ec2df99612adc8" }
+tempfile = "3"
+
+[lints]
+workspace = true

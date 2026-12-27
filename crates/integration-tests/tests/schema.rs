@@ -3,13 +3,16 @@
 use std::{collections::BTreeMap, fmt::Write};
 
 use rusty_smithy_ast::{MAX_NODE_DEPTH, Node, NodeKind, StatementKind};
+use rusty_smithy_build as _;
 use rusty_smithy_interpreter::{
     AssemblyReport, DiagnosticKind, MetadataValue, ResolvedShape, Severity, assemble,
     assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
+use rusty_smithy_smithplates as _;
 use serde_json as _;
+use tempfile as _;
 use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example.schema\n";

@@ -82,6 +82,7 @@ pub struct PluginContext<'a> {
     pub source_metadata: &'a BTreeSet<String>,
     /// Assembly warnings.
     pub warnings: &'a [String],
+    plugin_warnings: &'a mut Vec<String>,
     /// This plugin's output.
     pub manifest: &'a mut FileManifest,
     /// Shared output within this projection.
@@ -89,6 +90,30 @@ pub struct PluginContext<'a> {
 }
 
 impl<'a> PluginContext<'a> {
+    /// Report a non-fatal diagnostic in the build result.
+    pub fn warn(&mut self, message: &str) {
+        self.plugin_warnings.push(format!(
+            "projection {}: plugin {}: {message}",
+            self.projection_name, self.id
+        ));
+    }
+
+    /// Borrow the projected Smithy AST without encoding the model as text.
+    /// Plugins and aliases in this projection share one tree without prelude shapes.
+    ///
+    /// # Errors
+    /// Returns the projection or encoding error. Diagnostic plugins can
+    /// inspect the unvalidated document in [`Self::invalid`] instead.
+    pub fn projected_document(&self) -> Result<&'a Value, String> {
+        if let Some((error, _)) = self.invalid {
+            return Err(error.clone());
+        }
+        self.document
+            .get_or_init(|| self.projected.input.to_json_value())
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
     /// Compact JSON for the selected projection, without prelude shapes.
     ///
     /// # Errors
@@ -248,6 +273,7 @@ pub(super) fn execute(
     projection: Projection<'_>,
     plugins: &[Invocation<'_>],
     validators: &[Box<ProjectionValidator>],
+    plugin_warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<String, BTreeSet<PathBuf>>, String> {
     let Projection {
         invalid,
@@ -276,7 +302,7 @@ pub(super) fn execute(
     let mut shared = FileManifest::new(output, name, "shared")?;
     let mut outputs = BTreeMap::new();
     let mut failures = Vec::new();
-    // Keep the parsed tree only for this execution, even in a long-lived session.
+    // Keep the tree only for this execution, even in a long-lived session.
     let document = OnceLock::new();
     let error = invalid
         .map(|(error, _)| error)
@@ -315,6 +341,7 @@ pub(super) fn execute(
             source_ids: &original.source_ids,
             source_metadata: &original.source_metadata,
             warnings: &original.warnings,
+            plugin_warnings,
             manifest: &mut manifest,
             shared: &mut shared,
         };
