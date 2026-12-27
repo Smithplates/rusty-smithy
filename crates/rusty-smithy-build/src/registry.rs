@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use rusty_smithy_interpreter::Model;
-use serde_json::Value;
+use rusty_smithy_interpreter::{HttpResponseCodeEvent, Model, Severity};
+use serde_json::{Value, json};
 
 use crate::{
     FileManifest, ProjectionConfig, ProjectionValidation, ProjectionValidator, Snapshot,
@@ -82,6 +82,7 @@ pub struct PluginContext<'a> {
     pub source_metadata: &'a BTreeSet<String>,
     /// Assembly warnings.
     pub warnings: &'a [String],
+    pub(super) response_warnings: &'a BTreeMap<usize, HttpResponseCodeEvent>,
     plugin_warnings: &'a mut Vec<String>,
     /// This plugin's output.
     pub manifest: &'a mut FileManifest,
@@ -269,6 +270,40 @@ pub(super) struct Projection<'a> {
     pub output: &'a Path,
 }
 
+impl ProjectionValidation {
+    fn check_response_codes(&mut self, projection: Projection<'_>, warnings: &mut Vec<String>) {
+        let original = &projection.original.response_warnings;
+        // The JVM can supply the same finding with richer source information.
+        let provided: BTreeSet<_> = self
+            .events
+            .iter()
+            .filter(|e| e["id"] == HttpResponseCodeEvent::ID)
+            .filter_map(|e| e["shapeId"].as_str().map(str::to_owned))
+            .collect();
+        let mut record = |event: &HttpResponseCodeEvent| {
+            if !provided.contains(&event.target) {
+                self.events.push(json!({
+                    "id": HttpResponseCodeEvent::ID, "shapeId": event.target,
+                    "severity": event.severity.to_string(), "message": event.message
+                }));
+            }
+        };
+        if projection.config.transforms.is_empty() {
+            original.values().for_each(record);
+            return;
+        }
+        let prior: BTreeSet<_> = original.values().map(|e| (&e.target, &e.message)).collect();
+        for event in projection.snapshot.model().http_response_code_events() {
+            if event.severity == Severity::Danger {
+                let _ = self.error.get_or_insert_with(|| format!("DANGER: {event}"));
+            } else if !prior.contains(&(&event.target, &event.message)) {
+                warnings.push(format!("projection {}: WARNING: {event}", projection.name));
+            }
+            record(&event);
+        }
+    }
+}
+
 pub(super) fn execute(
     projection: Projection<'_>,
     plugins: &[Invocation<'_>],
@@ -298,6 +333,9 @@ pub(super) fn execute(
             validation.events.extend(result.events);
             validation.error = validation.error.or(result.error);
         }
+    }
+    if invalid.is_none() {
+        validation.check_response_codes(projection, plugin_warnings);
     }
     let mut shared = FileManifest::new(output, name, "shared")?;
     let mut outputs = BTreeMap::new();
@@ -341,6 +379,7 @@ pub(super) fn execute(
             source_ids: &original.source_ids,
             source_metadata: &original.source_metadata,
             warnings: &original.warnings,
+            response_warnings: &original.response_warnings,
             plugin_warnings,
             manifest: &mut manifest,
             shared: &mut shared,

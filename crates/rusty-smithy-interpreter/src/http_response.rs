@@ -1,0 +1,186 @@
+use std::fmt;
+
+use crate::{
+    Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue as Value, Model, ResolvedShape,
+    Severity, Traits, ValidationSources,
+};
+
+const HTTP: &str = "smithy.api#http";
+const HTTP_ERROR: &str = "smithy.api#httpError";
+
+/// A response-code finding on an effective operation or error structure.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct HttpResponseCodeEvent {
+    /// Absolute shape ID.
+    pub target: String,
+    /// Effective severity after applying model overrides.
+    pub severity: Severity,
+    /// Smithy validation message.
+    pub message: String,
+    trait_id: Option<&'static str>,
+}
+
+impl HttpResponseCodeEvent {
+    /// Smithy validator ID used in suppressions and build reports.
+    pub const ID: &str = "HttpResponseCodeSemantics";
+}
+
+impl fmt::Display for HttpResponseCodeEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} on {}: {}", Self::ID, self.target, self.message)
+    }
+}
+
+impl Model {
+    /// Check effective HTTP bindings after composition and trait validation.
+    /// Suppressed events are omitted.
+    pub fn http_response_code_events(&self) -> impl Iterator<Item = HttpResponseCodeEvent> {
+        self.traits.iter().filter_map(|(target, traits)| {
+            let (trait_id, message) = if let Some(Value::Object(http)) = traits.get(HTTP) {
+                // An omitted code defaults to 200.
+                let code = status_code(http.get("code")?)?;
+                let ResolvedShape::Operation(op) = self.shapes.get(target)? else {
+                    return None;
+                };
+                self.operation_response(code, &op.output)?
+            } else {
+                let code = status_code(traits.get(HTTP_ERROR)?)?;
+                let ResolvedShape::Structure(_) = self.shapes.get(target)? else {
+                    return None;
+                };
+                (Some(HTTP_ERROR), error_message(traits, code)?)
+            };
+            if matches!(traits.get("smithy.api#suppress"), Some(Value::Array(ids))
+                if ids.iter().any(is_response_code_id))
+                || self.response_rules("suppressions", target).next().is_some()
+            {
+                return None;
+            }
+            let severity = if trait_id.is_some()
+                || self.response_rules("severityOverrides", target).any(
+                    |rule| matches!(rule.get("severity"), Some(Value::String(s)) if s == "DANGER"),
+                ) {
+                Severity::Danger
+            } else {
+                Severity::Warning
+            };
+            Some(HttpResponseCodeEvent {
+                target: target.clone(),
+                severity,
+                message,
+                trait_id,
+            })
+        })
+    }
+
+    fn operation_response(
+        &self,
+        code: i32,
+        output: &str,
+    ) -> Option<(Option<&'static str>, String)> {
+        match code {
+            204 | 205 if self.has_response_body(output) => Some((
+                None,
+                format!(
+                    "The HTTP {code} status code does not allow a response body. To use this status code, \
+                 all output members need to be bound to @httpHeader, @httpPrefixHeaders, @httpResponseCode, etc."
+                ),
+            )),
+            200..=299 => None,
+            _ => Some((
+                Some(HTTP),
+                format!("Expected an `http` code in the 2xx range, but found {code}"),
+            )),
+        }
+    }
+
+    fn response_rules<'a>(
+        &'a self,
+        key: &str,
+        target: &'a str,
+    ) -> impl Iterator<Item = &'a Traits> {
+        let rules = match self.metadata.get(key) {
+            Some(Value::Array(rules)) => rules.as_slice(),
+            _ => &[],
+        };
+        let namespace = target.split_once('#').map(|(ns, _)| ns);
+        rules.iter().filter_map(move |rule| {
+            let Value::Object(fields) = rule else {
+                return None;
+            };
+            let Value::String(ns) = fields.get("namespace")? else {
+                return None;
+            };
+            (is_response_code_id(fields.get("id")?)
+                && (ns == "*" || Some(ns.as_str()) == namespace))
+                .then_some(fields)
+        })
+    }
+
+    fn has_response_body(&self, output: &str) -> bool {
+        let Some(ResolvedShape::Structure(members)) = self.shapes.get(output) else {
+            return false;
+        };
+        members.iter().any(|member| {
+            let id = format!("{output}${}", member.name);
+            self.traits.get(&id).is_none_or(|traits| {
+                ![
+                    "smithy.api#httpHeader",
+                    "smithy.api#httpPrefixHeaders",
+                    "smithy.api#httpResponseCode",
+                    "smithy.api#trailer",
+                ]
+                .iter()
+                .any(|id| traits.contains_key(*id))
+            })
+        })
+    }
+
+    pub(super) fn check_http_response_codes<E>(
+        &self,
+        declarations: &Declarations<'_>,
+        sources: &ValidationSources,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<(), E> {
+        for event in self.http_response_code_events() {
+            let primary = event
+                .trait_id
+                .and_then(|id| sources.origins.get(&event.target)?.get(id))
+                .map_or_else(
+                    || declarations[&event.target].name_range(),
+                    |site| site.location(None),
+                );
+            emit(Diagnostic {
+                kind: DiagnosticKind::HttpResponseCodeSemantics(event),
+                primary,
+                related: None,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn status_code(value: &Value) -> Option<i32> {
+    let Value::Number(number) = value else {
+        return None;
+    };
+    number.parse().ok()
+}
+
+fn error_message(traits: &Traits, code: i32) -> Option<String> {
+    let Value::String(error) = traits.get("smithy.api#error")? else {
+        return None;
+    };
+    let range = match error.as_str() {
+        "client" if !(400..500).contains(&code) => "4xx",
+        "server" if !(500..600).contains(&code) => "5xx",
+        _ => return None,
+    };
+    Some(format!(
+        "Expected an `httpError` code in the {range} range for a `{error}` error, but found {code}"
+    ))
+}
+
+fn is_response_code_id(value: &Value) -> bool {
+    matches!(value, Value::String(id) if id == HttpResponseCodeEvent::ID)
+}

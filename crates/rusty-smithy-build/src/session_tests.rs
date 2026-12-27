@@ -138,6 +138,101 @@ service Example { version: "1" }
     }
 }
 
+#[test_case::test_case(false; "assembly warning")]
+#[test_case::test_case(true; "provider supplies the same warning")]
+fn reports_one_http_response_warning(provider: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("model.smithy");
+    fs::write(
+        &source,
+        r#"$version: "2"
+namespace example
+@http(method: "POST", uri: "/", code: 205)
+operation Read { output := { data: String } }
+"#,
+    )
+    .unwrap();
+    let mut settings = config(dir.path(), source);
+    drop(settings.plugins.insert("build-info".into(), json!({})));
+    let mut build = SmithyBuild::new(settings);
+    if provider {
+        build.register_projection_validator(|_, _| {
+            Ok(crate::ProjectionValidation {
+                events: vec![
+                    json!({"id":"HttpResponseCodeSemantics", "shapeId":"example#Read",
+                "severity":"WARNING", "message":"provider detail"}),
+                ],
+                error: None,
+            })
+        });
+    }
+    let mut session = build.session();
+    let (_, warnings) = session.validate().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("WARNING: HttpResponseCodeSemantics on example#Read"));
+    let result = session.build().unwrap();
+    assert_eq!(result.warnings.len(), 1);
+    let info = fs::read(
+        dir.path()
+            .join("out/source/build-info/smithy-build-info.json"),
+    )
+    .unwrap();
+    let report: Value = serde_json::from_slice(&info).unwrap();
+    let events = report["validationEvents"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["severity"], "WARNING");
+    assert_eq!(events[0]["message"] == "provider detail", provider);
+}
+
+#[test_case::test_case(true; "source rejects redirect")]
+#[test_case::test_case(false; "projection removes suppression")]
+fn blocks_http_response_danger(at_source: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("model.smithy");
+    let suppress = if at_source {
+        ""
+    } else {
+        r#"@suppress(["HttpResponseCodeSemantics"])"#
+    };
+    fs::write(
+        &source,
+        format!(
+            r#"$version: "2"
+namespace example
+{suppress}
+@http(method: "POST", uri: "/", code: 302)
+operation Read {{}}
+"#
+        ),
+    )
+    .unwrap();
+    let mut settings = config(dir.path(), source);
+    settings
+        .projections
+        .get_mut("source")
+        .unwrap()
+        .transforms
+        .push(TransformConfig {
+            name: "excludeTraits".into(),
+            args: json!({"traits":["suppress"]}),
+        });
+    let mut build = SmithyBuild::new(settings);
+    build.register_projection_validator(|ast, _| {
+        assert!(ast.contains("example#Read"));
+        Ok(crate::ProjectionValidation::default())
+    });
+    let expected = "DANGER: HttpResponseCodeSemantics on example#Read";
+    if at_source {
+        assert!(build.validate().unwrap_err().contains(expected));
+    } else {
+        let (_, warnings) = build.validate().unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+    let error = build.build().unwrap_err();
+    assert!(error.contains(expected), "{error}");
+    assert!(!dir.path().join("out/source/model/model.json").exists());
+}
+
 #[test]
 fn reloads_same_size_source_edits_and_recovers_from_parse_errors() {
     let dir = tempfile::tempdir().unwrap();

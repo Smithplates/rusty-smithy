@@ -1,7 +1,7 @@
 use std::fmt;
 use std::ops::Range;
 
-use crate::{AssemblyError, Model};
+use crate::{AssemblyError, HttpResponseCodeEvent, Model};
 
 /// Outcome of validating all input documents.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,7 +13,7 @@ pub struct AssemblyReport {
 }
 
 /// Severity of a model validation event.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {
     /// Non-blocking in the collecting API.
     Warning,
@@ -66,6 +66,8 @@ pub struct Diagnostic {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DiagnosticKind {
+    /// An operation or error has an incompatible HTTP response code.
+    HttpResponseCodeSemantics(HttpResponseCodeEvent),
     /// Standalone documentation without an eligible declaration.
     DanglingDocumentation,
     /// Repeated declaration or collision involving a built-in or generated shape.
@@ -314,6 +316,7 @@ impl Diagnostic {
     #[must_use]
     pub fn severity(&self) -> Severity {
         match self.kind {
+            DiagnosticKind::HttpResponseCodeSemantics(ref event) => event.severity,
             DiagnosticKind::UnknownImport(_)
             | DiagnosticKind::UnknownTraitField(..)
             | DiagnosticKind::DanglingDocumentation
@@ -353,6 +356,7 @@ impl fmt::Display for DiagnosticKind {
     )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::HttpResponseCodeSemantics(event) => event.fmt(f),
             Self::InvalidTraitValue {
                 target,
                 trait_id: id,

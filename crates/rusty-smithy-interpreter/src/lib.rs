@@ -18,6 +18,7 @@ mod diagnostic;
 mod entity;
 mod enums;
 mod graph;
+mod http_response;
 mod indexes;
 mod metadata;
 mod mixins;
@@ -34,6 +35,7 @@ use shape_id::{Scope, is_member_id, resolve_relative_root, root_case_collision};
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
 pub use entity::{EntityRef, ResolvedResource, ResolvedService};
 pub use enums::{CheckedEnums, ENUM_VALUE, EnumValues, UNIT};
+pub use http_response::HttpResponseCodeEvent;
 pub use metadata::MetadataValue;
 pub use operation::ResolvedOperation;
 pub use schema::normalize_trait_value;
@@ -1212,26 +1214,30 @@ fn assemble_pass<'d, E>(
             Ok::<_, E>((case_conflicts, service))
         })?;
     let repair = service.as_deref().filter(|_| !blocked && errors == 1);
-    check_selectors_and_metadata(
+    finish_assembly(
         model,
         files,
         &declarations,
         &sources,
         (&invalid, &case_conflicts),
-        (repair, selectors_passed),
+        (repair, selectors_passed, !blocked && errors == 0),
         output,
     )
 }
 
-fn check_selectors_and_metadata<E>(
+fn finish_assembly<E>(
     mut model: Model,
     files: &[(&str, &Document)],
     declarations: &Declarations<'_>,
     sources: &ValidationSources,
     checks: (&selector::Rejected, &aggregate::MemberCaseConflicts<'_>),
-    (repair, selectors_passed): (Option<&str>, bool),
+    (repair, selectors_passed, mut valid): (Option<&str>, bool, bool),
     output: &mut Emit<'_, E>,
 ) -> Result<AssembledModel, E> {
+    let emit: &mut Emit<'_, E> = &mut |d| {
+        valid &= d.severity() == Severity::Warning;
+        output(d)
+    };
     let selectors_checked = if let Some(owner) = repair {
         // Metadata errors also block repair. Keep their diagnostics last.
         let mut metadata = Vec::new();
@@ -1243,22 +1249,19 @@ fn check_selectors_and_metadata<E>(
             .iter()
             .all(|d| d.severity() == Severity::Warning)
             .then_some(owner);
-        let _ = model.check_selectors(sources, declarations, checks, retry, false, output)?;
-        metadata.into_iter().try_for_each(output)?;
+        let _ = model.check_selectors(sources, declarations, checks, retry, false, emit)?;
+        metadata.into_iter().try_for_each(emit)?;
         false
     } else {
         // Selectors see shapes, traits and relationships, never file metadata.
-        let checked = model.check_selectors(
-            sources,
-            declarations,
-            checks,
-            None,
-            selectors_passed,
-            output,
-        )?;
-        model.metadata = metadata::assemble_metadata(files, declarations, output)?;
+        let checked =
+            model.check_selectors(sources, declarations, checks, None, selectors_passed, emit)?;
+        model.metadata = metadata::assemble_metadata(files, declarations, emit)?;
         checked
     };
+    if valid {
+        model.check_http_response_codes(declarations, sources, output)?;
+    }
     Ok(AssembledModel {
         model,
         selectors_checked,

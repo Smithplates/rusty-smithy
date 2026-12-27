@@ -1,0 +1,134 @@
+//! Smithy Java 4a9450b: `HttpResponseCodeSemanticsValidator` and `HttpBindingIndex`.
+
+use rusty_smithy_interpreter::{DiagnosticKind, Severity, assemble_with_diagnostics};
+use rusty_smithy_parser::parse_document;
+use test_case::test_case;
+
+fn check(source: &str, expected: Option<Severity>, message: &str) {
+    let document = parse_document(source).unwrap();
+    let report = assemble_with_diagnostics(&[("model.smithy", &document)]);
+    assert_eq!(
+        report.model.is_some(),
+        expected != Some(Severity::Danger),
+        "{report:?}"
+    );
+    if let Some(severity) = expected {
+        let [diagnostic] = report.diagnostics.as_slice() else {
+            panic!("{report:?}")
+        };
+        assert_eq!(diagnostic.severity(), severity);
+        let DiagnosticKind::HttpResponseCodeSemantics(event) = &diagnostic.kind else {
+            panic!("{diagnostic:?}");
+        };
+        assert_eq!(event.target, "example#Read");
+        assert!(event.message.contains(message), "{event}");
+    } else {
+        assert!(report.diagnostics.is_empty(), "{report:?}");
+    }
+}
+
+#[test_case("", false; "default")]
+#[test_case(", code: 199", true; "below success")]
+#[test_case(", code: 200", false; "first success")]
+#[test_case(", code: 299", false; "last success")]
+#[test_case(", code: 300", true; "above success")]
+#[test_case(", code: 302", true; "redirect")]
+fn operation(code: &str, invalid: bool) {
+    check(
+        &format!(
+            "$version: \"2\"\nnamespace example\n@readonly @http(method: \"GET\", uri: \"/\"{code})\noperation Read {{}}\n"
+        ),
+        invalid.then_some(Severity::Danger),
+        "Expected an `http` code in the 2xx range",
+    );
+}
+
+#[test_case("client", 399, true; "below client")]
+#[test_case("client", 400, false; "first client")]
+#[test_case("client", 499, false; "last client")]
+#[test_case("client", 500, true; "server code on client")]
+#[test_case("server", 499, true; "client code on server")]
+#[test_case("server", 500, false; "first server")]
+#[test_case("server", 599, false; "last server")]
+#[test_case("server", 600, true; "above server")]
+fn error_structure(kind: &str, code: u16, invalid: bool) {
+    check(
+        &format!(
+            "$version: \"2\"\nnamespace example\n@error(\"{kind}\") @httpError({code}) structure Read {{}}\n"
+        ),
+        invalid.then_some(Severity::Danger),
+        &format!("for a `{kind}` error, but found {code}"),
+    );
+}
+
+#[test_case(204, "", false; "no output")]
+#[test_case(205, "output := {}", false; "empty output")]
+#[test_case(204, "output := { value: String }", true; "document")]
+#[test_case(205, "output := { @httpPayload data: Blob }", true; "payload")]
+#[test_case(204, "output := { @httpHeader(\"Name\") name: String, @httpResponseCode status: Integer }", false; "headers and status")]
+#[test_case(205, "output := { @httpPrefixHeaders(\"X-\") tags: Tags }", false; "prefix headers")]
+#[test_case(205, "output: Output", true; "inherited document member")]
+#[test_case(204, "output: HeaderOnly", false; "inherited binding")]
+fn response_body(code: u16, output: &str, warn: bool) {
+    check(
+        &format!(
+            r#"$version: "2"
+namespace example
+map Tags {{ key: String, value: String }}
+@mixin structure Body {{ data: String }}
+structure Output with [Body] {{}}
+@mixin structure Headers {{ @httpHeader("X-Name") name: String }}
+structure HeaderOnly with [Headers] {{}}
+@readonly @http(method: "GET", uri: "/", code: {code})
+operation Read {{ {output} }}
+"#
+        ),
+        warn.then_some(Severity::Warning),
+        &format!("HTTP {code} status code does not allow a response body"),
+    );
+}
+
+#[test_case("@suppress([\"HttpResponseCodeSemantics\"])", false; "local")]
+#[test_case("@suppress([\"HttpResponseCodeSemantics.Other\"])", true; "other event")]
+#[test_case("", true; "unsuppressed")]
+fn applied_redirect(annotation: &str, invalid: bool) {
+    let shape = parse_document(&format!(
+        "$version: \"2\"\nnamespace example\n{annotation}\noperation Read {{}}\n"
+    ))
+    .unwrap();
+    let source =
+        "namespace other\napply example#Read @http(method: \"POST\", uri: \"/\", code: 302)\n";
+    let application = parse_document(source).unwrap();
+    let report = assemble_with_diagnostics(&[("shape", &shape), ("apply", &application)]);
+    assert_eq!(report.model.is_none(), invalid, "{report:?}");
+    if invalid {
+        let [event] = report.diagnostics.as_slice() else {
+            panic!("{report:?}")
+        };
+        assert_eq!(event.primary.source, "apply");
+        assert!(source[event.primary.span.clone()].contains("http"));
+        assert_eq!(event.severity(), Severity::Danger);
+    } else {
+        assert!(report.diagnostics.is_empty(), "{report:?}");
+    }
+}
+
+#[test_case("example", 302, None; "matching namespace")]
+#[test_case("*", 204, None; "wildcard precedes escalation")]
+#[test_case("example.other", 302, Some(Severity::Danger); "no namespace prefix match")]
+#[test_case("other", 205, Some(Severity::Danger); "escalate body warning")]
+fn metadata(namespace: &str, code: u16, expected: Option<Severity>) {
+    check(
+        &format!(
+            r#"$version: "2"
+metadata suppressions = [{{id: "HttpResponseCodeSemantics", namespace: "{namespace}"}}]
+metadata severityOverrides = [{{id: "HttpResponseCodeSemantics", namespace: "*", severity: "DANGER"}}]
+namespace example
+@http(method: "POST", uri: "/", code: {code})
+operation Read {{ output := {{ value: String }} }}
+"#
+        ),
+        expected,
+        &code.to_string(),
+    );
+}

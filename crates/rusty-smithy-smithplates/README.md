@@ -173,6 +173,7 @@ outputs on the preassembled projections, including invalid historical IDLs.
 
 The script assembles each original IDL with validation enabled and checks
 both host modes against raw stdin output from the preassembled projection.
-31 models produce matching files. One case must reject a path collision.
-23 historical models must fail validation without writing files. Java Smithy
-1.71.0 also rejects two response-code cases that this host accepts.
+29 models produce matching files. One case must reject a path collision.
+25 historical models must fail validation without writing files, including
+both static HTTP 302 operations. Preassembled generator replay still covers
+all 55 cases.

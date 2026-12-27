@@ -11,19 +11,69 @@ from smoke import compare
 from workloads import tree
 
 
+def expected_failures(name, validator, model):
+    if validator == "Target":
+        # The projected fixture retains every rejected scalar or union relationship.
+        shapes = json.loads(model)["shapes"]
+        failures = Counter()
+        for shape in shapes.values():
+            if shape["type"] != "operation":
+                continue
+            for role in ("input", "output"):
+                if role not in shape:
+                    continue
+                target = shape[role]["target"]
+                if target in ("smithy.api#String", "smithy.api#Boolean") or (
+                    shapes.get(target, {}).get("type") == "union"
+                ):
+                    failures[f"ERROR: invalid operation {role} target {target}"] += 1
+        return failures
+    if validator == "HttpResponseCodeSemantics":
+        operation = {
+            "http-fastapi-output-bindings-api": "GetAssetContent",
+            "http-fastapi-resource-custom-operations-api": "GetProjectAssetContent",
+        }[name]
+        message = (
+            f"DANGER: {validator} on example#{operation}: "
+            "Expected an `http` code in the 2xx range, but found 302"
+        )
+    elif validator == "TraitTarget":
+        trait, target = {
+            "http-fastapi-httpx-combined-api": ("uniqueItems", "Packages"),
+            "http-httpx-mixed-input-bindings-api": (
+                "timestampFormat",
+                "AssignShelfSkuInput$windows",
+            ),
+        }[name]
+        message = (
+            f"ERROR: trait smithy.api#{trait} cannot be applied to example#{target};"
+        )
+    elif validator is None:
+        message = "Duplicate resolved output path"
+    else:
+        raise ValueError(f"Unknown validator {validator}")
+    return Counter([message])
+
+
 def check(host, binary, root, key, validator, sources=None):
     language, name = key.split("/")
     fixture = root / "rust/target/fixtures" / key
     settings = fixture / "settings.json"
     model = root / "templates" / language / "tests" / name / "smithy"
     collision = name == "http-additional-templates-path-collision"
+    projected = (fixture / "model.json").read_bytes()
+    failures = (
+        expected_failures(name, validator, projected)
+        if validator or collision
+        else None
+    )
     with TemporaryDirectory() as temp:
         work = Path(temp).resolve()
         command = [str(binary), "--settings", str(settings)]
         result = subprocess.run(
             [*command, "--output", work / "reference"],
             cwd=root,
-            input=(fixture / "model.json").read_bytes(),
+            input=projected,
             capture_output=True,
         )
         reference = tree(work / "reference")
@@ -48,7 +98,7 @@ def check(host, binary, root, key, validator, sources=None):
             runtime = subprocess.run(
                 [*command, "--output", work / "runtime"],
                 cwd=root,
-                input=(fixture / "model.json").read_bytes(),
+                input=projected,
                 capture_output=True,
             )
             if (runtime.returncode, runtime.stdout, runtime.stderr) != (
@@ -81,20 +131,21 @@ def check(host, binary, root, key, validator, sources=None):
             )
             result = subprocess.run([host, build], cwd=root, capture_output=True)
             actual = tree(output)
-            if validator or collision:
-                message = {
-                    "TraitTarget": "cannot be applied to",
-                    "Target": "invalid operation",
-                    None: "Duplicate resolved output path",
-                }[validator]
+            if failures is not None:
+                stderr = result.stderr.decode()
+                blocking = stderr.count(": ERROR: ") + stderr.count(": DANGER: ")
                 if (
                     result.returncode
-                    and message in result.stderr.decode()
+                    and failures
+                    and all(
+                        stderr.count(msg) == count for msg, count in failures.items()
+                    )
+                    and (collision or blocking == failures.total())
                     and not actual
                 ):
                     continue
                 raise ValueError(
-                    f"{key} {mode}: expected {message}, got {result.stderr.decode()}"
+                    f"{key} {mode}: expected {failures} without output, got {stderr}"
                 )
             if result.returncode:
                 raise ValueError(f"{key} {mode}: {result.stderr.decode()}")
@@ -112,12 +163,10 @@ def main():
     parser.add_argument("--template-sources", type=Path)
     args = parser.parse_args()
     root = args.checkout.resolve(strict=True)
-    # The Rust host accepts the two HttpResponseCodeSemantics cases at this pin.
     invalid = {}
     for line in (root / "scripts/rust-java/invalid.txt").read_text().splitlines():
         key, validator = line.split()
-        if validator != "HttpResponseCodeSemantics":
-            invalid[key] = validator
+        invalid[key] = validator
     totals = Counter()
     for path in sorted((root / "templates").glob("*/tests/*/smithy")):
         key = f"{path.parents[2].name}/{path.parent.name}"
@@ -134,7 +183,7 @@ def main():
         print(status, key)
         totals[status] += 1
     print(dict(totals))
-    if totals != {"match": 31, "invalid": 23, "collision": 1}:
+    if totals != {"match": 29, "invalid": 25, "collision": 1}:
         raise ValueError("Unexpected fixture coverage")
 
 
