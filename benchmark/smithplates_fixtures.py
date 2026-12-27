@@ -11,7 +11,7 @@ from smoke import compare
 from workloads import tree
 
 
-def check(host, binary, root, key, validator):
+def check(host, binary, root, key, validator, sources=None):
     language, name = key.split("/")
     fixture = root / "rust/target/fixtures" / key
     settings = fixture / "settings.json"
@@ -37,8 +37,31 @@ def check(host, binary, root, key, validator):
         elif result.returncode or not reference:
             raise ValueError(f"{key}: reference failed: {result.stderr.decode()}")
 
+        options = json.loads(settings.read_bytes())
+        if sources is not None and language == "python":
+            options["python"].update(
+                enableExternalTemplates=True, templateSourcesDirectory=str(sources)
+            )
+            settings = work / "runtime.json"
+            settings.write_text(json.dumps(options))
+            command = [str(binary), "--settings", str(settings)]
+            runtime = subprocess.run(
+                [*command, "--output", work / "runtime"],
+                cwd=root,
+                input=(fixture / "model.json").read_bytes(),
+                capture_output=True,
+            )
+            if (runtime.returncode, runtime.stdout, runtime.stderr) != (
+                result.returncode,
+                result.stdout,
+                result.stderr,
+            ):
+                raise ValueError(
+                    f"{key}: runtime diagnostics differ: {runtime.stderr!r}"
+                )
+            compare(reference, tree(work / "runtime"))
         modes = {
-            "smithplates": json.loads(settings.read_bytes()),
+            "smithplates": options,
             "run": {"command": command},
         }
         for mode, config in modes.items():
@@ -86,6 +109,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("host", "smithplates", "checkout"):
         parser.add_argument(f"--{option}", required=True, type=Path)
+    parser.add_argument("--template-sources", type=Path)
     args = parser.parse_args()
     root = args.checkout.resolve(strict=True)
     # The Rust host accepts the two HttpResponseCodeSemantics cases at this pin.
@@ -98,7 +122,14 @@ def main():
     for path in sorted((root / "templates").glob("*/tests/*/smithy")):
         key = f"{path.parents[2].name}/{path.parent.name}"
         status = check(
-            args.host.resolve(), args.smithplates.resolve(), root, key, invalid.get(key)
+            args.host.resolve(),
+            args.smithplates.resolve(),
+            root,
+            key,
+            invalid.get(key),
+            args.template_sources.resolve(strict=True)
+            if args.template_sources
+            else None,
         )
         print(status, key)
         totals[status] += 1
