@@ -359,7 +359,7 @@ This permission covers Maven only.
 | `rusty-smithy-build-jvm` | [Opt-in Java SPI providers and Maven resolution](crates/rusty-smithy-build-jvm) |
 | `rusty-smithy-cli` | `validate` and `build` commands |
 
-Use `SmithyBuild::register_plugin` and `register_transform` to extend a
+Use `SmithyBuild::try_register_plugin` and `register_transform` to extend a
 build in Rust. For example, add `"inventory": {}` to `plugins` and register
 the provider in your own executable:
 
@@ -381,11 +381,24 @@ impl SmithyBuildPlugin for Inventory {
 fn main() -> Result<(), String> {
     let config = BuildConfig::load(Path::new("smithy-build.json"))?;
     let mut build = SmithyBuild::new(config);
-    build.register_plugin(Inventory);
+    build.try_register_plugin("inventory crate", Inventory)?;
     build.build()?;
     Ok(())
 }
 ```
+
+Register each provider once by base name. Supply a source label for errors
+such as ``duplicate plugin `model`: provided by `built-in` and `inventory crate` ``.
+`try_register_plugins` takes `(source, plugin)` pairs and rejects the whole
+batch on an invalid or duplicate name, including collisions within the batch.
+For compatibility, `register_plugin` still replaces any provider of the same
+name, including a built-in. Checked registrations identify those replacements
+by Rust type.
+
+Configure aliases such as `inventory::client` and `inventory::server` with
+separate settings. Ordering uses the full IDs. Each alias gets its own
+manifest. Reusing an output name in one projection fails during planning
+with ``multiple plugins use artifact `client` ``.
 
 Use `ctx.projected_document()?` to borrow the projected Smithy AST as a
 `serde_json::Value` directly from the validated model. Use `ctx.warn(message)`
