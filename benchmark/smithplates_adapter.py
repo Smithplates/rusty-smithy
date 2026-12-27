@@ -3,7 +3,6 @@
 import argparse
 import json
 import re
-import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 from secrets import token_hex
@@ -255,7 +254,6 @@ def invoke(
     cgroup,
     sources=None,
     *,
-    preflight=False,
     silent_mode=None,
 ):
     with TemporaryDirectory() as tmp:
@@ -282,17 +280,11 @@ def invoke(
         build.write_text(json.dumps(config))
         command = [str(host), str(build)]
         env = {"PATH": "", "TMPDIR": str(cwd)}
-        sample = {}
         with workload_streams(silent_mode) as streams:
-            if preflight:
-                subprocess.run(
-                    command, cwd=cwd, env=env, check=True, timeout=120, **streams
-                )
-            else:
-                wall, peak = measure(command, cwd, cgroup, env=env, **streams)
-                sample["wall_ns"] = wall
-                if peak is not None:
-                    sample["peak_bytes"] = peak
+            wall, peak = measure(command, cwd, cgroup, env=env, **streams)
+        sample = {"wall_ns": wall}
+        if peak is not None:
+            sample["peak_bytes"] = peak
         return tree(cwd / "out"), sample
 
 
@@ -325,9 +317,7 @@ def check_runtime_sources(host, smithplates, inputs, templates):
                 (root / name).write_bytes(templates[name] + b"\n" + marker + b"\n")
                 markers[alias, name] = marker
         for mode, binary in (("adapter", None), ("stdin", smithplates)):
-            files, _ = invoke(
-                host, binary, inputs, None, root, preflight=True, silent_mode=mode
-            )
+            files, _ = invoke(host, binary, inputs, None, root, silent_mode=mode)
             for (alias, page), marker in markers.items():
                 if not any(
                     name.startswith(f"public/{alias}/src/") and marker in data

@@ -108,7 +108,10 @@ class RuntimeSourceTests(unittest.TestCase):
         self.calls = []
         self.probes = []
         self.ignore = None
-        self.enterContext(patch.object(adapter.subprocess, "run", self.probe))
+        self.parent = self.root / "memory"
+        self.enterContext(
+            patch.object(adapter, "memory_parent", return_value=self.parent)
+        )
         self.enterContext(patch.object(adapter, "measure", self.measure))
 
     def settings(self, command):
@@ -131,10 +134,8 @@ class RuntimeSourceTests(unittest.TestCase):
         self.assertEqual(len(roots), 1)
         return "stdin" if stdin else "adapter", roots.pop()
 
-    def probe(self, command, *, cwd, **kwargs):
-        mode, root = self.settings(command)
+    def probe(self, mode, root, cwd):
         self.assertTrue(root.is_absolute())
-        self.assertNotEqual(root, self.root)
         self.probes.append((mode, root))
         for alias, names in adapter.PROBES.items():
             for name in names:
@@ -145,10 +146,16 @@ class RuntimeSourceTests(unittest.TestCase):
                     path.write_bytes(marker)
 
     def measure(self, command, cwd, parent, *, env, **streams):
-        self.assertEqual(set(streams), {"stdout", "stderr"} if self.probes else set())
         mode, root = self.settings(command)
+        if root is not None and root != self.root:
+            self.assertIsNone(parent)
+            self.assertEqual(set(streams), {"stdout", "stderr"})
+            self.probe(mode, root, cwd)
+            return 1000, None
+
+        self.assertEqual(parent, self.parent)
+        self.assertEqual(set(streams), {"stdout", "stderr"} if self.probes else set())
         if root is not None:
-            self.assertEqual(root, self.root)
             mode += "_external"
         self.calls.append(mode)
         paths = {
@@ -163,7 +170,7 @@ class RuntimeSourceTests(unittest.TestCase):
 
     def benchmark(self, *extra):
         argv = ["benchmark", "--host", __file__, "--smithplates", __file__]
-        argv.extend(["--time-only", "--samples", "4", *extra])
+        argv.extend(["--samples", "4", *extra])
         with patch.object(sys, "argv", argv), patch("builtins.print") as output:
             adapter.main()
         return json.loads(output.call_args.args[0])
@@ -204,12 +211,13 @@ class RuntimeSourceTests(unittest.TestCase):
         self.assertFalse(self.probes[-1][1].exists())
 
     def test_probe_rejects_stderr_before_sampling(self):
-        def noisy_probe(*args, **kwargs):
-            self.probe(*args, **kwargs)
+        def noisy_probe(command, cwd, parent, **kwargs):
+            result = self.measure(command, cwd, parent, **kwargs)
             kwargs["stderr"].write(b"warning")
+            return result
 
         with (
-            patch.object(adapter.subprocess, "run", noisy_probe),
+            patch.object(adapter, "measure", noisy_probe),
             self.assertRaisesRegex(ValueError, "adapter.*stderr.*warning"),
         ):
             self.benchmark("--template-sources", str(self.root))
@@ -218,7 +226,7 @@ class RuntimeSourceTests(unittest.TestCase):
     def test_bundled_warmup_rejects_stdout(self):
         def noisy(*args, **kwargs):
             result = self.measure(*args, **kwargs)
-            if self.calls[-1] == "stdin":
+            if self.calls and self.calls[-1] == "stdin":
                 kwargs["stdout"].write(b"\n")
             return result
 
@@ -243,17 +251,36 @@ class RuntimeSourceTests(unittest.TestCase):
             self.benchmark("--template-sources", str(self.root))
 
     def test_preserves_process_failure_and_diagnostics(self):
-        def fail(command, **kwargs):
+        def fail(command, cwd, parent, **kwargs):
             kwargs["stderr"].write(b"failed")
             raise subprocess.CalledProcessError(7, command)
 
         with (
-            patch.object(adapter.subprocess, "run", fail),
+            patch.object(adapter, "measure", fail),
             self.assertRaises(subprocess.CalledProcessError) as error,
         ):
             self.benchmark("--template-sources", str(self.root))
         self.assertEqual(error.exception.returncode, 7)
         self.assertIn("failed", error.exception.__notes__[0])
+
+    def test_stdin_probe_timeout_stops_before_sampling(self):
+        def time_out(command, cwd, parent, **kwargs):
+            result = self.measure(command, cwd, parent, **kwargs)
+            if self.probes[-1][0] == "stdin":
+                kwargs["stderr"].write(b"generator stalled")
+                raise subprocess.TimeoutExpired(command, 120)
+            return result
+
+        with (
+            patch.object(adapter, "measure", time_out),
+            self.assertRaises(subprocess.TimeoutExpired) as error,
+        ):
+            self.benchmark("--template-sources", str(self.root))
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.probes[-1][1].exists())
+        self.assertIn(
+            "stdin wrote to stderr: b'generator stalled'", error.exception.__notes__
+        )
 
     def test_rejects_source_changes_during_sampling(self):
         def change(*args, **kwargs):

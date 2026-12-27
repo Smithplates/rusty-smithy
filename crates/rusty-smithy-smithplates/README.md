@@ -151,7 +151,7 @@ The catalog used 48 measured rounds; each other workload used 16.
 
 At 1,000 operations, median peak memory went from 62.4 to 63.2 MiB
 in process and 78.7 to 79.5 MiB over stdin. A separate 12-round run
-measured 1.06× and 1.04× on this workload. Other jobs ran concurrently.
+measured 1.05× and 1.04× on this workload. Other jobs ran concurrently.
 Small differences varied with load, especially on the catalog. All five
 input and output hashes matched the earlier bundled runs.
 
