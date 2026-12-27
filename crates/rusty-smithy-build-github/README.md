@@ -47,8 +47,10 @@ size and expected digest. `downloads` holds the original `rusty-smithy.json`,
 all models and each distinct host executable. Other targets retain their
 declared hashes until fetched and verified on that host.
 
-The resolver checks the paginated release inventory before and after downloading.
-Only an absent metadata upload permits reading a regular root blob from the
+The resolver checks the paginated release inventory, Git tag object and
+peeled commit before and after downloading. It rejects a short page with
+forward or ambiguous pagination links. Only an absent metadata upload
+permits reading a regular root blob from the
 peeled tag. The resolver verifies GitHub's SHA-1 object ID over the Git blob
 header and original bytes. Pins and replay use SHA-256 for both metadata
 sources. A broken upload fails. Manifest JSON has no comments, environment
@@ -57,8 +59,9 @@ substitution or duplicate keys.
 Limits: 8 MiB per API JSON response or package record, 256 KiB for metadata,
 1,000 release assets, 256 MiB per selected payload and 512 MiB of payloads
 per call. The HTTPS transport allows two retries for transient failures and
-two redirects with a 60-second timeout per request. It returns HTTP 403 and
-429 immediately so the caller can defer the operation. Only binary downloads may redirect to
+two redirects with a 60-second timeout per request. HTTP 403, 429 and
+non-200 responses carrying `Retry-After` stop the operation immediately.
+Only binary downloads may redirect to
 `release-assets.githubusercontent.com` or `objects.githubusercontent.com`.
 Only `api.github.com` receives the bearer token.
 
@@ -68,6 +71,6 @@ to retrieve original files by digest. Supply the exact filename map to
 metadata without network access. An offline snapshot cannot detect subsequent
 withdrawals. Project-controlled pins never authorize code.
 
-The [v1 contract](https://github.com/Jacoby6000/rusty-smithy-plugin-registry/tree/af5abb5b8b98462e424e75a1e272607395e78afe)
+The [v1 contract](https://github.com/Jacoby6000/rusty-smithy-plugin-registry/tree/e80954ce8aa51b2dfc8636f82498badb5398a29c)
 defines the schemas and semantic checks. `fixtures/` preserves its
 `examples/package.json` and `examples/rusty-smithy.json` byte for byte.

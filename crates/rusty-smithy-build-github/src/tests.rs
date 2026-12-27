@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::Cursor;
 
@@ -12,6 +12,7 @@ const MANIFEST: &[u8] = include_bytes!("../fixtures/rusty-smithy.json");
 const ROOT: &str = "https://api.github.com/repos/example/tools";
 const RELEASE: &str = "/releases/tags/tools-v1.2.3";
 const FILES: &str = "/releases/200/assets?per_page=100&page=1";
+const TAG_REF: &str = "/git/ref/tags/tools-v1.2.3";
 const META: &str = "/releases/assets/300";
 const HOST: &str = "x86_64-unknown-linux-gnu";
 const REQUEST: ReleaseRequest<'_> = ReleaseRequest {
@@ -32,6 +33,9 @@ fn reviewed(package: &ReviewedPackage) -> ReleaseRequest<'_> {
 struct Fixture {
     routes: BTreeMap<String, Value>,
     after_downloads: BTreeMap<String, Value>,
+    page_headers: HeaderMap,
+    recheck_headers: Option<HeaderMap>,
+    ref_reads: Cell<usize>,
     bytes: BTreeMap<String, Vec<u8>>,
     downloads: RefCell<Vec<String>>,
 }
@@ -60,8 +64,15 @@ impl Fixture {
                     "published_at":"2026-01-02T00:00:00Z","tag_name":REQUEST.tag,"assets":[]}),
                 ),
                 (FILES.into(), files),
+                (
+                    TAG_REF.into(),
+                    json!({"ref":format!("refs/tags/{}",REQUEST.tag),"object":{"type":"commit","sha":"b".repeat(40)}}),
+                ),
             ]),
             after_downloads: BTreeMap::new(),
+            page_headers: HeaderMap::new(),
+            recheck_headers: None,
+            ref_reads: Cell::new(0),
             bytes: BTreeMap::from([
                 (META.into(), MANIFEST.to_vec()),
                 ("/releases/assets/301".into(), b"example model\n".to_vec()),
@@ -92,6 +103,18 @@ impl Fixture {
 impl Transport for Fixture {
     fn get(&self, url: &str, accept: &str) -> Result<Response, String> {
         let path = url.strip_prefix(ROOT).expect("unexpected repository");
+        if path == TAG_REF {
+            self.ref_reads.set(self.ref_reads.get() + 1);
+        }
+        let headers = if path == FILES {
+            self.recheck_headers
+                .as_ref()
+                .filter(|_| !self.downloads.borrow().is_empty())
+                .unwrap_or(&self.page_headers)
+                .clone()
+        } else {
+            HeaderMap::new()
+        };
         let changed = self
             .after_downloads
             .get(path)
@@ -114,7 +137,7 @@ impl Transport for Fixture {
         };
         Ok(Response {
             status: 200,
-            location: None,
+            headers,
             body: Box::new(Cursor::new(data)),
         })
     }
@@ -126,6 +149,7 @@ fn reviewed_shared_executable_and_model_replay() {
     let request = reviewed(&package);
     let fixture = Fixture::new();
     let result = resolve(&fixture, request).unwrap();
+    assert_eq!(fixture.ref_reads.get(), 2);
     assert_eq!(result.pin.assets.len(), 3);
     assert_eq!(result.downloads[METADATA], MANIFEST);
     assert_eq!(
@@ -163,7 +187,7 @@ fn tagged_fixture(raw: Vec<u8>) -> Fixture {
     // git hash-object fixtures/rusty-smithy.json
     let blob = "96cc8403c04d621cf6a5356572782b5a56b762ff";
     fixture.routes.extend([
-        (format!("/git/ref/tags/{}",REQUEST.tag),json!({"ref":format!("refs/tags/{}",REQUEST.tag),"object":{"type":"tag","sha":tag}})),
+        (TAG_REF.into(),json!({"ref":format!("refs/tags/{}",REQUEST.tag),"object":{"type":"tag","sha":tag}})),
         (format!("/git/tags/{tag}"),json!({"sha":tag,"object":{"type":"commit","sha":commit}})),
         (format!("/git/commits/{commit}"),json!({"sha":commit,"tree":{"sha":tree}})),
         (format!("/git/trees/{tree}"),json!({"sha":tree,"truncated":false,
@@ -182,6 +206,7 @@ fn exact_annotated_tag_fallback() {
     *metadata = json!({"commit":commit,"size":MANIFEST.len(),"sha256":metadata["sha256"]});
     let package = parse_package(&serde_json::to_vec(&record).unwrap()).unwrap();
     let result = resolve(&fixture, reviewed(&package)).unwrap();
+    assert_eq!(fixture.ref_reads.get(), 2);
     assert!(matches!(result.pin.metadata,Metadata::Tagged{commit:c,..} if c == commit));
 }
 
@@ -213,16 +238,72 @@ fn detects_replaced_asset_after_downloads() {
     assert_eq!(fixture.downloads.borrow().len(), 3);
 }
 
-#[test]
-fn detects_moved_tag_after_downloads() {
+#[test_case(true, true; "tagged metadata changed tip same commit")]
+#[test_case(false, true; "uploaded metadata changed tip same commit")]
+#[test_case(true, false; "tagged metadata same tip changed commit")]
+#[test_case(false, false; "uploaded metadata same tip changed commit")]
+fn detects_moved_tag_after_downloads(tagged: bool, change_tip: bool) {
     let mut fixture = tagged_fixture(MANIFEST.to_vec());
-    let path = format!("/git/ref/tags/{}", REQUEST.tag);
+    if !tagged {
+        fixture.files().push(row(METADATA, 300, MANIFEST.len()));
+    }
+    let path = if change_tip {
+        TAG_REF.into()
+    } else {
+        format!("/git/tags/{}", "a".repeat(40))
+    };
     let mut changed = fixture.routes[&path].clone();
-    changed["object"] = json!({"type":"commit","sha":"e".repeat(40)});
+    let commit = if change_tip { "b" } else { "e" };
+    changed["object"] = json!({"type":"commit","sha":commit.repeat(40)});
     fixture.after_downloads = BTreeMap::from([(path, changed)]);
     assert_eq!(
         resolve(&fixture, REQUEST).unwrap_err(),
-        "GitHub tag moved during resolution"
+        "GitHub release changed during resolution"
+    );
+    assert_eq!(fixture.downloads.borrow().len(), 3);
+}
+
+fn links(values: &[&str]) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for value in values {
+        let _ = headers.append("lInK", value.parse().unwrap());
+    }
+    headers
+}
+
+#[test_case(&["<other>; rel=\"next\""]; "next")]
+#[test_case(&["<first>; rel=first, <https://example.org/>; rel=next"]; "combined next")]
+#[test_case(&["<other>; rel=next", "<first>; rel=first"]; "next before first")]
+#[test_case(&["<first>; rel=first", "<other>; ReL = \"NeXt\""]; "next after first")]
+#[test_case(&["<other>; rel=last"]; "last")]
+#[test_case(&["<other>; rel=\"prev next\""]; "multiple relations")]
+#[test_case(&["<other>; rel=prev,"]; "trailing comma")]
+#[test_case(&["<>; rel=first"]; "empty target")]
+#[test_case(&["<other>; rel=prev; rel=next"]; "extra parameter")]
+#[test_case(&[""]; "empty field")]
+fn incomplete_short_page_blocks_tag_fallback(values: &[&str]) {
+    let mut fixture = tagged_fixture(MANIFEST.to_vec());
+    fixture.page_headers = links(values);
+    assert_eq!(
+        resolve(&fixture, REQUEST).unwrap_err(),
+        "incomplete GitHub asset list"
+    );
+    assert!(fixture.downloads.borrow().is_empty());
+}
+
+#[test]
+fn accepts_only_back_links_on_both_snapshots() {
+    let mut fixture = Fixture::new();
+    fixture.page_headers = links(&[
+        "<a,b>; REL = \"PreV\", <first>; rel=first",
+        "<other>; rel=prev",
+    ]);
+    assert!(resolve(&fixture, REQUEST).is_ok());
+    fixture.recheck_headers = Some(links(&["<first>; rel=first", "<other>; rel=next"]));
+    fixture.downloads.borrow_mut().clear();
+    assert_eq!(
+        resolve(&fixture, REQUEST).unwrap_err(),
+        "incomplete GitHub asset list"
     );
     assert_eq!(fixture.downloads.borrow().len(), 3);
 }
@@ -230,6 +311,7 @@ fn detects_moved_tag_after_downloads() {
 #[test]
 fn second_page_prevents_fallback() {
     let mut fixture = Fixture::new();
+    fixture.page_headers = links(&["<https://example.org/>; rel=next"]);
     let upload = fixture.files().remove(0);
     fixture
         .files()

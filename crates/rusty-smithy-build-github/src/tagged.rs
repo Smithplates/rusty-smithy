@@ -3,18 +3,12 @@ use sha1::{Digest, Sha1};
 
 use crate::{MAX_METADATA, METADATA, Transport, api, is_hex, transport::fetch};
 
-/// Resolve the exact release tag and read its root manifest if the commit matches the pin.
+/// Read the root manifest at the commit from the release snapshot.
 pub(crate) fn metadata(
     transport: &impl Transport,
     root: &str,
-    tag: &str,
-    expected: Option<&str>,
-) -> Result<(String, Vec<u8>), String> {
-    let commit = resolve_commit(transport, root, tag)?;
-    if expected.is_some_and(|pin| pin != commit) {
-        return Err("tag does not match the reviewed commit".into());
-    }
-
+    commit: &str,
+) -> Result<Vec<u8>, String> {
     let revision = api(transport, &format!("{root}/git/commits/{commit}"))?;
     if revision["sha"] != commit {
         return Err("unexpected commit SHA".into());
@@ -42,7 +36,7 @@ pub(crate) fn metadata(
     if hex::encode(object) != blob {
         return Err("metadata Git blob identity mismatch".into());
     }
-    Ok((commit, raw))
+    Ok(raw)
 }
 
 fn object_sha(object: &Value) -> Result<&str, String> {
@@ -52,22 +46,24 @@ fn object_sha(object: &Value) -> Result<&str, String> {
         .ok_or_else(|| "invalid Git object SHA".into())
 }
 
-pub(crate) fn resolve_commit(
+/// Return the tag ref's tip and its peeled commit.
+pub(crate) fn resolve_tag(
     transport: &impl Transport,
     root: &str,
     tag: &str,
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     // Only '+' needs escaping in a validated registry tag.
     let encoded = tag.replace('+', "%2B");
     let mut reference = api(transport, &format!("{root}/git/ref/tags/{encoded}"))?;
     if reference["ref"] != format!("refs/tags/{tag}") {
         return Err("unexpected Git tag".into());
     }
+    let tip = object_sha(&reference["object"])?.to_owned();
     for _ in 0..8 {
         let object = &reference["object"];
         let sha = object_sha(object)?;
         match object["type"].as_str() {
-            Some("commit") => return Ok(sha.to_owned()),
+            Some("commit") => return Ok((tip, sha.to_owned())),
             Some("tag") => {
                 let annotated = api(transport, &format!("{root}/git/tags/{sha}"))?;
                 if annotated["sha"] != sha {

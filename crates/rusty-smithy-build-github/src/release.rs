@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusty_smithy_build_config::validate_github_coordinate;
 use serde_json::Value;
+use ureq::http::header::LINK;
 
 use crate::{
     AssetEvidence, Dependency, MAX_METADATA, METADATA, Manifest, Metadata, ReleasePin,
-    ReviewedRelease, Status, Transport, api,
+    ReviewedRelease, Status, Transport, api, api_with_headers,
     records::{asset_url, digest, is_timestamp},
     tagged,
     transport::fetch,
@@ -207,6 +208,43 @@ fn positive_id(row: &Value) -> Result<u64, String> {
         .ok_or_else(|| "invalid GitHub ID".into())
 }
 
+// Only accept GitHub's backwards pagination links. Targets may contain commas.
+fn has_only_back_links(mut value: &str) -> bool {
+    loop {
+        let Some((target, rest)) = value
+            .trim_ascii_start()
+            .strip_prefix('<')
+            .and_then(|s| s.split_once('>'))
+        else {
+            return false;
+        };
+        if target.is_empty() || target.contains('<') {
+            return false;
+        }
+        let Some((key, relations)) = rest
+            .trim_ascii_start()
+            .strip_prefix(';')
+            .and_then(|s| s.split_once('='))
+        else {
+            return false;
+        };
+        let mut parts = relations.splitn(2, ',');
+        let relation = parts.next().unwrap_or_default().trim_ascii();
+        if !key.trim_ascii().eq_ignore_ascii_case("rel")
+            || !matches!(
+                relation.to_ascii_lowercase().as_str(),
+                "prev" | "first" | "\"prev\"" | "\"first\""
+            )
+        {
+            return false;
+        }
+        let Some(next) = parts.next() else {
+            return true;
+        };
+        value = next;
+    }
+}
+
 fn inventory(
     transport: &impl Transport,
     repo: &str,
@@ -215,7 +253,7 @@ fn inventory(
     let mut uploads = BTreeMap::new();
     let mut ids = BTreeSet::new();
     for page in 1..=11 {
-        let rows = api(
+        let (rows, headers) = api_with_headers(
             transport,
             &format!("{release_url}/assets?per_page=100&page={page}"),
         )?;
@@ -234,6 +272,13 @@ fn inventory(
             }
         }
         if rows.len() < 100 {
+            if !headers
+                .get_all(LINK)
+                .iter()
+                .all(|link| link.to_str().is_ok_and(has_only_back_links))
+            {
+                return Err("incomplete GitHub asset list".into());
+            }
             return Ok(uploads);
         }
     }
@@ -246,6 +291,8 @@ struct Snapshot {
     repository_id: u64,
     release_id: u64,
     published_at: String,
+    tip: String,
+    commit: String,
     uploads: BTreeMap<String, Upload>,
 }
 
@@ -285,6 +332,7 @@ fn snapshot(
     {
         return Err("expected the exact published release".into());
     }
+    let (tip, commit) = tagged::resolve_tag(transport, &root, request.tag)?;
     let mut uploads = inventory(transport, repository, &url)?;
     let mut seen = BTreeSet::new();
     for asset in release["assets"]
@@ -305,6 +353,8 @@ fn snapshot(
         repository_id,
         release_id,
         published_at: published_at.into(),
+        tip,
+        commit,
         uploads,
     })
 }
@@ -313,7 +363,6 @@ impl Snapshot {
     fn metadata(
         &self,
         transport: &impl Transport,
-        tag: &str,
         reviewed: Option<&ReleasePin>,
     ) -> Result<(Metadata, Vec<u8>), String> {
         let expected = reviewed.map(|p| &p.metadata);
@@ -339,18 +388,20 @@ impl Snapshot {
             }
             Ok((Metadata::Uploaded(evidence), raw))
         } else {
-            let expected = match expected {
+            match expected {
                 Some(Metadata::Uploaded(_)) => {
                     return Err("missing reviewed metadata upload".into());
                 }
-                Some(Metadata::Tagged { commit, .. }) => Some(commit.as_str()),
-                None => None,
-            };
+                Some(Metadata::Tagged { commit, .. }) if *commit != self.commit => {
+                    return Err("tag does not match the reviewed commit".into());
+                }
+                _ => {}
+            }
             let root = format!("https://api.github.com/repos/{}", self.repository);
-            let (commit, raw) = tagged::metadata(transport, &root, tag, expected)?;
+            let raw = tagged::metadata(transport, &root, &self.commit)?;
             Ok((
                 Metadata::Tagged {
-                    commit,
+                    commit: self.commit.clone(),
                     size: raw.len() as u64,
                     sha256: digest(&raw),
                 },
@@ -375,7 +426,7 @@ pub fn resolve(
 ) -> Result<VerifiedRelease, String> {
     let reviewed = request.reviewed()?;
     let source = snapshot(transport, request, reviewed)?;
-    let (metadata, raw) = source.metadata(transport, request.tag, reviewed)?;
+    let (metadata, raw) = source.metadata(transport, reviewed)?;
     let manifest = Manifest::parse(&raw)?;
     let mut assets = Vec::new();
     for (name, sha) in manifest.advertised(&source.repository)? {
@@ -403,12 +454,6 @@ pub fn resolve(
     }
     if snapshot(transport, request, reviewed)? != source {
         return Err("GitHub release changed during resolution".into());
-    }
-    if let Metadata::Tagged { commit, .. } = &pin.metadata {
-        let root = format!("https://api.github.com/repos/{}", pin.repository);
-        if tagged::resolve_commit(transport, &root, request.tag)? != *commit {
-            return Err("GitHub tag moved during resolution".into());
-        }
     }
     Ok(VerifiedRelease { pin, downloads })
 }

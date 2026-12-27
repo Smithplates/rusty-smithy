@@ -13,6 +13,7 @@ pub use records::{
 };
 pub use release::{ReleaseRequest, ReleaseTrust, VerifiedRelease, resolve};
 pub use transport::{GitHub, Response, Transport};
+pub use ureq::http::HeaderMap;
 
 use manifest::is_hex;
 
@@ -22,8 +23,17 @@ const MAX_METADATA: u64 = 256 * 1024;
 const MAX_JSON: u64 = 8 * 1024 * 1024;
 
 fn api(transport: &impl Transport, url: &str) -> Result<serde_json::Value, String> {
-    let bytes = transport::fetch(transport, url, "application/vnd.github+json", MAX_JSON)?;
-    json::parse(&bytes).map_err(|_| "invalid GitHub JSON".into())
+    api_with_headers(transport, url).map(|(value, _)| value)
+}
+
+fn api_with_headers(
+    transport: &impl Transport,
+    url: &str,
+) -> Result<(serde_json::Value, HeaderMap), String> {
+    let (bytes, headers) =
+        transport::fetch_with_headers(transport, url, "application/vnd.github+json", MAX_JSON)?;
+    let value = json::parse(&bytes).map_err(|_| "invalid GitHub JSON")?;
+    Ok((value, headers))
 }
 
 #[cfg(test)]

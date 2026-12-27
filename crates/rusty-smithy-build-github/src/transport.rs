@@ -2,8 +2,11 @@ use std::fmt;
 use std::io::Read;
 use std::time::Duration;
 
-use ureq::http::Request;
-use ureq::http::header::{ACCEPT, AUTHORIZATION, HeaderValue, LOCATION};
+use ureq::http::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, HeaderName, HeaderValue, LOCATION,
+    RETRY_AFTER, TRANSFER_ENCODING,
+};
+use ureq::http::{HeaderMap, Request};
 use url::Url;
 
 const DOWNLOAD: &str = "application/octet-stream";
@@ -23,8 +26,8 @@ pub trait Transport {
 pub struct Response {
     /// HTTP status code.
     pub status: u16,
-    /// Redirect target. May contain a signed download URL.
-    pub location: Option<String>,
+    /// All response fields, including repeated values and potentially signed URLs.
+    pub headers: HeaderMap,
     /// Untrusted bytes. Enforce the byte limit while reading.
     pub body: Box<dyn Read>,
 }
@@ -116,14 +119,11 @@ impl Transport for GitHub {
             .agent
             .run(self.request(url, accept)?)
             .map_err(|_| "GitHub request failed")?;
+        let (parts, body) = response.into_parts();
         Ok(Response {
-            status: response.status().as_u16(),
-            location: response
-                .headers()
-                .get(LOCATION)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned),
-            body: Box::new(response.into_body().into_reader()),
+            status: parts.status.as_u16(),
+            headers: parts.headers,
+            body: Box::new(body.into_reader()),
         })
     }
 }
@@ -134,6 +134,46 @@ pub(crate) fn fetch(
     accept: &str,
     limit: u64,
 ) -> Result<Vec<u8>, String> {
+    fetch_with_headers(transport, url, accept, limit).map(|(bytes, _)| bytes)
+}
+
+fn single_header(headers: &HeaderMap, name: HeaderName) -> Result<Option<&str>, String> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next();
+    if values.next().is_some() {
+        return Err("ambiguous GitHub response header".into());
+    }
+    first
+        .map(HeaderValue::to_str)
+        .transpose()
+        .map_err(|_| "invalid GitHub response header".into())
+}
+
+fn content_length(headers: &HeaderMap, limit: u64) -> Result<Option<u64>, String> {
+    let length = single_header(headers, CONTENT_LENGTH)?;
+    if single_header(headers, TRANSFER_ENCODING)?
+        .is_some_and(|v| length.is_some() || !v.eq_ignore_ascii_case("chunked"))
+        || single_header(headers, CONTENT_ENCODING)?
+            .is_some_and(|v| !v.eq_ignore_ascii_case("identity"))
+    {
+        return Err("unexpected GitHub response encoding".into());
+    }
+    length
+        .map(|s| {
+            s.parse::<u64>()
+                .ok()
+                .filter(|n| *n <= limit && s.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or_else(|| "invalid or excessive Content-Length".to_owned())
+        })
+        .transpose()
+}
+
+pub(crate) fn fetch_with_headers(
+    transport: &impl Transport,
+    url: &str,
+    accept: &str,
+    limit: u64,
+) -> Result<(Vec<u8>, HeaderMap), String> {
     if destination(url, accept) != Some(Destination::Api) {
         return Err("untrusted GitHub API URL".into());
     }
@@ -143,28 +183,43 @@ pub(crate) fn fetch(
     loop {
         let failure = match transport.get(&current, accept) {
             Ok(Response {
-                status: 200, body, ..
+                status: 200,
+                body,
+                headers,
             }) => {
+                let length = content_length(&headers, limit)?;
                 let mut bytes = Vec::new();
                 match body.take(limit.saturating_add(1)).read_to_end(&mut bytes) {
                     Ok(_) if bytes.len() as u64 > limit => {
                         return Err("GitHub response exceeds size limit".into());
                     }
-                    Ok(_) => return Ok(bytes),
+                    Ok(_) if length.is_some_and(|n| n != bytes.len() as u64) => {
+                        return Err("GitHub response disagrees with Content-Length".into());
+                    }
+                    Ok(_) => return Ok((bytes, headers)),
                     Err(_) => "failed to read GitHub response".to_owned(),
                 }
             }
+            Ok(response) if response.headers.contains_key(RETRY_AFTER) => {
+                return Err(format!(
+                    "GitHub returned HTTP {} with Retry-After",
+                    response.status
+                ));
+            }
             Ok(Response {
                 status: 301 | 302 | 303 | 307 | 308,
-                location,
+                headers,
                 ..
             }) => {
                 if redirects == MAX_REDIRECTS {
                     return Err("too many GitHub redirects".into());
                 }
-                current = location
-                    .filter(|next| destination(next, accept) == Some(Destination::Asset))
-                    .ok_or("untrusted GitHub redirect")?;
+                single_header(&headers, LOCATION)?
+                    .filter(|next| {
+                        !next.contains(',') && destination(next, accept) == Some(Destination::Asset)
+                    })
+                    .ok_or("untrusted GitHub redirect")?
+                    .clone_into(&mut current);
                 redirects += 1;
                 continue;
             }
@@ -217,9 +272,13 @@ mod tests {
     }
 
     fn response(status: u16, location: Option<&str>) -> Response {
+        let mut headers = HeaderMap::new();
+        if let Some(url) = location {
+            assert!(headers.insert(LOCATION, url.parse().unwrap()).is_none());
+        }
         Response {
             status,
-            location: location.map(str::to_owned),
+            headers,
             body: Box::new(&b"data"[..]),
         }
     }
@@ -299,6 +358,7 @@ mod tests {
     #[test_case(DOWNLOAD, Some("/relative"); "relative")]
     #[test_case(DOWNLOAD, Some("http://objects.githubusercontent.com/x"); "insecure")]
     #[test_case(DOWNLOAD, Some("https://raw.githubusercontent.com/x"); "unrelated CDN")]
+    #[test_case(DOWNLOAD, Some("https://objects.githubusercontent.com/x,https://example.org"); "combined locations")]
     #[test_case(DOWNLOAD, Some("https://objects.githubusercontent.com.evil.example/x?sig=secret"); "spoofed CDN")]
     #[test_case(DOWNLOAD, Some("https://secret@release-assets.githubusercontent.com/x"); "embedded credentials")]
     fn rejects_unsafe_redirects(accept: &str, location: Option<&str>) {
@@ -322,6 +382,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rejects_multiple_locations() {
+        let mut reply = response(302, Some(CDN));
+        assert!(
+            reply
+                .headers
+                .append(LOCATION, HeaderValue::from_static(OBJECTS))
+        );
+        let script = script([(API, Ok(reply))]);
+        assert_eq!(
+            fetch(&script, API, DOWNLOAD, 4).unwrap_err(),
+            "ambiguous GitHub response header"
+        );
+    }
+
+    #[test_case(CONTENT_LENGTH,"5","disagrees"; "short body")]
+    #[test_case(CONTENT_LENGTH,"+4","invalid"; "signed length")]
+    #[test_case(CONTENT_LENGTH,"7","excessive"; "oversized length")]
+    #[test_case(CONTENT_ENCODING,"gzip","encoding"; "transformed content")]
+    #[test_case(TRANSFER_ENCODING,"gzip","encoding"; "transformed transfer")]
+    fn rejects_inconsistent_framing(name: HeaderName, value: &'static str, reason: &str) {
+        let mut reply = response(200, None);
+        assert!(
+            reply
+                .headers
+                .insert(name, HeaderValue::from_static(value))
+                .is_none()
+        );
+        let script = script([(API, Ok(reply))]);
+        assert!(
+            fetch(&script, API, DOWNLOAD, 6)
+                .unwrap_err()
+                .contains(reason)
+        );
+    }
+
     #[test_case(408; "timeout")]
     #[test_case(503; "unavailable")]
     fn retries_transient_status(status: u16) {
@@ -341,6 +437,23 @@ mod tests {
         assert_eq!(
             fetch(&script, API, JSON, 4).unwrap_err(),
             format!("GitHub returned HTTP {status}")
+        );
+    }
+
+    #[test_case(503, None; "transient status")]
+    #[test_case(302, Some(CDN); "signed redirect")]
+    fn retry_after_stops_before_another_request(status: u16, location: Option<&str>) {
+        let mut reply = response(status, location);
+        assert!(
+            reply
+                .headers
+                .insert("retry-after", HeaderValue::from_static("60"))
+                .is_none()
+        );
+        let script = script([(API, Ok(reply))]);
+        assert_eq!(
+            fetch(&script, API, DOWNLOAD, 4).unwrap_err(),
+            format!("GitHub returned HTTP {status} with Retry-After")
         );
     }
 
