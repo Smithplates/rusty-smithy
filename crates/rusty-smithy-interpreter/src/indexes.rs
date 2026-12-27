@@ -10,7 +10,8 @@ use crate::{
     metadata::parse_exact_decimal_i32,
 };
 
-pub(super) const IDX: &str = "smithy.protocols#idx";
+/// Absolute trait ID represented by Smithy 2.1 member index shorthand.
+pub const IDX: &str = "smithy.protocols#idx";
 pub(super) const INDEXED: &str = "smithy.protocols#indexed";
 const HEADER: &str = "smithy.api#eventHeader";
 const PAYLOAD: &str = "smithy.api#eventPayload";

@@ -1,0 +1,178 @@
+//! Decide once per shape: every reference must agree on the same declaration.
+
+use std::collections::{BTreeMap, HashSet};
+
+use rusty_smithy_ast::MAX_INLINE_DEPTH;
+use rusty_smithy_interpreter::{MetadataValue, Model, ResolvedShape, inline_collection_id};
+
+pub(super) struct Collection {
+    pub syntax: String,
+    rust: String,
+    java: String,
+    depth: usize,
+}
+
+pub(super) fn collections(model: &Model) -> BTreeMap<&str, Collection> {
+    let mut candidates = model
+        .traits
+        .iter()
+        .filter_map(|(id, traits)| {
+            (traits.len() == 1
+                && matches!(traits.get("smithy.api#synthetic"), Some(MetadataValue::Object(o)) if o.is_empty())
+                && id.contains("#_Synthetic")
+                && !model.mixins.contains_key(id))
+            .then_some(id.as_str())
+        })
+        .collect::<HashSet<_>>();
+    if candidates.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut used = HashSet::new();
+    for (owner, shape) in &model.shapes {
+        match shape {
+            ResolvedShape::Resource(resource) => {
+                for target in resource
+                    .properties
+                    .values()
+                    .chain(resource.identifiers.values())
+                {
+                    let _ = candidates.remove(target.as_str());
+                }
+            }
+            ResolvedShape::Service(service) => {
+                for target in service.rename.keys() {
+                    let _ = candidates.remove(target.as_str());
+                }
+            }
+            _ => {
+                for member in shape.members() {
+                    let target = member.target.as_str();
+                    if candidates.contains(target) {
+                        if target.split_once('#').map(|p| p.0) == owner.split_once('#').map(|p| p.0)
+                        {
+                            let _ = used.insert(target);
+                        } else {
+                            let _ = candidates.remove(target);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for node in model
+        .metadata
+        .values()
+        .chain(model.traits.values().flat_map(BTreeMap::values))
+    {
+        preserve_references(node, &mut candidates);
+    }
+
+    // Both loaders embed nested target names in the parent's longer ID.
+    // Plan shorter IDs first and break ties deterministically for collisions.
+    let mut ids: Vec<_> = candidates.intersection(&used).copied().collect();
+    ids.sort_unstable_by_key(|&id| (id.len(), id));
+    let mut reserved: HashSet<_> = model
+        .shapes
+        .keys()
+        .map(|id| id.to_ascii_lowercase())
+        .collect();
+    let mut plan = BTreeMap::new();
+    for id in ids {
+        let Some(collection) = render(model, id, &plan) else {
+            continue;
+        };
+        // Only replace a known generated ID. Reserve the other loader's
+        // spelling too: Java flattens dots and underscores to the same token.
+        let other = if id == collection.rust {
+            &collection.java
+        } else if id == collection.java {
+            &collection.rust
+        } else {
+            continue;
+        };
+        if collection.depth <= MAX_INLINE_DEPTH && reserved.insert(other.to_ascii_lowercase()) {
+            drop(plan.insert(id, collection));
+        }
+    }
+    plan
+}
+
+// Resolved ID references and literal strings share a representation. Keep
+// declarations for shape and member IDs found in either keys or values.
+fn preserve_references(node: &MetadataValue, candidates: &mut HashSet<&str>) {
+    let preserve = |text: &str, ids: &mut HashSet<&str>| {
+        let _ = ids.remove(text.split_once('$').map_or(text, |p| p.0));
+    };
+    match node {
+        MetadataValue::String(s) => preserve(s, candidates),
+        MetadataValue::Array(values) => {
+            for value in values {
+                preserve_references(value, candidates);
+            }
+        }
+        MetadataValue::Object(entries) => {
+            for (key, value) in entries {
+                preserve(key, candidates);
+                preserve_references(value, candidates);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn render(model: &Model, id: &str, plan: &BTreeMap<&str, Collection>) -> Option<Collection> {
+    let (namespace, _) = id.split_once('#')?;
+    let shape = model.shapes.get(id)?;
+    let members = shape.members();
+    if members
+        .iter()
+        .any(|m| model.traits.contains_key(&format!("{id}${}", m.name)))
+    {
+        return None;
+    }
+    // A map key is always a named string or enum. Only the last target
+    // (list element or map value) can itself be an inline collection.
+    let (key, target) = match members {
+        [member] if matches!(shape, ResolvedShape::List(_)) => (None, &member.target),
+        [key, value] if matches!(shape, ResolvedShape::Map(_)) && key.name == "key" => {
+            (Some(key.target.as_str()), &value.target)
+        }
+        _ => return None,
+    };
+    let nested = plan.get(target.as_str());
+    let text = nested.map_or(target, |c| &c.syntax);
+    let rust = nested.map_or(target, |c| &c.rust);
+    let java = java_token(namespace, nested.map_or(target, |c| &c.java))?;
+    let (syntax, rust, java) = if let Some(key) = key {
+        let token = java_token(namespace, key)?;
+        (
+            format!("{{{key}: {text}}}"),
+            inline_collection_id(namespace, key, Some(rust)),
+            format!("{namespace}#_SyntheticMapOf{token}_To_{java}"),
+        )
+    } else {
+        (
+            format!("[{text}]"),
+            inline_collection_id(namespace, rust, None),
+            format!("{namespace}#_SyntheticListOf{java}"),
+        )
+    };
+    Some(Collection {
+        syntax,
+        rust,
+        java,
+        depth: nested.map_or(1, |c| c.depth + 1),
+    })
+}
+
+// Smithy Java 4a9450b, LoaderUtils.syntheticToken.
+fn java_token(namespace: &str, target: &str) -> Option<String> {
+    let (owner, name) = target.split_once('#')?;
+    Some(if owner == "smithy.api" && !name.starts_with('_') {
+        format!("__{name}")
+    } else if owner == namespace && (!name.starts_with('_') || name.starts_with("_Synthetic")) {
+        format!("_{name}")
+    } else {
+        format!("_{}_{name}", owner.replace('.', "_"))
+    })
+}

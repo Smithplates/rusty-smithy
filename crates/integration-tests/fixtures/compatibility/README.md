@@ -16,7 +16,8 @@ service mixin `Base`. Both writers must retain the mixin reference and
 write the version only on `Base`.
 
 Both implementations read the original inputs in both orders. Rust emits
-explicit Smithy 2.0 declarations. Java writes 2.1 inline syntax. Each hop
+explicit Smithy 2.0 declarations by default. `to_idl_with_version` with
+`Version::V2_1` and Java both write 2.1 inline syntax. Each hop
 reloads both formats without rewriting headers and compares the full model
 after matching the generated map and list by their incoming edges.
 
@@ -28,7 +29,9 @@ each writer over four alternating hops, separately for JSON and IDL.
 JSON retains generated IDs. Compare independently assembled inline targets
 by structure, not generated suffix. Java flattens dots to underscores in
 namespace tokens and rejects collisions. Rust escapes dots and underscores
-separately, so `a.b#Name` and `a_b#Name` remain distinct.
+separately, so `a.b#Name` and `a_b#Name` remain distinct. The 2.1 writer
+checks both [Java's naming rules](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/LoaderUtils.java#L182-L241)
+and Rust's before removing a declaration. Unknown names stay explicit.
 
 `many_mixed_version_consumers_share_nested_collections` extends the pinned
 service with 1,024 bare-`2` structures in descending order. Both file orders

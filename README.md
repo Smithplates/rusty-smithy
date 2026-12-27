@@ -58,8 +58,9 @@ Smithy 2.1 also supports [tagged literals](crates/integration-tests/fixtures/tag
 names: assembly reserves generated IDs in the declaring namespace. The suffix
 is private. Use a named collection for shape-level traits.
 
-JSON AST input accepts `"2"`, `"2.0"` and `"2.1"`. Both writers emit
-explicit 2.0 definitions. See the [mixed-version checks](crates/integration-tests/fixtures/compatibility).
+JSON AST input accepts `"2"`, `"2.0"` and `"2.1"`. JSON output and default
+IDL output use explicit 2.0 definitions. [IDL output](#exchange-assembled-models)
+also supports 2.1. See the [mixed-version checks](crates/integration-tests/fixtures/compatibility).
 
 ```smithy
 $version: "2.0"
@@ -205,13 +206,24 @@ operation errors. `ModelVisitor::visit_operation_bindings` receives either
 error list according to the traversal, along with the current input and output:
 
 ```rust
-use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
+use rusty_smithy_serialization::{Version, from_json_ast, to_idl, to_idl_with_version, to_json_ast};
 
 let json = to_json_ast(&model)?;
 let restored = from_json_ast(&json)?;
 assert_eq!(model, restored);
 let files = to_idl(&restored)?; // filename -> Smithy 2.0 source
+assert_eq!(files, to_idl_with_version(&restored, Version::V2_0)?);
+let native = to_idl_with_version(&restored, Version::V2_1)?;
 ```
+
+The selected version applies to every file, including metadata. Smithy 2.1
+uses `1. name: Target` for declared member indexes and keeps `apply` for
+inherited members. It writes eligible synthetic lists and maps inline,
+including shared targets. Collections stay explicit when needed to retain
+traits, names, references or the three-level nesting limit. Rust and Java
+can generate different IDs for the same inline collection. Compare their
+resolved member targets and sharing across reloads. Both versions write
+decoded values such as `"w6k="` for `#hex "c3 a9"`.
 
 The interchange contract covers the supported semantic model, not original
 file layout, comments or imports. Shapes are ordered by absolute ID. Members
