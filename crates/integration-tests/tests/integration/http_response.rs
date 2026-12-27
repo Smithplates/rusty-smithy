@@ -111,24 +111,23 @@ fn error_structure(kind: &str, code: u16, invalid: bool) {
     );
 }
 
-#[test_case(204, "", false; "no output")]
-#[test_case(205, "output := {}", false; "empty output")]
-#[test_case(204, "output := { value: String }", true; "document")]
-#[test_case(205, "output := { @httpPayload data: Blob }", true; "payload")]
-#[test_case(204, "output := { @httpHeader(\"Name\") name: String, @httpResponseCode status: Integer }", false; "headers and status")]
-#[test_case(205, "output := { @httpPrefixHeaders(\"X-\") tags: Tags }", false; "prefix headers")]
-#[test_case(205, "output: Output", true; "inherited document member")]
-#[test_case(204, "output: HeaderOnly", false; "inherited binding")]
-fn response_body(code: u16, output: &str, warn: bool) {
+#[test_case(204, "", "", false; "no output")]
+#[test_case(205, "output := {}", "", false; "empty output")]
+#[test_case(204, "output := { value: String }", "", true; "document")]
+#[test_case(205, "output := { @httpPayload data: Blob }", "", true; "payload")]
+#[test_case(204, r#"output := { @httpHeader("Name") name: String, @httpResponseCode status: Integer }"#, "", false; "headers and status")]
+#[test_case(205, r#"output := { @httpPrefixHeaders("X-") tags: Tags }"#,
+    "map Tags { key: String, value: String }", false; "prefix headers")]
+#[test_case(205, "output: Output", "@mixin structure Body { data: String }\nstructure Output with [Body] {}",
+    true; "inherited document member")]
+#[test_case(204, "output: HeaderOnly", r#"@mixin structure Headers { @httpHeader("X-Name") name: String }
+structure HeaderOnly with [Headers] {}"#, false; "inherited binding")]
+fn response_body(code: u16, output: &str, declarations: &str, warn: bool) {
     check(
         &format!(
             r#"$version: "2"
 namespace example
-map Tags {{ key: String, value: String }}
-@mixin structure Body {{ data: String }}
-structure Output with [Body] {{}}
-@mixin structure Headers {{ @httpHeader("X-Name") name: String }}
-structure HeaderOnly with [Headers] {{}}
+{declarations}
 @readonly @http(method: "GET", uri: "/", code: {code})
 operation Read {{ {output} }}
 "#
