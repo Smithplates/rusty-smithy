@@ -1,0 +1,384 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::Value;
+
+use crate::{
+    AssetEvidence, Dependency, MAX_METADATA, METADATA, Manifest, Metadata, ReleasePin,
+    ReviewedRelease, Status, Transport, api,
+    manifest::coordinate,
+    records::{asset_url, digest, is_timestamp},
+    tagged,
+    transport::fetch,
+};
+
+const MAX_ASSET: u64 = 256 * 1024 * 1024;
+const MAX_TOTAL: u64 = 512 * 1024 * 1024;
+
+/// The caller must make a trust decision before contacting GitHub.
+#[derive(Clone, Copy, Debug)]
+pub enum ReleaseTrust<'a> {
+    /// Require the exact evidence from a trusted registry snapshot.
+    Reviewed(&'a ReviewedRelease),
+    /// Caller explicitly accepts publisher-only evidence for this request.
+    UnregisteredExplicit,
+}
+
+/// Resolve one release for a single host, without following dependencies.
+#[derive(Clone, Copy, Debug)]
+pub struct ReleaseRequest<'a> {
+    /// GitHub owner/name.
+    pub repository: &'a str,
+    /// Exact tag.
+    pub tag: &'a str,
+    /// Exact host target triple, including ABI.
+    pub host: &'a str,
+    /// Other releases explicitly declared by the consumer.
+    pub dependencies: &'a [Dependency],
+    /// Required provenance.
+    pub trust: ReleaseTrust<'a>,
+}
+
+impl<'a> ReleaseRequest<'a> {
+    fn reviewed(self) -> Result<Option<&'a ReleasePin>, String> {
+        coordinate(self.repository, self.tag)?;
+        let ReleaseTrust::Reviewed(review) = self.trust else {
+            return Ok(None);
+        };
+        if review.status() == Status::Withdrawn {
+            return Err("withdrawn release".into());
+        }
+        let pin = review.pin();
+        if !pin.repository.eq_ignore_ascii_case(self.repository) || pin.tag != self.tag {
+            return Err("review covers a different release".into());
+        }
+        Ok(Some(pin))
+    }
+}
+
+/// Pinned declarations and only the bytes checked for this host.
+#[derive(Debug)]
+pub struct VerifiedRelease {
+    /// All advertised targets and source identities.
+    pub pin: ReleasePin,
+    /// Exact raw files by name, including the original `rusty-smithy.json`.
+    pub downloads: BTreeMap<String, Vec<u8>>,
+}
+
+impl ReleasePin {
+    /// Required payloads for this host, excluding the metadata itself.
+    ///
+    /// # Errors
+    /// Rejects incompatible hosts, missing prerequisites or drift from the requested release.
+    pub fn required_assets(
+        &self,
+        request: ReleaseRequest<'_>,
+    ) -> Result<Vec<&AssetEvidence>, String> {
+        let reviewed = request.reviewed()?;
+        if !self.repository.eq_ignore_ascii_case(request.repository)
+            || self.tag != request.tag
+            || reviewed.is_some_and(|expected| self != expected)
+        {
+            return Err("release evidence differs from request or review".into());
+        }
+        self.validate(&mut BTreeSet::new())?;
+        let selected = self.manifest.selected(request.host, request.dependencies)?;
+        let mut remaining = MAX_TOTAL;
+        let mut required = Vec::new();
+        for file in &self.assets {
+            if selected.contains(file.asset.as_str()) {
+                if file.size > remaining.min(MAX_ASSET) {
+                    return Err("release download limit exceeded".into());
+                }
+                remaining -= file.size;
+                required.push(file);
+            }
+        }
+        Ok(required)
+    }
+
+    /// Verify an offline set of original files without network access.
+    ///
+    /// # Errors
+    /// Rejects missing, extra or changed files, invalid metadata and trust mismatches.
+    pub fn replay(
+        self,
+        request: ReleaseRequest<'_>,
+        downloads: BTreeMap<String, Vec<u8>>,
+    ) -> Result<VerifiedRelease, String> {
+        let required = self.required_assets(request)?;
+        self.validate_metadata(downloads.get(METADATA).ok_or("missing cached metadata")?)?;
+        if downloads.len() != required.len() + 1 {
+            return Err("unexpected cached file set".into());
+        }
+        for file in required {
+            verify(
+                file,
+                downloads.get(&file.asset).ok_or("missing cached asset")?,
+            )?;
+        }
+        Ok(VerifiedRelease {
+            pin: self,
+            downloads,
+        })
+    }
+}
+
+fn verify(file: &AssetEvidence, bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() as u64 != file.size || digest(bytes) != file.sha256 {
+        return Err(format!("size or SHA-256 mismatch for {}", file.asset));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct Upload {
+    name: String,
+    id: u64,
+    size: u64,
+    uploaded: bool,
+    digest: Option<String>,
+}
+
+impl Upload {
+    fn evidence(&self, repo: &str, name: &str, sha: &str) -> Result<AssetEvidence, String> {
+        if self.name != name
+            || !self.uploaded
+            || self.size == 0
+            || self
+                .digest
+                .as_ref()
+                .is_some_and(|d| *d != format!("sha256:{sha}"))
+        {
+            return Err(format!("invalid uploaded release asset: {name}"));
+        }
+        Ok(AssetEvidence {
+            asset: self.name.clone(),
+            asset_id: self.id,
+            url: asset_url(repo, self.id),
+            size: self.size,
+            sha256: sha.into(),
+        })
+    }
+}
+
+fn positive_id(row: &Value) -> Result<u64, String> {
+    row["id"]
+        .as_u64()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| "invalid GitHub ID".into())
+}
+
+fn inventory(
+    transport: &impl Transport,
+    repo: &str,
+    release_url: &str,
+) -> Result<BTreeMap<String, Upload>, String> {
+    let mut uploads = BTreeMap::new();
+    let mut ids = BTreeSet::new();
+    for page in 1..=11 {
+        let rows = api(
+            transport,
+            &format!("{release_url}/assets?per_page=100&page={page}"),
+        )?;
+        let rows = rows.as_array().ok_or("invalid GitHub asset list")?;
+        if rows.len() > 100 || uploads.len() + rows.len() > 1000 {
+            return Err("excessive GitHub asset list".into());
+        }
+        for row in rows {
+            let id = positive_id(row)?;
+            if !ids.insert(id) || row["url"] != asset_url(repo, id) {
+                return Err("invalid or duplicate GitHub asset ID or URL".into());
+            }
+            let name = row["name"].as_str().ok_or("missing GitHub asset name")?;
+            let upload = Upload {
+                name: name.into(),
+                id,
+                size: row["size"].as_u64().ok_or("invalid GitHub asset size")?,
+                uploaded: row["state"] == "uploaded",
+                digest: match &row["digest"] {
+                    Value::Null => None,
+                    Value::String(d) => Some(d.clone()),
+                    _ => return Err("invalid GitHub asset digest".into()),
+                },
+            };
+            if uploads.insert(name.to_ascii_lowercase(), upload).is_some() {
+                return Err("ambiguous release asset name".into());
+            }
+        }
+        if rows.len() < 100 {
+            return Ok(uploads);
+        }
+    }
+    Err("incomplete GitHub asset list".into())
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct Snapshot {
+    repository: String,
+    repository_id: u64,
+    release_id: u64,
+    published_at: String,
+    uploads: BTreeMap<String, Upload>,
+}
+
+fn snapshot(
+    transport: &impl Transport,
+    request: ReleaseRequest<'_>,
+    reviewed: Option<&ReleasePin>,
+) -> Result<Snapshot, String> {
+    let repo = api(
+        transport,
+        &format!("https://api.github.com/repos/{}", request.repository),
+    )?;
+    let repository_id = positive_id(&repo)?;
+    let repository = repo["full_name"]
+        .as_str()
+        .ok_or("missing canonical repository")?;
+    if !repository.eq_ignore_ascii_case(request.repository)
+        || reviewed
+            .is_some_and(|pin| pin.repository != repository || pin.repository_id != repository_id)
+    {
+        return Err("GitHub repository identity changed".into());
+    }
+    let root = format!("https://api.github.com/repos/{repository}");
+    let tag = request.tag.replace('+', "%2B");
+    let release = api(transport, &format!("{root}/releases/tags/{tag}"))?;
+    let release_id = positive_id(&release)?;
+    let url = format!("{root}/releases/{release_id}");
+    let published_at = release["published_at"]
+        .as_str()
+        .filter(|s| is_timestamp(s))
+        .ok_or("unpublished release")?;
+    if release["tag_name"] != request.tag
+        || release["draft"] != false
+        || release["url"] != url
+        || reviewed
+            .is_some_and(|pin| pin.release_id != release_id || pin.published_at != published_at)
+    {
+        return Err("expected the exact published release".into());
+    }
+    let uploads = inventory(transport, repository, &url)?;
+    let mut seen = BTreeSet::new();
+    for asset in release["assets"]
+        .as_array()
+        .ok_or("missing release assets")?
+    {
+        let id = positive_id(asset)?;
+        let name = asset["name"].as_str().ok_or("missing release asset name")?;
+        if !seen.insert(id)
+            || !uploads
+                .get(&name.to_ascii_lowercase())
+                .is_some_and(|u| u.id == id && u.name == name)
+        {
+            return Err("inconsistent release inventory".into());
+        }
+    }
+    Ok(Snapshot {
+        repository: repository.into(),
+        repository_id,
+        release_id,
+        published_at: published_at.into(),
+        uploads,
+    })
+}
+
+impl Snapshot {
+    fn metadata(
+        &self,
+        transport: &impl Transport,
+        tag: &str,
+        reviewed: Option<&ReleasePin>,
+    ) -> Result<(Metadata, Vec<u8>), String> {
+        let expected = reviewed.map(|p| &p.metadata);
+        if let Some(file) = self.uploads.get(METADATA) {
+            if file.name != METADATA || !file.uploaded || !(1..=MAX_METADATA).contains(&file.size) {
+                return Err("invalid metadata upload".into());
+            }
+            if let Some(proof) = expected {
+                let Metadata::Uploaded(upload) = proof else {
+                    return Err("unexpected metadata upload".into());
+                };
+                if &file.evidence(&self.repository, METADATA, &upload.sha256)? != upload {
+                    return Err("metadata upload changed".into());
+                }
+            }
+            let raw = download(transport, &asset_url(&self.repository, file.id), file.size)?;
+            let evidence = file.evidence(&self.repository, METADATA, &digest(&raw))?;
+            if raw.len() as u64 != file.size {
+                return Err("truncated metadata upload".into());
+            }
+            Ok((Metadata::Uploaded(evidence), raw))
+        } else {
+            let expected = match expected {
+                Some(Metadata::Uploaded(_)) => {
+                    return Err("missing reviewed metadata upload".into());
+                }
+                Some(Metadata::Tagged { commit, .. }) => Some(commit.as_str()),
+                None => None,
+            };
+            let root = format!("https://api.github.com/repos/{}", self.repository);
+            let (commit, raw) = tagged::metadata(transport, &root, tag, expected)?;
+            Ok((
+                Metadata::Tagged {
+                    commit,
+                    size: raw.len() as u64,
+                    sha256: digest(&raw),
+                },
+                raw,
+            ))
+        }
+    }
+}
+
+fn download(transport: &impl Transport, url: &str, size: u64) -> Result<Vec<u8>, String> {
+    fetch(transport, url, "application/octet-stream", size)
+}
+
+/// Resolve one release and verify the models and host executables without running them.
+///
+/// # Errors
+/// Fails closed on transport errors, invalid or changed evidence, unsupported hosts,
+/// undeclared dependencies and any disagreement with the requested review.
+pub fn resolve(
+    transport: &impl Transport,
+    request: ReleaseRequest<'_>,
+) -> Result<VerifiedRelease, String> {
+    let reviewed = request.reviewed()?;
+    let source = snapshot(transport, request, reviewed)?;
+    let (metadata, raw) = source.metadata(transport, request.tag, reviewed)?;
+    let manifest = Manifest::parse(&raw)?;
+    let mut assets = Vec::new();
+    for (name, sha) in manifest.advertised(&source.repository)? {
+        let upload = source
+            .uploads
+            .get(&name.to_ascii_lowercase())
+            .ok_or_else(|| format!("missing asset: {name}"))?;
+        assets.push(upload.evidence(&source.repository, name, sha)?);
+    }
+    let pin = ReleasePin {
+        repository: source.repository.clone(),
+        repository_id: source.repository_id,
+        tag: request.tag.into(),
+        release_id: source.release_id,
+        published_at: source.published_at.clone(),
+        metadata,
+        manifest,
+        assets,
+    };
+    let mut downloads = BTreeMap::from([(METADATA.to_owned(), raw)]);
+    for file in pin.required_assets(request)? {
+        let bytes = download(transport, &file.url, file.size)?;
+        verify(file, &bytes)?;
+        drop(downloads.insert(file.asset.clone(), bytes));
+    }
+    if snapshot(transport, request, reviewed)? != source {
+        return Err("GitHub release changed during resolution".into());
+    }
+    if let Metadata::Tagged { commit, .. } = &pin.metadata {
+        let root = format!("https://api.github.com/repos/{}", pin.repository);
+        if tagged::resolve_commit(transport, &root, request.tag)? != *commit {
+            return Err("GitHub tag moved during resolution".into());
+        }
+    }
+    Ok(VerifiedRelease { pin, downloads })
+}
