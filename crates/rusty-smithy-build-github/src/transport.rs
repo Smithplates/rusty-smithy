@@ -170,7 +170,7 @@ pub(crate) fn fetch(
             }
             Ok(response) => {
                 let message = format!("GitHub returned HTTP {}", response.status);
-                if !matches!(response.status, 408 | 429 | 500 | 502 | 503 | 504) {
+                if !matches!(response.status, 408 | 500 | 502 | 503 | 504) {
                     return Err(message);
                 }
                 message
@@ -323,7 +323,6 @@ mod tests {
     }
 
     #[test_case(408; "timeout")]
-    #[test_case(429; "rate limit")]
     #[test_case(503; "unavailable")]
     fn retries_transient_status(status: u16) {
         let script = script([
@@ -335,6 +334,7 @@ mod tests {
 
     #[test_case(403; "forbidden")]
     #[test_case(404; "not found")]
+    #[test_case(429; "rate limit")]
     #[test_case(206; "partial")]
     fn rejects_permanent_status_without_retry(status: u16) {
         let script = script([(API, Ok(response(status, None)))]);

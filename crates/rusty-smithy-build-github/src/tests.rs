@@ -328,15 +328,32 @@ fn withdrawn_before_network() {
 #[test_case("authors",json!(["a","a"]); "duplicate authors")]
 #[test_case("minimumCliVersion",json!("9999.0.0"); "newer CLI")]
 #[test_case("install",json!("hook"); "unknown field")]
-#[test_case("dependencies",json!([{"repository":"Example/Tools","tag":"v2"}]); "self dependency")]
-#[test_case("dependencies",json!([{"repository":"a/b","tag":"v2"}]); "undeclared dependency")]
-#[test_case("dependencies",json!([{"repository":"a/b","tag":"v1.x"}]); "floating version")]
 fn rejects_manifest(key: &str, value: Value) {
     let mut fixture = Fixture::new();
     let mut manifest: Value = serde_json::from_slice(MANIFEST).unwrap();
     manifest[key] = value;
     fixture.publish(&manifest);
     assert!(resolve(&fixture, REQUEST).is_err());
+    assert_eq!(*fixture.downloads.borrow(), [META]);
+}
+
+#[test_case("Example/Tools", "v2", true, "duplicate or self dependency"; "self dependency")]
+#[test_case("a/b", "v2", false, "undeclared prerequisite a/b:v2"; "undeclared dependency")]
+#[test_case("a/b", "v1.x", true, "expected an exact GitHub tag"; "floating version")]
+fn rejects_manifest_dependency(repository: &str, tag: &str, declared: bool, error: &str) {
+    let dependencies = [Dependency {
+        repository: repository.into(),
+        tag: tag.into(),
+    }];
+    let mut fixture = Fixture::new();
+    let mut manifest: Value = serde_json::from_slice(MANIFEST).unwrap();
+    manifest["dependencies"] = json!(dependencies);
+    fixture.publish(&manifest);
+    let request = ReleaseRequest {
+        dependencies: if declared { &dependencies } else { &[] },
+        ..REQUEST
+    };
+    assert_eq!(resolve(&fixture, request).unwrap_err(), error);
     assert_eq!(*fixture.downloads.borrow(), [META]);
 }
 

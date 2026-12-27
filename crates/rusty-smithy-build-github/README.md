@@ -56,8 +56,9 @@ substitution or duplicate keys.
 
 Limits: 8 MiB per API JSON response or package record, 256 KiB for metadata,
 1,000 release assets, 256 MiB per selected payload and 512 MiB of payloads
-per call. The HTTPS transport allows two retries and two redirects with a
-60-second timeout per request. Only binary downloads may redirect to
+per call. The HTTPS transport allows two retries for transient failures and
+two redirects with a 60-second timeout per request. It returns HTTP 403 and
+429 immediately so the caller can defer the operation. Only binary downloads may redirect to
 `release-assets.githubusercontent.com` or `objects.githubusercontent.com`.
 Only `api.github.com` receives the bearer token.
 
