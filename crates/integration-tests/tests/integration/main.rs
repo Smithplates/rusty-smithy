@@ -2,6 +2,7 @@
 
 mod assembly;
 mod bindings;
+mod build_config;
 mod controls;
 mod diagnostics;
 mod entities;

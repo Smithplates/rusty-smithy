@@ -1,5 +1,6 @@
 //! Typed Smithy build configuration and projection planning.
 
+mod github;
 mod json;
 mod plan;
 
@@ -10,6 +11,10 @@ use std::{env, fs};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub use github::{
+    GitHubConfig, GitHubDependency, GitHubRegistry, is_github_repository,
+    validate_github_coordinate,
+};
 use json::LiteralValue;
 pub use json::substitute_values;
 
@@ -118,6 +123,15 @@ fn unwrap_plugin_settings(settings: BTreeMap<String, LiteralValue>) -> BTreeMap<
         .collect()
 }
 
+/// Unresolved requests, kept out of the serialized build configuration.
+#[derive(Debug, Default)]
+pub struct DependencyRequests {
+    /// Java Smithy Maven coordinates and repository settings.
+    pub maven: MavenConfig,
+    /// GitHub release coordinates and registry selection.
+    pub github: GitHubConfig,
+}
+
 /// Dependency request for an explicitly enabled resolver. Repository settings
 /// can contain credentials, so omit them from debug output.
 #[derive(Default, Deserialize, Serialize)]
@@ -142,7 +156,7 @@ impl BuildConfig {
     /// Read one `smithy-build.json` file.
     ///
     /// # Errors
-    /// Returns file, syntax, environment, or configuration errors.
+    /// Returns file, syntax, environment, configuration or unresolved dependency errors.
     pub fn load(path: &Path) -> Result<Self, String> {
         Self::load_many(&[path])
     }
@@ -150,7 +164,7 @@ impl BuildConfig {
     /// Load files in order. Append paths and replace projections and plugins by key.
     ///
     /// # Errors
-    /// Requires at least one readable, valid file and a valid combined projection graph.
+    /// Requires valid files, a valid combined projection graph and no unresolved dependencies.
     pub fn load_many(paths: &[impl AsRef<Path>]) -> Result<Self, String> {
         Self::load_with_resolver(paths, |_| {
             Err(
@@ -163,13 +177,37 @@ impl BuildConfig {
     /// Merge configuration files, then resolve Maven dependencies once as imports.
     ///
     /// # Errors
-    /// Returns configuration errors before calling the resolver, or a resolution failure.
+    /// Rejects invalid configurations and GitHub dependencies before calling the
+    /// resolver. Propagates resolution failures.
     pub fn load_with_resolver(
         paths: &[impl AsRef<Path>],
         resolve: impl FnOnce(&MavenConfig) -> Result<Vec<PathBuf>, String>,
     ) -> Result<Self, String> {
+        let (mut config, requests) = Self::load_with_requests(paths)?;
+        if !requests.github.dependencies.is_empty() {
+            return Err(
+                "GitHub dependencies are unresolved: this loader only supports Maven resolution"
+                    .into(),
+            );
+        }
+        if !requests.maven.dependencies.is_empty() {
+            config.imports.extend(resolve(&requests.maven)?);
+        }
+        Ok(config)
+    }
+
+    /// Merge files in order and return both provider requests without resolving them.
+    /// The caller must handle all requested dependencies before using the build.
+    ///
+    /// # Errors
+    /// Requires at least one readable file, valid and compatible dependency
+    /// declarations, and a valid combined projection graph.
+    pub fn load_with_requests(
+        paths: &[impl AsRef<Path>],
+    ) -> Result<(Self, DependencyRequests), String> {
         let mut result = Self::default();
         let mut maven = MavenConfig::default();
+        let mut github = github::GitHubMerge::default();
         let Some(first) = paths.first() else {
             return Err("Expected at least one configuration file".into());
         };
@@ -177,21 +215,33 @@ impl BuildConfig {
             let path = path.as_ref();
             let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
             result
-                .add_file(path, &text, &mut maven)
+                .add_file(path, &text, &mut maven, &mut github)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
         }
         result
             .finish()
             .map_err(|e| format!("{}: {e}", first.as_ref().display()))?;
-        if !maven.dependencies.is_empty() {
-            result.imports.extend(resolve(&maven)?);
-        }
-        Ok(result)
+        Ok((
+            result,
+            DependencyRequests {
+                maven,
+                github: github.config,
+            },
+        ))
     }
 
-    fn add_file(&mut self, path: &Path, text: &str, maven: &mut MavenConfig) -> Result<(), String> {
-        let file: ConfigFile =
-            serde_json::from_value(json::parse(text)?).map_err(|e| e.to_string())?;
+    fn add_file(
+        &mut self,
+        path: &Path,
+        text: &str,
+        maven: &mut MavenConfig,
+        github: &mut github::GitHubMerge,
+    ) -> Result<(), String> {
+        let document = json::parse(text)?;
+        if let Some(settings) = document.get("github") {
+            github.merge(settings)?;
+        }
+        let file: ConfigFile = serde_json::from_value(document).map_err(|e| e.to_string())?;
         maven.dependencies.extend(file.maven.dependencies);
         maven
             .repositories
