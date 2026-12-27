@@ -31,17 +31,6 @@ impl fmt::Display for HttpResponseCodeEvent {
     }
 }
 
-impl Diagnostic {
-    pub(super) fn blocks_response_checks(&self) -> bool {
-        // Java runs ShapeRecursion and Union alongside HTTP validation.
-        self.severity() == Severity::Error
-            && !matches!(
-                self.kind,
-                DiagnosticKind::InvalidRecursion(_) | DiagnosticKind::EmptyUnion(_)
-            )
-    }
-}
-
 impl Model {
     /// Check effective HTTP bindings after trait validation and [`Self::validate_event_rules`].
     /// Suppressed events are omitted.

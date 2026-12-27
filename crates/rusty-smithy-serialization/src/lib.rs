@@ -135,7 +135,7 @@ fn validate_projection_for_write(
     removed_traits: &BTreeSet<String>,
 ) -> Result<(), String> {
     model.validate_mixins().map_err(|error| error.to_string())?;
-    validate_model(ValidationInput::Model(model), &[], removed_traits)
+    validate_model(ValidationInput::Model(model), &[], removed_traits, Err)
 }
 
 #[derive(Clone, Copy)]
@@ -148,15 +148,16 @@ fn validate_model(
     input: ValidationInput<'_>,
     empty_applies: &[String],
     removed_traits: &BTreeSet<String>,
+    mut report: impl FnMut(DiagnosticKind) -> Result<(), DiagnosticKind>,
 ) -> Result<(), String> {
     let model = match input {
         ValidationInput::Model(model) => model,
         ValidationInput::Assembled(assembled) => assembled.model(),
     };
     model
-        .validate_operation_targets()
+        .visit_operation_target_errors(&mut report)
         .and_then(|()| match input {
-            ValidationInput::Model(model) => model.validate_entities(),
+            ValidationInput::Model(model) => model.visit_entity_errors(&mut report),
             ValidationInput::Assembled(assembled) => assembled.validate_entities(),
         })
         .map_err(|error| error.to_string())?;
@@ -212,7 +213,7 @@ fn validate_model(
         }
     }
     model
-        .validate_aggregates()
+        .visit_aggregate_errors(&mut report)
         .map_err(|error| error.to_string())?;
     let enums = model
         .validate_enum_values()
@@ -220,7 +221,7 @@ fn validate_model(
     validate_applications(model, &member_ids, empty_applies, removed_traits)?;
     enums
         .validate_defaults()
-        .and_then(|()| model.validate_indexes())
+        .and_then(|()| model.visit_protocol_index_errors(report))
         .and_then(|()| model.validate_trait_values())
         .and_then(|()| match input {
             ValidationInput::Model(model) => model

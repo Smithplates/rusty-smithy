@@ -398,8 +398,9 @@ Compatibility limits:
 
 - Builds run serially. A semantic error in a decoded projection skips
   generators but allows diagnostic plugins such as `build-info`. Parsing
-  or composition failures stop the affected projection. Rust reports the
-  first projected validation error, not the full Java event list.
+  or composition failures stop the affected projection. Native `build-info`
+  reports the first projected validation error and independent HTTP events
+  when critical checks and event rules pass. Java can report additional errors.
   `filterSuppressions.removeUnused` requires Java validation via `--classpath`.
 - Closure metadata supports `includeNamespaces`, `includeBySelector` and
   `rename`. Transforms use JSON ASTs; source locations and original literal syntax do not survive.

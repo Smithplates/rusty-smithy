@@ -173,12 +173,23 @@ impl Model {
     /// # Errors
     /// Returns the first invalid application or non-contiguous member set.
     pub fn validate_indexes(&self) -> Result<(), Kind> {
+        self.visit_protocol_index_errors(Err)
+    }
+
+    /// Visit protocol index failures in validation order.
+    ///
+    /// # Errors
+    /// Stops at the first error returned by `report`.
+    pub fn visit_protocol_index_errors<E>(
+        &self,
+        mut report: impl FnMut(Kind) -> Result<(), E>,
+    ) -> Result<(), E> {
         self.visit_index_errors(
             true,
             None,
             &MemberCaseConflicts::new(),
             &ValidationSources::default(),
-            &mut |_, kind| Err(kind),
+            &mut |_, kind| report(kind),
         )
     }
 

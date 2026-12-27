@@ -233,6 +233,65 @@ operation Read {{}}
     assert!(!dir.path().join("out/source/model/model.json").exists());
 }
 
+#[test_case::test_case(|_| {}, "union example#Bad", true; "empty union leaves redirect visible")]
+#[test_case::test_case(|m| m["shapes"]["example#Z"] = json!({
+    "type":"map", "key":{"target":"smithy.api#Integer"}, "value":{"target":"smithy.api#String"}
+}), "union example#Bad", false; "later invalid map key")]
+#[test_case::test_case(|m| m["shapes"]["example#Read"]["traits"]["smithy.api#http"]["code"] = json!(99),
+    "union example#Bad", false; "later invalid http code")]
+#[test_case::test_case(|m| m["metadata"]["suppressions"] = json!([{"id":"Other","namespace":"*","reason":false}]),
+    "union example#Bad", false; "malformed event rule")]
+#[test_case::test_case(|m| m["shapes"]["example#Read"]["output"]["target"] = json!("smithy.api#String"),
+    "invalid operation output", false; "invalid operation binding")]
+fn projected_http_response_after_union_error(
+    extra: fn(&mut Value),
+    expected: &str,
+    redirect: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("model.smithy");
+    fs::write(
+        &source,
+        r#"$version: "2"
+namespace example
+@http(method: "POST", uri: "/") operation Read {}
+"#,
+    )
+    .unwrap();
+    let mut settings = config(dir.path(), source);
+    drop(settings.plugins.insert("build-info".into(), json!({})));
+    settings
+        .projections
+        .get_mut("source")
+        .unwrap()
+        .transforms
+        .push(TransformConfig {
+            name: "redirect".into(),
+            args: json!({}),
+        });
+    let mut build = SmithyBuild::new(settings);
+    build.register_transform("redirect", move |ctx| {
+        ctx.model["shapes"]["example#Bad"] = json!({"type":"union","members":{}});
+        ctx.model["shapes"]["example#Read"]["traits"]["smithy.api#http"]["code"] = json!(302);
+        extra(ctx.model);
+        Ok(Vec::new())
+    });
+    let error = build.build().unwrap_err();
+    assert!(error.contains(expected), "{error}");
+    let root = dir.path().join("out/source");
+    assert!(!root.join("model/model.json").exists());
+    let info = fs::read(root.join("build-info/smithy-build-info.json")).unwrap();
+    let report: Value = serde_json::from_slice(&info).unwrap();
+    let events = report["validationEvents"].as_array().unwrap();
+    assert_eq!(events[0]["severity"], "ERROR");
+    assert_eq!(events.len(), 1 + usize::from(redirect), "{events:?}");
+    if redirect {
+        assert_eq!(events[1]["id"], "HttpResponseCodeSemantics");
+        assert_eq!(events[1]["severity"], "DANGER");
+        assert_eq!(events[1]["shapeId"], "example#Read");
+    }
+}
+
 #[test_case::test_case("suppressions", "reason", json!(false); "invalid reason")]
 #[test_case::test_case("severityOverrides", "severity", json!("NOTE"); "invalid severity despite suppression")]
 fn malformed_projected_rule_blocks_generation(

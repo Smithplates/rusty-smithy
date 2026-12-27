@@ -257,33 +257,55 @@ impl Model {
     /// Rejects operation trait definitions, malformed mixin markers, non-Unit mixin I/O,
     /// missing or ineligible targets, duplicate errors, and shared dedicated I/O.
     pub fn validate_operation_targets(&self) -> Result<(), DiagnosticKind> {
+        self.visit_operation_target_errors(Err)
+    }
+
+    /// Visit operation relationship failures in validation order.
+    ///
+    /// # Errors
+    /// Stops at the first error returned by `report`.
+    pub fn visit_operation_target_errors<E>(
+        &self,
+        mut report: impl FnMut(DiagnosticKind) -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut used = BTreeSet::new();
         for (id, shape) in &self.shapes {
             let ResolvedShape::Operation(operation) = shape else {
                 continue;
             };
             if has_trait_definition(&self.traits, id) {
-                return Err(DiagnosticKind::InvalidOperationTraitDefinition(id.clone()));
+                report(DiagnosticKind::InvalidOperationTraitDefinition(id.clone()))?;
             }
             let mixin = self
                 .traits
                 .get(id)
                 .and_then(|traits| traits.get(MIXIN))
                 .map(TraitValue::of_value);
-            let is_mixin = is_operation_mixin(id, mixin)?;
+            let is_mixin = match is_operation_mixin(id, mixin) {
+                Ok(value) => value,
+                Err(kind) => {
+                    report(kind)?;
+                    continue;
+                }
+            };
             let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
             let mut errors = HashSet::new();
             for (property, target) in operation.relationships() {
-                self.check_operation_target(namespace, property, target, is_mixin, None)?;
+                if let Err(kind) =
+                    self.check_operation_target(namespace, property, target, is_mixin, None)
+                {
+                    report(kind)?;
+                    continue;
+                }
                 if property == "errors" && !errors.insert(target) {
-                    return Err(DiagnosticKind::DuplicateOperationError {
+                    report(DiagnosticKind::DuplicateOperationError {
                         operation: id.clone(),
                         target: target.into(),
-                    });
+                    })?;
                 }
                 let trait_value = self.operation_target_traits(target);
                 if is_io(|id| trait_value(id).is_some()) && !used.insert(target) {
-                    return Err(DiagnosticKind::ReusedOperationIo(target.into()));
+                    report(DiagnosticKind::ReusedOperationIo(target.into()))?;
                 }
             }
         }

@@ -335,7 +335,18 @@ impl Model {
     /// # Errors
     /// Returns the first invalid trait definition, relationship or closure.
     pub fn validate_entities(&self) -> Result<(), DiagnosticKind> {
-        let report: &mut Report<'_, _> = &mut |_, _, kind| Err(kind);
+        self.visit_entity_errors(Err)
+    }
+
+    /// Visit service and resource failures in validation order.
+    ///
+    /// # Errors
+    /// Stops at the first error returned by `emit`.
+    pub fn visit_entity_errors<E>(
+        &self,
+        mut emit: impl FnMut(DiagnosticKind) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let report: &mut Report<'_, _> = &mut |_, _, kind| emit(kind);
         self.check_entity_targets(None, report)?;
         self.check_entity_graph(None, report)?;
         self.check_resource_bindings(None, ResourceBindingReport::Diagnostics(report))

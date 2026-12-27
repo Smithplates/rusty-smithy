@@ -74,6 +74,13 @@ impl ModelSnapshot {
         }
     }
 
+    /// Whether JSON inspection found a failure that blocks downstream validators.
+    /// Noncritical errors still block serialization and generation.
+    #[must_use]
+    pub fn has_critical_error(&self) -> bool {
+        matches!(&self.source, Source::Inspected(report) if report.critical)
+    }
+
     /// Borrow the effective model, including invalid projections.
     #[must_use]
     pub fn model(&self) -> &Model {
@@ -132,6 +139,7 @@ impl ModelSnapshot {
                 crate::ValidationInput::Assembled(assembled),
                 &[],
                 &BTreeSet::new(),
+                Err,
             ),
             // Decoding already ran validate_model with the additional empty
             // apply targets. Only successful inspection proves the writer subset.

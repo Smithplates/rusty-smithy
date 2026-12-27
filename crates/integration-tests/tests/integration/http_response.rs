@@ -52,6 +52,9 @@ fn operation(code: &str, invalid: bool) {
 #[test_case("metadata test = example#Missing", "", &DiagnosticKind::UnknownMetadataTarget("example#Missing".into()); "unresolved metadata")]
 #[test_case("", "structure Bad { @required next: Bad }", &DiagnosticKind::InvalidRecursion("example#Bad".into()); "required cycle")]
 #[test_case("", "union Bad {}", &DiagnosticKind::EmptyUnion("example#Bad".into()); "empty union")]
+#[test_case("", "structure Bad { foo: Unit }", &DiagnosticKind::UnitTarget("example#Bad$foo".into()); "unit member")]
+#[test_case("", "@input structure In {}\noperation A { input: In }\noperation B { input: In }",
+    &DiagnosticKind::ReusedOperationIo("example#In".into()); "shared input")]
 fn independent_redirect(metadata: &str, shape: &str, expected: &DiagnosticKind) {
     let report = assemble(&format!(
         r#"$version: "2"
