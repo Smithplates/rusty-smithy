@@ -11,6 +11,8 @@ use crate::{
     loader::Loaded, manifest::check_name,
 };
 
+const SHARED_ARTIFACT: &str = "shared";
+
 /// Optional execution constraints, using full plugin IDs including aliases.
 #[derive(Debug, Default)]
 pub struct PluginOrder<'a> {
@@ -36,6 +38,12 @@ pub trait SmithyBuildPlugin {
     /// Untransformed projections may then omit loading the catalog.
     fn requires_prelude(&self, _settings: &Value) -> bool {
         true
+    }
+    /// Reject ASCII case-only collisions involving this artifact or its projection.
+    ///
+    /// This also reserves `shared` (in any ASCII case) for the shared manifest.
+    fn requires_portable_output_names(&self) -> bool {
+        false
     }
     /// Process one validated projection.
     ///
@@ -255,6 +263,45 @@ fn ordered<'a>(
     Ok(result)
 }
 
+pub(super) fn check_output_names<'a>(
+    plans: impl IntoIterator<Item = (&'a str, &'a [Invocation<'a>])>,
+) -> Result<(), String> {
+    let mut projections = BTreeMap::new();
+    for (projection, plugins) in plans {
+        let mut artifacts = BTreeMap::new();
+        let mut portable_projection = false;
+        for invocation in plugins {
+            let artifact = invocation.artifact.as_str();
+            let portable = invocation.plugin.requires_portable_output_names();
+            portable_projection |= portable;
+            if portable && artifact.eq_ignore_ascii_case(SHARED_ARTIFACT) {
+                return Err(format!(
+                    "projection {projection}: artifact `{artifact}` conflicts with reserved shared output"
+                ));
+            }
+            check_case_collision(&mut artifacts, artifact, portable)
+                .map_err(|error| format!("projection {projection}: artifact {error}"))?;
+        }
+        check_case_collision(&mut projections, projection, portable_projection)
+            .map_err(|error| format!("projection {error}"))?;
+    }
+    Ok(())
+}
+
+fn check_case_collision<'a>(
+    names: &mut BTreeMap<String, (&'a str, bool)>,
+    name: &'a str,
+    portable: bool,
+) -> Result<(), String> {
+    if let Some((previous, previous_portable)) =
+        names.insert(name.to_ascii_lowercase(), (name, portable))
+        && (portable || previous_portable)
+    {
+        return Err(format!("`{name}` differs only in case from `{previous}`"));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Projection<'a> {
     pub invalid: Option<&'a (String, Value)>,
@@ -299,7 +346,7 @@ pub(super) fn execute(
             validation.error = validation.error.or(result.error);
         }
     }
-    let mut shared = FileManifest::new(output, name, "shared")?;
+    let mut shared = FileManifest::new(output, name, SHARED_ARTIFACT)?;
     let mut outputs = BTreeMap::new();
     let mut failures = Vec::new();
     // Keep the tree only for this execution, even in a long-lived session.

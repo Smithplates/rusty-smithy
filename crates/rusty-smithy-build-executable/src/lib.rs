@@ -138,6 +138,10 @@ impl SmithyBuildPlugin for ExecutablePlugin {
         false
     }
 
+    fn requires_portable_output_names(&self) -> bool {
+        true
+    }
+
     fn execute(&self, ctx: &mut PluginContext<'_>) -> Result<(), String> {
         if !output::is_portable(ctx.artifact_name) {
             return Err(format!("invalid artifact name `{}`", ctx.artifact_name));

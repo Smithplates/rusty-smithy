@@ -279,6 +279,10 @@ impl SmithyBuild {
         if self.plugin.is_some() && plans.values().all(|(_, plugins)| plugins.is_empty()) {
             return Err("no matching plugin artifact".into());
         }
+        let names = plans
+            .iter()
+            .map(|(name, (_, plugins))| (name.as_str(), plugins.as_slice()));
+        registry::check_output_names(names)?;
         let mut failures = Vec::new();
         let no_removed_traits = BTreeSet::new();
         for (name, (projection, plugins)) in plans {

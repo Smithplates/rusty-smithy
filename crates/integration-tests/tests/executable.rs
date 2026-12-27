@@ -183,10 +183,19 @@ fn publishes_from_the_working_directory_without_placeholders() {
 #[test_case("backslash", "escape.txt"; "backslash traversal")]
 #[test_case("parent", "outside staging"; "parent traversal")]
 #[test_case("fifo", "special file"; "named pipe")]
-#[test_case("collision", "case.txt"; "case collision")]
 fn rejects_invalid_staged_output(mode: &str, diagnostic: &str) {
     let root = tempfile::tempdir().unwrap();
     assert_rejected_output(root.path(), &[mode], diagnostic);
+}
+
+#[test]
+fn rejects_case_colliding_staged_files() {
+    // Like executable staging, this probe uses the system temporary directory.
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("Z-case.txt"), "").unwrap();
+    if !root.path().join("z-case.txt").try_exists().unwrap() {
+        assert_rejected_output(root.path(), &["collision"], "case.txt");
+    }
 }
 
 #[test_case("Report.txt", "report.txt"; "file name")]
@@ -202,46 +211,122 @@ fn rejects_case_colliding_destination(staged: &str, existing: &str) {
     assert_eq!(fs::read_to_string(path).unwrap(), "original");
 }
 
-#[test_case("Projected", "client"; "artifact directory")]
-#[test_case("projected", "Client"; "projection directory")]
-fn rejects_case_colliding_output_roots(projection: &str, artifact: &str) {
+#[test_case("projected/Check"; "artifact directory")]
+#[test_case("Projected/check"; "projection directory")]
+fn rejects_case_colliding_existing_output_roots(existing: &str) {
     let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("out").join(existing);
+    fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("original.txt");
+    fs::write(&file, "original").unwrap();
+    assert_rejected_output(root.path(), &["named", "new.txt"], "differs in case");
+    assert_eq!(fs::read_to_string(file).unwrap(), "original");
+}
+
+#[test_case("adapter::Model", true, "differs only in case"; "builtin runs later")]
+#[test_case("adapter::Model", false, "differs only in case"; "builtin runs first")]
+#[test_case("adapter::shared", true, "reserved shared output"; "exact shared")]
+#[test_case("adapter::Shared", true, "reserved shared output"; "case variant of shared")]
+#[test_case("adapter::model", true, "multiple plugins use artifact `model`"; "exact duplicate")]
+fn rejects_colliding_artifact_plan(adapter: &str, before_builtin: bool, diagnostic: &str) {
+    let root = tempfile::tempdir().unwrap();
+    let trace = root.path().join("trace.json");
     let mut config = build_config(root.path());
-    config.projections.clear();
-    for (projection, artifact) in [("Projected", "Client"), (projection, artifact)] {
-        let settings = config.projections.entry(projection.into()).or_default();
-        drop(
-            settings
-                .plugins
-                .insert(format!("report::{artifact}"), json!({})),
-        );
+    config.plugins = [(adapter.into(), json!({})), ("model".into(), json!({}))].into();
+    let mut build = SmithyBuild::new(config);
+    let mut provider = fixture(
+        "adapter",
+        &["named", "model.json", trace.to_str().unwrap(), "{settings}"],
+    );
+    if before_builtin {
+        provider.before.push("model".into());
+    } else {
+        provider.after.push("model".into());
     }
+    build.register_plugin(ExecutablePlugin::new(provider).unwrap());
+
+    let error = build.build().unwrap_err();
+    assert!(error.contains(diagnostic), "{error}");
+    assert!(!trace.exists());
+    assert!(!root.path().join("out").exists());
+}
+
+#[test_case("Projected", "projected"; "portable projection first")]
+#[test_case("projected", "Projected"; "portable projection last")]
+fn rejects_colliding_projection_plan(portable: &str, builtin: &str) {
+    let root = tempfile::tempdir().unwrap();
     let log = root.path().join("order");
+    let mut config = build_config(root.path());
+    config.projections = [
+        (portable.into(), projection_with("adapter")),
+        (builtin.into(), projection_with("model")),
+    ]
+    .into();
     let mut build = SmithyBuild::new(config);
     build.register_plugin(
-        ExecutablePlugin::new(fixture(
-            "report",
-            &[
-                "report",
-                log.to_str().unwrap(),
-                "{output}",
-                "",
-                "{settings}",
-            ],
-        ))
-        .unwrap(),
+        ExecutablePlugin::new(fixture("adapter", &["mark", log.to_str().unwrap()])).unwrap(),
     );
 
     let error = build.build().unwrap_err();
     assert!(
-        error.contains(&format!("plugin report::{artifact}")),
+        error.contains("projection") && error.contains("differs only in case"),
         "{error}"
     );
-    assert!(error.contains("differs in case"), "{error}");
-    let report = fs::read(root.path().join("out/Projected/Client/nested/report.json")).unwrap();
-    let report: Value = serde_json::from_slice(&report).unwrap();
-    assert_eq!(report["projection"], "Projected");
-    assert_eq!(report["artifact"], "Client");
+    assert!(!log.exists());
+    assert!(!root.path().join("out").exists());
+}
+
+fn projection_with(plugin: &str) -> ProjectionConfig {
+    ProjectionConfig {
+        plugins: [(plugin.into(), json!({}))].into(),
+        ..ProjectionConfig::default()
+    }
+}
+
+#[test]
+fn checks_only_selected_output_names() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = build_config(root.path());
+    drop(
+        config
+            .projections
+            .insert("Projected".into(), projection_with("adapter::Model")),
+    );
+    config.plugins = [("model".into(), json!({}))].into();
+    let mut build = SmithyBuild::new(config);
+    build.register_plugin(ExecutablePlugin::new(fixture("adapter", &["implicit"])).unwrap());
+    build.projection = Some("Projected".into());
+    build.plugin = Some("Model".into());
+
+    let result = build.build().unwrap();
+    assert_eq!(result.artifacts.len(), 1);
+    assert_eq!(result.artifacts["Projected"].len(), 1);
+    assert!(
+        result.artifacts["Projected"]["Model"]
+            .contains(&root.path().join("out/Projected/Model/a-valid.txt"))
+    );
+}
+
+#[test]
+fn allows_case_variants_and_shared_without_opt_in() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = build_config(root.path());
+    drop(
+        config
+            .projections
+            .insert("Projected".into(), projection_with("model::shared")),
+    );
+    config.plugins = [
+        ("model".into(), json!({})),
+        ("model::Model".into(), json!({})),
+        ("model::Shared".into(), json!({})),
+    ]
+    .into();
+    let result = SmithyBuild::new(config).build().unwrap();
+
+    assert_eq!(result.artifacts.len(), 2);
+    assert_eq!(result.artifacts["Projected"].len(), 4);
+    assert_eq!(result.artifacts["projected"].len(), 3);
 }
 
 #[test_case("COM¹.txt"; "com superscript one")]

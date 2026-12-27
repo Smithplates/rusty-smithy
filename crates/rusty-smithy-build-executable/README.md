@@ -51,6 +51,12 @@ can access files and the network directly. Staging is not a sandbox. Finish
 all writes and join any subprocesses before exiting. Keep the staging and
 destination trees free of concurrent writers.
 
+Before execution, the build rejects selected artifacts within a projection
+that differ only in ASCII case if either uses an executable provider.
+The same rule applies to selected projection names if either projection
+runs an executable provider. Executable artifacts cannot use `shared` in any
+ASCII case; that name is reserved for the shared manifest.
+
 After a successful exit the adapter checks the entire staged tree and
 destination paths, buffering up to 128 MiB across at most 16,384 entries.
 Use UTF-8 names without control characters, Windows device names (including
