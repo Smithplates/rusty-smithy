@@ -331,6 +331,7 @@ impl SmithyBuild {
                     },
                     &plugins,
                     &self.validators,
+                    &mut result.warnings,
                 )?;
                 drop(result.artifacts.insert(name.clone(), files));
                 Ok::<_, String>(())

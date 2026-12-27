@@ -1,9 +1,12 @@
 //! Unreferenced mixin validation and source-ordered trait application.
 
+use rusty_smithy_build as _;
 use rusty_smithy_interpreter::{
     DiagnosticKind as Kind, MetadataValue as Value, assemble, assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
+use rusty_smithy_smithplates as _;
+use tempfile as _;
 use test_case::test_case;
 
 #[test_case("documentation"; "documentation shorthand")]

@@ -62,6 +62,10 @@ fn immutable_and_ordinary_writers_agree(repeated: bool) {
     let snapshot = ModelSnapshot::from(assembled.unwrap());
     let expected = to_json_ast(&report.model.unwrap()).unwrap();
     assert_eq!(snapshot.to_json_ast().unwrap(), expected);
+    assert_eq!(
+        snapshot.to_json_value().unwrap(),
+        rusty_smithy_serialization::parse_json_value(&expected).unwrap()
+    );
     let inspected = ModelSnapshot::inspect(&expected).unwrap();
     assert_eq!(inspected.error(), None);
     assert_eq!(inspected.to_json_ast().unwrap(), expected);
@@ -92,6 +96,7 @@ fn failed_empty_apply_is_not_lost_when_decoding_a_projection() {
     let error = "unknown trait target ns#S$missing";
     assert_eq!(snapshot.error(), Some(error));
     assert_eq!(snapshot.to_json_ast(), Err(error.into()));
+    assert_eq!(snapshot.to_json_value(), Err(error.into()));
 }
 
 #[test]

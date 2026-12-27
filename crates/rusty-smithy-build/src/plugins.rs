@@ -5,7 +5,6 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use rusty_smithy_serialization::parse_json_value;
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Map, Value, json};
 
@@ -44,16 +43,6 @@ pub(super) fn standard() -> Registry {
     registry.register(Builtin("nullabilityReport", nullability_report));
     registry.register(Builtin("run", run::execute));
     registry
-}
-
-fn document<'a>(ctx: &PluginContext<'a>) -> Result<&'a Value, String> {
-    if let Some((_, ast)) = ctx.invalid {
-        return Ok(ast);
-    }
-    ctx.document
-        .get_or_init(|| parse_json_value(ctx.projected_json()?))
-        .as_ref()
-        .map_err(Clone::clone)
 }
 
 // Overlay the projected prelude without copying either tree. Replacing a
@@ -162,7 +151,7 @@ fn formatted<'a>(
                 return Ok(text);
             }
         }
-        let ast = document(ctx)?;
+        let ast = ctx.projected_document()?;
         if include && let Some(prelude) = ctx.prelude.as_object() {
             let shapes = ast["shapes"].as_object().ok_or("missing shapes")?;
             let full = ModelView {
@@ -207,7 +196,7 @@ fn sources(ctx: &mut PluginContext<'_>) -> Result<(), String> {
             names.push(path.to_string_lossy().replace('\\', "/"));
         }
     } else {
-        let ast = document(ctx)?;
+        let ast = ctx.projected_document()?;
         let shapes = ast["shapes"].as_object().ok_or("missing shapes")?;
         let view = ModelView {
             document: ast.as_object().ok_or("missing document")?,
@@ -306,7 +295,8 @@ fn model_info(ctx: &PluginContext<'_>) -> Result<Value, String> {
         }
         &Value::Null
     } else {
-        document(ctx)?
+        ctx.invalid
+            .map_or_else(|| ctx.projected_document(), |(_, ast)| Ok(ast))?
     };
     let shapes = ast["shapes"].as_object().unwrap_or(&empty);
     let mut stack = Vec::with_capacity(shapes.len() + prelude.len());

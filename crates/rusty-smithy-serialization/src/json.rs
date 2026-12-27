@@ -100,6 +100,16 @@ impl ModelSnapshot {
         encode_validated(self.checked_model()?)
     }
 
+    /// Build an ordered Smithy AST directly from the validated model.
+    /// Numbers follow the same normalization as [`parse_json_value`].
+    ///
+    /// # Errors
+    /// Reports invalid models and encoding failures.
+    pub fn to_json_value(&self) -> Result<Value, String> {
+        serde_json::to_value(encode::prepare(self.checked_model()?)?)
+            .map_err(|error| error.to_string())
+    }
+
     /// Write the same AST with two-space indentation and no trailing newline.
     ///
     /// # Errors
@@ -652,6 +662,11 @@ structure Base { x: String }
             )
         );
         assert_eq!(from_json_ast(&output).unwrap(), model);
+        let snapshot = ModelSnapshot::inspect(json).unwrap();
+        assert_eq!(
+            snapshot.to_json_value().unwrap().to_string(),
+            parse_json_value(&output).unwrap().to_string()
+        );
     }
 
     #[test]

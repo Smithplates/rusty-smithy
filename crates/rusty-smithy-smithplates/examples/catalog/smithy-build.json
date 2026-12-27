@@ -1,0 +1,32 @@
+{
+  "version": "1.0",
+  "sources": ["model.smithy"],
+  "outputDirectory": "target/catalog",
+  "projections": {
+    "public": {
+      "transforms": [
+        {"name": "excludeShapesByTag", "args": {"tags": ["internal"]}}
+      ],
+      "plugins": {
+        "smithplates::client": {
+          "python": {
+            "http": {
+              "rootNamespace": "",
+              "client": {"httpLibrary": "httpx"},
+              "outputs": [{"sourceOutputDir": "src", "testOutputDir": "tests"}]
+            }
+          }
+        },
+        "smithplates::storage": {
+          "python": {
+            "sql": {
+              "rootNamespace": "",
+              "sqlite": {"enable": true, "migrationLocation": "db"},
+              "outputs": [{"sourceOutputDir": "src", "testOutputDir": "tests"}]
+            }
+          }
+        }
+      }
+    }
+  }
+}

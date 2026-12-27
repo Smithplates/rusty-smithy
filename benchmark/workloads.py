@@ -25,6 +25,10 @@ JAVA_MAIN = "software.amazon.smithy.cli.SmithyCli"
 
 
 def fixtures(size, *, smithplates=False):
+    return catalog_files(SIZES[size], smithplates=smithplates)
+
+
+def catalog_files(count, *, smithplates=False):
     """Keep the seed operation and clone it into distinct files, routes and types."""
     seed = (HERE / "models/catalog.smithy").read_text()
     if smithplates:
@@ -37,7 +41,7 @@ def fixtures(size, *, smithplates=False):
     header, operation = seed.split("@readonly\n")
     files = {}
     names = ["GetItem"]
-    for i in range(1, SIZES[size]):
+    for i in range(1, count):
         name = f"GetItem{i:03}"
         names.append(name)
         body = operation.replace("GetItem", name).replace("/items/", f"/items{i:03}/")
@@ -109,6 +113,14 @@ def commands(
     if native_plugin and case in SMITHPLATES:
         hosts[NATIVE_PLUGIN_HOST] = [str(rust_cli), "build", *args]
     return hosts
+
+
+def tree(root):
+    return {
+        file.relative_to(root).as_posix(): file.read_bytes()
+        for file in root.rglob("*")
+        if file.is_file()
+    }
 
 
 def digest(files):

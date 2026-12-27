@@ -7,10 +7,13 @@ publish = false
 [dev-dependencies]
 test-case.workspace = true
 rusty-smithy-ast = { path = "../rusty-smithy-ast" }
+rusty-smithy-build = { path = "../rusty-smithy-build" }
 rusty-smithy-interpreter = { path = "../rusty-smithy-interpreter" }
 rusty-smithy-parser = { path = "../rusty-smithy-parser" }
 rusty-smithy-serialization = { path = "../rusty-smithy-serialization" }
+rusty-smithy-smithplates = { path = "../rusty-smithy-smithplates" }
 serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
 
 [lints]
 workspace = true

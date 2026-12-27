@@ -451,7 +451,8 @@ impl SmithyBuildPlugin for RecordProjection {
     fn execute(&self, ctx: &mut PluginContext<'_>) -> Result<(), String> {
         let call = self.calls.get() + 1;
         self.calls.set(call);
-        let ast: Value = serde_json::from_str(ctx.projected_json()?).map_err(|e| e.to_string())?;
+        let ast = ctx.projected_document()?;
+        assert!(ctx.projected.json.get().is_none());
         let documentation = ast["shapes"][IMPORTED]["traits"][DOCUMENTATION]
             .as_str()
             .ok_or("missing transformed documentation")?;
@@ -470,6 +471,7 @@ fn reruns_custom_steps_with_unchanged_projection_inputs() {
         "$version: \"2.0\"\nnamespace example\n@documentation(\"first\")\nstring Imported\n";
     fs::write(&import, imported).unwrap();
     let mut config = config(dir.path(), source);
+    config.plugins.clear();
     drop(config.projections.insert(
         "generated".into(),
         ProjectionConfig {

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 
 use rusty_smithy_ast::{SimpleType, StatementKind};
+use rusty_smithy_build as _;
 use rusty_smithy_interpreter::{
     DiagnosticKind as Kind, IntroducedBindings, MetadataValue as Value, Model, ModelVisitor,
     OperationRef, ResolvedOperation, ResolvedService, ResolvedShape, UNIT, assemble,
@@ -11,7 +12,9 @@ use rusty_smithy_interpreter::{
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
+use rusty_smithy_smithplates as _;
 use serde_json as _;
+use tempfile as _;
 use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
