@@ -52,6 +52,9 @@ fn operation(code: &str, invalid: bool) {
 #[test_case("metadata test = example#Missing", "", &DiagnosticKind::UnknownMetadataTarget("example#Missing".into()); "unresolved metadata")]
 #[test_case("", "structure Bad { @required next: Bad }", &DiagnosticKind::InvalidRecursion("example#Bad".into()); "required cycle")]
 #[test_case("", "union Bad {}", &DiagnosticKind::EmptyUnion("example#Bad".into()); "empty union")]
+#[test_case("", "structure Bad { foo: Unit }", &DiagnosticKind::UnitTarget("example#Bad$foo".into()); "unit member")]
+#[test_case("", "@input structure In {}\noperation A { input: In }\noperation B { input: In }",
+    &DiagnosticKind::ReusedOperationIo("example#In".into()); "shared input")]
 fn independent_redirect(metadata: &str, shape: &str, expected: &DiagnosticKind) {
     let report = assemble(&format!(
         r#"$version: "2"
@@ -111,24 +114,23 @@ fn error_structure(kind: &str, code: u16, invalid: bool) {
     );
 }
 
-#[test_case(204, "", false; "no output")]
-#[test_case(205, "output := {}", false; "empty output")]
-#[test_case(204, "output := { value: String }", true; "document")]
-#[test_case(205, "output := { @httpPayload data: Blob }", true; "payload")]
-#[test_case(204, "output := { @httpHeader(\"Name\") name: String, @httpResponseCode status: Integer }", false; "headers and status")]
-#[test_case(205, "output := { @httpPrefixHeaders(\"X-\") tags: Tags }", false; "prefix headers")]
-#[test_case(205, "output: Output", true; "inherited document member")]
-#[test_case(204, "output: HeaderOnly", false; "inherited binding")]
-fn response_body(code: u16, output: &str, warn: bool) {
+#[test_case(204, "", "", false; "no output")]
+#[test_case(205, "output := {}", "", false; "empty output")]
+#[test_case(204, "output := { value: String }", "", true; "document")]
+#[test_case(205, "output := { @httpPayload data: Blob }", "", true; "payload")]
+#[test_case(204, r#"output := { @httpHeader("Name") name: String, @httpResponseCode status: Integer }"#, "", false; "headers and status")]
+#[test_case(205, r#"output := { @httpPrefixHeaders("X-") tags: Tags }"#,
+    "map Tags { key: String, value: String }", false; "prefix headers")]
+#[test_case(205, "output: Output", "@mixin structure Body { data: String }\nstructure Output with [Body] {}",
+    true; "inherited document member")]
+#[test_case(204, "output: HeaderOnly", r#"@mixin structure Headers { @httpHeader("X-Name") name: String }
+structure HeaderOnly with [Headers] {}"#, false; "inherited binding")]
+fn response_body(code: u16, output: &str, declarations: &str, warn: bool) {
     check(
         &format!(
             r#"$version: "2"
 namespace example
-map Tags {{ key: String, value: String }}
-@mixin structure Body {{ data: String }}
-structure Output with [Body] {{}}
-@mixin structure Headers {{ @httpHeader("X-Name") name: String }}
-structure HeaderOnly with [Headers] {{}}
+{declarations}
 @readonly @http(method: "GET", uri: "/", code: {code})
 operation Read {{ {output} }}
 "#
@@ -207,4 +209,34 @@ namespace example
     };
     assert_eq!(name, key);
     assert!(message.contains(reason), "{message}");
+}
+
+#[test_case(r#"{id:"HttpResponseCodeSemantics", namespace:"*"}, {id:example#Missing, namespace:"*"}"#, false; "earlier suppression")]
+#[test_case(r#"{id:"HttpResponseCodeSemantics", namespace:"*", reason:example#Missing}"#, false; "same rule suppression")]
+#[test_case(r#"{id:example#Missing, namespace:"*", reason:false}"#, true; "malformed sibling field")]
+fn unresolved_suppression_reference(rules: &str, malformed: bool) {
+    let report = assemble(&format!(
+        r#"$version: "2"
+metadata suppressions = [{rules}]
+namespace example
+@http(method: "POST", uri: "/", code: 302) operation Read {{}}
+"#
+    ));
+    assert!(report.model.is_none());
+    let [missing, rest @ ..] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        missing.kind,
+        DiagnosticKind::UnknownMetadataTarget("example#Missing".into())
+    );
+    if malformed {
+        assert!(
+            matches!(rest, [error] if matches!(&error.kind,
+            DiagnosticKind::InvalidEventRule(_, reason) if reason.contains("reason"))),
+            "{rest:?}"
+        );
+    } else {
+        assert!(rest.is_empty(), "{rest:?}");
+    }
 }

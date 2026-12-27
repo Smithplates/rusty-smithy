@@ -315,7 +315,37 @@ pub enum DiagnosticKind {
     InvalidEventRule(String, String),
 }
 
+impl DiagnosticKind {
+    /// Errors from validators that run alongside HTTP checks in Smithy Java
+    /// 1.75.1 (`ValidationUtils.CRITICAL_VALIDATORS`). Treat loader errors and
+    /// unknown failures as blocking: effective traits or targets may be missing.
+    #[must_use]
+    pub fn is_noncritical_validation_error(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidRecursion(_)
+                | Self::EmptyUnion(_)
+                | Self::UnitTarget(_)
+                | Self::ReusedOperationIo(_)
+                | Self::InvalidResourceField(_)
+                | Self::InvalidRename(_)
+                | Self::ClosureCollision(..)
+                | Self::PrivateTarget(_)
+                | Self::PrivateMixin(_)
+                | Self::PrivateInheritedTarget { .. }
+                | Self::PrivateInheritedOperationError { .. }
+                | Self::MissingIndex(_)
+                | Self::DuplicateIndex(..)
+                | Self::IndexGap(..)
+        )
+    }
+}
+
 impl Diagnostic {
+    pub(super) fn blocks_http_checks(&self) -> bool {
+        self.severity() == Severity::Error && !self.kind.is_noncritical_validation_error()
+    }
+
     /// Return the severity associated with the category.
     #[must_use]
     pub fn severity(&self) -> Severity {

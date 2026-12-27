@@ -357,7 +357,9 @@ pub(super) fn execute(
             validation.error = validation.error.or(result.error);
         }
     }
-    if invalid.is_none() {
+    if invalid.is_none()
+        || (!snapshot.input.has_critical_error() && snapshot.model().validate_event_rules().is_ok())
+    {
         validation.check_http_bindings(projection, plugin_warnings);
     }
     let mut shared = FileManifest::new(output, name, "shared")?;

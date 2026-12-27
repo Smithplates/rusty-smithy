@@ -257,6 +257,13 @@ impl Model {
     /// Rejects operation trait definitions, malformed mixin markers, non-Unit mixin I/O,
     /// missing or ineligible targets, duplicate errors, and shared dedicated I/O.
     pub fn validate_operation_targets(&self) -> Result<(), DiagnosticKind> {
+        self.check_operation_targets(&mut Err)
+    }
+
+    pub(super) fn check_operation_targets(
+        &self,
+        report: &mut impl FnMut(DiagnosticKind) -> Result<(), DiagnosticKind>,
+    ) -> Result<(), DiagnosticKind> {
         let mut used = BTreeSet::new();
         for (id, shape) in &self.shapes {
             let ResolvedShape::Operation(operation) = shape else {
@@ -283,7 +290,7 @@ impl Model {
                 }
                 let trait_value = self.operation_target_traits(target);
                 if is_io(|id| trait_value(id).is_some()) && !used.insert(target) {
-                    return Err(DiagnosticKind::ReusedOperationIo(target.into()));
+                    report(DiagnosticKind::ReusedOperationIo(target.into()))?;
                 }
             }
         }
