@@ -18,7 +18,7 @@ mod diagnostic;
 mod entity;
 mod enums;
 mod graph;
-mod http_response;
+mod http;
 mod indexes;
 mod metadata;
 mod mixins;
@@ -35,7 +35,7 @@ use shape_id::{Scope, is_member_id, resolve_relative_root, root_case_collision};
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
 pub use entity::{EntityRef, ResolvedResource, ResolvedService};
 pub use enums::{CheckedEnums, ENUM_VALUE, EnumValues, UNIT};
-pub use http_response::HttpResponseCodeEvent;
+pub use http::{HttpResponseCodeEvent, UnexpectedPayloadEvent};
 pub use metadata::MetadataValue;
 pub use operation::ResolvedOperation;
 pub use schema::normalize_trait_value;
@@ -1260,7 +1260,7 @@ fn finish_assembly<E>(
         checked
     };
     if valid {
-        model.check_http_response_codes(declarations, sources, output)?;
+        model.check_http_bindings(declarations, sources, output)?;
     }
     Ok(AssembledModel {
         model,

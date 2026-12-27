@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use rusty_smithy_interpreter::{HttpResponseCodeEvent, Model, Severity};
+use rusty_smithy_interpreter::{
+    DiagnosticKind, HttpResponseCodeEvent, Model, Severity, UnexpectedPayloadEvent,
+};
 use serde_json::{Value, json};
 
 use crate::{
@@ -271,25 +273,34 @@ pub(super) struct Projection<'a> {
 }
 
 impl ProjectionValidation {
-    fn check_response_codes(&mut self, projection: Projection<'_>, warnings: &mut Vec<String>) {
+    fn check_http_bindings(&mut self, projection: Projection<'_>, warnings: &mut Vec<String>) {
         let original = &projection.original.response_warnings;
         // The JVM can supply the same finding with richer source information.
         let provided: BTreeSet<_> = self
             .events
             .iter()
-            .filter(|e| e["id"] == HttpResponseCodeEvent::ID)
-            .filter_map(|e| e["shapeId"].as_str().map(str::to_owned))
+            .filter_map(|e| Some((e["id"].as_str()?, e["shapeId"].as_str()?)))
             .collect();
-        let mut record = |event: &HttpResponseCodeEvent| {
-            if !provided.contains(&event.target) {
-                self.events.push(json!({
-                    "id": HttpResponseCodeEvent::ID, "shapeId": event.target,
-                    "severity": event.severity.to_string(), "message": event.message
+        let mut native = Vec::new();
+        let mut record = |id: &str, target: &str, severity: Severity, message: &str| {
+            if !provided.contains(&(id, target)) {
+                native.push(json!({
+                    "id": id, "shapeId": target,
+                    "severity": severity.to_string(), "message": message
                 }));
             }
         };
+        let mut response = |event: &HttpResponseCodeEvent| {
+            record(
+                HttpResponseCodeEvent::ID,
+                &event.target,
+                event.severity,
+                &event.message,
+            );
+        };
         if projection.config.transforms.is_empty() {
-            original.values().for_each(record);
+            original.values().for_each(response);
+            self.events.extend(native);
             return;
         }
         let prior: BTreeSet<_> = original.values().map(|e| (&e.target, &e.message)).collect();
@@ -299,8 +310,20 @@ impl ProjectionValidation {
             } else if !prior.contains(&(&event.target, &event.message)) {
                 warnings.push(format!("projection {}: WARNING: {event}", projection.name));
             }
-            record(&event);
+            response(&event);
         }
+        for event in projection.snapshot.model().unexpected_payload_events() {
+            record(
+                UnexpectedPayloadEvent::ID,
+                &event.target,
+                Severity::Danger,
+                &event.message,
+            );
+            let _ = self.error.get_or_insert_with(|| {
+                format!("DANGER: {}", DiagnosticKind::UnexpectedHttpPayload(event))
+            });
+        }
+        self.events.extend(native);
     }
 }
 
@@ -335,7 +358,7 @@ pub(super) fn execute(
         }
     }
     if invalid.is_none() {
-        validation.check_response_codes(projection, plugin_warnings);
+        validation.check_http_bindings(projection, plugin_warnings);
     }
     let mut shared = FileManifest::new(output, name, "shared")?;
     let mut outputs = BTreeMap::new();

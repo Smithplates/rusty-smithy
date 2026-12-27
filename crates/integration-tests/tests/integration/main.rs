@@ -8,6 +8,7 @@ mod entities;
 mod enums;
 mod graph;
 mod headers;
+mod http_method;
 mod http_response;
 mod indexes;
 mod inline;

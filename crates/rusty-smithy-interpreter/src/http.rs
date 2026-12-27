@@ -1,0 +1,300 @@
+use std::fmt;
+
+use crate::{
+    Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue as Value, Model, ResolvedShape,
+    Severity, Traits, ValidationSources,
+};
+
+const HTTP: &str = "smithy.api#http";
+const HTTP_ERROR: &str = "smithy.api#httpError";
+
+/// A request payload on an HTTP method that disallows it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct UnexpectedPayloadEvent {
+    /// Absolute operation ID.
+    pub target: String,
+    /// Smithy validation message.
+    pub message: String,
+}
+
+impl UnexpectedPayloadEvent {
+    /// Smithy validator ID used in suppressions and build reports.
+    pub const ID: &str = "HttpMethodSemantics.UnexpectedPayload";
+}
+
+/// A response-code finding on an effective operation or error structure.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct HttpResponseCodeEvent {
+    /// Absolute shape ID.
+    pub target: String,
+    /// Effective severity after applying model overrides.
+    pub severity: Severity,
+    /// Smithy validation message.
+    pub message: String,
+    trait_id: Option<&'static str>,
+}
+
+impl HttpResponseCodeEvent {
+    /// Smithy validator ID used in suppressions and build reports.
+    pub const ID: &str = "HttpResponseCodeSemantics";
+}
+
+impl fmt::Display for HttpResponseCodeEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_event(f, Self::ID, &self.target, &self.message)
+    }
+}
+
+pub(super) fn write_event(
+    f: &mut fmt::Formatter<'_>,
+    id: &str,
+    target: &str,
+    message: &str,
+) -> fmt::Result {
+    write!(f, "{id} on {target}: {message}")
+}
+
+impl Model {
+    /// Check effective HTTP bindings after composition and trait validation.
+    /// Suppressed events are omitted.
+    pub fn http_response_code_events(&self) -> impl Iterator<Item = HttpResponseCodeEvent> {
+        self.traits.iter().filter_map(|(target, traits)| {
+            let (trait_id, message) = if let Some(Value::Object(http)) = traits.get(HTTP) {
+                // An omitted code defaults to 200.
+                let code = status_code(http.get("code")?)?;
+                let ResolvedShape::Operation(op) = self.shapes.get(target)? else {
+                    return None;
+                };
+                self.operation_response(code, &op.output)?
+            } else {
+                let code = status_code(traits.get(HTTP_ERROR)?)?;
+                let ResolvedShape::Structure(_) = self.shapes.get(target)? else {
+                    return None;
+                };
+                (Some(HTTP_ERROR), error_message(traits, code)?)
+            };
+            if self.is_http_suppressed(target, traits, HttpResponseCodeEvent::ID) {
+                return None;
+            }
+            let severity = if trait_id.is_some()
+                || self.http_rules("severityOverrides", target, HttpResponseCodeEvent::ID).any(
+                    |rule| matches!(rule.get("severity"), Some(Value::String(s)) if s == "DANGER"),
+                ) {
+                Severity::Danger
+            } else {
+                Severity::Warning
+            };
+            Some(HttpResponseCodeEvent {
+                target: target.clone(),
+                severity,
+                message,
+                trait_id,
+            })
+        })
+    }
+
+    fn operation_response(
+        &self,
+        code: i32,
+        output: &str,
+    ) -> Option<(Option<&'static str>, String)> {
+        match code {
+            204 | 205 if self.has_response_body(output) => Some((
+                None,
+                format!(
+                    "The HTTP {code} status code does not allow a response body. To use this status code, \
+                 all output members need to be bound to @httpHeader, @httpPrefixHeaders, @httpResponseCode, etc."
+                ),
+            )),
+            200..=299 => None,
+            _ => Some((
+                Some(HTTP),
+                format!("Expected an `http` code in the 2xx range, but found {code}"),
+            )),
+        }
+    }
+
+    /// Return unsuppressed `DANGER` findings for effective request bindings.
+    pub fn unexpected_payload_events(&self) -> impl Iterator<Item = UnexpectedPayloadEvent> {
+        self.traits.iter().filter_map(|(target, traits)| {
+            let Value::Object(http) = traits.get(HTTP)? else {
+                return None;
+            };
+            let Value::String(method) = http.get("method")? else {
+                return None;
+            };
+            let method = ["GET", "HEAD", "TRACE", "DELETE"]
+                .into_iter()
+                .find(|expected| method.eq_ignore_ascii_case(expected))?;
+            let ResolvedShape::Operation(op) = self.shapes.get(target)? else {
+                return None;
+            };
+            let message = self.request_payload_message(method, &op.input)?;
+            if self.is_http_suppressed(target, traits, UnexpectedPayloadEvent::ID) {
+                return None;
+            }
+            Some(UnexpectedPayloadEvent {
+                target: target.clone(),
+                message,
+            })
+        })
+    }
+
+    fn request_payload_message(&self, method: &str, input: &str) -> Option<String> {
+        let ResolvedShape::Structure(members) = self.shapes.get(input)? else {
+            return None;
+        };
+        let mut document = Vec::new();
+        for member in members {
+            let name = member.name.as_str();
+            if let Some(traits) = self.traits.get(&format!("{input}${name}")) {
+                if [
+                    "smithy.api#httpHeader",
+                    "smithy.api#httpPrefixHeaders",
+                    "smithy.api#httpQuery",
+                    "smithy.api#httpQueryParams",
+                ]
+                .iter()
+                .any(|id| traits.contains_key(*id))
+                {
+                    continue;
+                }
+                // With an explicit payload, unbound members are not document bindings.
+                if traits.contains_key("smithy.api#httpPayload") {
+                    return Some(format!(
+                        "This operation uses the `{method}` method in the `http` trait, but the `{name}` member \
+                         is sent as the payload of the request because it is marked with the `httpPayload` trait. \
+                         Many HTTP clients do not support payloads with {method} requests. Consider binding this \
+                         member to other parts of the HTTP request such as a query string parameter using the \
+                         `httpQuery` trait, a header using the `httpHeader` trait, or a path segment using the \
+                         `httpLabel` trait."
+                    ));
+                }
+                if traits.contains_key("smithy.api#httpLabel")
+                    || traits.contains_key("smithy.api#trailer")
+                {
+                    continue;
+                }
+            }
+            document.push(name);
+        }
+        if document.is_empty() {
+            return None;
+        }
+        document.sort_unstable();
+        Some(format!(
+            "This operation uses the `{method}` method in the `http` trait, but the following members \
+             are sent as part of the payload of the request: `{}`. These members are sent as part of the \
+             payload because they are not explicitly configured to be sent in headers, in the query string, \
+             or in a URI segment. Many HTTP clients do not support payloads with {method} requests. Consider \
+             binding these members to other parts of the HTTP request such as query string parameters using \
+             the `httpQuery` trait, headers using the `httpHeader` trait, or URI segments using the `httpLabel` trait.",
+            document.join("`, `")
+        ))
+    }
+
+    fn is_http_suppressed(&self, target: &str, traits: &Traits, id: &'static str) -> bool {
+        matches!(traits.get("smithy.api#suppress"), Some(Value::Array(ids))
+            if ids.iter().any(|rule| matches_id(rule, id)))
+            || self.http_rules("suppressions", target, id).next().is_some()
+    }
+
+    fn http_rules<'a>(
+        &'a self,
+        key: &str,
+        target: &'a str,
+        id: &'static str,
+    ) -> impl Iterator<Item = &'a Traits> {
+        let rules = match self.metadata.get(key) {
+            Some(Value::Array(rules)) => rules.as_slice(),
+            _ => &[],
+        };
+        let namespace = target.split_once('#').map(|(ns, _)| ns);
+        rules.iter().filter_map(move |rule| {
+            let Value::Object(fields) = rule else {
+                return None;
+            };
+            let Value::String(ns) = fields.get("namespace")? else {
+                return None;
+            };
+            (matches_id(fields.get("id")?, id) && (ns == "*" || Some(ns.as_str()) == namespace))
+                .then_some(fields)
+        })
+    }
+
+    fn has_response_body(&self, output: &str) -> bool {
+        let Some(ResolvedShape::Structure(members)) = self.shapes.get(output) else {
+            return false;
+        };
+        members.iter().any(|member| {
+            let id = format!("{output}${}", member.name);
+            self.traits.get(&id).is_none_or(|traits| {
+                ![
+                    "smithy.api#httpHeader",
+                    "smithy.api#httpPrefixHeaders",
+                    "smithy.api#httpResponseCode",
+                    "smithy.api#trailer",
+                ]
+                .iter()
+                .any(|id| traits.contains_key(*id))
+            })
+        })
+    }
+
+    pub(super) fn check_http_bindings<E>(
+        &self,
+        declarations: &Declarations<'_>,
+        sources: &ValidationSources,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<(), E> {
+        let location = |target: &str, trait_id: Option<&str>| {
+            trait_id
+                .and_then(|id| sources.origins.get(target)?.get(id))
+                .map_or_else(
+                    || declarations[target].name_range(),
+                    |site| site.location(None),
+                )
+        };
+        for event in self.http_response_code_events() {
+            emit(Diagnostic {
+                primary: location(&event.target, event.trait_id),
+                kind: DiagnosticKind::HttpResponseCodeSemantics(event),
+                related: None,
+            })?;
+        }
+        for event in self.unexpected_payload_events() {
+            emit(Diagnostic {
+                primary: location(&event.target, Some(HTTP)),
+                kind: DiagnosticKind::UnexpectedHttpPayload(event),
+                related: None,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn status_code(value: &Value) -> Option<i32> {
+    let Value::Number(number) = value else {
+        return None;
+    };
+    number.parse().ok()
+}
+
+fn error_message(traits: &Traits, code: i32) -> Option<String> {
+    let Value::String(error) = traits.get("smithy.api#error")? else {
+        return None;
+    };
+    let range = match error.as_str() {
+        "client" if !(400..500).contains(&code) => "4xx",
+        "server" if !(500..600).contains(&code) => "5xx",
+        _ => return None,
+    };
+    Some(format!(
+        "Expected an `httpError` code in the {range} range for a `{error}` error, but found {code}"
+    ))
+}
+
+fn matches_id(value: &Value, id: &str) -> bool {
+    matches!(value, Value::String(rule)
+        if id.strip_prefix(rule).is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('.')))
+}

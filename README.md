@@ -161,6 +161,14 @@ can raise the warning to `DANGER`. Suppressed findings are omitted from native
 diagnostics. The [response-code cases](crates/integration-tests/tests/integration/http_response.rs)
 were checked against [Smithy Java 1.75.1, `4a9450b`](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/validation/validators/HttpResponseCodeSemanticsValidator.java).
 
+GET, HEAD, TRACE and DELETE operations with a request document or `@httpPayload`
+produce `HttpMethodSemantics.UnexpectedPayload` (`DANGER`) during assembly and
+after projection transforms. Bind input members to labels, query parameters or
+headers to keep them out of the document. To allow a particular operation,
+use `@suppress(["HttpMethodSemantics.UnexpectedPayload"])` on it. The parent
+`HttpMethodSemantics` covers all its subevents. See the
+[Java comparison](crates/integration-tests/fixtures/http-method).
+
 ### Services and resources
 
 Aggregates and inline operation I/O can bind a resource with `for Item`.

@@ -1,0 +1,161 @@
+//! Smithy Java 1.75.1: `HttpMethodSemantics.UnexpectedPayload`.
+
+use rusty_smithy_interpreter::{DiagnosticKind, Severity, assemble_with_diagnostics};
+use rusty_smithy_parser::parse_document;
+use test_case::test_case;
+
+fn check(source: &str, expected: Option<&str>) {
+    let document = parse_document(source).unwrap();
+    let report = assemble_with_diagnostics(&[("model.smithy", &document)]);
+    assert_eq!(report.model.is_none(), expected.is_some(), "{report:?}");
+    let Some(message) = expected else {
+        assert!(report.diagnostics.is_empty(), "{report:?}");
+        return;
+    };
+    let [diagnostic] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(diagnostic.severity(), Severity::Danger);
+    assert!(source[diagnostic.primary.span.clone()].contains("http"));
+    let DiagnosticKind::UnexpectedHttpPayload(event) = &diagnostic.kind else {
+        panic!("{diagnostic:?}");
+    };
+    assert_eq!(event.target, "example#Read");
+    assert!(
+        diagnostic
+            .kind
+            .to_string()
+            .starts_with("HttpMethodSemantics.UnexpectedPayload on example#Read: ")
+    );
+    assert!(event.message.contains(message), "{event:?}");
+}
+
+#[test_case("GET", Some("`GET` method"); "get")]
+#[test_case("gEt", Some("`GET` method"); "mixed case")]
+#[test_case("HEAD", Some("`HEAD` method"); "head")]
+#[test_case("TRACE", Some("`TRACE` method"); "trace")]
+#[test_case("DELETE", Some("`DELETE` method"); "delete")]
+#[test_case("POST", None; "post")]
+#[test_case("PATCH", None; "patch")]
+#[test_case("PUT", None; "put")]
+#[test_case("OPTIONS", None; "options")]
+#[test_case("CUSTOM", None; "extension")]
+fn method(method: &str, expected: Option<&str>) {
+    check(
+        &format!(
+            r#"$version: "2"
+namespace example
+@http(method: "{method}", uri: "/")
+operation Read {{ input := {{ data: String }} }}
+"#
+        ),
+        expected,
+    );
+}
+
+#[test_case("", "/", None; "unit")]
+#[test_case("input := {}", "/", None; "empty")]
+#[test_case("output := { value: String }", "/", None; "response only")]
+#[test_case("input := { @httpPayload contents: Blob }", "/", Some("`contents` member is sent as the payload"); "explicit payload")]
+#[test_case(r#"input := { z: String, @httpQuery("x") x: String, a: String }"#, "/", Some("request: `a`, `z`."); "sorted document excludes query")]
+#[test_case("input := { @required @httpLabel name: String }", "/{name}", None; "label")]
+#[test_case("input := { @httpQueryParams tags: Tags }", "/", None; "query map")]
+#[test_case(r#"input := { @httpPrefixHeaders("X-") tags: Tags }"#, "/", None; "prefix headers")]
+#[test_case("input: Params", "/", None; "inherited header and applied query")]
+#[test_case("input: Body", "/", Some("request: `data`."); "inherited document")]
+fn bindings(io: &str, uri: &str, expected: Option<&str>) {
+    check(
+        &format!(
+            r#"$version: "2"
+namespace example
+map Tags {{ key: String, value: String }}
+@mixin structure Headers {{ @httpHeader("X-Name") name: String }}
+structure Params with [Headers] {{ page: String }}
+apply Params$page @httpQuery("page")
+@mixin structure Fields {{ data: String }}
+structure Body with [Fields] {{}}
+@readonly @http(method: "GET", uri: "{uri}")
+operation Read {{ {io} }}
+"#
+        ),
+        expected,
+    );
+}
+
+#[test_case("HttpMethodSemantics.UnexpectedPayload", true; "exact")]
+#[test_case("HttpMethodSemantics", true; "parent")]
+#[test_case("HttpMethod", false; "partial parent")]
+#[test_case("HttpMethodSemantics.", false; "trailing dot")]
+#[test_case("HttpMethodSemantics.Unexpected", false; "partial child")]
+#[test_case("HttpMethodSemantics.UnexpectedPayload.More", false; "descendant")]
+#[test_case("HttpMethodSemantics.MissingReadonlyTrait", false; "sibling")]
+#[test_case("HttpResponseCodeSemantics", false; "response only")]
+fn suppression(id: &str, suppressed: bool) {
+    check(
+        &format!(
+            r#"$version: "2"
+namespace example
+@suppress(["{id}"])
+@readonly @http(method: "GET", uri: "/")
+operation Read {{ input := {{ data: String }} }}
+"#
+        ),
+        (!suppressed).then_some("`data`"),
+    );
+}
+
+#[test_case("HttpMethodSemantics", "example", true; "namespace and parent")]
+#[test_case("HttpMethodSemantics.UnexpectedPayload", "*", true; "wildcard and exact")]
+#[test_case("HttpMethodSemantics", "example.other", false; "different namespace")]
+#[test_case("HttpMethodSemantics.", "*", false; "dot boundary")]
+fn metadata(id: &str, namespace: &str, suppressed: bool) {
+    check(
+        &format!(
+            r#"$version: "2"
+metadata suppressions = [{{id:"{id}", namespace:"{namespace}"}}]
+metadata severityOverrides = [{{id:"HttpMethodSemantics.UnexpectedPayload", namespace:"*", severity:"WARNING"}}]
+namespace example
+@readonly @http(method: "GET", uri: "/")
+operation Read {{ input := {{ data: String }} }}
+"#
+        ),
+        (!suppressed).then_some("`data`"),
+    );
+}
+
+#[test]
+fn suppression_stays_on_the_operation() {
+    check(
+        r#"$version: "2"
+namespace example
+@suppress(["HttpMethodSemantics"])
+structure Request { data: String }
+@suppress(["HttpMethodSemantics.UnexpectedPayload"])
+@readonly @http(method: "GET", uri: "/other")
+operation Other { input: Request }
+operation Read { input: Request }
+apply Read @http(method: "GET", uri: "/")
+"#,
+        Some("`data`"),
+    );
+}
+
+#[test]
+fn request_suppression_preserves_response_danger() {
+    let document = parse_document(
+        r#"$version: "2"
+namespace example
+@suppress(["HttpMethodSemantics"])
+@readonly @http(method: "GET", uri: "/", code: 302)
+operation Read { input := { data: String } }
+"#,
+    )
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("model", &document)]);
+    assert!(report.model.is_none());
+    assert_eq!(report.diagnostics.len(), 1);
+    assert!(matches!(
+        report.diagnostics[0].kind,
+        DiagnosticKind::HttpResponseCodeSemantics(_)
+    ));
+}

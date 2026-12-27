@@ -1,7 +1,7 @@
 use std::fmt;
 use std::ops::Range;
 
-use crate::{AssemblyError, HttpResponseCodeEvent, Model};
+use crate::{AssemblyError, HttpResponseCodeEvent, Model, UnexpectedPayloadEvent};
 
 /// Outcome of validating all input documents.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +68,8 @@ pub struct Diagnostic {
 pub enum DiagnosticKind {
     /// An operation or error has an incompatible HTTP response code.
     HttpResponseCodeSemantics(HttpResponseCodeEvent),
+    /// The operation sends a payload with GET, HEAD, TRACE or DELETE.
+    UnexpectedHttpPayload(UnexpectedPayloadEvent),
     /// Standalone documentation without an eligible declaration.
     DanglingDocumentation,
     /// Repeated declaration or collision involving a built-in or generated shape.
@@ -323,6 +325,7 @@ impl Diagnostic {
             | DiagnosticKind::ZeroDefaultOutOfRange(..)
             | DiagnosticKind::InvalidBlobEncoding(_) => Severity::Warning,
             DiagnosticKind::UnknownMetadataTarget(_)
+            | DiagnosticKind::UnexpectedHttpPayload(_)
             | DiagnosticKind::PrivateResource(_)
             | DiagnosticKind::UnknownTraitValueTarget(_) => Severity::Danger,
             _ => Severity::Error,
@@ -357,6 +360,9 @@ impl fmt::Display for DiagnosticKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::HttpResponseCodeSemantics(event) => event.fmt(f),
+            Self::UnexpectedHttpPayload(event) => crate::http::write_event(
+                f, UnexpectedPayloadEvent::ID, &event.target, &event.message,
+            ),
             Self::InvalidTraitValue {
                 target,
                 trait_id: id,
