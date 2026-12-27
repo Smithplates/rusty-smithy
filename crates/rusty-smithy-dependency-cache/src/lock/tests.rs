@@ -4,6 +4,7 @@ use std::sync::Barrier;
 use std::{fs, thread};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tempfile::tempdir;
 use test_case::test_case;
 
@@ -108,6 +109,53 @@ fn round_trips_releases_with_recursively_sorted_pretty_json() {
     loaded.require_locked(project).unwrap();
     fixture("a").write(project, Some(&loaded)).unwrap();
     assert_eq!(fs::read_to_string(project.join(FILE)).unwrap(), text);
+}
+
+#[test_case(125, true; "125 arrays fit inside the lock")]
+#[test_case(126, false; "126 arrays preserve the previous lock")]
+fn nested_pin_replacement(depth: usize, should_succeed: bool) {
+    let dir = tempdir().unwrap();
+    let project = dir.path();
+    let old = Lock {
+        schema_version: 1,
+        packages: [].into(),
+    };
+    old.write(project, None).unwrap();
+    let original = fs::read(project.join(FILE)).unwrap();
+
+    let json = format!("{}null{}", "[".repeat(depth), "]".repeat(depth));
+    let pin: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(pin.to_string(), json);
+    let next = Lock {
+        schema_version: 1,
+        packages: [("example/tools:v1".into(), pin)].into(),
+    };
+    let result = next.write(project, Some(&old));
+    let expected = if should_succeed {
+        result.unwrap();
+        next
+    } else {
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(project.join(FILE)).unwrap(), original);
+        old
+    };
+    expected.require_locked(project).unwrap();
+    assert_eq!(Lock::<Value>::load(project).unwrap(), expected);
+}
+
+#[test]
+fn locked_mode_rejects_matching_bytes_that_cannot_be_loaded() {
+    let dir = tempdir().unwrap();
+    let lock = Lock {
+        schema_version: 1,
+        packages: [(
+            "example/tools:v1".into(),
+            (0..126).fold(Value::Null, |v, _| Value::Array(vec![v])),
+        )]
+        .into(),
+    };
+    fs::write(dir.path().join(FILE), lock.encode().unwrap()).unwrap();
+    assert!(lock.require_locked(dir.path()).is_err());
 }
 
 #[test]

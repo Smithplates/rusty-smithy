@@ -53,15 +53,6 @@ impl<T: Serialize> Lock<T> {
         Ok(bytes)
     }
 
-    /// Check the exact expected pins without writing, resolving or fetching.
-    ///
-    /// # Errors
-    /// Fails for missing, stale, noncanonical or inaccessible locks.
-    pub fn require_locked(&self, project: &Path) -> io::Result<()> {
-        let dir = directory(project, false)?;
-        self.check(&read_bytes(&anchored(&dir).join(NAME))?)
-    }
-
     fn check(&self, bytes: &[u8]) -> io::Result<()> {
         if self.encode()? != bytes {
             return Err(Error::new(
@@ -71,14 +62,36 @@ impl<T: Serialize> Lock<T> {
         }
         Ok(())
     }
+}
+
+impl<T: Serialize + DeserializeOwned> Lock<T> {
+    fn decode(bytes: &[u8]) -> io::Result<Self> {
+        let lock: Self = serde_json::from_slice(bytes)?;
+        lock.check(bytes)?;
+        Ok(lock)
+    }
+
+    /// Check the exact expected pins without writing, resolving or fetching.
+    ///
+    /// # Errors
+    /// Fails for missing, stale, noncanonical or inaccessible locks.
+    pub fn require_locked(&self, project: &Path) -> io::Result<()> {
+        let dir = directory(project, false)?;
+        let bytes = read_bytes(&anchored(&dir).join(NAME))?;
+        self.check(&bytes)?;
+        drop(Self::decode(&bytes)?);
+        Ok(())
+    }
 
     /// Atomically replace `previous` or create a missing lock with `None`.
     /// Writers serialize on the project directory across file replacement.
     ///
     /// # Errors
-    /// Fails for stale input, invalid schema, encoding or filesystem errors.
+    /// Fails for stale input, locks that cannot round-trip as canonical v1 JSON,
+    /// or filesystem errors.
     pub fn write(&self, project: &Path, previous: Option<&Self>) -> io::Result<()> {
         let bytes = self.encode()?;
+        drop(Self::decode(&bytes)?);
         let dir = directory(project, false)?;
         dir.lock()?;
         let _lock = UnlockOnDrop(&dir);
@@ -94,9 +107,7 @@ impl<T: Serialize> Lock<T> {
         staged.write_all(&bytes)?;
         publish(&dir, staged, &path)
     }
-}
 
-impl<T: Serialize + DeserializeOwned> Lock<T> {
     /// Read `rusty-smithy.lock` from the project directory without changing it.
     ///
     /// # Errors
@@ -104,10 +115,7 @@ impl<T: Serialize + DeserializeOwned> Lock<T> {
     /// Re-encoding rejects duplicate keys and fields silently discarded by a pin.
     pub fn load(project: &Path) -> io::Result<Self> {
         let dir = directory(project, false)?;
-        let bytes = read_bytes(&anchored(&dir).join(NAME))?;
-        let lock: Self = serde_json::from_slice(&bytes)?;
-        lock.check(&bytes)?;
-        Ok(lock)
+        Self::decode(&read_bytes(&anchored(&dir).join(NAME))?)
     }
 }
 
