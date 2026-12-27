@@ -19,6 +19,8 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use session::Session;
 
+const NATIVE_PLUGINS: &[&str] = &["model", "sources", "build-info", "nullabilityReport", "run"];
+
 #[derive(Deserialize)]
 struct Provider {
     name: String,
@@ -156,10 +158,8 @@ pub fn register_with_logging(
     }
     let session = Rc::new(RefCell::new(session));
     let plugins = providers.plugins.into_iter().filter_map(|provider| {
-        if matches!(
-            provider.name.as_str(),
-            "model" | "sources" | "build-info" | "nullabilityReport" | "run"
-        ) {
+        // Older precompiled bridges still report native plugins.
+        if NATIVE_PLUGINS.contains(&provider.name.as_str()) {
             return None;
         }
         let source = format!("Java {}", provider.class);
@@ -467,7 +467,7 @@ string Local
     fn java_service_provider() -> Result<(), String> {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let (classpath, classes) = compile_probe(root, "Probe\nProbe$Reader\n");
+        let (classpath, classes) = compile_probe(root, "Probe$Model\nProbe\nProbe$Reader\n");
         let source = root.join("local.smithy");
         let import = root.join("import.smithy");
         fs::write(

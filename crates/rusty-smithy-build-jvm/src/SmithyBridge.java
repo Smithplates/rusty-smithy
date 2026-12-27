@@ -12,6 +12,7 @@ import java.util.HashSet;
 import java.util.Optional;
 import java.util.ServiceConfigurationError;
 import java.util.ServiceLoader;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -127,10 +128,16 @@ class SmithyBridge {
     }
 
     private ObjectNode discover(boolean loggingConfigured) {
+        var reserved = System.getProperty("rusty.smithy.nativePlugins", "");
+        var nativePlugins = reserved.isEmpty() ? Set.of() : Set.of(reserved.split(","));
         var list = ArrayNode.builder();
         for (var plugin : plugins) {
+            var name = plugin.getName();
+            if (nativePlugins.contains(name)) {
+                continue;
+            }
             list.withValue(Node.objectNodeBuilder()
-                    .withMember("name", plugin.getName())
+                    .withMember("name", name)
                     .withMember("class", plugin.getClass().getName())
                     .withMember("valid", plugin.requiresValidModel())
                     .withMember("after", Node.fromStrings(plugin.runAfter()))

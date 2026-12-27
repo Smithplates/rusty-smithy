@@ -22,6 +22,12 @@ public final class Probe implements SmithyBuildPlugin {
         public void execute(PluginContext context) { throw new AssertionError("duplicate executed"); }
     }
 
+    public static final class Model implements SmithyBuildPlugin {
+        public String getName() { return "model"; }
+        public List<String> runAfter() { throw new AssertionError("native plugin metadata queried"); }
+        public void execute(PluginContext context) { throw new AssertionError("native plugin replaced"); }
+    }
+
     public static final class Reader implements SmithyBuildPlugin {
         public String getName() { return "reader"; }
         public List<String> runAfter() { return List.of("fixture::alias"); }
