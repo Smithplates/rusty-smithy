@@ -53,7 +53,11 @@ ldd "$binary" /usr/bin/dd | awk '
         install -D "$lib" "$root$lib"
     done
 
-runner=("$(command -v chroot)" "$root" "$cli")
+if ! chroot=$(PATH="$PATH:/usr/sbin:/sbin" command -v chroot); then
+    echo "Cannot find chroot in PATH, /usr/sbin or /sbin" >&2
+    exit 1
+fi
+runner=("$chroot" "$root" "$cli")
 if (( EUID != 0 )); then
     runner=("$(command -v unshare)" --map-root-user "${runner[@]}")
 fi

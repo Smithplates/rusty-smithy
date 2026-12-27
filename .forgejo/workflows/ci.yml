@@ -54,6 +54,8 @@ jobs:
             apt-get update
             apt-get install -y --no-install-recommends python3
           fi
+          # Debian regular users omit sbin from PATH.
+          export PATH="$CARGO_HOME/bin:/usr/bin:/bin"
           if bash scripts/package-linux-cli.sh v-invalid; then
             echo "Accepted a mismatched release tag" >&2
             exit 1
