@@ -55,6 +55,12 @@ class AdapterTests(unittest.TestCase):
         with patch.object(adapter, "measure", measure):
             adapter.invoke("/host", "/smithplates", inputs, None)
 
+    def test_scale_only_changes_http(self):
+        small = adapter.inputs_for("combined", 2)
+        self.assertEqual(small["http.smithy"].count(b"@httpLabel"), 2)
+        self.assertIn(b"GetItem001", small["http.smithy"])
+        self.assertEqual(small["sql.smithy"], adapter.inputs_for("sql")["sql.smithy"])
+
     def test_rejects_cross_alias_output(self):
         with self.assertRaisesRegex(ValueError, "Unexpected output"):
             adapter.verify("combined", {"public/client/db/v1_initial_schema.sql": b"x"})

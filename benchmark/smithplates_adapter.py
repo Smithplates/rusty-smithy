@@ -24,8 +24,8 @@ CRUD = {
 }
 
 
-def http_model():
-    files = catalog_files(HTTP_OPERATIONS, smithplates=True)
+def http_model(count):
+    files = catalog_files(count, smithplates=True)
     # The Rust host imports Smithplates traits, without the Java AWS provider.
     catalog = files.pop("catalog.smithy").replace("use aws.protocols#restJson1", "")
     catalog = catalog.replace("@restJson1", "").replace(
@@ -91,7 +91,7 @@ service Store{store} {{
 }}"""
 
 
-def inputs_for(workload):
+def inputs_for(workload, operations=HTTP_OPERATIONS):
     build = (CATALOG / "smithy-build.json").read_bytes()
     if workload == "catalog":
         return {
@@ -102,7 +102,7 @@ def inputs_for(workload):
     plugins = config["projections"]["public"]["plugins"]
     files = {}
     if workload in ("http", "combined"):
-        files["http.smithy"] = http_model().encode()
+        files["http.smithy"] = http_model(operations).encode()
         http = plugins["smithplates::client"]["python"]["http"]
         http["rootNamespace"] = "generated"
         http["outputs"][0]["sourceOutputDir"] = "src/generated"
@@ -120,12 +120,12 @@ def inputs_for(workload):
     return files
 
 
-def verify_http(files):
-    verify_smithplates("smithplates-python", files, None, HTTP_OPERATIONS)
+def verify_http(files, operations=HTTP_OPERATIONS):
+    verify_smithplates("smithplates-python", files, None, operations)
     base = "src/generated/benchmark/example"
     api = files.get(f"{base}/catalog/apis/items_api.py", b"").decode()
     routes = api.split("@router.get(")[1:]
-    if len(routes) != HTTP_OPERATIONS or not files.get(
+    if len(routes) != operations or not files.get(
         f"{base}/catalog/model_validation.py"
     ):
         raise ValueError("Missing FastAPI routes or model validation")
@@ -169,7 +169,7 @@ def verify_sql(files):
                 raise ValueError(f"Wrong CRUD methods in {path}")
 
 
-def verify(workload, files):
+def verify(workload, files, operations=HTTP_OPERATIONS):
     client = {}
     storage = {}
     storage_roots = (
@@ -197,7 +197,7 @@ def verify(workload, files):
             raise ValueError("Incorrect catalog projection")
         return
     if workload != "sql":
-        verify_http(client)
+        verify_http(client, operations)
     if workload != "http":
         verify_sql(storage)
 
@@ -244,16 +244,28 @@ def main():
     )
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument(
+        "--operations", type=int, help="HTTP operations (1–1000, default 300)"
+    )
+    parser.add_argument(
         "--time-only", action="store_true", help="Skip cgroup accounting"
     )
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("--samples must be positive")
+    if args.operations is not None:
+        if (
+            args.workload not in ("http", "combined")
+            or not 1 <= args.operations <= 1000
+        ):
+            parser.error(
+                "--operations requires http or combined and a count from 1 to 1000"
+            )
+    operations = args.operations or HTTP_OPERATIONS
 
     host = args.host.resolve(strict=True)
     smithplates = args.smithplates.resolve(strict=True)
     parent = None if args.time_only else memory_parent()
-    inputs = inputs_for(args.workload)
+    inputs = inputs_for(args.workload, operations)
     modes = {"adapter": None, "stdin": smithplates}
     samples = {mode: [] for mode in modes}
     reference = None
@@ -261,7 +273,7 @@ def main():
         for mode in reversed(modes) if index % 2 else modes:
             files, sample = invoke(host, modes[mode], inputs, parent)
             if reference is None:
-                verify(args.workload, files)
+                verify(args.workload, files, operations)
                 reference = files
             else:
                 compare(reference, files)
@@ -269,6 +281,7 @@ def main():
 
     report = {
         "workload": args.workload,
+        "http_operations": operations if "http.smithy" in inputs else None,
         "host_sha256": checksum(host),
         "smithplates_sha256": checksum(smithplates),
         "input_sha256": digest(inputs),

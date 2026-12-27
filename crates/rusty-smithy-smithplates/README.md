@@ -1,8 +1,8 @@
 # Generate a client and repository in process
 
-The `smithplates` provider links the [Rust generator and trait definitions](https://github.com/Jacoby6000/Smithplates/tree/689ccbb8d7da0ed024e095c184ec2df99612adc8/rust)
+The `smithplates` provider links the [Rust generator and trait definitions](https://github.com/Jacoby6000/Smithplates/tree/3c48370ecf44fdc79ccc497937561e09198ec9ec/rust)
 into your own Rust host. The stock CLI does not register this provider.
-Java Smithy projects use the [stdin command](https://github.com/Jacoby6000/Smithplates/blob/689ccbb8d7da0ed024e095c184ec2df99612adc8/docs/usage/rust-run.md).
+Java Smithy projects use the [stdin command](https://github.com/Jacoby6000/Smithplates/blob/3c48370ecf44fdc79ccc497937561e09198ec9ec/docs/usage/rust-run.md).
 
 ## Run the example
 
@@ -70,14 +70,14 @@ each build when removing shapes or changing output paths.
 ## Compare against stdin
 
 Use Python 3.11+, Linux with cgroup v2 and a matching
-[Smithplates executable](https://github.com/Jacoby6000/Smithplates/blob/689ccbb8d7da0ed024e095c184ec2df99612adc8/docs/usage/rust-install.md).
+[Smithplates executable](https://github.com/Jacoby6000/Smithplates/blob/3c48370ecf44fdc79ccc497937561e09198ec9ec/docs/usage/rust-install.md).
 From the workspace root, after building the release example:
 
 ```sh
 systemd-run --user --wait --pipe --quiet --same-dir \
   --setenv="PATH=$PATH" -p Delegate=memory -p DelegateSubgroup=runner \
   python3 benchmark/smithplates_adapter.py --host target/release/examples/catalog \
-  --smithplates /absolute/path/to/smithplates --samples 7
+  --smithplates /absolute/path/to/smithplates --samples 5 --workload combined
 ```
 
 For timing alone, run the `python3` command directly with `--time-only`.
@@ -88,13 +88,43 @@ settings file. Timing includes startup, trait staging, assembly, filtering,
 generation and writes. The script compares every relative path and byte
 outside the timed interval. Memory is the cgroup peak including children.
 
-On Linux x86-64 (Core Ultra 9 285H, Rust 1.100.1, Smithplates preview
-`689ccbb8`), all 19 files matched across seven runs per mode:
+Choose `catalog` (the default example), `http` (FastAPI and HTTPX), `sql`
+(24 repositories, 96 tables and 384 CRUD operations for both SQLite and
+PostgreSQL), or `combined`. For `http` and `combined`, `--operations` sets
+the HTTP operation count from 1 to 1,000. The default is 300.
 
-| Mode | Median elapsed | Median peak |
-| --- | ---: | ---: |
-| In process | 37.3 ms | 3.0 MiB |
-| Two stdin invocations | 39.6 ms | 4.4 MiB |
+Median milliseconds over five runs per mode on Linux x86-64, Core Ultra 9
+285H, Rust 1.100.1, `taskset -c 4` before `python3`. Both the linked provider
+and the stdin binary used the indicated Smithplates revision. All input and
+output hashes matched between revisions and modes.
 
-Timing ranges overlapped (27–40 ms and 34–47 ms). This small example
-establishes output equivalence; measure your own model before estimating savings.
+| Workload | Files | Provider `689ccbb8` | Provider `3c48370e` | Stdin `689ccbb8` | Stdin `3c48370e` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Catalog | 19 | 21.0 | 25.2 | 29.6 | 29.2 |
+| HTTP 300 | 624 | 636 | 152 | 640 | 171 |
+| HTTP 1,000 | 2,024 | 9,255 | 550 | 8,619 | 530 |
+| SQL | 176 | 218 | 131 | 229 | 137 |
+| Combined 300 | 800 | 921 | 265 | 959 | 281 |
+
+At 1,000 operations, median peak memory was 72.7 MiB in process and 89.9 MiB
+over stdin on `3c48370e`. Revisions ran in separate batches alongside other
+builds. Small timing differences, including the catalog slowdown, need more
+samples on an idle machine.
+
+## Check the Scala fixtures
+
+Use a Smithplates checkout at the pinned revision. Follow its
+[parity guide](https://github.com/Jacoby6000/Smithplates/blob/3c48370ecf44fdc79ccc497937561e09198ec9ec/docs/contributing/rust-parity.md)
+to audit and assemble the original projections and compare the CLI against
+all 55 Scala cases. From this workspace run:
+
+```sh
+python3 benchmark/smithplates_fixtures.py --host target/release/examples/catalog \
+  --smithplates /absolute/path/to/smithplates --checkout /path/to/Smithplates
+```
+
+The script assembles each original IDL with validation enabled and checks
+both host modes against raw stdin output from the preassembled projection.
+31 models produce matching files. One case must reject a path collision.
+23 historical models must fail validation without writing files. Java Smithy
+1.71.0 also rejects two response-code cases that this host accepts.
