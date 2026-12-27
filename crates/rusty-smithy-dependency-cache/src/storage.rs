@@ -20,21 +20,27 @@ impl Drop for UnlockOnDrop<'_> {
 // Walk by descriptor so a renamed ancestor can't redirect a later operation.
 pub(super) fn directory(path: &Path, create: bool) -> io::Result<File> {
     let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut dir = open(".", flags, Mode::empty())?;
-    for component in path.components() {
+    let walk_flags = flags | OFlags::PATH;
+    let (start, relative) = match path.strip_prefix("/") {
+        Ok(rest) => ("/", rest),
+        Err(_) => (".", path),
+    };
+    let mut dir = open(start, walk_flags, Mode::empty())?;
+    for component in relative.components() {
         let name = component.as_os_str();
-        let next = openat(&dir, name, flags, Mode::empty());
+        let next = openat(&dir, name, walk_flags, Mode::empty());
         dir = if create && matches!(next, Err(Errno::NOENT)) {
             match mkdirat(&dir, name, Mode::RWXU) {
                 Ok(()) | Err(Errno::EXIST) => {}
                 Err(error) => return Err(error.into()),
             }
-            openat(&dir, name, flags, Mode::empty())?
+            openat(&dir, name, walk_flags, Mode::empty())?
         } else {
             next?
         };
     }
-    Ok(dir.into())
+    // Only the final directory needs a readable descriptor for locks and fsync.
+    Ok(openat(&dir, ".", flags, Mode::empty())?.into())
 }
 
 // Keep `dir` open through all tempfile and std::fs operations on this path.
@@ -64,7 +70,25 @@ pub(super) fn publish(dir: &File, staged: NamedTempFile, path: &Path) -> io::Res
 
 #[cfg(test)]
 mod tests {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
     use super::{UnlockOnDrop, directory};
+
+    #[test]
+    fn opens_directory_below_search_only_ancestor() {
+        let temp = tempfile::tempdir().unwrap();
+        let child = temp.path().join("child");
+        fs::create_dir(&child).unwrap();
+        let original = temp.path().metadata().unwrap().permissions();
+        fs::set_permissions(temp.path(), Permissions::from_mode(0o100)).unwrap();
+        let result = directory(&child, false);
+        fs::set_permissions(temp.path(), original).unwrap();
+
+        let dir = result.unwrap();
+        dir.try_lock().unwrap();
+        dir.sync_all().unwrap();
+    }
 
     #[test]
     fn releases_lock_while_inherited_descriptor_is_open() {
