@@ -9,9 +9,11 @@ from itertools import permutations
 from pathlib import Path
 from statistics import median, quantiles
 
-from charts import write_charts
+from charts import GENERATOR, MARKER, write_charts
 from dependencies import HERE
 from measure import CPU_FIELDS
+from native_image import checksum
+from smoke import validate_jvm
 from workloads import CASES, SIZES, SMITHPLATES_CASES, unique_object
 
 SCHEMA = 1
@@ -94,7 +96,6 @@ def accounted(row):
         integer(row.get("wall_ns"), 1)
         and integer(row.get("peak_bytes"), 1)
         and CPU_FIELDS <= cpu.keys()
-        and "exit_code" not in row
         and {"oom", "oom_kill"} <= events.keys()
         and all(integer(n) for n in (*cpu.values(), *events.values()))
         and not any(events.get(k) for k in ("oom", "oom_kill", "oom_group_kill"))
@@ -121,6 +122,10 @@ def validate_environment(env):
     native = env["native_image"]
     pins = env["digests"]
     bridge = env["bridge"]
+    validate_jvm(env["jvms"]["smithy-jvm"], graal=False)
+    validate_jvm(env["jvms"]["smithy-graalvm-jvm"], graal=True)
+    if pins["outputs.json"] != checksum(HERE / "outputs.json"):
+        raise ValueError("Incompatible outputs.json lock")
     if (
         set(env["models"]) != set(sizes)
         or not re.fullmatch("[a-f0-9]{32}", env["run_id"])
@@ -136,18 +141,12 @@ def validate_environment(env):
         or not native["flags"]
         or native["jars_sha256"] != pins["jars.sha256"]
         or bridge["mode"] not in ("source", "precompiled")
-        or not all(
-            env["jvms"][host][k]
-            for host in HOSTS[:2]
-            for k in ("vendor", "version", "flags")
-        )
     ):
         raise ValueError("Missing or inconsistent full-run identity")
     hashes = [
         env["rust_cli_sha256"],
         native["image_sha256"],
         pins["jars.sha256"],
-        pins["outputs.json"],
         pins["package-lock.json"],
     ]
     hashes.extend(env["jvms"][host]["launcher_sha256"] for host in HOSTS[:2])
@@ -187,6 +186,11 @@ def summary(env, records):
                 raise ValueError(f"Incompatible sample: {key}")
         if row["status"] != "ok":
             result["status"] = "failed"
+        elif "exit_code" in row or (
+            fields["phase"] in ("preflight", "finish")
+            and ("memory_events" in row or "host" in row)
+        ):
+            raise ValueError("Contradictory success record")
         return row
 
     for size in sizes:
@@ -234,15 +238,35 @@ def summary(env, records):
     return result
 
 
+def is_generated(path):
+    if not path.is_file() or path.is_symlink():
+        return False
+    if path.name == "summary.json":
+        try:
+            data = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
+        except ValueError:
+            return False
+        return isinstance(data, dict) and data.get("generator") == GENERATOR
+    with path.open("rb") as source:
+        return source.read(len(MARKER)) == MARKER.encode()
+
+
 def render(directory):
+    # Withdraw only our own reports, even when the raw inputs disappeared.
+    conflicts = []
+    for name in ("summary.json", "README.md", "time.svg", "memory.svg"):
+        path = directory / name
+        if is_generated(path):
+            path.unlink()
+        elif path.exists() or path.is_symlink():
+            conflicts.append(name)
+    if conflicts:
+        raise ValueError(f"Refusing to replace unrelated files: {conflicts}")
     if (
         not (directory / "environment.json").is_file()
         or not (directory / "samples.jsonl").is_file()
     ):
         raise ValueError("Expected a full run with environment.json and samples.jsonl")
-    # Never leave a successful report in place if replay fails.
-    for name in ("summary.json", "README.md", "time.svg", "memory.svg"):
-        (directory / name).unlink(missing_ok=True)
     env = json.loads(
         (directory / "environment.json").read_text(), object_pairs_hook=unique_object
     )
@@ -260,6 +284,7 @@ def render(directory):
         result.update(status="incompatible", cases=[])
         print(f"Cannot compare these samples: {error}")
     write_charts(directory, result)
+    result["generator"] = GENERATOR
     (directory / "summary.json").write_text(
         json.dumps(result, indent=2, allow_nan=False) + "\n"
     )

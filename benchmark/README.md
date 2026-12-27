@@ -306,7 +306,9 @@ Schema 1:
   verified artifact count, normalized bytes and SHA-256. Failures retain
   available evidence; they are never retried or trimmed. `finish` records
   the final identity check.
-- Replay replaces `summary.json`, `README.md`, `time.svg` and `memory.svg`.
+- Replay replaces its generated `summary.json`, `README.md`, `time.svg` and
+  `memory.svg`. It removes those reports if either raw input is missing.
+  Keep notes under separate filenames.
   Only `complete` runs show comparisons. Failed, interrupted or incompatible
   runs exit nonzero. Invalid environments are rejected. Never pool runs or
   compare different suite, runner, fixture, tool or bridge configurations.

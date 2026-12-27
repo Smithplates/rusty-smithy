@@ -85,21 +85,24 @@ def collect(env, paths, builds, parent, emit):
     for size, case, inputs, hosts, expected in builds:
         print(f"Checking {size}/{case}", flush=True)
         group = {"size": size, "case": case}
+        row = {**group, "phase": "preflight"}
         try:
             reference = smoke.preflight(
-                case, inputs, paths, hosts, parent, expected, model_digest
+                case,
+                inputs,
+                paths,
+                hosts,
+                parent,
+                expected,
+                model_digest,
+                failure_record=row,
             )
         except Exception as error:
-            emit(dict(**group, phase="preflight", status=failure(error, {})))
+            row["status"] = failure(error, row)
+            emit(row)
             raise
-        emit(
-            dict(
-                **group,
-                phase="preflight",
-                status="ok",
-                **smoke.output_identity(reference),
-            )
-        )
+        row.update(status="ok", **smoke.output_identity(reference))
+        emit(row)
         if case == "model":
             model_digest = expected
         settings = config(case, paths)

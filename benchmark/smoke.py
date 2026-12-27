@@ -26,6 +26,27 @@ from workloads import (
 )
 
 
+def validate_jvm(jvm, *, graal):
+    vendor = jvm.get("vendor")
+    version = jvm.get("version")
+    expected = {
+        "UseCompiler": "true",
+        "UseJVMCICompiler": "true" if graal else "false",
+        "TieredStopAtLevel": "4",
+    }
+    if (
+        not isinstance(vendor, str)
+        or not vendor.strip()
+        or not isinstance(version, str)
+        or not version.strip()
+        or graal != ("graalvm" in version.lower())
+        or (not graal and "graalvm" in vendor.lower())
+        or jvm.get("flags") != expected
+    ):
+        name = "GraalVM with the Graal JIT" if graal else "a non-Graal HotSpot JVM"
+        raise ValueError(f"Expected {name} with vendor, version and compiler flags")
+
+
 def jvm_identity(java, graal):
     probe = subprocess.run(
         [
@@ -62,20 +83,9 @@ def jvm_identity(java, graal):
             "TieredStopAtLevel",
         }:
             flags[fields[1]] = fields[3]
-    expected = {
-        "UseCompiler": "true",
-        "UseJVMCICompiler": "true" if graal else "false",
-        "TieredStopAtLevel": "4",
-    }
-    if graal != ("graalvm" in version.lower()) or flags != expected:
-        name = "GraalVM with the Graal JIT" if graal else "a non-Graal HotSpot JVM"
-        raise ValueError(f"Expected {name} at {java}; found {version}, {flags}")
-    return {
-        "vendor": vendor,
-        "version": version,
-        "flags": flags,
-        "launcher_sha256": checksum(java),
-    }
+    jvm = {"vendor": vendor, "version": version, "flags": flags}
+    validate_jvm(jvm, graal=graal)
+    return {**jvm, "launcher_sha256": checksum(java)}
 
 
 def runtimes(graal_home):
@@ -183,7 +193,17 @@ def output_identity(files):
     }
 
 
-def preflight(case, inputs, paths, hosts, parent, expected_digest, model_digest=None):
+def preflight(
+    case,
+    inputs,
+    paths,
+    hosts,
+    parent,
+    expected_digest,
+    model_digest=None,
+    *,
+    failure_record=None,
+):
     settings = config(case, paths)
     stdin_digest = None
     if case in ("types", "types-ts"):
@@ -193,6 +213,7 @@ def preflight(case, inputs, paths, hosts, parent, expected_digest, model_digest=
         settings["plugins"][f"run::{case}"]["command"].append("--capture")
     reference = None
     for host, cmd in hosts.items():
+        accounting = {} if failure_record is not None else None
         try:
             native_plugin = host == NATIVE_PLUGIN_HOST
             if native_plugin and model_digest is None:
@@ -205,17 +226,22 @@ def preflight(case, inputs, paths, hosts, parent, expected_digest, model_digest=
                 parent,
                 stdin_digest=model_digest if native_plugin else stdin_digest,
                 native_plugin=native_plugin,
+                accounting=accounting,
             )
             if reference is None:
                 reference = files
             else:
                 compare(reference, files)
         except Exception as error:
+            if failure_record is not None:
+                failure_record.update(host=host, **accounting)
             error.add_note(f"Preflight failed for {case} on {host}")
             raise
     # Identical hosts can share a generator regression, including missing files.
     actual_digest = digest(reference)
     if actual_digest != expected_digest:
+        if failure_record is not None:
+            failure_record.update(output_identity(reference))
         raise ValueError(
             f"{case} output differs from outputs.json: expected {expected_digest}, got {actual_digest}"
         )

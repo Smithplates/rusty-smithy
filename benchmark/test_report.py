@@ -14,6 +14,7 @@ import report
 import smoke
 from dependencies import HERE
 from measure import CPU_FIELDS, OutOfMemory
+from native_image import checksum
 
 
 def environment():
@@ -43,12 +44,16 @@ def environment():
         "rust_cli_sha256": sha,
         "jvms": {
             host: {
-                "vendor": host,
-                "version": "25",
-                "flags": {"UseCompiler": "true"},
+                "vendor": "Oracle Corporation",
+                "version": "GraalVM 25" if graal else "OpenJDK 25",
+                "flags": {
+                    "UseCompiler": "true",
+                    "UseJVMCICompiler": "true" if graal else "false",
+                    "TieredStopAtLevel": "4",
+                },
                 "launcher_sha256": sha,
             }
-            for host in report.HOSTS[:2]
+            for host, graal in (("smithy-jvm", False), ("smithy-graalvm-jvm", True))
         },
         "native_image": {
             "compiler": "test",
@@ -56,15 +61,12 @@ def environment():
             "jars_sha256": sha,
             "image_sha256": sha,
         },
-        "digests": dict.fromkeys(
-            (
-                "smithy-benchmark-types",
-                "jars.sha256",
-                "outputs.json",
-                "package-lock.json",
-            ),
-            sha,
-        ),
+        "digests": {
+            "smithy-benchmark-types": sha,
+            "jars.sha256": sha,
+            "outputs.json": checksum(HERE / "outputs.json"),
+            "package-lock.json": sha,
+        },
     }
 
 
@@ -184,6 +186,43 @@ class ReportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             report.summary({**self.env, "profile": "smoke"}, self.rows)
 
+    def test_successful_preflight_cannot_contain_failure_evidence(self):
+        self.rows[0]["exit_code"] = 7
+        with self.assertRaisesRegex(ValueError, "Contradictory"):
+            report.summary(self.env, self.rows)
+
+    def test_replay_rejects_ineligible_jvms_even_with_matching_records(self):
+        for host, key, value in (
+            ("smithy-jvm", "vendor", " "),
+            ("smithy-jvm", "vendor", "GraalVM Community"),
+            ("smithy-graalvm-jvm", "vendor", 1),
+            ("smithy-jvm", "version", "GraalVM 25"),
+            ("smithy-jvm", "version", " "),
+            ("smithy-graalvm-jvm", "version", "OpenJDK 25"),
+            ("smithy-jvm", "UseCompiler", "false"),
+            ("smithy-jvm", "UseJVMCICompiler", "true"),
+            ("smithy-graalvm-jvm", "UseJVMCICompiler", "false"),
+            ("smithy-graalvm-jvm", "TieredStopAtLevel", "1"),
+        ):
+            with self.subTest(host=host, key=key, value=value):
+                env = environment()
+                jvm = env["jvms"][host]
+                target = jvm if key in jvm else jvm["flags"]
+                target[key] = value
+                with self.assertRaises(ValueError):
+                    report.summary(env, records(env))
+
+    def test_replay_rejects_identical_jvm_identities(self):
+        jvms = self.env["jvms"]
+        jvms["smithy-graalvm-jvm"] = jvms["smithy-jvm"]
+        with self.assertRaises(ValueError):
+            report.summary(self.env, records(self.env))
+
+    def test_replay_rejects_different_output_lock(self):
+        self.env["digests"]["outputs.json"] = "b" * 64
+        with self.assertRaises(ValueError):
+            report.summary(self.env, records(self.env))
+
     def test_truncated_or_failed_run_suppresses_every_ratio(self):
         for cut in (1, 105, len(self.rows) - 1):
             result = report.summary(self.env, self.rows[:cut])
@@ -201,6 +240,50 @@ class ReportTests(unittest.TestCase):
 
 
 class CollectionTests(unittest.TestCase):
+    def test_preflight_retains_only_the_failing_hosts_evidence(self):
+        hosts = {"smithy-jvm": ["first"], "rusty-smithy": ["private"]}
+        builds = [("small", "model", {}, hosts, "pin")]
+
+        def collect_failure(code, oom):
+            rows = []
+
+            def invoke(command, *args, accounting, **kwargs):
+                if command == ["first"]:
+                    accounting.update(wall_ns=100, peak_bytes=99)
+                    return {"model.json": b"{}"}, {}
+                accounting.update(wall_ns=88, memory_events={"oom_kill": oom})
+                raise subprocess.CalledProcessError(code, command, stderr="private")
+
+            with (
+                patch("smoke.invoke", side_effect=invoke),
+                self.assertRaises(subprocess.CalledProcessError),
+            ):
+                full.collect(
+                    environment(),
+                    {"smithy-aws-traits": "jar"},
+                    builds,
+                    None,
+                    rows.append,
+                )
+            self.assertEqual(len(rows), 1)
+            return rows[0]
+
+        for code, oom in ((7, 0), (-15, 0), (-9, 1)):
+            with self.subTest(code=code):
+                self.assertEqual(
+                    collect_failure(code, oom),
+                    {
+                        "size": "small",
+                        "case": "model",
+                        "phase": "preflight",
+                        "host": "rusty-smithy",
+                        "status": "oom" if oom else "exit",
+                        "exit_code": code,
+                        "wall_ns": 88,
+                        "memory_events": {"oom_kill": oom},
+                    },
+                )
+
     def test_failures_retain_evidence_and_do_not_replace_samples(self):
         rows = []
         errors = iter(
@@ -250,12 +333,18 @@ class CollectionTests(unittest.TestCase):
 
     def test_preflight_failure_stops_before_warmups(self):
         rows = []
-        builds = [("small", "model", {}, {}, "pin")]
+        hosts = {key: ["cli"] for key in report.HOSTS}
+        files = {"model.json": b"{}"}
+        builds = [("small", "model", {}, hosts, "pin")]
         with (
-            patch("smoke.preflight", side_effect=ValueError("mismatch")),
-            self.assertRaises(ValueError),
+            patch("smoke.invoke", return_value=(files, {})),
+            self.assertRaisesRegex(ValueError, "differs from outputs.json"),
         ):
-            full.collect(environment(), {}, builds, None, rows.append)
+            full.collect(
+                environment(), {"smithy-aws-traits": "jar"}, builds, None, rows.append
+            )
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["phase"], "preflight")
         self.assertNotEqual(rows[0]["status"], "ok")
+        self.assertEqual(rows[0]["output_sha256"], smoke.digest(files))
+        self.assertNotIn("host", rows[0])
