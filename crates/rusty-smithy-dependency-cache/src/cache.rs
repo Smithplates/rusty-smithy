@@ -147,7 +147,8 @@ impl Cache {
     /// Set `executable` only after separately authorizing execution.
     ///
     /// # Errors
-    /// Rejects unsafe names, invalid objects and filesystem failures.
+    /// Rejects unsafe names, invalid objects, temporary directories without
+    /// mode 0700 and filesystem failures.
     pub fn materialize(
         &self,
         blob: Blob,
@@ -168,6 +169,11 @@ impl Cache {
         let dir = Builder::new()
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in(std::path::absolute(std::env::temp_dir())?)?;
+        if let Err(error) = check_private(&dir.path().symlink_metadata()?, 0o700) {
+            // TempDir cannot enumerate files for cleanup if the umask removed owner read.
+            fs::remove_dir(dir.keep())?;
+            return Err(error);
+        }
         let path = dir.path().join(name);
         let mut file = File::options()
             .write(true)

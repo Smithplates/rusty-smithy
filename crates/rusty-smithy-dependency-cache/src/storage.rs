@@ -3,7 +3,7 @@ use std::io::{self, Error, ErrorKind};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
+use rustix::fs::{Mode, OFlags, fchmod, mkdirat, open, openat};
 use rustix::io::Errno;
 use tempfile::NamedTempFile;
 
@@ -45,6 +45,8 @@ pub(super) fn regular_file(path: &Path) -> io::Result<File> {
 }
 
 pub(super) fn publish(dir: &File, staged: NamedTempFile, path: &Path) -> io::Result<()> {
+    // The creation mask can strip owner permissions from the staging file.
+    fchmod(staged.as_file(), Mode::RUSR | Mode::WUSR)?;
     staged.as_file().sync_all()?;
     drop(staged.persist(path).map_err(|error| error.error)?);
     dir.sync_all()

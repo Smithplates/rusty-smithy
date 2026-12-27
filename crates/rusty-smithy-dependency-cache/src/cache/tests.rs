@@ -1,15 +1,18 @@
 use std::collections::BTreeSet;
 use std::fs::{self, Permissions};
 use std::io::{self, ErrorKind, Read};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Barrier;
-use std::thread;
+use std::{env, thread};
 
+use rustix::fs::Mode;
 use tempfile::TempDir;
 use test_case::test_case;
 
 use super::{Blob, Cache};
+use crate::Lock;
 
 const DATA: &[u8] = b"abc";
 const HASH: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -26,6 +29,53 @@ fn setup() -> (TempDir, Cache, PathBuf) {
     let root = temp.path().join("cache");
     let cache = Cache::new(&root).unwrap();
     (temp, cache, root.join(HASH))
+}
+
+#[test_case(0o277; "owner write masked")]
+#[test_case(0o477; "owner read masked")]
+fn publishes_private_files_under_restrictive_umask(mask: u32) {
+    const PROJECT: &str = "RUSTY_SMITHY_UMASK_TEST_PROJECT";
+    let lock = Lock {
+        schema_version: 1,
+        packages: [("example:v1".to_owned(), blob())].into(),
+    };
+
+    // Only change the process-wide umask in a child running this case alone.
+    if let Some(project) = env::var_os(PROJECT) {
+        let project = PathBuf::from(project);
+        let cache = Cache::new(project.join("cache")).unwrap();
+        let _ = rustix::process::umask(Mode::from_raw_mode(mask));
+        cache.put_verified(blob(), DATA).unwrap();
+        lock.write(&project, None).unwrap();
+
+        let root = project.join("new");
+        assert_eq!(
+            Cache::new(&root).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        fs::remove_dir(root).unwrap();
+        let copy = cache.materialize(blob(), "model", false);
+        assert_eq!(copy.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        return;
+    }
+
+    let (project, cache, object) = setup();
+    let temp = tempfile::tempdir_in(project.path()).unwrap();
+    let child = Command::new(env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(thread::current().name().unwrap())
+        .env(PROJECT, project.path())
+        .env("TMPDIR", temp.path())
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "{child:?}");
+    assert_eq!(temp.path().read_dir().unwrap().count(), 0);
+    let path = project.path().join("rusty-smithy.lock");
+    assert_eq!(object.metadata().unwrap().mode() & 0o7777, 0o600);
+    assert_eq!(path.metadata().unwrap().mode() & 0o7777, 0o600);
+    let snapshot = cache.open_verified(blob()).unwrap();
+    assert_eq!(io::read_to_string(snapshot).unwrap(), "abc");
+    assert_eq!(Lock::load(project.path()).unwrap(), lock);
 }
 
 #[test_case(b"ab", ErrorKind::UnexpectedEof; "short download")]
