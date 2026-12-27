@@ -221,7 +221,7 @@ as an object key; both JSON directions reject it. IDL has no such restriction.
 
 ## Build projections and run generators
 
-Install the CLI from the workspace root:
+Install a [staged Linux CLI](#linux-cli-dry-run) or build from the workspace root:
 
 ```sh
 cargo install --locked --path crates/rusty-smithy-cli
@@ -522,6 +522,51 @@ under `$XDG_CACHE_HOME/rusty-smithy` (default `~/.cache/rusty-smithy`).
 Ordinary workspace tests require neither uv nor model downloads.
 Run `cargo test -p xtask -- --ignored` for the real-model retrieval check.
 
+## Linux CLI dry run
+
+From the workspace root on x86-64 GNU/Linux, build and check the stock CLI:
+
+```sh
+bash scripts/package-linux-cli.sh
+```
+
+The builder needs the workspace Rust toolchain, Bash, Python 3.11+, GNU
+coreutils and tar, gzip, binutils, `ldd` and `cmp`. Run in a disposable
+container with `chroot` permission or as a regular user with `unshare`
+and unprivileged user namespaces. The script builds with default features
+and `--release --locked`. An optional tag argument must match
+`scripts/release-tag.py`.
+
+The script verifies the archive, rejects a damaged copy and checks the
+extracted binary in a temporary root with only runtime libraries, `dd`
+and local fixtures. It checks `--version`, validates an imported shape
+and checks the JSON sent to `run::record`. No checkout, Rust tools or
+Java are needed there.
+
+The CI target is `x86_64-unknown-linux-gnu` on Debian 12 (glibc 2.36),
+with `/lib64/ld-linux-x86-64.so.2`, `libc.so.6` and `libgcc_s.so.1`.
+Use that builder for the supported baseline. Local builds can require a
+newer glibc. The log shows the compiler, builder glibc, highest referenced
+`GLIBC_*` symbol version and `ldd` output.
+
+Copy the `.tar.gz` and `.tar.gz.sha256` from `target/dist/` to an empty
+directory on the target. Use a trusted source for both files. The checksum
+detects corruption; it cannot authenticate the publisher. For version
+`0.1.0`, run there with a free install path:
+
+```sh
+set -eu
+name=rusty-smithy-v0.1.0-x86_64-unknown-linux-gnu
+sha256sum --check "$name.tar.gz.sha256"
+tar -xzf "$name.tar.gz"
+install -Dm755 "$name/rusty-smithy" "$HOME/.local/bin/rusty-smithy"
+"$HOME/.local/bin/rusty-smithy" --version
+```
+
+Add `$HOME/.local/bin` to `PATH` to use `rusty-smithy` by name. Remove
+the extracted directory and both archive files after installation.
+Uninstall with `rm "$HOME/.local/bin/rusty-smithy"`.
+
 ## Forgejo releases
 
 Update `workspace.package.version` in `Cargo.toml` and regenerate `Cargo.lock`
@@ -532,5 +577,8 @@ derive and push the release tag:
 tag=$(python3 scripts/release-tag.py) && git tag "$tag" && git push origin "refs/tags/$tag"
 ```
 
-CI rejects tags other than `v<workspace.package.version>`. A matching tag
-publishes a Forgejo release with commit notes after all checks pass.
+CI stages and tests the Linux archive on PRs, manual runs, `main` and tag
+pushes. Only a push of `v<workspace.package.version>` can publish a Forgejo
+release with commit notes after all checks pass. CI does not upload the
+archive or checksum. Public distribution awaits the license and notice
+review in [#62](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues/62).
