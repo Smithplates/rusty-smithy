@@ -899,6 +899,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusty-smithy-dependency-cache"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "test-case",
+]
+
+[[package]]
 name = "rusty-smithy-interpreter"
 version = "0.1.0"
 dependencies = [
