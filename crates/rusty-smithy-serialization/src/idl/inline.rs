@@ -14,6 +14,13 @@ pub(super) struct Collection {
 }
 
 pub(super) fn collections(model: &Model) -> BTreeMap<&str, Collection> {
+    // Java evaluates selectors and contextual names in these directives.
+    // Rust preserves their values but cannot validate them after an ID change.
+    if ["shapeClosures", "validators"].iter().any(|&key| {
+        matches!(model.metadata.get(key), Some(MetadataValue::Array(rules)) if !rules.is_empty())
+    }) {
+        return BTreeMap::new();
+    }
     let plan = plan_collections(model);
     if can_reload(model, &plan, |c| &c.rust) && can_reload(model, &plan, |c| &c.java) {
         plan
@@ -85,7 +92,15 @@ fn plan_collections(model: &Model) -> BTreeMap<&str, Collection> {
         return BTreeMap::new();
     }
     let mut used = HashSet::new();
+    // Java service closures follow MIXIN edges. Rust checks effective shapes
+    // only, so reserve mixin names and contextual aliases across namespaces.
+    let mut java_names = HashSet::new();
     for (owner, shape) in &model.shapes {
+        if model.is_mixin(owner)
+            && let Some((_, name)) = owner.split_once('#')
+        {
+            let _ = java_names.insert(name.to_ascii_lowercase());
+        }
         match shape {
             ResolvedShape::Resource(resource) => {
                 for target in resource
@@ -97,8 +112,9 @@ fn plan_collections(model: &Model) -> BTreeMap<&str, Collection> {
                 }
             }
             ResolvedShape::Service(service) => {
-                for target in service.rename.keys() {
+                for (target, name) in &service.rename {
                     let _ = candidates.remove(target.as_str());
+                    let _ = java_names.insert(name.to_ascii_lowercase());
                 }
             }
             _ => {
@@ -147,7 +163,11 @@ fn plan_collections(model: &Model) -> BTreeMap<&str, Collection> {
         } else {
             continue;
         };
-        if collection.depth <= MAX_INLINE_DEPTH && reserved.insert(other.to_ascii_lowercase()) {
+        if collection.depth <= MAX_INLINE_DEPTH
+            && let Some((_, name)) = collection.java.split_once('#')
+            && !java_names.contains(&name.to_ascii_lowercase())
+            && reserved.insert(other.to_ascii_lowercase())
+        {
             drop(plan.insert(id, collection));
         }
     }

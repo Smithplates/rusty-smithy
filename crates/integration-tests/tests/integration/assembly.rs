@@ -735,16 +735,66 @@ string Label"
     } else {
         load_idl(&files, Origin::Input)
     };
-    let output = Output::with_version(&model, Version::V2_1);
+    check_collection_names(&work.join(format!("maps-{from_java}")), &model);
+}
+
+#[test_case("closure-selector", r#"shapeClosures = [{id: "ns#API",
+    includeBySelector: "structure:test(> member > [id|name *= 'internal'])",
+    rename: {"example.internal#Record": "Public"}}]"#; "closure selector loses the renamed record")]
+#[test_case("closure-rename", r#"shapeClosures = [{id: "ns#API",
+    includeNamespaces: ["example.internal"],
+    rename: {"example.internal#Record": "_syntheticlistof_label"}}]"#; "closure rename collides ignoring case")]
+#[test_case("validator", r#"validators = [{name: "EmitEachSelector", severity: "DANGER",
+    message: "Unexpected list", configuration: {selector: "list [id|name *= 'ListOf']"}}]"#; "validator rejects the generated name")]
+#[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
+fn live_metadata_list_names(case: &str, directive: &str) {
+    let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap());
+    let source = format!(
+        "{JAVA_HEADER}metadata {directive}
+namespace example.internal
+string Label
+structure Record {{ labels: [Label] }}"
+    );
+    let model = load_idl(&[("record.smithy".into(), source)], Origin::Input);
+    check_collection_names(&work.join(case), &model);
+}
+
+#[test]
+#[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
+fn live_service_mixin_name_collision() {
+    let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap());
+    let files = [
+        (
+            "a.smithy".into(),
+            format!(
+                r#"{JAVA_HEADER}namespace a
+service S {{ version: "1", operations: [Read] }}
+operation Read {{ output: Result }}
+structure Result with [b#_syntheticListOf__String] {{ items: [String] }}"#
+            ),
+        ),
+        (
+            "b.smithy".into(),
+            format!("{JAVA_HEADER}namespace b\n@mixin structure _syntheticListOf__String {{}}"),
+        ),
+    ];
+    check_collection_names(&work.join("mixin-name"), &load_idl(&files, Origin::Input));
+}
+
+fn check_collection_names(directory: &Path, model: &Model) {
+    let output = Output::with_version(model, Version::V2_1);
     let restored = load_idl(&output.idl, output.origin);
-    assert_eq!(restored, model);
+    assert_eq!(&restored, model);
     assert_eq!(Output::with_version(&restored, Version::V2_1), output);
-    let reloaded = Output::read(&java(&work.join(format!("maps-{from_java}")), &output.idl));
-    assert_eq!(from_json_ast(&reloaded.json).unwrap(), model);
+    let reloaded = Output::read(&java(directory, &output.idl));
+    assert_eq!(&from_json_ast(&reloaded.json).unwrap(), model);
 }
 
 #[test_case("metadata", "metadata ref = \"ns#_SyntheticListOf__String$member\""; "metadata member ID")]
 #[test_case("metadata", "metadata ref = \"ns#_Syntheticlist_tsmithy_dapi_hString\""; "metadata spells the regenerated ID")]
+#[test_case("metadata", r#"metadata shapeClosures = [{id: "ns#API", includeBySelector: "list [id|name *= 'ListOf']"}]"#; "closure selects Java list name")]
+#[test_case("metadata", r#"metadata validators = [{name: "EmitEachSelector", severity: "DANGER",
+    message: "Unexpected list", configuration: {selector: "list [id|name *= 'smithy']"}}]"#; "validator matches Rust list name")]
 #[test_case("other", "namespace other\nstructure T { x: ns#_SyntheticListOf__String }"; "foreign member")]
 fn retains_all_uses_of_a_referenced_collection(name: &str, reference: &str) {
     let source = "namespace ns\n@synthetic list _SyntheticListOf__String { member: String }\nstructure S { x: _SyntheticListOf__String }";

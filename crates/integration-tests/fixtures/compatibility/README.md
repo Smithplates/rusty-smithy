@@ -34,8 +34,12 @@ checks both [Java's naming rules](https://github.com/smithy-lang/smithy/blob/4a9
 and Rust's before removing a declaration. Unknown names stay explicit.
 For each loader that would change IDs, the writer validates the predicted
 model and checks that a second write would inline the same collections.
-A service name collision, a failed trait selector or an unstable rewrite
-keeps all collections explicit so nested and shared targets stay together.
+Java service closures follow mixin edges. The writer reserves mixin names
+and service aliases across namespaces, ignoring case, for generated Java IDs.
+Nonempty `shapeClosures` or `validators` metadata keeps collections explicit:
+Java can select or rename shapes by name in ways Rust cannot validate.
+Failed validation or an unstable rewrite also keeps all collections explicit
+so nested and shared targets stay together.
 
 `many_mixed_version_consumers_share_nested_collections` extends the pinned
 service with 1,024 bare-`2` structures in descending order. Both file orders
