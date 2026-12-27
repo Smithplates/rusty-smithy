@@ -11,13 +11,18 @@ from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 FENCE = re.compile(r"^```([^\n]*)\n(.*?)^```[ \t]*$", re.MULTILINE | re.DOTALL)
-LINK = re.compile(r"\]\(\s*<?([^\s)>]+)|^ {0,3}\[[^]]+\]:\s*<?([^\s>]+)")
+INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
+LINK = re.compile(r"\]\(\s*<?([^\s)>]+)|^ {0,3}\[([^]]+)\]:\s*<?([^\s>]+)")
+REFERENCE = re.compile(r"\]\[([^\[\]]+)\]")
 
 
-def prose(path):
-    # Preserve line numbers while excluding fenced examples.
-    text = FENCE.sub(lambda m: "\n" * m[0].count("\n"), path.read_text())
-    return text.splitlines()
+def blank_code(match):
+    # Preserve line numbers across fenced examples and multiline code spans.
+    return " " + "\n" * match[0].count("\n")
+
+
+def label(text):
+    return " ".join(text.casefold().split())
 
 
 def anchors(lines):
@@ -42,8 +47,12 @@ def check_links():
     paths = {Path(os.fsdecode(p)) for p in files.split(b"\0") if p}
     directories = {parent for path in paths for parent in path.parents}
     targets = paths | directories
-    pages = {path: prose(path) for path in paths if path.suffix == ".md"}
-    headings = {path: anchors(lines) for path, lines in pages.items()}
+    pages = {
+        path: FENCE.sub(blank_code, path.read_text())
+        for path in paths
+        if path.suffix == ".md"
+    }
+    headings = {path: anchors(text.splitlines()) for path, text in pages.items()}
 
     def valid(page, url):
         link = urlsplit(url)
@@ -63,12 +72,22 @@ def check_links():
             return 1 <= int(span[1]) <= int(span[2] or span[1]) <= count
         return fragment in headings.get(target, set())
 
-    for page, lines in pages.items():
+    for page, text in pages.items():
+        definitions = set()
+        references = []
+        lines = INLINE_CODE.sub(blank_code, text).splitlines()
         for number, line in enumerate(lines, 1):
-            for match in LINK.finditer(re.sub(r"`[^`\n]*`", "", line)):
-                url = match[1] or match[2]
+            for match in LINK.finditer(line):
+                inline_url, name, destination = match.groups()
+                if name:
+                    definitions.add(label(name))
+                url = inline_url or destination
                 if not valid(page, url):
                     raise SystemExit(f"{page}:{number}: broken link: {url}")
+            references.extend((number, ref) for ref in REFERENCE.findall(line))
+        for number, ref in references:
+            if label(ref) not in definitions:
+                raise SystemExit(f"{page}:{number}: undefined reference: [{ref}]")
     print(f"Checked links in {len(pages)} Markdown files", flush=True)
 
 
@@ -92,11 +111,35 @@ def run(page, commands, cwd):
         raise SystemExit(f"{page}: example exited with status {result.returncode}")
 
 
+def build_cli():
+    output = subprocess.check_output(
+        [
+            "cargo",
+            "build",
+            "--locked",
+            "-p",
+            "rusty-smithy-cli",
+            "--message-format=json-render-diagnostics",
+        ]
+    )
+    for line in output.splitlines():
+        message = json.loads(line)
+        if message["reason"] == "compiler-artifact" and message.get("executable"):
+            executable = Path(message["executable"])
+            if (
+                executable.name == "rusty-smithy"
+                and executable.is_file()
+                and os.access(executable, os.X_OK)
+            ):
+                return executable
+    raise SystemExit("cargo build did not produce a runnable rusty-smithy executable")
+
+
 def check_examples(tmp):
     target = Path(os.environ.get("CARGO_TARGET_DIR", "target")).resolve()
     os.environ["CARGO_TARGET_DIR"] = str(target)
-    subprocess.run(["cargo", "build", "--locked", "-p", "rusty-smithy-cli"], check=True)
-    os.environ["PATH"] = f"{target}/debug:{os.environ['PATH']}"
+    cli = build_cli()
+    os.environ["PATH"] = f"{cli.parent}:{os.environ['PATH']}"
     os.environ["CARGO_NET_OFFLINE"] = "true"
 
     # Run only the project setup and build. Never switch away from the event SHA.
