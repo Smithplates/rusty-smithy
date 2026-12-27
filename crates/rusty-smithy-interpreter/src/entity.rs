@@ -339,7 +339,7 @@ impl Model {
     }
 
     /// Validate operation, service and resource relationships in a decoded model.
-    /// The callback can defer I/O reuse and graph errors for diagnostic plugins.
+    /// The callback can defer privacy, I/O reuse and graph errors for diagnostic plugins.
     ///
     /// # Errors
     /// Returns invalid operation targets and the first error returned by `report`.

@@ -144,8 +144,8 @@ reports only relationship events for those broken models and reports
 `TraitTarget` once the operation and member references are fixed.
 
 A rejected member target cannot supply a typed placeholder to a
-service-operation-dependent match, including an inaccessible private target
-reported as `UnknownTarget`. A genuinely unresolved member retains its
+service-operation-dependent match, including a private user shape
+reported as `PrivateTarget`. A genuinely unresolved member retains its
 possible target kinds. Resource operation bindings must satisfy their
 identifier, property, and lifecycle trait requirements. A child resource
 must retain its parent's identifiers. Binding checks identify invalid edges

@@ -985,16 +985,16 @@ structure Request {{ @mark value: {target} }}
     check_errors(&source, &errors);
 }
 
-#[test_case("other#Secret", "@private integer Secret", ":test(> string)", true, true; "private target cannot supply a typed placeholder")]
-#[test_case("other#Secret", "@private integer Secret", ":is(:test(> *), :not(> *))", true, true; "private target still defeats negation")]
-#[test_case("smithy.api#Identifier", "string Secret", ":test(> string)", true, true; "private prelude target cannot supply a typed placeholder")]
-#[test_case("other#Absent", "@private integer Secret", ":test(> string)", true, false; "unresolved target can supply a typed placeholder")]
-#[test_case("other#Secret", "string Secret", ":test(> string)", false, false; "public string target remains eligible")]
+#[test_case("other#Secret", "@private integer Secret", ":test(> string)", Some(Kind::PrivateTarget), true; "private target cannot supply a typed placeholder")]
+#[test_case("other#Secret", "@private integer Secret", ":is(:test(> *), :not(> *))", Some(Kind::PrivateTarget), true; "private target still defeats negation")]
+#[test_case("smithy.api#Identifier", "string Secret", ":test(> string)", Some(Kind::UnknownTarget), true; "private prelude target cannot supply a typed placeholder")]
+#[test_case("other#Absent", "@private integer Secret", ":test(> string)", Some(Kind::UnknownTarget), false; "unresolved target can supply a typed placeholder")]
+#[test_case("other#Secret", "string Secret", ":test(> string)", None, false; "public string target remains eligible")]
 fn declared_operation_evidence_respects_member_visibility(
     target: &str,
     foreign_shape: &str,
     predicate: &str,
-    unknown: bool,
+    finding: Option<fn(String) -> Kind>,
     rejected: bool,
 ) {
     let selector = format!(
@@ -1023,8 +1023,8 @@ structure Request {{ @mark value: {target} }}
     let report =
         assemble_with_diagnostics(&[("service.smithy", &local), ("foreign.smithy", &foreign)]);
     let mut errors = Vec::new();
-    if unknown {
-        errors.push((Kind::UnknownTarget(target.into()), target));
+    if let Some(kind) = finding {
+        errors.push((kind(target.into()), target));
     }
     errors.push(missing_operation());
     if rejected {

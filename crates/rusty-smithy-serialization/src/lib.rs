@@ -201,14 +201,17 @@ fn validate_model(
                     member.target, member.name
                 ));
             }
-            if model.is_target_private_from(&member.target, namespace)
-                || !model.shapes.contains_key(&member.target)
-                    && !prelude::is_member_target_from(&member.target, namespace)
+            if !model.shapes.contains_key(&member.target)
+                && !prelude::is_member_target_from(&member.target, namespace)
             {
                 return Err(format!(
                     "unknown target {} for {id}${}",
                     member.target, member.name
                 ));
+            }
+            if model.is_target_private_from(&member.target, namespace) {
+                report(DiagnosticKind::PrivateTarget(member.target.clone()))
+                    .map_err(|error| error.to_string())?;
             }
         }
     }

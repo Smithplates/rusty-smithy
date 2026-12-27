@@ -64,6 +64,11 @@ namespace example
 {shape}
 "#
     ));
+    check_redirect(&report, expected);
+}
+
+fn check_redirect(report: &AssemblyReport, expected: &DiagnosticKind) {
+    assert!(report.model.is_none());
     let [other, redirect] = report.diagnostics.as_slice() else {
         panic!("{report:?}")
     };
@@ -73,6 +78,34 @@ namespace example
         matches!(&redirect.kind, DiagnosticKind::HttpResponseCodeSemantics(event)
         if event.target == "example#Read")
     );
+}
+
+#[test_case("structure Bad { item: other#Hidden }", &DiagnosticKind::PrivateTarget("other#Hidden".into()), true; "private member")]
+#[test_case("operation Bad { output: other#Hidden }", &DiagnosticKind::PrivateTarget("other#Hidden".into()), true; "private output")]
+#[test_case("structure Bad { item: other#Missing }", &DiagnosticKind::UnknownTarget("other#Missing".into()), false; "missing member")]
+#[test_case("operation Bad { errors: [other#Hidden] }", &DiagnosticKind::InvalidOperationTarget {
+    property: "errors", target: "other#Hidden".into()
+}, false; "private structure is not an error")]
+fn redirect_with_foreign_target(shape: &str, expected: &DiagnosticKind, redirect: bool) {
+    let api = parse_document(&format!(
+        r#"$version: "2"
+namespace example
+@http(method: "POST", uri: "/", code: 302) operation Read {{}}
+{shape}
+"#
+    ))
+    .unwrap();
+    let other = parse_document("namespace other\n@private structure Hidden {}").unwrap();
+    let report = assemble_with_diagnostics(&[("api", &api), ("other", &other)]);
+    if redirect {
+        check_redirect(&report, expected);
+    } else {
+        assert!(report.model.is_none());
+        assert!(
+            matches!(report.diagnostics.as_slice(), [error] if &error.kind == expected),
+            "{report:?}"
+        );
+    }
 }
 
 #[test_case(99, ""; "below trait range")]

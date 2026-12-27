@@ -243,11 +243,18 @@ operation Read {{}}
     "union example#Bad", false; "malformed event rule")]
 #[test_case::test_case(|m| m["shapes"]["example#Read"]["output"]["target"] = json!("smithy.api#String"),
     "invalid operation output", false; "invalid operation binding")]
-fn projected_http_response_after_union_error(
-    extra: fn(&mut Value),
-    expected: &str,
-    redirect: bool,
-) {
+#[test_case::test_case(|m| {
+    m["shapes"]["other#Hidden"] = json!({"type":"string","traits":{"smithy.api#private":{}}});
+    m["shapes"]["example#Bad"] = json!({"type":"structure","members":{"item":{"target":"other#Hidden"}}});
+}, "private shape other#Hidden", true; "private member leaves redirect visible")]
+#[test_case::test_case(|m| {
+    m["shapes"]["example#Bad"] = json!({"type":"structure","members":{"item":{"target":"other#Missing"}}});
+}, "unknown target other#Missing", false; "missing member blocks redirect")]
+#[test_case::test_case(|m| {
+    m["shapes"]["other#Hidden"] = json!({"type":"structure","traits":{"smithy.api#private":{}}});
+    m["shapes"]["example#Read"]["output"]["target"] = json!("other#Hidden");
+}, "private shape other#Hidden", true; "private output leaves redirect visible")]
+fn projected_http_response_after_error(extra: fn(&mut Value), expected: &str, redirect: bool) {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("model.smithy");
     fs::write(
