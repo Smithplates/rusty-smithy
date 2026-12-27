@@ -408,7 +408,7 @@ Compatibility limits:
 
 The [dependency cache library](crates/rusty-smithy-dependency-cache)
 stores project pins and revalidates local assets for offline replay.
-The CLI has no dependency download or execution consent flow yet.
+The CLI does not yet download GitHub release assets or ask for permission to run them.
 
 ## Development
 
