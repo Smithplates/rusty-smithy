@@ -14,11 +14,7 @@ pub(super) struct Collection {
 }
 
 pub(super) fn collections(model: &Model) -> BTreeMap<&str, Collection> {
-    // Java evaluates selectors and contextual names in these directives.
-    // Rust preserves their values but cannot validate them after an ID change.
-    if ["shapeClosures", "validators"].iter().any(|&key| {
-        matches!(model.metadata.get(key), Some(MetadataValue::Array(rules)) if !rules.is_empty())
-    }) {
+    if has_java_validation_rules(model) {
         return BTreeMap::new();
     }
     let plan = plan_collections(model);
@@ -28,6 +24,19 @@ pub(super) fn collections(model: &Model) -> BTreeMap<&str, Collection> {
         // Nested syntax already embeds other entries. Keep the whole graph explicit.
         BTreeMap::new()
     }
+}
+
+// Java can promote name warnings to DANGER and run selectors from applied
+// traits, typed metadata and examples. Rust checks only some of these uses
+// of @idRef, so keep IDs even when the selector refers to another shape.
+fn has_java_validation_rules(model: &Model) -> bool {
+    ["shapeClosures", "validators", "severityOverrides"].iter().any(|&key| {
+        matches!(model.metadata.get(key), Some(MetadataValue::Array(rules)) if !rules.is_empty())
+    }) || model.traits.values().any(|traits| {
+        traits.contains_key("smithy.api#metadata")
+            || traits.contains_key("smithy.api#idRef")
+            || traits.contains_key("smithy.api#traitValidators")
+    })
 }
 
 // A new ID can collide in a service closure or change a selector match.

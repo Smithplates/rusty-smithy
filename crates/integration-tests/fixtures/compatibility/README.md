@@ -26,6 +26,8 @@ Rust sorts those keys (`max`, `min`). When Java starts, first compare its
 output with `model.json`. Then require byte-identical repeated output from
 each writer over four alternating hops, separately for JSON and IDL.
 
+## Collection names and validation
+
 JSON retains generated IDs. Compare independently assembled inline targets
 by structure, not generated suffix. Java flattens dots to underscores in
 namespace tokens and rejects collisions. Rust escapes dots and underscores
@@ -36,10 +38,23 @@ For each loader that would change IDs, the writer validates the predicted
 model and checks that a second write would inline the same collections.
 Java service closures follow mixin edges. The writer reserves mixin names
 and service aliases across namespaces, ignoring case, for generated Java IDs.
-Nonempty `shapeClosures` or `validators` metadata keeps collections explicit:
-Java can select or rename shapes by name in ways Rust cannot validate.
 Failed validation or an unstable rewrite also keeps all collections explicit
 so nested and shared targets stay together.
+
+Java `4a9450b` runs additional checks that can observe a new name. The 2.1
+writer keeps **all** collections explicit when the model contains:
+
+- Nonempty `shapeClosures`, `validators` or `severityOverrides` arrays.
+  A generated name can change closure membership, collide with a rename,
+  match a validator or trigger an `OperationNameAmbiguity` warning promoted
+  to `DANGER`.
+- Any application of `@metadata`, `@idRef` or `@traitValidators`, even on
+  unrelated shapes. Java can follow a reference to a structure and select
+  a list through its members. Rust checks ordinary trait values and defaults
+  but skips typed metadata, operation examples and custom trait validators.
+
+This fallback preserves IDs without running Java or external validators.
+Plain metadata and ordinary `@trait` selectors still allow inlining.
 
 `many_mixed_version_consumers_share_nested_collections` extends the pinned
 service with 1,024 bare-`2` structures in descending order. Both file orders

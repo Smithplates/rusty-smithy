@@ -759,6 +759,49 @@ structure Record {{ labels: [Label] }}"
     check_collection_names(&work.join(case), &model);
 }
 
+#[test_case("typed-metadata", r#"metadata entry = "ns#S"
+namespace ns
+@metadata(key: "entry")
+@idRef(selector: "structure:not(> member > list [id|name *= 'ListOf'])")
+string Entry
+structure S { items: [String] }"#; "typed metadata follows the list through a structure")]
+#[test_case("trait-validators", r#"namespace ns
+@trait(selector: "member")
+@traitValidators("CheckList": {selector: "> list [id|name *= 'ListOf']"})
+structure checked {}
+structure S { @checked items: [String] }"#; "trait validator selects the list from its member")]
+#[test_case("example-id-ref", r#"namespace ns
+@examples([{title: "Read", input: {ref: "ns#S"}}])
+operation Read { input: Request }
+structure Request {
+    @idRef(selector: "structure:not(> member > list [id|name *= 'ListOf'])")
+    ref: String
+}
+structure S { items: [String] }"#; "operation example uses a member idRef")]
+#[test_case("trait-id-ref", r#"namespace ns
+@trait
+@idRef(selector: "structure:not(> member > list [id|name *= 'ListOf'])")
+string ref
+@ref("ns#S")
+structure S { items: [String] }"#; "ordinary trait value uses a shape idRef")]
+#[test_case("severity-override", r#"metadata severityOverrides = [
+    {id: "OperationNameAmbiguity", namespace: "ns", severity: "DANGER"}
+]
+namespace ns
+operation _SyntheticListOf_Label {}
+string LabelInput
+structure S { items: [LabelInput] }"#; "operation name warning promoted to danger")]
+#[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
+fn live_validation_list_names(case: &str, source: &str) {
+    let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap());
+    let files = [("ns.smithy".into(), format!("{JAVA_HEADER}{source}"))];
+    let model = load_idl(&files, Origin::Input);
+    let explicit = Output::from_model(&model);
+    let baseline = Output::read(&java(&work.join(format!("{case}-20")), &explicit.idl));
+    assert_eq!(from_json_ast(&baseline.json).unwrap(), model);
+    check_collection_names(&work.join(case), &model);
+}
+
 #[test]
 #[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
 fn live_service_mixin_name_collision() {
@@ -795,6 +838,16 @@ fn check_collection_names(directory: &Path, model: &Model) {
 #[test_case("metadata", r#"metadata shapeClosures = [{id: "ns#API", includeBySelector: "list [id|name *= 'ListOf']"}]"#; "closure selects Java list name")]
 #[test_case("metadata", r#"metadata validators = [{name: "EmitEachSelector", severity: "DANGER",
     message: "Unexpected list", configuration: {selector: "list [id|name *= 'smithy']"}}]"#; "validator matches Rust list name")]
+#[test_case("metadata", r#"metadata severityOverrides = [{id: "Service", namespace: "*", severity: "DANGER"}]"#; "severity overrides")]
+#[test_case("metadata", "metadata entry = \"ns#S\"\nnamespace other\n@metadata(key: \"entry\") string Entry"; "typed metadata")]
+#[test_case("other", r#"namespace other
+@trait @traitValidators("CheckList": {selector: "> member > list [id|name *= 'smithy']"})
+structure checked {}
+apply ns#S @checked"#; "trait validator matches Rust list name")]
+#[test_case("other", r#"namespace other
+@examples([{title: "Read", input: {ref: "ns#S"}}])
+operation Read { input: Request }
+structure Request { @idRef(selector: "structure:not(> member > list [id|name *= 'smithy'])") ref: String }"#; "example idRef excludes Rust list name")]
 #[test_case("other", "namespace other\nstructure T { x: ns#_SyntheticListOf__String }"; "foreign member")]
 fn retains_all_uses_of_a_referenced_collection(name: &str, reference: &str) {
     let source = "namespace ns\n@synthetic list _SyntheticListOf__String { member: String }\nstructure S { x: _SyntheticListOf__String }";

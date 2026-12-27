@@ -220,8 +220,10 @@ The selected version applies to every file, including metadata. Smithy 2.1
 uses `1. name: Target` for declared member indexes and keeps `apply` for
 inherited members. It writes eligible synthetic lists and maps inline,
 including shared targets. Collections stay explicit when needed to retain
-traits, names, references or the three-level nesting limit. Rust and Java
-can generate different IDs for the same inline collection. Compare their
+traits, names, references or the three-level nesting limit. The writer also
+keeps all collections explicit for [Java validation rules](crates/integration-tests/fixtures/compatibility#collection-names-and-validation)
+that can observe a rename, including `@metadata`, `@idRef` and `@traitValidators`.
+Rust and Java can generate different IDs for the same inline collection. Compare their
 resolved member targets and sharing across reloads. Both versions write
 decoded values such as `"w6k="` for `#hex "c3 a9"`.
 
