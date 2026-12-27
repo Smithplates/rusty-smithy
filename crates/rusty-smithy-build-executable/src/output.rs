@@ -120,6 +120,17 @@ fn collect(stage: &Path, base: &Path) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> 
     for prefix in base.ancestors() {
         check_destination(prefix, true)?;
     }
+    // Check the artifact and projection names as well as the staged paths below them.
+    for directory in base.ancestors().take(2) {
+        if let Some(parent) = directory.parent()
+            && let Some(name) = directory.file_name().and_then(|name| name.to_str())
+        {
+            check_destination_names(
+                parent,
+                &BTreeMap::from([(name.to_lowercase(), name.into())]),
+            )?;
+        }
+    }
     if !is_directory(&stage.symlink_metadata()?) {
         return Err(io::Error::other("invalid staging directory or link"));
     }

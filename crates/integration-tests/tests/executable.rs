@@ -202,6 +202,48 @@ fn rejects_case_colliding_destination(staged: &str, existing: &str) {
     assert_eq!(fs::read_to_string(path).unwrap(), "original");
 }
 
+#[test_case("Projected", "client"; "artifact directory")]
+#[test_case("projected", "Client"; "projection directory")]
+fn rejects_case_colliding_output_roots(projection: &str, artifact: &str) {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = build_config(root.path());
+    config.projections.clear();
+    for (projection, artifact) in [("Projected", "Client"), (projection, artifact)] {
+        let settings = config.projections.entry(projection.into()).or_default();
+        drop(
+            settings
+                .plugins
+                .insert(format!("report::{artifact}"), json!({})),
+        );
+    }
+    let log = root.path().join("order");
+    let mut build = SmithyBuild::new(config);
+    build.register_plugin(
+        ExecutablePlugin::new(fixture(
+            "report",
+            &[
+                "report",
+                log.to_str().unwrap(),
+                "{output}",
+                "",
+                "{settings}",
+            ],
+        ))
+        .unwrap(),
+    );
+
+    let error = build.build().unwrap_err();
+    assert!(
+        error.contains(&format!("plugin report::{artifact}")),
+        "{error}"
+    );
+    assert!(error.contains("differs in case"), "{error}");
+    let report = fs::read(root.path().join("out/Projected/Client/nested/report.json")).unwrap();
+    let report: Value = serde_json::from_slice(&report).unwrap();
+    assert_eq!(report["projection"], "Projected");
+    assert_eq!(report["artifact"], "Client");
+}
+
 #[test_case("COM¹.txt"; "com superscript one")]
 #[test_case("com².TXT"; "com superscript two")]
 #[test_case("COM³.txt"; "com superscript three")]
