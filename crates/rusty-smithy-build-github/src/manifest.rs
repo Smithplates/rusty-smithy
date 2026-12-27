@@ -114,6 +114,30 @@ fn is_decimal(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
+// Match build-config's tag policy (#65) until the shared coordinate parser lands.
+fn is_version_range(tag: &str) -> bool {
+    let wildcard = |s: &str| s.eq_ignore_ascii_case("x");
+    for part in tag.split('-') {
+        let version = part.strip_prefix(['v', 'V']).unwrap_or(part);
+        let core = version.split_once('+').map_or(version, |(core, _)| core);
+        if let Some((major, rest)) = core.split_once('.') {
+            // A numeric version ends the package prefix. Ignore its prerelease and build text.
+            if is_decimal(major) {
+                return (core.ends_with('.') && core != version) || rest.split('.').any(wildcard);
+            }
+            if wildcard(major) && rest.split('.').all(|p| is_decimal(p) || wildcard(p)) {
+                return true;
+            }
+        } else if part == tag && wildcard(core) {
+            return true;
+        }
+        if core != version {
+            break;
+        }
+    }
+    false
+}
+
 pub(crate) fn coordinate(repository: &str, tag: &str) -> Result<(), String> {
     let Some((owner, name)) = repository.split_once('/') else {
         return Err("expected owner/repository".into());
@@ -133,20 +157,13 @@ pub(crate) fn coordinate(repository: &str, tag: &str) -> Result<(), String> {
     {
         return Err("invalid GitHub repository".into());
     }
-    let suffix = tag
-        .rsplit('-')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let mut parts = suffix.strip_prefix('v').unwrap_or(&suffix).split('.');
-    let wildcard = parts.next().is_some_and(is_decimal) && parts.any(|p| matches!(p, "x" | "+"));
     if tag.len() > 255
         || !is_name(tag, "._+-")
         || tag.eq_ignore_ascii_case("latest")
         || tag.contains("..")
         || tag.ends_with('.')
         || tag.strip_suffix(".lock").is_some()
-        || wildcard
+        || is_version_range(tag)
     {
         return Err("expected an exact GitHub tag".into());
     }
@@ -357,5 +374,31 @@ impl Manifest {
             let _ = names.insert(target.asset.as_str());
         }
         Ok(names)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::coordinate;
+    use test_case::test_case;
+
+    #[test_case("x"; "bare wildcard")]
+    #[test_case("X.X.X"; "uppercase wildcard")]
+    #[test_case("rust-x.1.2"; "wildcard major after package prefix")]
+    #[test_case("rust-v1.2.x-beta"; "wildcard before prerelease")]
+    #[test_case("1.2.x+build"; "wildcard before metadata")]
+    #[test_case("1.+"; "plus wildcard")]
+    fn rejects_ranges(tag: &str) {
+        assert_eq!(
+            coordinate("example/tools", tag).unwrap_err(),
+            "expected an exact GitHub tag"
+        );
+    }
+
+    #[test_case("1.2.3+build.x"; "metadata")]
+    #[test_case("x-v1.2.3"; "package name")]
+    #[test_case("1.2.3-x.x.x"; "prerelease")]
+    fn accepts_literal_x(tag: &str) {
+        coordinate("example/tools", tag).unwrap();
     }
 }
