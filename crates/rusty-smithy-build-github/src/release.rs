@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use rusty_smithy_build_config::validate_github_coordinate;
 use serde_json::Value;
 
 use crate::{
     AssetEvidence, Dependency, MAX_METADATA, METADATA, Manifest, Metadata, ReleasePin,
     ReviewedRelease, Status, Transport, api,
-    manifest::coordinate,
     records::{asset_url, digest, is_timestamp},
     tagged,
     transport::fetch,
@@ -40,7 +40,7 @@ pub struct ReleaseRequest<'a> {
 
 impl<'a> ReleaseRequest<'a> {
     fn reviewed(self) -> Result<Option<&'a ReleasePin>, String> {
-        coordinate(self.repository, self.tag)?;
+        validate_github_coordinate(self.repository, self.tag)?;
         let ReleaseTrust::Reviewed(review) = self.trust else {
             return Ok(None);
         };

@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
 
 use chrono::NaiveDateTime;
+use rusty_smithy_build_config::validate_github_coordinate;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use sha2::{Digest, Sha256};
 
-use crate::{MAX_JSON, MAX_METADATA, METADATA, Manifest, is_hex, json, manifest::coordinate};
+use crate::{MAX_JSON, MAX_METADATA, METADATA, Manifest, is_hex, json};
 
 /// Evidence for one uploaded GitHub release file, including unselected targets.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -111,7 +112,7 @@ pub(crate) fn is_timestamp(s: &str) -> bool {
 
 impl ReleasePin {
     pub(crate) fn validate(&self, ids: &mut BTreeSet<u64>) -> Result<(), String> {
-        coordinate(&self.repository, &self.tag)?;
+        validate_github_coordinate(&self.repository, &self.tag)?;
         if self.repository_id == 0 || self.release_id == 0 || !is_timestamp(&self.published_at) {
             return Err("invalid release identity or publication time".into());
         }

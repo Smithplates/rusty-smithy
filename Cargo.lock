@@ -852,6 +852,7 @@ dependencies = [
  "chrono",
  "hex",
  "icu_properties",
+ "rusty-smithy-build-config",
  "serde",
  "serde_json",
  "sha1",

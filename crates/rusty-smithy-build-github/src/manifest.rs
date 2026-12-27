@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use rusty_smithy_build_config::{is_github_device_name, validate_github_coordinate};
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
@@ -91,19 +92,6 @@ pub(crate) fn is_hex(s: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-fn is_device(s: &str) -> bool {
-    let stem = s.split('.').next().unwrap_or_default().to_ascii_uppercase();
-    matches!(
-        stem.as_bytes(),
-        b"CON"
-            | b"PRN"
-            | b"AUX"
-            | b"NUL"
-            | [b'C', b'O', b'M', b'1'..=b'9']
-            | [b'L', b'P', b'T', b'1'..=b'9']
-    )
-}
-
 fn is_name(s: &str, extra: &str) -> bool {
     s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && s.chars()
@@ -112,62 +100,6 @@ fn is_name(s: &str, extra: &str) -> bool {
 
 fn is_decimal(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
-}
-
-// Match build-config's tag policy (#65) until the shared coordinate parser lands.
-fn is_version_range(tag: &str) -> bool {
-    let wildcard = |s: &str| s.eq_ignore_ascii_case("x");
-    for part in tag.split('-') {
-        let version = part.strip_prefix(['v', 'V']).unwrap_or(part);
-        let core = version.split_once('+').map_or(version, |(core, _)| core);
-        if let Some((major, rest)) = core.split_once('.') {
-            // A numeric version ends the package prefix. Ignore its prerelease and build text.
-            if is_decimal(major) {
-                return (core.ends_with('.') && core != version) || rest.split('.').any(wildcard);
-            }
-            if wildcard(major) && rest.split('.').all(|p| is_decimal(p) || wildcard(p)) {
-                return true;
-            }
-        } else if part == tag && wildcard(core) {
-            return true;
-        }
-        if core != version {
-            break;
-        }
-    }
-    false
-}
-
-pub(crate) fn coordinate(repository: &str, tag: &str) -> Result<(), String> {
-    let Some((owner, name)) = repository.split_once('/') else {
-        return Err("expected owner/repository".into());
-    };
-    if owner.len() > 39
-        || !is_name(owner, "-")
-        || owner.ends_with('-')
-        || owner.contains("--")
-        || !(1..=100).contains(&name.len())
-        || matches!(name, "." | "..")
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
-        || name.to_ascii_lowercase().ends_with(".git")
-        || is_device(owner)
-        || is_device(name)
-    {
-        return Err("invalid GitHub repository".into());
-    }
-    if tag.len() > 255
-        || !is_name(tag, "._+-")
-        || tag.eq_ignore_ascii_case("latest")
-        || tag.contains("..")
-        || tag.ends_with('.')
-        || tag.strip_suffix(".lock").is_some()
-        || is_version_range(tag)
-    {
-        return Err("expected an exact GitHub tag".into());
-    }
-    Ok(())
 }
 
 fn is_version(s: &str) -> bool {
@@ -195,13 +127,23 @@ fn is_documentation(s: &str) -> bool {
                         label.len() <= 63 && is_name(label, "-") && !label.ends_with('-')
                     })
             }
-            Some(_) => true,
+            Some(Host::Ipv4(_)) => {
+                // URL parsing accepts legacy shorthand and octal IPv4 components.
+                let raw = authority
+                    .split_once(':')
+                    .map_or(authority, |(host, _)| host);
+                raw.strip_suffix('.')
+                    .unwrap_or(raw)
+                    .parse::<std::net::Ipv4Addr>()
+                    .is_ok()
+            }
+            Some(Host::Ipv6(_)) => true,
             None => false,
         }
 }
 
 fn is_plugin(s: &str) -> bool {
-    is_name(s, "_.-") && !s.ends_with('.') && !is_device(s)
+    is_name(s, "_.-") && !s.ends_with('.') && !is_github_device_name(s)
 }
 
 fn is_target(s: &str) -> bool {
@@ -280,7 +222,7 @@ impl Manifest {
         }
         let mut seen = BTreeSet::from([repository.to_ascii_lowercase()]);
         for dependency in self.dependencies.iter().flatten() {
-            coordinate(&dependency.repository, &dependency.tag)?;
+            validate_github_coordinate(&dependency.repository, &dependency.tag)?;
             if !seen.insert(dependency.repository.to_ascii_lowercase()) {
                 return Err("duplicate or self dependency".into());
             }
@@ -323,7 +265,7 @@ impl Manifest {
             || assets.iter().any(|(name, sha)| {
                 !is_hex(sha, 64)
                     || !is_name(name, "_.+-")
-                    || is_device(name)
+                    || is_github_device_name(name)
                     || name.ends_with('.')
                     || !names.insert(name.to_ascii_lowercase())
             })
@@ -379,26 +321,17 @@ impl Manifest {
 
 #[cfg(test)]
 mod tests {
-    use super::coordinate;
+    use super::is_documentation;
     use test_case::test_case;
 
-    #[test_case("x"; "bare wildcard")]
-    #[test_case("X.X.X"; "uppercase wildcard")]
-    #[test_case("rust-x.1.2"; "wildcard major after package prefix")]
-    #[test_case("rust-v1.2.x-beta"; "wildcard before prerelease")]
-    #[test_case("1.2.x+build"; "wildcard before metadata")]
-    #[test_case("1.+"; "plus wildcard")]
-    fn rejects_ranges(tag: &str) {
-        assert_eq!(
-            coordinate("example/tools", tag).unwrap_err(),
-            "expected an exact GitHub tag"
-        );
-    }
-
-    #[test_case("1.2.3+build.x"; "metadata")]
-    #[test_case("x-v1.2.3"; "package name")]
-    #[test_case("1.2.3-x.x.x"; "prerelease")]
-    fn accepts_literal_x(tag: &str) {
-        coordinate("example/tools", tag).unwrap();
+    #[test_case("https://123.999", false; "legacy IPv4 shorthand")]
+    #[test_case("https://127.1:443/docs", false; "shorthand with port")]
+    #[test_case("https://0177.0.0.1", false; "octal")]
+    #[test_case("https://192.0.2.1", true; "dotted decimal")]
+    #[test_case("https://192.0.2.1:8443/docs", true; "IPv4 with port")]
+    #[test_case("https://[2001:db8::1]:443/docs", true; "IPv6")]
+    #[test_case("https://docs.example.org/v1", true; "DNS")]
+    fn documentation_hosts(url: &str, valid: bool) {
+        assert_eq!(is_documentation(url), valid);
     }
 }

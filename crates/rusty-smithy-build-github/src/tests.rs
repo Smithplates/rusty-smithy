@@ -31,6 +31,7 @@ fn reviewed(package: &ReviewedPackage) -> ReleaseRequest<'_> {
 
 struct Fixture {
     routes: BTreeMap<String, Value>,
+    after_downloads: BTreeMap<String, Value>,
     bytes: BTreeMap<String, Vec<u8>>,
     downloads: RefCell<Vec<String>>,
 }
@@ -60,6 +61,7 @@ impl Fixture {
                 ),
                 (FILES.into(), files),
             ]),
+            after_downloads: BTreeMap::new(),
             bytes: BTreeMap::from([
                 (META.into(), MANIFEST.to_vec()),
                 ("/releases/assets/301".into(), b"example model\n".to_vec()),
@@ -90,7 +92,11 @@ impl Fixture {
 impl Transport for Fixture {
     fn get(&self, url: &str, accept: &str) -> Result<Response, String> {
         let path = url.strip_prefix(ROOT).expect("unexpected repository");
-        let data = if let Some(row) = self.routes.get(path) {
+        let changed = self
+            .after_downloads
+            .get(path)
+            .filter(|_| !self.downloads.borrow().is_empty());
+        let data = if let Some(row) = changed.or_else(|| self.routes.get(path)) {
             assert_eq!(accept, "application/vnd.github+json");
             serde_json::to_vec(row).unwrap()
         } else {
@@ -192,6 +198,33 @@ fn rejects_same_size_tagged_edit_without_registry_evidence() {
         "metadata Git blob identity mismatch"
     );
     assert_eq!(fixture.downloads.borrow().len(), 1);
+}
+
+#[test]
+fn detects_replaced_asset_after_downloads() {
+    let mut fixture = Fixture::new();
+    let mut changed = fixture.routes[FILES].clone();
+    changed[2] = row("report-linux", 400, 19);
+    fixture.after_downloads = BTreeMap::from([(FILES.into(), changed)]);
+    assert_eq!(
+        resolve(&fixture, REQUEST).unwrap_err(),
+        "GitHub release changed during resolution"
+    );
+    assert_eq!(fixture.downloads.borrow().len(), 3);
+}
+
+#[test]
+fn detects_moved_tag_after_downloads() {
+    let mut fixture = tagged_fixture(MANIFEST.to_vec());
+    let path = format!("/git/ref/tags/{}", REQUEST.tag);
+    let mut changed = fixture.routes[&path].clone();
+    changed["object"] = json!({"type":"commit","sha":"e".repeat(40)});
+    fixture.after_downloads = BTreeMap::from([(path, changed)]);
+    assert_eq!(
+        resolve(&fixture, REQUEST).unwrap_err(),
+        "GitHub tag moved during resolution"
+    );
+    assert_eq!(fixture.downloads.borrow().len(), 3);
 }
 
 #[test]
@@ -339,7 +372,7 @@ fn rejects_manifest(key: &str, value: Value) {
 
 #[test_case("Example/Tools", "v2", true, "duplicate or self dependency"; "self dependency")]
 #[test_case("a/b", "v2", false, "undeclared prerequisite a/b:v2"; "undeclared dependency")]
-#[test_case("a/b", "v1.x", true, "expected an exact GitHub tag"; "floating version")]
+#[test_case("a/b", "v1.x", true, "expected an exact GitHub release tag"; "floating version")]
 fn rejects_manifest_dependency(repository: &str, tag: &str, declared: bool, error: &str) {
     let dependencies = [Dependency {
         repository: repository.into(),
@@ -357,11 +390,42 @@ fn rejects_manifest_dependency(repository: &str, tag: &str, declared: bool, erro
     assert_eq!(*fixture.downloads.borrow(), [META]);
 }
 
-#[test_case("example/tools","example/AuX.txt","invalid GitHub repository"; "repository device")]
-#[test_case("example/tools","com1/tools","invalid GitHub repository"; "owner device")]
-#[test_case("tools-v1.2.3","v2.X","expected an exact GitHub tag"; "floating tag")]
-#[test_case("tools-v1.2.3","latest","expected an exact GitHub tag"; "latest")]
-#[test_case("tools-v1.2.3","tag.lock","expected an exact GitHub tag"; "git lock")]
+#[test_case("x"; "bare wildcard")]
+#[test_case("X.X.X"; "uppercase wildcard")]
+#[test_case("rust-x.1.2"; "wildcard major after package prefix")]
+#[test_case("rust-v1.2.x-beta"; "wildcard before prerelease")]
+#[test_case("1.2.x+build"; "wildcard before metadata")]
+#[test_case("1.+"; "plus wildcard")]
+#[test_case("rust-x"; "prefixed bare wildcard")]
+#[test_case("rust-tools-x"; "multipart prefix")]
+#[test_case("rust-x+build"; "prefixed wildcard with metadata")]
+#[test_case("rust-tools-x+build"; "multipart prefix with metadata")]
+#[test_case("v2.X"; "floating tag")]
+#[test_case("latest"; "latest")]
+#[test_case("tag.lock"; "git lock")]
+fn rejects_non_exact_review_tag(tag: &str) {
+    let raw = HISTORY.replace(REQUEST.tag, tag);
+    assert_eq!(
+        parse_package(raw.as_bytes()).unwrap_err(),
+        "expected an exact GitHub release tag"
+    );
+}
+
+#[test_case("1.2.3+build.x"; "metadata")]
+#[test_case("x-v1.2.3"; "package name")]
+#[test_case("1.2.3-x.x.x"; "prerelease")]
+fn accepts_literal_x(tag: &str) {
+    let raw = HISTORY.replace(REQUEST.tag, tag);
+    assert!(
+        parse_package(raw.as_bytes())
+            .unwrap()
+            .release(tag)
+            .is_some()
+    );
+}
+
+#[test_case("example/tools","example/AuX.txt","expected owner/repo:tag"; "repository device")]
+#[test_case("example/tools","com1/tools","expected owner/repo:tag"; "owner device")]
 #[test_case("report-arm","LPT1.exe","missing, invalid or ambiguous release assets"; "asset device")]
 #[test_case("report-arm","../report","missing, invalid or ambiguous release assets"; "asset path")]
 #[test_case("check-service","NUL.plugin","invalid plugin name, protocol or targets"; "plugin device")]
