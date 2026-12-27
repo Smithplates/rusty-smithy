@@ -3,6 +3,7 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 defaults:
   run:
@@ -12,6 +13,7 @@ jobs:
   checks:
     if: >-
       forgejo.event_name == 'pull_request' ||
+      forgejo.event_name == 'workflow_dispatch' ||
       (!forgejo.event.deleted && (forgejo.ref == 'refs/heads/main' || startsWith(forgejo.ref, 'refs/tags/')))
     runs-on: docker
     container: rust:1-bookworm
@@ -35,7 +37,7 @@ jobs:
         env:
           BASE: ${{ forgejo.event.pull_request.base.sha || forgejo.event.before }}
         run: |
-          if [[ "$FORGEJO_REF" == refs/tags/* || "$BASE" =~ ^0+$ ]]; then
+          if [[ "$FORGEJO_EVENT_NAME" == workflow_dispatch || "$FORGEJO_REF" == refs/tags/* || "$BASE" =~ ^0+$ ]]; then
             BASE=HEAD^
           fi
           cargo xtask code-search duplicates --delta "$BASE..HEAD" \
@@ -46,14 +48,27 @@ jobs:
         run: cargo test --locked --workspace --all-features --all-targets
       - name: Run doc tests
         run: cargo test --locked --workspace --all-features --doc
-      - name: Validate tag and publish Forgejo release
-        if: forgejo.event_name == 'push' && startsWith(forgejo.ref, 'refs/tags/')
-        env:
-          FORGEJO_TOKEN: ${{ forgejo.token }}
+      - name: Package and smoke-test the stock Linux CLI
         run: |
           if ! command -v python3 >/dev/null; then
             apt-get update
             apt-get install -y --no-install-recommends python3
           fi
+          # Debian regular users omit sbin from PATH.
+          export PATH="$CARGO_HOME/bin:/usr/bin:/bin"
+          if bash scripts/package-linux-cli.sh v-invalid; then
+            echo "Accepted a mismatched release tag" >&2
+            exit 1
+          fi
+          if [[ "$FORGEJO_REF" == refs/tags/* ]]; then
+            bash scripts/package-linux-cli.sh "$FORGEJO_REF_NAME"
+          else
+            bash scripts/package-linux-cli.sh
+          fi
+      - name: Validate tag and publish Forgejo release
+        if: forgejo.event_name == 'push' && startsWith(forgejo.ref, 'refs/tags/')
+        env:
+          FORGEJO_TOKEN: ${{ forgejo.token }}
+        run: |
           tag=$(python3 scripts/release-tag.py "$FORGEJO_REF_NAME")
           python3 scripts/forgejo-release.py "$tag"

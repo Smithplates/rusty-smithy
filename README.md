@@ -221,7 +221,7 @@ as an object key; both JSON directions reject it. IDL has no such restriction.
 
 ## Build projections and run generators
 
-Install the CLI from the workspace root:
+Install a [staged Linux CLI](#linux-cli-dry-run) or build from the workspace root:
 
 ```sh
 cargo install --locked --path crates/rusty-smithy-cli
@@ -560,6 +560,78 @@ under `$XDG_CACHE_HOME/rusty-smithy` (default `~/.cache/rusty-smithy`).
 Ordinary workspace tests require neither uv nor model downloads.
 Run `cargo test -p xtask -- --ignored` for the real-model retrieval check.
 
+## Linux CLI dry run
+
+From the workspace root on x86-64 GNU/Linux, build and check the stock CLI:
+
+```sh
+bash scripts/package-linux-cli.sh
+```
+
+The builder needs the workspace Rust toolchain, Bash, Python 3.11+, GNU
+coreutils and tar, gzip, binutils, `ldd` and `cmp`. Run in a disposable
+container with `chroot` permission or as a regular user with `unshare`
+and unprivileged user namespaces. The script builds with default features
+and `--release --locked`. An optional tag argument must match
+`scripts/release-tag.py`.
+
+The script checks the native Rust host, verifies the archive checksum and
+rejects a damaged copy. It installs the extracted CLI and a local `dd`
+recorder under `/installed tools/` and `/plugin tools/` in a temporary
+root with only runtime libraries and local fixtures. It checks `--version`,
+validates an imported shape and checks the JSON sent to `run::record`.
+No checkout, Rust tools or Java are needed there.
+
+The packager checks execute permission, ELF class, machine and loader on
+both binaries. It looks for `record-<target>` by exact name. It rejects a
+missing GNU recorder when only the musl name exists, a renamed copy with
+a substituted musl loader, an invalid machine and a missing execute bit.
+Each error names the requested target and leaves no `build/` directory.
+These checks cover local packaging; `run::` still executes the configured
+command.
+
+### Native CLI and recorder coverage
+
+| Target | Dry-run evidence or reason deferred |
+| --- | --- |
+| `x86_64-unknown-linux-gnu` | Passed locally with Rust 1.100.1 and glibc 2.44 (`GLIBC_2.39` highest): checksum, isolated startup, all four rejections and generation through both paths with spaces. |
+| `aarch64-unknown-linux-gnu` | Deferred: no verified arm64 Linux runner and recorder pair. |
+| `aarch64-apple-darwin` | Deferred: no verified Apple silicon macOS runner and recorder pair. |
+| `x86_64-apple-darwin` | Deferred: no verified Intel macOS runner and recorder pair. |
+| `x86_64-pc-windows-msvc` | Deferred: no verified x64 Windows runner and MSVC fixture pair. |
+
+On 2026-12-27 the repository's `actions/runners` query returned `[]`.
+The [CI job](.forgejo/workflows/ci.yml) uses `docker` with `rust:1-bookworm`;
+[the previous dry run](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/pulls/63)
+verified Linux amd64. Require a native run with a matching executable
+before adding a target. Cross-compilation alone cannot verify startup.
+
+### Install the staged Linux CLI
+
+The CI target is `x86_64-unknown-linux-gnu` on Debian 12 (glibc 2.36),
+with `/lib64/ld-linux-x86-64.so.2`, `libc.so.6` and `libgcc_s.so.1`.
+Use that builder for the supported baseline. Local builds can require a
+newer glibc. The log shows the compiler, builder glibc, highest referenced
+`GLIBC_*` symbol version and `ldd` output.
+
+Copy the `.tar.gz` and `.tar.gz.sha256` from `target/dist/` to an empty
+directory on the target. Use a trusted source for both files. The checksum
+detects corruption; it cannot authenticate the publisher. For version
+`0.1.0`, run there with a free install path:
+
+```sh
+set -eu
+name=rusty-smithy-v0.1.0-x86_64-unknown-linux-gnu
+sha256sum --check "$name.tar.gz.sha256"
+tar -xzf "$name.tar.gz"
+install -Dm755 "$name/rusty-smithy" "$HOME/.local/bin/rusty-smithy"
+"$HOME/.local/bin/rusty-smithy" --version
+```
+
+Add `$HOME/.local/bin` to `PATH` to use `rusty-smithy` by name. Remove
+the extracted directory and both archive files after installation.
+Uninstall with `rm "$HOME/.local/bin/rusty-smithy"`.
+
 ## Forgejo releases
 
 Update `workspace.package.version` in `Cargo.toml` and regenerate `Cargo.lock`
@@ -570,5 +642,8 @@ derive and push the release tag:
 tag=$(python3 scripts/release-tag.py) && git tag "$tag" && git push origin "refs/tags/$tag"
 ```
 
-CI rejects tags other than `v<workspace.package.version>`. A matching tag
-publishes a Forgejo release with commit notes after all checks pass.
+CI stages and tests the Linux archive on PRs, manual runs, `main` and tag
+pushes. Only a push of `v<workspace.package.version>` can publish a Forgejo
+release with commit notes after all checks pass. CI does not upload the
+archive or checksum. Public distribution awaits the license and notice
+review in [#62](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues/62).
