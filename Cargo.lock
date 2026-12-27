@@ -317,6 +317,7 @@ version = "0.1.0"
 dependencies = [
  "rusty-smithy-ast",
  "rusty-smithy-build",
+ "rusty-smithy-build-executable",
  "rusty-smithy-interpreter",
  "rusty-smithy-parser",
  "rusty-smithy-serialization",
@@ -551,6 +552,19 @@ dependencies = [
  "serde",
  "serde_json",
  "test-case",
+]
+
+[[package]]
+name = "rusty-smithy-build-executable"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "rusty-smithy-build",
+ "rusty-smithy-build-config",
+ "serde_json",
+ "tempfile",
+ "test-case",
+ "winapi-util",
 ]
 
 [[package]]
@@ -846,6 +860,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23f0c9c52aa7cd7d77769a4cfe2a9adb1b331f489a41d912ce14513d5ab995c6"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "winapi-util"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -44,16 +44,18 @@ jobs:
             --threshold 1 --ignore-matches ignore-matches.txt --fail-on-match
       - name: Run Clippy
         run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+      - name: Install Python for the executable fixture and CLI packaging
+        run: |
+          if [[ ! -x /usr/bin/python3 ]]; then
+            apt-get update
+            apt-get install -y --no-install-recommends python3
+          fi
       - name: Run tests
         run: cargo test --locked --workspace --all-features --all-targets
       - name: Run doc tests
         run: cargo test --locked --workspace --all-features --doc
       - name: Package and smoke-test the stock Linux CLI
         run: |
-          if ! command -v python3 >/dev/null; then
-            apt-get update
-            apt-get install -y --no-install-recommends python3
-          fi
           # Debian regular users omit sbin from PATH.
           export PATH="$CARGO_HOME/bin:/usr/bin:/bin"
           if bash scripts/package-linux-cli.sh v-invalid; then
