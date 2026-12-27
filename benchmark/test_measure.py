@@ -6,6 +6,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryFile
 from textwrap import dedent
 
 if __package__:
@@ -27,6 +28,18 @@ class TimingTests(unittest.TestCase):
         wall, peak = measure([*command, str(CWD)], CWD, None)
         self.assertGreater(wall, 0)
         self.assertIsNone(peak)
+
+    def test_redirects_large_streams_to_separate_files(self):
+        command = python("""
+            import sys
+            sys.stdout.buffer.write(b'a' * (2 << 20))
+            sys.stderr.buffer.write(b'b' * (2 << 20))
+        """)
+        with TemporaryFile() as stdout, TemporaryFile() as stderr:
+            measure(command, CWD, None, timeout=5, stdout=stdout, stderr=stderr)
+            for stream, byte in ((stdout, b"a"), (stderr, b"b")):
+                stream.seek(0)
+                self.assertEqual(stream.read(), byte * (2 << 20))
 
     def test_timeout(self):
         with self.assertRaises(subprocess.TimeoutExpired):

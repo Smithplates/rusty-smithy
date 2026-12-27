@@ -9,6 +9,7 @@ from contextlib import ExitStack, suppress
 from pathlib import Path
 from tempfile import mkdtemp
 from time import monotonic_ns
+from typing import BinaryIO
 
 
 def _wait(fd, event, deadline):
@@ -33,8 +34,13 @@ def measure(
     timeout: float = 120,
     *,
     env: dict[str, str] | None = None,
+    stdout: BinaryIO | None = None,
+    stderr: BinaryIO | None = None,
 ) -> tuple[int, int | None]:
-    """Return elapsed ns and peak bytes. Call from a single-threaded runner."""
+    """Return elapsed ns and peak bytes. Call from a single-threaded runner.
+
+    Redirect output to files only: the runner waits without draining pipes.
+    """
     if not isinstance(command, list) or not command or not command[0]:
         raise ValueError("expected a nonempty command")
 
@@ -61,6 +67,8 @@ def measure(
                 command,
                 cwd=cwd,
                 env=env,
+                stdout=stdout,
+                stderr=stderr,
                 start_new_session=leaf is None,
                 preexec_fn=gate if leaf else None,  # noqa: PLW1509 - single-threaded above
             )

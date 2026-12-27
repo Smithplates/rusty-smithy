@@ -7,8 +7,8 @@ publish = false
 [dependencies]
 rusty-smithy-build = { path = "../rusty-smithy-build" }
 serde_json = "1"
-smithplates = { git = "https://github.com/Jacoby6000/Smithplates.git", rev = "3c48370ecf44fdc79ccc497937561e09198ec9ec" }
-smithplates-traits = { git = "https://github.com/Jacoby6000/Smithplates.git", rev = "3c48370ecf44fdc79ccc497937561e09198ec9ec" }
+smithplates = { git = "https://github.com/Jacoby6000/Smithplates.git", rev = "b57f08574181b5063244de5bc3b02d215492b0d9" }
+smithplates-traits = { git = "https://github.com/Jacoby6000/Smithplates.git", rev = "b57f08574181b5063244de5bc3b02d215492b0d9" }
 tempfile = "3"
 
 [lints]

@@ -3,9 +3,12 @@
 import argparse
 import json
 import re
+import subprocess
+from contextlib import contextmanager
 from pathlib import Path
+from secrets import token_hex
 from statistics import median
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 
 from dependencies import HERE
 from measure import measure
@@ -16,6 +19,23 @@ from workloads import catalog_files, digest, tree, verify_smithplates
 CATALOG = HERE.parent / "crates/rusty-smithy-smithplates/examples/catalog"
 HTTP_OPERATIONS = 300
 TABLES = 96
+TEMPLATE_DIRS = (
+    "fastapi",
+    "httpx",
+    "py_bindings",
+    "py_models",
+    "sql_models",
+    "sql_repo",
+    "sql_support",
+)
+PROBES = {
+    "client": (
+        "py_models/structure.py",
+        "py_bindings/operation_bindings.py",
+        "httpx/client_registry.txt",
+    ),
+    "storage": ("sql_models/protocol.py.askama", "sql_repo/method.py.askama"),
+}
 CRUD = {
     "Insert": "id: Integer",
     "SelectOne": None,
@@ -202,16 +222,56 @@ def verify(workload, files, operations=HTTP_OPERATIONS):
         verify_sql(storage)
 
 
-def invoke(host, smithplates, inputs, cgroup):
+def output_diagnostics(mode, streams):
+    messages = []
+    for name, stream in streams.items():
+        stream.seek(0)
+        if data := stream.read(1024):
+            messages.append(f"{mode} wrote to {name}: {data!r}")
+    return "\n".join(messages)
+
+
+@contextmanager
+def workload_streams(silent_mode):
+    if silent_mode is None:
+        yield {}
+        return
+    with TemporaryFile() as stdout, TemporaryFile() as stderr:
+        streams = {"stdout": stdout, "stderr": stderr}
+        try:
+            yield streams
+        except Exception as error:
+            if message := output_diagnostics(silent_mode, streams):
+                error.add_note(message)
+            raise
+        if message := output_diagnostics(silent_mode, streams):
+            raise ValueError(message)
+
+
+def invoke(
+    host,
+    smithplates,
+    inputs,
+    cgroup,
+    sources=None,
+    *,
+    preflight=False,
+    silent_mode=None,
+):
     with TemporaryDirectory() as tmp:
         cwd = Path(tmp).resolve()
         config = json.loads(inputs["smithy-build.json"])
         for source in config["sources"]:
             (cwd / source).write_bytes(inputs[source])
         config["outputDirectory"] = "out"
-        if smithplates is not None:
-            plugins = config["projections"]["public"]["plugins"]
-            for key in list(plugins):
+        plugins = config["projections"]["public"]["plugins"]
+        for key, plugin in list(plugins.items()):
+            if sources is not None:
+                plugin["python"].update(
+                    enableExternalTemplates=True,
+                    templateSourcesDirectory=str(sources),
+                )
+            if smithplates is not None:
                 alias = key.removeprefix("smithplates::")
                 settings = cwd / f"{alias}.json"
                 settings.write_text(json.dumps(plugins.pop(key)))
@@ -220,20 +280,99 @@ def invoke(host, smithplates, inputs, cgroup):
                 }
         build = cwd / "smithy-build.json"
         build.write_text(json.dumps(config))
-        wall, peak = measure(
-            [str(host), str(build)], cwd, cgroup, env={"PATH": "", "TMPDIR": str(cwd)}
+        command = [str(host), str(build)]
+        env = {"PATH": "", "TMPDIR": str(cwd)}
+        sample = {}
+        with workload_streams(silent_mode) as streams:
+            if preflight:
+                subprocess.run(
+                    command, cwd=cwd, env=env, check=True, timeout=120, **streams
+                )
+            else:
+                wall, peak = measure(command, cwd, cgroup, env=env, **streams)
+                sample["wall_ns"] = wall
+                if peak is not None:
+                    sample["peak_bytes"] = peak
+        return tree(cwd / "out"), sample
+
+
+def template_files(root):
+    return {
+        f"{directory}/{name}": data
+        for directory in TEMPLATE_DIRS
+        for name, data in tree(root / directory).items()
+        if name.endswith((".py", ".txt", ".askama"))
+    }
+
+
+def check_runtime_sources(host, smithplates, inputs, templates):
+    config = json.loads(inputs["smithy-build.json"])
+    plugins = config["projections"]["public"]["plugins"]
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        for name, data in templates.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        markers = {}
+        for key, options in plugins.items():
+            alias = key.removeprefix("smithplates::")
+            names = PROBES[alias]
+            if "server" in options["python"].get("http", {}):
+                names += ("fastapi/app_factory.py",)
+            for name in names:
+                marker = f"# {alias} {token_hex(16)}".encode()
+                (root / name).write_bytes(templates[name] + b"\n" + marker + b"\n")
+                markers[alias, name] = marker
+        for mode, binary in (("adapter", None), ("stdin", smithplates)):
+            files, _ = invoke(
+                host, binary, inputs, None, root, preflight=True, silent_mode=mode
+            )
+            for (alias, page), marker in markers.items():
+                if not any(
+                    name.startswith(f"public/{alias}/src/") and marker in data
+                    for name, data in files.items()
+                ):
+                    raise ValueError(f"{mode} ignored external template: {page}")
+
+
+def mode_order(modes, index):
+    order = list(modes)
+    if len(order) == 4:
+        # Across four rounds each mode occupies each slot and follows each peer once.
+        a, b, c, d = order
+        order = [a, b, d, c] if index % 4 < 2 else [b, c, a, d]
+    return order[::-1] if index % 2 else order
+
+
+def median_ratios(samples):
+    return {
+        f"{left}/{right}": {
+            key: median(
+                a[key] / b[key]
+                for a, b in zip(samples[left], samples[right], strict=True)
+            )
+            for key in samples[left][0]
+        }
+        for left, right in (
+            ("adapter_external", "adapter"),
+            ("stdin_external", "stdin"),
+            ("adapter", "stdin"),
+            ("adapter_external", "stdin_external"),
         )
-        files = tree(cwd / "out")
-        sample = {"wall_ns": wall}
-        if peak is not None:
-            sample["peak_bytes"] = peak
-        return files, sample
+    }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", type=Path, required=True)
     parser.add_argument("--smithplates", type=Path, required=True)
+    parser.add_argument(
+        "--template-sources",
+        type=Path,
+        metavar="PATH",
+        help="Also benchmark runtime sources from Smithplates rust/generator/templates",
+    )
     parser.add_argument(
         "--workload", choices=("catalog", "http", "sql", "combined"), default="catalog"
     )
@@ -247,32 +386,53 @@ def main():
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("--samples must be positive")
-    if args.operations is not None:
-        if (
-            args.workload not in ("http", "combined")
-            or not 1 <= args.operations <= 1000
-        ):
-            parser.error(
-                "--operations requires http or combined and a count from 1 to 1000"
-            )
+    if args.operations is not None and (
+        args.workload not in ("http", "combined") or not 1 <= args.operations <= 1000
+    ):
+        parser.error(
+            "--operations requires http or combined and a count from 1 to 1000"
+        )
     operations = args.operations or HTTP_OPERATIONS
 
     host = args.host.resolve(strict=True)
     smithplates = args.smithplates.resolve(strict=True)
     parent = None if args.time_only else memory_parent()
     inputs = inputs_for(args.workload, operations)
-    modes = {"adapter": None, "stdin": smithplates}
+    modes = {"adapter": (None, None), "stdin": (smithplates, None)}
+    warmups = 0
+    sources = args.template_sources
+    if sources is not None:
+        sources = sources.resolve(strict=True)
+        templates = template_files(sources)
+        if not all(name in templates for pages in PROBES.values() for name in pages):
+            parser.error("--template-sources must point to rust/generator/templates")
+        sources_hash = digest(templates)
+        check_runtime_sources(host, smithplates, inputs, templates)
+        modes["adapter_external"] = (None, sources)
+        modes["stdin_external"] = (smithplates, sources)
+        warmups = 2
     samples = {mode: [] for mode in modes}
     reference = None
-    for index in range(args.samples):
-        for mode in reversed(modes) if index % 2 else modes:
-            files, sample = invoke(host, modes[mode], inputs, parent)
+    for index in range(-warmups, args.samples):
+        for mode in mode_order(modes, index):
+            binary, directory = modes[mode]
+            files, sample = invoke(
+                host,
+                binary,
+                inputs,
+                parent,
+                directory,
+                silent_mode=mode if sources is not None else None,
+            )
+            if sources is not None and digest(template_files(sources)) != sources_hash:
+                raise ValueError("Template sources changed during benchmark")
             if reference is None:
                 verify(args.workload, files, operations)
                 reference = files
             else:
                 compare(reference, files)
-            samples[mode].append(sample)
+            if index >= 0:
+                samples[mode].append(sample)
 
     report = {
         "workload": args.workload,
@@ -289,6 +449,13 @@ def main():
             for mode, rows in samples.items()
         },
     }
+    if sources is not None:
+        report.update(
+            template_sources_sha256=sources_hash,
+            warmup_rounds=warmups,
+            orders=[mode_order(modes, i) for i in range(args.samples)],
+            median_ratios=median_ratios(samples),
+        )
     print(json.dumps(report, indent=2))
 
 

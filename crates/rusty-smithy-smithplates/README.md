@@ -1,8 +1,8 @@
 # Generate a client and repository in process
 
-The `smithplates` provider links the [Rust generator and trait definitions](https://github.com/Jacoby6000/Smithplates/tree/3c48370ecf44fdc79ccc497937561e09198ec9ec/rust)
+The `smithplates` provider links the [Rust generator and trait definitions](https://github.com/Jacoby6000/Smithplates/tree/b57f08574181b5063244de5bc3b02d215492b0d9/rust)
 into your own Rust host. The stock CLI does not register this provider.
-Java Smithy projects use the [stdin command](https://github.com/Jacoby6000/Smithplates/blob/3c48370ecf44fdc79ccc497937561e09198ec9ec/docs/usage/rust-run.md).
+Java Smithy projects use the [stdin command](https://github.com/Jacoby6000/Smithplates/blob/b57f08574181b5063244de5bc3b02d215492b0d9/docs/usage/rust-run.md).
 
 ## Run the example
 
@@ -70,7 +70,7 @@ each build when removing shapes or changing output paths.
 ## Compare against stdin
 
 Use Python 3.11+, Linux with cgroup v2 and a matching
-[Smithplates executable](https://github.com/Jacoby6000/Smithplates/blob/3c48370ecf44fdc79ccc497937561e09198ec9ec/docs/usage/rust-install.md).
+[Smithplates executable](https://github.com/Jacoby6000/Smithplates/blob/b57f08574181b5063244de5bc3b02d215492b0d9/docs/usage/rust-install.md).
 From the workspace root, after building the release example:
 
 ```sh
@@ -111,10 +111,54 @@ over stdin on `3c48370e`. Revisions ran in separate batches alongside other
 builds. Small timing differences, including the catalog slowdown, need more
 samples on an idle machine.
 
+## Compare bundled and runtime Python templates
+
+Set `PAGES` to the matching source archive's `generator/templates` or the
+checkout's `rust/generator/templates`. For example:
+
+```sh
+PAGES=/path/to/Smithplates/rust/generator/templates
+systemd-run --user --wait --pipe --quiet --same-dir \
+  --setenv="PATH=$PATH" -p Delegate=memory -p DelegateSubgroup=runner \
+  taskset -c 4 python3 benchmark/smithplates_adapter.py \
+  --host target/release/examples/catalog --smithplates /absolute/path/to/smithplates \
+  --template-sources "$PAGES" --workload combined --samples 16
+```
+
+The script runs the native provider and stdin with each source mode.
+For runtime sources it sets `python.enableExternalTemplates` and
+[`python.templateSourcesDirectory`](https://github.com/Jacoby6000/Smithplates/blob/b57f08574181b5063244de5bc3b02d215492b0d9/docs/usage/rust-custom-templates.md#edit-the-python-template-sources)
+per alias. The generator checks and interprets the Python pages and fragments
+in process. DDL, static deck files, typed view construction and repository
+assembly stay the same. No compiler runs during generation.
+
+Before timing, disposable edits must reach both hosts for each selected
+alias. The script discards two warmup rounds, then balances order in groups
+of four. Every sample must be silent, exit successfully and match all
+output paths and bytes. The report includes binary, input, template and
+output hashes. Each ratio is the median of within-round ratios.
+
+Median milliseconds on the same CPU with Smithplates `b57f0857`.
+The catalog used 48 measured rounds; each other workload used 16.
+
+| Workload | Provider bundled | Provider runtime | Ratio | Stdin bundled | Stdin runtime | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Catalog | 25.31 | 29.42 | 1.16× | 29.75 | 32.81 | 1.13× |
+| HTTP 300 | 137.17 | 160.46 | 1.14× | 143.46 | 155.68 | 1.09× |
+| HTTP 1,000 | 477.73 | 503.49 | 1.07× | 472.66 | 501.48 | 1.05× |
+| SQL | 133.28 | 147.60 | 1.17× | 133.44 | 154.12 | 1.13× |
+| Combined 300 | 262.03 | 291.55 | 1.10× | 288.36 | 313.49 | 1.07× |
+
+At 1,000 operations, median peak memory went from 62.4 to 63.2 MiB
+in process and 78.7 to 79.5 MiB over stdin. A separate 12-round run
+measured 1.06× and 1.04× on this workload. Other jobs ran concurrently.
+Small differences varied with load, especially on the catalog. All five
+input and output hashes matched the earlier bundled runs.
+
 ## Check the Scala fixtures
 
 Use a Smithplates checkout at the pinned revision. Follow its
-[parity guide](https://github.com/Jacoby6000/Smithplates/blob/3c48370ecf44fdc79ccc497937561e09198ec9ec/docs/contributing/rust-parity.md)
+[parity guide](https://github.com/Jacoby6000/Smithplates/blob/b57f08574181b5063244de5bc3b02d215492b0d9/docs/contributing/rust-parity.md)
 to audit and assemble the original projections and compare the CLI against
 all 55 Scala cases. From this workspace run:
 
@@ -122,6 +166,10 @@ all 55 Scala cases. From this workspace run:
 python3 benchmark/smithplates_fixtures.py --host target/release/examples/catalog \
   --smithplates /absolute/path/to/smithplates --checkout /path/to/Smithplates
 ```
+
+Repeat with `--template-sources "$PAGES"` to compare Python runtime sources
+against the same bundled reference. This also checks raw CLI diagnostics and
+outputs on the preassembled projections, including invalid historical IDLs.
 
 The script assembles each original IDL with validation enabled and checks
 both host modes against raw stdin output from the preassembled projection.
