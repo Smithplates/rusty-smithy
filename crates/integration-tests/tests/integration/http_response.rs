@@ -64,20 +64,23 @@ namespace example
 {shape}
 "#
     ));
-    check_redirect(&report, expected);
+    check_redirect(&report, expected, true);
 }
 
-fn check_redirect(report: &AssemblyReport, expected: &DiagnosticKind) {
+fn check_redirect(report: &AssemblyReport, expected: &DiagnosticKind, redirect: bool) {
     assert!(report.model.is_none());
-    let [other, redirect] = report.diagnostics.as_slice() else {
+    let [other, rest @ ..] = report.diagnostics.as_slice() else {
         panic!("{report:?}")
     };
     assert_eq!(&other.kind, expected);
-    assert_eq!(redirect.severity(), Severity::Danger);
-    assert!(
-        matches!(&redirect.kind, DiagnosticKind::HttpResponseCodeSemantics(event)
-        if event.target == "example#Read")
-    );
+    assert_eq!(rest.len(), usize::from(redirect), "{report:?}");
+    if let [event] = rest {
+        assert_eq!(event.severity(), Severity::Danger);
+        assert!(
+            matches!(&event.kind, DiagnosticKind::HttpResponseCodeSemantics(code)
+            if code.target == "example#Read")
+        );
+    }
 }
 
 #[test_case("structure Bad { item: other#Hidden }", &DiagnosticKind::PrivateTarget("other#Hidden".into()), true; "private member")]
@@ -97,15 +100,7 @@ namespace example
     .unwrap();
     let other = parse_document("namespace other\n@private structure Hidden {}").unwrap();
     let report = assemble_with_diagnostics(&[("api", &api), ("other", &other)]);
-    if redirect {
-        check_redirect(&report, expected);
-    } else {
-        assert!(report.model.is_none());
-        assert!(
-            matches!(report.diagnostics.as_slice(), [error] if &error.kind == expected),
-            "{report:?}"
-        );
-    }
+    check_redirect(&report, expected, redirect);
 }
 
 #[test_case(99, ""; "below trait range")]
@@ -196,6 +191,47 @@ fn applied_redirect(annotation: &str, invalid: bool) {
     } else {
         assert!(report.diagnostics.is_empty(), "{report:?}");
     }
+}
+
+#[test_case(r#"@suppress(["HttpResponseCodeSemantics", example#Missing])
+@http(method: "POST", uri: "/", code: 302) operation Read {}"#, false; "partial suppression")]
+#[test_case(r#"@http(method: "POST", uri: "/", code: 204)
+operation Read { output := { @httpHeader(example#Missing) name: String } }"#, false; "header binding")]
+#[test_case(r#"@mixin structure Headers { @httpHeader(example#Missing) name: String }
+structure Out with [Headers] {}
+@http(method: "POST", uri: "/", code: 204) operation Read { output: Out }"#, false; "inherited header binding")]
+#[test_case(r#"@http(method: example#Missing, uri: "/", code: 302) operation Read {}"#, true; "known redirect with unresolved method")]
+fn unresolved_trait_reference(body: &str, redirect: bool) {
+    let source = format!("$version: \"2\"\nnamespace example\n{body}\n");
+    let report = assemble(&source);
+    let missing = DiagnosticKind::UnknownTraitValueTarget("example#Missing".into());
+    check_redirect(&report, &missing, redirect);
+    if redirect {
+        assert!(source[report.diagnostics[1].primary.span.clone()].contains("http"));
+    }
+}
+
+#[test]
+fn unresolved_http_code_blocks_other_redirect() {
+    let report = assemble(
+        r#"$version: "2"
+namespace example
+@http(method: "POST", uri: "/", code: example#Missing) operation Bad {}
+@http(method: "POST", uri: "/", code: 302) operation Read {}
+"#,
+    );
+    assert!(report.model.is_none());
+    let [missing, invalid] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        missing.kind,
+        DiagnosticKind::UnknownTraitValueTarget("example#Missing".into())
+    );
+    assert!(
+        matches!(&invalid.kind, DiagnosticKind::InvalidTraitValue { target, trait_id, .. }
+        if target == "example#Bad" && trait_id == "smithy.api#http")
+    );
 }
 
 #[test_case("example", 302, None; "matching namespace")]

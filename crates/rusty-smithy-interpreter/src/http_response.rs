@@ -7,6 +7,17 @@ use crate::{
 
 const HTTP: &str = "smithy.api#http";
 const HTTP_ERROR: &str = "smithy.api#httpError";
+const SUPPRESS: &str = "smithy.api#suppress";
+const NON_BODY_BINDINGS: [&str; 4] = [
+    "smithy.api#httpHeader",
+    "smithy.api#httpPrefixHeaders",
+    "smithy.api#httpResponseCode",
+    "smithy.api#trailer",
+];
+
+pub(super) fn is_response_trait(id: &str) -> bool {
+    matches!(id, HTTP | HTTP_ERROR | SUPPRESS) || NON_BODY_BINDINGS.contains(&id)
+}
 
 /// A response-code finding on an effective operation or error structure.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -50,7 +61,7 @@ impl Model {
                 };
                 (Some(HTTP_ERROR), error_message(traits, code)?)
             };
-            if matches!(traits.get("smithy.api#suppress"), Some(Value::Array(ids))
+            if matches!(traits.get(SUPPRESS), Some(Value::Array(ids))
                 if ids.iter().any(is_response_code_id))
                 || self.response_rules("suppressions", target).next().is_some()
             {
@@ -122,16 +133,7 @@ impl Model {
             return false;
         };
         self.members_with_traits(output, shape).any(|(_, traits)| {
-            traits.is_none_or(|traits| {
-                ![
-                    "smithy.api#httpHeader",
-                    "smithy.api#httpPrefixHeaders",
-                    "smithy.api#httpResponseCode",
-                    "smithy.api#trailer",
-                ]
-                .iter()
-                .any(|id| traits.contains_key(*id))
-            })
+            traits.is_none_or(|traits| !NON_BODY_BINDINGS.iter().any(|id| traits.contains_key(*id)))
         })
     }
 
