@@ -55,14 +55,35 @@ class WorkloadTests(unittest.TestCase):
             runtimes(self.root)
 
     def test_graalvm_brand_alone_does_not_prove_graal_jit(self):
+        java = self.root / "java"
+        java.write_bytes(b"launcher")
         with patch("smoke.subprocess.run") as probe:
-            probe.return_value.stderr = "Oracle GraalVM"
+            probe.return_value.stderr = (
+                "Property settings:\n    java.vendor = Oracle Corporation\n"
+                'java version "25"\nOracle GraalVM 25\n'
+            )
             probe.return_value.stdout = (
-                "bool UseCompiler = true\nbool UseJVMCICompiler = false\n"
+                "bool UseCompiler = true\nbool UseJVMCICompiler = true\n"
                 "intx TieredStopAtLevel = 4\n"
             )
+            self.assertEqual(
+                jvm_identity(java, graal=True),
+                {
+                    "vendor": "Oracle Corporation",
+                    "version": 'java version "25" Oracle GraalVM 25',
+                    "flags": {
+                        "UseCompiler": "true",
+                        "UseJVMCICompiler": "true",
+                        "TieredStopAtLevel": "4",
+                    },
+                    "launcher_sha256": sha256(b"launcher").hexdigest(),
+                },
+            )
+            probe.return_value.stdout = probe.return_value.stdout.replace(
+                "UseJVMCICompiler = true", "UseJVMCICompiler = false"
+            )
             with self.assertRaisesRegex(ValueError, "Graal JIT"):
-                jvm_identity("java", graal=True)
+                jvm_identity(java, graal=True)
 
     def test_graalvm_jvm_differs_only_by_launcher(self):
         hosts = commands(

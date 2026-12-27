@@ -63,6 +63,13 @@ def environment(args, parent):
 
 
 def failure(error, row):
+    # invoke records the artifact digest only after the CLI has succeeded.
+    if "output_sha256" in row:
+        if isinstance(error, subprocess.CalledProcessError):
+            row["verifier_exit_code"] = error.returncode
+            return "verification_exit"
+        if isinstance(error, subprocess.TimeoutExpired):
+            return "verification_timeout"
     events = row.get("memory_events", {})
     if isinstance(error, subprocess.CalledProcessError):
         row["exit_code"] = error.returncode

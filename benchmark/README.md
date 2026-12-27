@@ -304,8 +304,9 @@ Schema 1:
   order. Each identifies a one-based pair (round), position, host and status.
   Success requires elapsed ns, peak bytes, CPU counters, memory events and
   verified artifact count, normalized bytes and SHA-256. Failures retain
-  available evidence; they are never retried or trimmed. `finish` records
-  the final identity check.
+  available evidence; they are never retried or trimmed. `verification_exit`
+  and `verification_timeout` identify a failed compiler or type checker
+  after successful generation. `finish` records the final identity check.
 - Replay replaces its generated `summary.json`, `README.md`, `time.svg` and
   `memory.svg`. It removes those reports if either raw input is missing.
   Keep notes under separate filenames.

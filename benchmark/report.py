@@ -102,7 +102,39 @@ def accounted(row):
     )
 
 
+def nonblank(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def validate_runner(runner):
+    affinity = runner["affinity"]
+    limits = runner["limits"]
+    if (
+        not all(nonblank(runner[k]) for k in ("kernel", "machine", "python"))
+        or not isinstance(affinity, list)
+        or not affinity
+        or not all(integer(cpu) for cpu in affinity)
+        or affinity != sorted(set(affinity))
+        or not isinstance(limits, list)
+        or not limits
+    ):
+        raise ValueError("Invalid runner identity")
+    for limit in limits:
+        if not re.fullmatch(r"(max|[1-9][0-9]*) [1-9][0-9]*", limit["cpu.max"]):
+            raise ValueError("Invalid cpu.max")
+        for key in ("memory.max", "memory.swap.max"):
+            if not re.fullmatch(r"max|0|[1-9][0-9]*", limit[key]):
+                raise ValueError(f"Invalid {key}")
+
+
 def validate_environment(env):
+    try:
+        return _validate_environment(env)
+    except (KeyError, TypeError, AttributeError) as error:
+        raise ValueError(f"Malformed full-run environment: {error}") from error
+
+
+def _validate_environment(env):
     if (
         type(env["schema"]) is not int
         or env["schema"] != SCHEMA
@@ -118,7 +150,7 @@ def validate_environment(env):
     ):
         raise ValueError("Unsupported full-run environment")
     sizes = list(SIZES) if env["size"] == "all" else [env["size"]]
-    runner = env["runner"]
+    validate_runner(env["runner"])
     native = env["native_image"]
     pins = env["digests"]
     bridge = env["bridge"]
@@ -127,39 +159,43 @@ def validate_environment(env):
     if pins["outputs.json"] != checksum(HERE / "outputs.json"):
         raise ValueError("Incompatible outputs.json lock")
     if (
-        set(env["models"]) != set(sizes)
+        env["models"].keys() != set(sizes)
         or not re.fullmatch("[a-f0-9]{32}", env["run_id"])
-        or not env["runner_class"].strip()
-        or not all(
-            runner[k] for k in ("kernel", "machine", "python", "affinity", "limits")
-        )
-        or not all(
-            all(limit[k] for k in ("cpu.max", "memory.max", "memory.swap.max"))
-            for limit in runner["limits"]
-        )
-        or not native["compiler"]
+        or not nonblank(env["runner_class"])
+        or not nonblank(env["rust_cli"])
+        or not re.fullmatch(r"smithy-cli-[\w.+-]+\.jar", env["smithy"])
+        or env["java_logging"] != "SEVERE"
+        or not nonblank(native["compiler"])
+        or not isinstance(native["flags"], list)
         or not native["flags"]
+        or not all(re.fullmatch(r"-\S+", flag) for flag in native["flags"])
         or native["jars_sha256"] != pins["jars.sha256"]
         or bridge["mode"] not in ("source", "precompiled")
     ):
         raise ValueError("Missing or inconsistent full-run identity")
-    hashes = [
-        env["rust_cli_sha256"],
-        native["image_sha256"],
-        pins["jars.sha256"],
-        pins["package-lock.json"],
-    ]
+    hashes = [env["rust_cli_sha256"], native["image_sha256"], *pins.values()]
     hashes.extend(env["jvms"][host]["launcher_sha256"] for host in HOSTS[:2])
-    hashes.extend(env["models"][size]["sha256"] for size in sizes)
+    for size, model in env["models"].items():
+        if not integer(model["bytes"], 1) or not all(
+            integer(model[k]) and model[k] == SIZES[size]
+            for k in ("operations", "files")
+        ):
+            raise ValueError(f"Invalid model counts: {size}")
+        hashes.append(model["sha256"])
     if bridge["mode"] == "precompiled":
         hashes.append(bridge["sha256"])
+    required = {"package-lock.json"}
     if env["suite"] == "standard":
-        hashes.append(pins["smithy-benchmark-types"])
+        required.add("smithy-benchmark-types")
     else:
-        hashes.extend([pins["smithplates.sha256"], pins["Cargo.lock"]])
-        if native["smithplates_sha256"] != pins["smithplates.sha256"]:
+        required.add("Cargo.lock")
+        if native["smithplates_sha256"] != pins[
+            "smithplates.sha256"
+        ] or not re.fullmatch(r"smithplates-plugin-[\w.+-]+\.jar", env["smithplates"]):
             raise ValueError("Incompatible Smithplates lock")
-    if not all(re.fullmatch("[0-9a-f]{64}", value) for value in hashes):
+    if not required <= pins.keys() or not all(
+        re.fullmatch("[0-9a-f]{64}", value) for value in hashes
+    ):
         raise ValueError("Invalid tool or input digest")
     return sizes
 
@@ -186,9 +222,13 @@ def summary(env, records):
                 raise ValueError(f"Incompatible sample: {key}")
         if row["status"] != "ok":
             result["status"] = "failed"
-        elif "exit_code" in row or (
-            fields["phase"] in ("preflight", "finish")
-            and ("memory_events" in row or "host" in row)
+        elif (
+            "exit_code" in row
+            or "verifier_exit_code" in row
+            or (
+                fields["phase"] in ("preflight", "finish")
+                and ("memory_events" in row or "host" in row)
+            )
         ):
             raise ValueError("Contradictory success record")
         return row

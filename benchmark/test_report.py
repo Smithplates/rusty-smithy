@@ -31,16 +31,28 @@ def environment():
         "policy": report.POLICY,
         "runner_class": "synthetic",
         "runner": {
-            "kernel": "test",
-            "machine": "test",
-            "python": "3.11",
-            "affinity": [1],
+            "kernel": "6.12.0-test",
+            "machine": "x86_64",
+            "python": "3.11.0",
+            "affinity": [0, 2],
             "limits": [
-                {"cpu.max": "max 100000", "memory.max": "max", "memory.swap.max": "0"}
+                {
+                    "cpu.max": "200000 100000",
+                    "memory.max": "4194304",
+                    "memory.swap.max": "0",
+                },
+                {
+                    "cpu.max": "max 100000",
+                    "memory.max": "max",
+                    "memory.swap.max": "max",
+                },
             ],
         },
         "bridge": {"mode": "source"},
-        "models": {"small": {"sha256": sha}},
+        "models": {"small": {"operations": 1, "files": 1, "bytes": 900, "sha256": sha}},
+        "java_logging": "SEVERE",
+        "smithy": "smithy-cli-1.71.0.jar",
+        "rust_cli": "rusty-smithy 0.1.0",
         "rust_cli_sha256": sha,
         "jvms": {
             host: {
@@ -56,12 +68,13 @@ def environment():
             for host, graal in (("smithy-jvm", False), ("smithy-graalvm-jvm", True))
         },
         "native_image": {
-            "compiler": "test",
-            "flags": ["-O2"],
+            "compiler": "native-image 25\nOracle GraalVM 25",
+            "flags": ["--no-fallback", "-march=compatibility", "-O2"],
             "jars_sha256": sha,
             "image_sha256": sha,
         },
         "digests": {
+            "rusty-smithy": sha,
             "smithy-benchmark-types": sha,
             "jars.sha256": sha,
             "outputs.json": checksum(HERE / "outputs.json"),
@@ -218,6 +231,67 @@ class ReportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             report.summary(self.env, records(self.env))
 
+    def test_replay_rejects_malformed_identities_even_with_matching_records(self):
+        env = self.env
+        runner = env["runner"]
+        limit = runner["limits"][-1]
+        native = env["native_image"]
+        model = env["models"]["small"]
+        for target, key, value in (
+            (env, "runner_class", True),
+            (runner, "kernel", " "),
+            (runner, "machine", 42),
+            (runner, "python", []),
+            (runner, "affinity", "0,1"),
+            (runner, "affinity", [True]),
+            (runner, "affinity", [-1]),
+            (runner, "affinity", [1, 1]),
+            (runner, "affinity", [1, 0]),
+            (runner, "limits", [{}]),
+            (limit, "cpu.max", -1),
+            (limit, "cpu.max", "max"),
+            (limit, "cpu.max", "0 100000"),
+            (limit, "cpu.max", "100000 0"),
+            (limit, "memory.max", "-1"),
+            (limit, "memory.swap.max", True),
+            (limit, "memory.swap.max", "1.5"),
+            (native, "compiler", 42),
+            (native, "compiler", "\n "),
+            (native, "flags", True),
+            (native, "flags", "-O2"),
+            (native, "flags", ["-O2", 42]),
+            (native, "flags", [" "]),
+            (native, "flags", ["-O2 --no-fallback"]),
+            (env, "rust_cli", False),
+            (env, "smithy", " "),
+            (env, "java_logging", "INFO"),
+            (env["digests"], "rusty-smithy", 42),
+            (env, "models", ["small"]),
+            (model, "operations", True),
+            (model, "operations", 8),
+            (model, "files", 1.0),
+            (model, "bytes", 0),
+            (model, "sha256", 42),
+        ):
+            with (
+                self.subTest(key=key, value=value),
+                patch.dict(target, {key: value}),
+                self.assertRaises(ValueError),
+            ):
+                report.summary(env, records(env))
+
+    def test_smithplates_requires_plugin_identity(self):
+        env = self.env
+        env["suite"] = "smithplates"
+        sha = "a" * 64
+        del env["digests"]["smithy-benchmark-types"]
+        env["digests"].update({"smithplates.sha256": sha, "Cargo.lock": sha})
+        env["native_image"]["smithplates_sha256"] = sha
+        with self.assertRaises(ValueError):
+            report.validate_environment(env)
+        env["smithplates"] = "smithplates-plugin-0.12.0.jar"
+        self.assertEqual(report.validate_environment(env), ["small"])
+
     def test_replay_rejects_different_output_lock(self):
         self.env["digests"]["outputs.json"] = "b" * 64
         with self.assertRaises(ValueError):
@@ -240,6 +314,35 @@ class ReportTests(unittest.TestCase):
 
 
 class CollectionTests(unittest.TestCase):
+    def test_checker_exit_and_timeout_are_separate_from_cli_failures(self):
+        builds = [("small", "model", {}, {"smithy-jvm": ["cli"]}, "pin")]
+        for error, status in (
+            (subprocess.CalledProcessError(2, "tsc"), "verification_exit"),
+            (subprocess.TimeoutExpired("tsc", 120), "verification_timeout"),
+        ):
+            rows = []
+            with (
+                self.subTest(status=status),
+                tempfile.TemporaryDirectory() as tmp,
+                patch("smoke.WORK", Path(tmp)),
+                patch("smoke.measure", return_value=(1, 2)),
+                patch("smoke.artifacts", return_value={"model.json": b"{}"}),
+                patch("smoke.verify", side_effect=error),
+                self.assertRaises(type(error)),
+            ):
+                full.collect(
+                    environment(),
+                    {"smithy-aws-traits": "jar"},
+                    builds,
+                    None,
+                    rows.append,
+                )
+            self.assertEqual(rows[0]["status"], status)
+            self.assertNotIn("exit_code", rows[0])
+            self.assertEqual(
+                rows[0].get("verifier_exit_code"), getattr(error, "returncode", None)
+            )
+
     def test_preflight_retains_only_the_failing_hosts_evidence(self):
         hosts = {"smithy-jvm": ["first"], "rusty-smithy": ["private"]}
         builds = [("small", "model", {}, hosts, "pin")]
