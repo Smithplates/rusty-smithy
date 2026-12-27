@@ -32,6 +32,10 @@ namespace tokens and rejects collisions. Rust escapes dots and underscores
 separately, so `a.b#Name` and `a_b#Name` remain distinct. The 2.1 writer
 checks both [Java's naming rules](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/LoaderUtils.java#L182-L241)
 and Rust's before removing a declaration. Unknown names stay explicit.
+For each loader that would change IDs, the writer validates the predicted
+model and checks that a second write would inline the same collections.
+A service name collision, a failed trait selector or an unstable rewrite
+keeps all collections explicit so nested and shared targets stay together.
 
 `many_mixed_version_consumers_share_nested_collections` extends the pinned
 service with 1,024 bare-`2` structures in descending order. Both file orders

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use rusty_smithy_ast::MAX_INLINE_DEPTH;
 use rusty_smithy_interpreter::{MetadataValue, Model, ResolvedShape, inline_collection_id};
 
+#[derive(PartialEq, Eq)]
 pub(super) struct Collection {
     pub syntax: String,
     rust: String,
@@ -13,6 +14,62 @@ pub(super) struct Collection {
 }
 
 pub(super) fn collections(model: &Model) -> BTreeMap<&str, Collection> {
+    let plan = plan_collections(model);
+    if can_reload(model, &plan, |c| &c.rust) && can_reload(model, &plan, |c| &c.java) {
+        plan
+    } else {
+        // Nested syntax already embeds other entries. Keep the whole graph explicit.
+        BTreeMap::new()
+    }
+}
+
+// A new ID can collide in a service closure or change a selector match.
+// Check the complete set of substitutions together, including shared targets.
+fn can_reload(
+    model: &Model,
+    plan: &BTreeMap<&str, Collection>,
+    generated: fn(&Collection) -> &str,
+) -> bool {
+    if plan.iter().all(|(&id, c)| id == generated(c)) {
+        return true;
+    }
+    let mut predicted = model.clone();
+    for (&id, collection) in plan {
+        let new = generated(collection);
+        if new != id {
+            let Some(shape) = predicted.shapes.remove(id) else {
+                return false;
+            };
+            let Some(traits) = predicted.traits.remove(id) else {
+                return false;
+            };
+            drop(predicted.shapes.insert(new.into(), shape));
+            drop(predicted.traits.insert(new.into(), traits));
+        }
+    }
+    // Only ordinary member targets can refer to an eligible collection.
+    for shape in predicted.shapes.values_mut() {
+        if let ResolvedShape::Structure(members)
+        | ResolvedShape::Union(members)
+        | ResolvedShape::Map(members)
+        | ResolvedShape::List(members) = shape
+        {
+            for member in members {
+                if let Some(target) = plan.get(member.target.as_str()) {
+                    member.target = generated(target).into();
+                }
+            }
+        }
+    }
+    if crate::validate_for_write(&predicted).is_err() {
+        return false;
+    }
+    // A new spelling can itself be referenced. Require stable output on reload.
+    let next = plan_collections(&predicted);
+    next.len() == plan.len() && plan.values().all(|c| next.get(generated(c)) == Some(c))
+}
+
+fn plan_collections(model: &Model) -> BTreeMap<&str, Collection> {
     let mut candidates = model
         .traits
         .iter()

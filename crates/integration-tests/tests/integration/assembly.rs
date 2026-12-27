@@ -675,6 +675,16 @@ fn check_native_idl(model: &Model, namespace_file: &str) -> String {
 #[test_case("@synthetic @sparse list _SyntheticListOf__String { member: String }\nstructure S { x: _SyntheticListOf__String }", "list _SyntheticListOf__String"; "extra shape trait")]
 #[test_case("@synthetic list _SyntheticListOf__String { @documentation(\"element\") member: String }\nstructure S { x: _SyntheticListOf__String }", "list _SyntheticListOf__String"; "member trait")]
 #[test_case("string _SyntheticListOf__String\nstructure S { x: [String] }", "list _Syntheticlist_"; "Java name collision")]
+#[test_case(r#"service Api { operations: [Read], rename: {"ns#Label": "_syntheticlistof__string"} }
+operation Read { output: S }
+string Label
+structure S { x: [String], y: Label }"#, "list _Syntheticlist_"; "contextual rename collides ignoring case")]
+#[test_case(r#"@trait(selector: "member:not(> [id|name *= 'MapOf'])")
+structure field {}
+structure S { @field x: {String: [String]}, y: [String] }"#, "map _Syntheticmap_"; "selector rejects Java map name")]
+#[test_case(r#"@trait(selector: "member:not(> [id|name *= 'internal'])")
+structure field {}
+structure S { @field x: [String] }"#, "x: [smithy.api#String]"; "selector survives either name")]
 #[test_case("structure S { x: [[[String]]] }", "x: [[[smithy.api#String]]]"; "maximum depth")]
 fn preserves_collection_declarations(body: &str, expected: &str) {
     let source = format!("{JAVA_HEADER}namespace ns\n{body}");
@@ -683,7 +693,58 @@ fn preserves_collection_declarations(body: &str, expected: &str) {
     assert!(output.contains(expected), "{output}");
 }
 
+#[test]
+fn retains_java_list_name_used_by_selector() {
+    let model = from_json_ast(r#"{"smithy":"2.0","shapes":{
+        "example.internal#Label":{"type":"string"},
+        "example.internal#Record":{"type":"structure","members":{"labels":{
+            "target":"example.internal#_SyntheticListOf_Label","traits":{"example.internal#publicField":{}}
+        }}},
+        "example.internal#_SyntheticListOf_Label":{"type":"list","member":{"target":"example.internal#Label"},"traits":{"smithy.api#synthetic":{}}},
+        "example.internal#publicField":{"type":"structure","members":{},"traits":{
+            "smithy.api#trait":{"selector":"member:not(> [id|name *= 'internal'])"}
+        }}
+    }}"#).unwrap();
+    let output = check_native_idl(&model, "example.internal.smithy");
+    assert!(output.contains("labels: example.internal#_SyntheticListOf_Label"));
+}
+
+#[test_case("structure Other { values: {String: a#Label} }", true; "Rust name collision from Java JSON")]
+#[test_case("string Label\nstructure Other { values: {String: Label} }", false; "Java name collision from Rust IDL")]
+#[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
+fn live_service_map_names(other: &str, from_java: bool) {
+    let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap());
+    let files = [
+        (
+            "a.smithy".into(),
+            format!(
+                "{JAVA_HEADER}namespace a
+service S {{ version: \"1\", operations: [Read] }}
+operation Read {{ output: Result }}
+structure Result {{ one: {{String: Label}}, two: b#Other }}
+string Label"
+            ),
+        ),
+        (
+            "b.smithy".into(),
+            format!("{JAVA_HEADER}namespace b\n{other}"),
+        ),
+    ];
+    let model = if from_java {
+        from_json_ast(&Output::read(&java(&work.join("maps"), &files)).json).unwrap()
+    } else {
+        load_idl(&files, Origin::Input)
+    };
+    let output = Output::with_version(&model, Version::V2_1);
+    let restored = load_idl(&output.idl, output.origin);
+    assert_eq!(restored, model);
+    assert_eq!(Output::with_version(&restored, Version::V2_1), output);
+    let reloaded = Output::read(&java(&work.join(format!("maps-{from_java}")), &output.idl));
+    assert_eq!(from_json_ast(&reloaded.json).unwrap(), model);
+}
+
 #[test_case("metadata", "metadata ref = \"ns#_SyntheticListOf__String$member\""; "metadata member ID")]
+#[test_case("metadata", "metadata ref = \"ns#_Syntheticlist_tsmithy_dapi_hString\""; "metadata spells the regenerated ID")]
 #[test_case("other", "namespace other\nstructure T { x: ns#_SyntheticListOf__String }"; "foreign member")]
 fn retains_all_uses_of_a_referenced_collection(name: &str, reference: &str) {
     let source = "namespace ns\n@synthetic list _SyntheticListOf__String { member: String }\nstructure S { x: _SyntheticListOf__String }";
