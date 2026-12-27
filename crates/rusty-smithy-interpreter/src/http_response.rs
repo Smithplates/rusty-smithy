@@ -31,6 +31,17 @@ impl fmt::Display for HttpResponseCodeEvent {
     }
 }
 
+impl Diagnostic {
+    pub(super) fn blocks_response_checks(&self) -> bool {
+        // Java runs ShapeRecursion and Union alongside HTTP validation.
+        self.severity() == Severity::Error
+            && !matches!(
+                self.kind,
+                DiagnosticKind::InvalidRecursion(_) | DiagnosticKind::EmptyUnion(_)
+            )
+    }
+}
+
 impl Model {
     /// Check effective HTTP bindings after composition and trait validation.
     /// Suppressed events are omitted.
@@ -118,12 +129,11 @@ impl Model {
     }
 
     fn has_response_body(&self, output: &str) -> bool {
-        let Some(ResolvedShape::Structure(members)) = self.shapes.get(output) else {
+        let Some(shape @ ResolvedShape::Structure(_)) = self.shapes.get(output) else {
             return false;
         };
-        members.iter().any(|member| {
-            let id = format!("{output}${}", member.name);
-            self.traits.get(&id).is_none_or(|traits| {
+        self.members_with_traits(output, shape).any(|(_, traits)| {
+            traits.is_none_or(|traits| {
                 ![
                     "smithy.api#httpHeader",
                     "smithy.api#httpPrefixHeaders",

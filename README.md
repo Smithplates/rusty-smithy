@@ -152,7 +152,8 @@ IDL output uses named structures and explicit I/O. See the
 [Java comparison](crates/integration-tests/fixtures/operations).
 
 Assembly and final build projections check `HttpResponseCodeSemantics`.
-An `@http` code outside 200–299 is `DANGER`; the default is 200.
+`@http` defaults to 200. Codes outside 100–999 cause a trait-value `ERROR`.
+Within that range, codes outside 200–299 produce `DANGER`.
 `@httpError` must be 4xx for client errors and 5xx for server errors.
 Document or payload output on 204 or 205 produces a `WARNING`.
 Use `@suppress(["HttpResponseCodeSemantics"])` on the affected shape or

@@ -1120,9 +1120,10 @@ fn assemble_pass<'d, E>(
     findings: Findings,
     output: &mut Emit<'_, E>,
 ) -> Result<AssembledModel, E> {
-    let mut errors = 0;
+    let (mut errors, mut critical) = (0, blocked);
     let emit: &mut Emit<'_, E> = &mut |d| {
         errors += usize::from(d.severity() >= Severity::Danger);
+        critical |= d.blocks_response_checks();
         output(d)
     };
     let mut raw_mixins = BTreeMap::new();
@@ -1131,6 +1132,7 @@ fn assemble_pass<'d, E>(
     let order = mixins::index(&mut parents, &mut declarations, emit)?;
     reconcile::propagate_omissions(&mut graph, &order, &parents);
     let relationships = traits::Relationships::index(files, &file_state, &declarations);
+    let selected = graph.as_ref().and_then(|checks| checks.selected);
     // The first reconciliation pass validates co-located definitions. Witnesses
     // resolve graph edges against the selected definitions.
     let pass = TargetPass {
@@ -1139,9 +1141,7 @@ fn assemble_pass<'d, E>(
         early: &relationships.early_roots(&parents, &declarations),
         relationships: &relationships,
         order: &order,
-        use_local: graph
-            .as_ref()
-            .is_some_and(|checks| checks.selected.is_none()),
+        use_local: graph.is_some() && selected.is_none(),
     };
     let ResolvedTargets {
         resolution: (mut model, ordered, entities, candidates, rejections),
@@ -1162,7 +1162,6 @@ fn assemble_pass<'d, E>(
         (&expansion, &rejected),
         &mut record,
     )?;
-    let selected = graph.as_ref().and_then(|checks| checks.selected);
     // Defaults and trait values can traverse mixin edges through @idRef.
     model.mixins = mixins::direct_parents(&parents);
     let checked = check_expanded_enums(
@@ -1220,7 +1219,7 @@ fn assemble_pass<'d, E>(
         &declarations,
         &sources,
         (&invalid, &case_conflicts),
-        (repair, selectors_passed, !blocked && errors == 0),
+        (repair, selectors_passed, critical),
         output,
     )
 }
@@ -1231,11 +1230,11 @@ fn finish_assembly<E>(
     declarations: &Declarations<'_>,
     sources: &ValidationSources,
     checks: (&selector::Rejected, &aggregate::MemberCaseConflicts<'_>),
-    (repair, selectors_passed, mut valid): (Option<&str>, bool, bool),
+    (repair, selectors_passed, mut critical): (Option<&str>, bool, bool),
     output: &mut Emit<'_, E>,
 ) -> Result<AssembledModel, E> {
     let emit: &mut Emit<'_, E> = &mut |d| {
-        valid &= d.severity() == Severity::Warning;
+        critical |= d.blocks_response_checks();
         output(d)
     };
     let selectors_checked = if let Some(owner) = repair {
@@ -1259,7 +1258,7 @@ fn finish_assembly<E>(
         model.metadata = metadata::assemble_metadata(files, declarations, emit)?;
         checked
     };
-    if valid {
+    if !critical {
         model.check_http_response_codes(declarations, sources, output)?;
     }
     Ok(AssembledModel {

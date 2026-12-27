@@ -1,12 +1,18 @@
 //! Smithy Java 4a9450b: `HttpResponseCodeSemanticsValidator` and `HttpBindingIndex`.
 
-use rusty_smithy_interpreter::{DiagnosticKind, Severity, assemble_with_diagnostics};
+use rusty_smithy_interpreter::{
+    AssemblyReport, DiagnosticKind, Severity, assemble_with_diagnostics,
+};
 use rusty_smithy_parser::parse_document;
 use test_case::test_case;
 
-fn check(source: &str, expected: Option<Severity>, message: &str) {
+fn assemble(source: &str) -> AssemblyReport {
     let document = parse_document(source).unwrap();
-    let report = assemble_with_diagnostics(&[("model.smithy", &document)]);
+    assemble_with_diagnostics(&[("model.smithy", &document)])
+}
+
+fn check(source: &str, expected: Option<Severity>, message: &str) {
+    let report = assemble(source);
     assert_eq!(
         report.model.is_some(),
         expected != Some(Severity::Danger),
@@ -41,6 +47,50 @@ fn operation(code: &str, invalid: bool) {
         invalid.then_some(Severity::Danger),
         "Expected an `http` code in the 2xx range",
     );
+}
+
+#[test_case("metadata test = example#Missing", "", DiagnosticKind::UnknownMetadataTarget("example#Missing".into()); "unresolved metadata")]
+#[test_case("", "structure Bad { @required next: Bad }", DiagnosticKind::InvalidRecursion("example#Bad".into()); "required cycle")]
+#[test_case("", "union Bad {}", DiagnosticKind::EmptyUnion("example#Bad".into()); "empty union")]
+fn independent_redirect(metadata: &str, shape: &str, expected: DiagnosticKind) {
+    let report = assemble(&format!(
+        r#"$version: "2"
+{metadata}
+namespace example
+@http(method: "POST", uri: "/", code: 302) operation Read {{}}
+{shape}
+"#
+    ));
+    let [other, redirect] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(other.kind, expected);
+    assert_eq!(redirect.severity(), Severity::Danger);
+    assert!(
+        matches!(&redirect.kind, DiagnosticKind::HttpResponseCodeSemantics(event)
+        if event.target == "example#Read")
+    );
+}
+
+#[test_case(99, ""; "below trait range")]
+#[test_case(1000, ""; "above trait range")]
+#[test_case(302, "operation Bad { input: String }"; "critical target failure")]
+fn critical_error_prevents_response_check(code: u16, shape: &str) {
+    let report = assemble(&format!(
+        r#"$version: "2"
+namespace example
+@http(method: "POST", uri: "/", code: {code}) operation Read {{}}
+{shape}
+"#
+    ));
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(error.severity(), Severity::Error);
+    assert!(matches!(
+        error.kind,
+        DiagnosticKind::InvalidTraitValue { .. } | DiagnosticKind::InvalidOperationTarget { .. }
+    ));
 }
 
 #[test_case("client", 399, true; "below client")]
