@@ -692,7 +692,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "smithplates"
 version = "0.1.0"
-source = "git+https://github.com/Jacoby6000/Smithplates.git?rev=b57f08574181b5063244de5bc3b02d215492b0d9#b57f08574181b5063244de5bc3b02d215492b0d9"
+source = "git+https://github.com/Jacoby6000/Smithplates.git?rev=119be6587f55234e02433ea1d69fa3dafc8bcd3e#119be6587f55234e02433ea1d69fa3dafc8bcd3e"
 dependencies = [
  "askama",
  "askama_parser",
@@ -706,7 +706,7 @@ dependencies = [
 [[package]]
 name = "smithplates-traits"
 version = "0.1.0"
-source = "git+https://github.com/Jacoby6000/Smithplates.git?rev=b57f08574181b5063244de5bc3b02d215492b0d9#b57f08574181b5063244de5bc3b02d215492b0d9"
+source = "git+https://github.com/Jacoby6000/Smithplates.git?rev=119be6587f55234e02433ea1d69fa3dafc8bcd3e#119be6587f55234e02433ea1d69fa3dafc8bcd3e"
 dependencies = [
  "serde_json",
 ]
