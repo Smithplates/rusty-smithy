@@ -1,10 +1,11 @@
 """Check both Rust host modes against preassembled Smithplates fixtures."""
 
 import argparse
-from collections import Counter
 import json
-from pathlib import Path
+import re
 import subprocess
+from collections import Counter
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from smoke import compare
@@ -55,6 +56,22 @@ def expected_failures(name, validator, model):
     return Counter([message])
 
 
+def matches_failures(stderr, validator, failures):
+    blocking = stderr.count(": ERROR: ") + stderr.count(": DANGER: ")
+    if not failures or (validator and blocking != failures.total()):
+        return False
+    if validator == "Target":
+        # The host quotes its error string and escapes embedded newlines.
+        targets = re.findall(
+            r': (ERROR: invalid operation (?:input|output) target [^\s"\\]+)'
+            r'(?= \(related: |\\n|"?$)',
+            stderr,
+            re.MULTILINE,
+        )
+        return Counter(targets) == failures
+    return all(stderr.count(msg) == count for msg, count in failures.items())
+
+
 def check(host, binary, root, key, validator, sources=None):
     language, name = key.split("/")
     fixture = root / "rust/target/fixtures" / key
@@ -75,6 +92,7 @@ def check(host, binary, root, key, validator, sources=None):
             cwd=root,
             input=projected,
             capture_output=True,
+            check=False,
         )
         reference = tree(work / "reference")
         if collision:
@@ -100,6 +118,7 @@ def check(host, binary, root, key, validator, sources=None):
                 cwd=root,
                 input=projected,
                 capture_output=True,
+                check=False,
             )
             if (runtime.returncode, runtime.stdout, runtime.stderr) != (
                 result.returncode,
@@ -129,18 +148,15 @@ def check(host, binary, root, key, validator, sources=None):
                     }
                 )
             )
-            result = subprocess.run([host, build], cwd=root, capture_output=True)
+            result = subprocess.run(
+                [host, build], cwd=root, capture_output=True, check=False
+            )
             actual = tree(output)
             if failures is not None:
                 stderr = result.stderr.decode()
-                blocking = stderr.count(": ERROR: ") + stderr.count(": DANGER: ")
                 if (
                     result.returncode
-                    and failures
-                    and all(
-                        stderr.count(msg) == count for msg, count in failures.items()
-                    )
-                    and (collision or blocking == failures.total())
+                    and matches_failures(stderr, validator, failures)
                     and not actual
                 ):
                     continue
