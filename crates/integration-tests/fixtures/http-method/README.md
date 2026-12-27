@@ -27,6 +27,14 @@ projection blocked generation (exit 1) in native and JVM-backed builds.
 Each `build-info` report retained one payload `DANGER` and one independent
 `HttpResponseCodeSemantics` warning for a 204 response with a document.
 
+With `@suppress(["HttpMethodSemantics.UnexpectedPayload"])` on GET, Rust
+accepted two [invalid payload bindings](https://smithy.io/2.0/spec/http-bindings.html#http-payload-binding)
+at both `ecf09438` and `2f9073cb`. Java still reported an `ERROR` on
+`example#ReadInput` in each case:
+
+- `z: String, @httpPayload message: Blob` leaves `z` unbound (`HttpPayload`).
+- Two `@httpPayload` members violate `ExclusiveStructureMemberTrait`.
+
 ## Smithplates WebSockets
 
 Used [Smithplates `b57f0857`](https://github.com/Jacoby6000/Smithplates/tree/b57f08574181b5063244de5bc3b02d215492b0d9/templates)

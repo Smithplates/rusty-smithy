@@ -53,27 +53,29 @@ operation Read {{ input := {{ data: String }} }}
     );
 }
 
-#[test_case("", "/", None; "unit")]
-#[test_case("input := {}", "/", None; "empty")]
-#[test_case("output := { value: String }", "/", None; "response only")]
-#[test_case("input := { @httpPayload contents: Blob }", "/", Some("`contents` member is sent as the payload"); "explicit payload")]
-#[test_case(r#"input := { z: String, @httpQuery("x") x: String, a: String }"#, "/", Some("request: `a`, `z`."); "sorted document excludes query")]
-#[test_case("input := { @required @httpLabel name: String }", "/{name}", None; "label")]
-#[test_case("input := { @httpQueryParams tags: Tags }", "/", None; "query map")]
-#[test_case(r#"input := { @httpPrefixHeaders("X-") tags: Tags }"#, "/", None; "prefix headers")]
-#[test_case("input: Params", "/", None; "inherited header and applied query")]
-#[test_case("input: Body", "/", Some("request: `data`."); "inherited document")]
-fn bindings(io: &str, uri: &str, expected: Option<&str>) {
+const TAGS: &str = "map Tags { key: String, value: String }";
+const PARAMS: &str = r#"@mixin structure Headers { @httpHeader("X-Name") name: String }
+structure Params with [Headers] { page: String }
+apply Params$page @httpQuery("page")"#;
+const BODY: &str = "@mixin structure Fields { data: String }
+structure Body with [Fields] {}";
+
+#[test_case("", "", "/", None; "unit")]
+#[test_case("", "input := {}", "/", None; "empty")]
+#[test_case("", "output := { value: String }", "/", None; "response only")]
+#[test_case("", "input := { @httpPayload contents: Blob }", "/", Some("`contents` member is sent as the payload"); "explicit payload")]
+#[test_case("", r#"input := { z: String, @httpQuery("x") x: String, a: String }"#, "/", Some("request: `a`, `z`."); "sorted document excludes query")]
+#[test_case("", "input := { @required @httpLabel name: String }", "/{name}", None; "label")]
+#[test_case(TAGS, "input := { @httpQueryParams tags: Tags }", "/", None; "query map")]
+#[test_case(TAGS, r#"input := { @httpPrefixHeaders("X-") tags: Tags }"#, "/", None; "prefix headers")]
+#[test_case(PARAMS, "input: Params", "/", None; "inherited header and applied query")]
+#[test_case(BODY, "input: Body", "/", Some("request: `data`."); "inherited document")]
+fn bindings(definitions: &str, io: &str, uri: &str, expected: Option<&str>) {
     check(
         &format!(
             r#"$version: "2"
 namespace example
-map Tags {{ key: String, value: String }}
-@mixin structure Headers {{ @httpHeader("X-Name") name: String }}
-structure Params with [Headers] {{ page: String }}
-apply Params$page @httpQuery("page")
-@mixin structure Fields {{ data: String }}
-structure Body with [Fields] {{}}
+{definitions}
 @readonly @http(method: "GET", uri: "{uri}")
 operation Read {{ {io} }}
 "#
