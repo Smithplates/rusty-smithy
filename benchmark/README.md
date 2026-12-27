@@ -13,8 +13,8 @@ What does it cost to generate the **same files** on different hosts?
 
 The local smoke suite runs one verification and one measured invocation per
 host and case. Compare hosts within a workload. A single sample
-cannot establish a speedup. See the [architecture plan](PLAN.md) for full
-sampling, reporting and Forgejo publication.
+cannot establish a speedup. Use the [paired runner](#full-paired-runs) for
+repeated samples. Forgejo publication is [separate work](PLAN.md).
 
 | Artifact | OpenJDK and GraalVM JVMs | GraalVM Native Image | rusty-smithy | Check |
 | --- | --- | --- | --- | --- |
@@ -237,10 +237,85 @@ Compilation and comparison are outside the clock. On success, the command
 prints a fresh `target/benchmark/smoke-*/` directory containing a Markdown
 table and `smoke.json` with raw measurements and input/output identities.
 
-Run the harness tests, including cgroup cleanup, timeout and OOM cases:
+## Full paired runs
+
+Reserve an exclusive Linux runner. Fix CPU affinity, quotas, memory and swap
+limits and keep caches, JVM settings and tool versions consistent. Use a clean
+suite checkout, trusted immutable binaries and the preparation steps above.
+Check the target revision against the binary's build record. `--target-sha`,
+`--runner-class` and `--exclusive` are operator declarations. The runner
+records binary hashes but cannot prove their source or detect other tenants.
+
+First verify CPU and memory delegation, including cgroup cleanup, timeout and
+OOM. Require the delegated tests to run without skips:
 
 ```sh
 systemd-run --user --wait --pipe --quiet --same-dir \
-  -p Delegate=memory -p DelegateSubgroup=runner \
+  -p 'Delegate=cpu memory' -p DelegateSubgroup=runner \
   python3 -m unittest discover -s benchmark
 ```
+
+Run one suite at a time. Replace `lab-a` with the runner class. `--size`
+defaults to `small`. For Smithplates add `--suite smithplates`. Use
+`--bridge-classes` as in smoke. `--time-only` and `--smithplates-run` are
+smoke options.
+
+```sh
+systemd-run --user --wait --pipe --quiet --same-dir \
+  --setenv="PATH=$PATH" -p 'Delegate=cpu memory' -p DelegateSubgroup=runner \
+  python3 benchmark/full.py --rust-cli "$cli" --graal-home "$graal_home" \
+    --target-sha "$(git -C "$target_repo" rev-parse HEAD)" \
+    --exclusive --runner-class lab-a --size all --seed 31
+```
+
+Each case runs the same pinned preflight as smoke, then two warm-up rounds
+and all 24 permutations of the four hosts once each. The shuffle uses the
+seed, size and case. Processes run one at a time in fresh directories with
+primed filesystem caches. No cache flush or persistent JVM. Warm-ups use
+the same checks and accounting for diagnostics and never enter statistics.
+
+The monotonic interval starts before launching the CLI and ends when the
+leader has exited and the delegated cgroup is empty. It includes the launch
+gate, assembly, generator descendants, serialization and writes. Setup,
+compilation, artifact checks and reporting are outside it. Each invocation
+gets a new leaf and a 120 s timeout. `memory.peak` includes concurrent
+charges for descendants, file cache and kernel memory. It measures neither
+RSS nor heap. Already cached pages may be charged elsewhere. `cpu.stat`
+reports leaf CPU time and throttling; limits on ancestors can throttle work
+without incrementing the leaf counters.
+
+### Replay and interpretation
+
+The runner prints a fresh `target/benchmark/full-*/` directory before
+sampling. Keep its two raw files together. Replay with the same suite and
+Python version. No JVM, cgroup, network or target checkout is needed:
+
+```sh
+python3 benchmark/report.py "$run_directory"
+```
+
+Schema 1:
+
+- `environment.json` identifies the run, revisions, tools, dependency locks,
+  native image, bridge, inputs, runner and policy. Limits start at the
+  delegated parent and proceed up the hierarchy.
+- `samples.jsonl` binds each record to the environment digest. A case starts
+  with `preflight`, followed by `warmup` and `sample` records in execution
+  order. Each identifies a one-based pair (round), position, host and status.
+  Success requires elapsed ns, peak bytes, CPU counters, memory events and
+  verified artifact count, normalized bytes and SHA-256. Failures retain
+  available evidence; they are never retried or trimmed. `finish` records
+  the final identity check.
+- Replay replaces `summary.json`, `README.md`, `time.svg` and `memory.svg`.
+  Only `complete` runs show comparisons. Failed, interrupted or incompatible
+  runs exit nonzero. Invalid environments are rejected. Never pool runs or
+  compare different suite, runner, fixture, tool or bridge configurations.
+
+Counts cover successful measured invocations, with failures shown separately.
+Quantiles use linear interpolation at `(n - 1) × p`; IQR is Q3 minus Q1.
+For wall time and peak memory separately, divide Rust by each comparator
+in the same round, then take the median of the 24 ratios. Values below one
+favor Rust. The 95% interval uses the 2.5th and 97.5th percentiles of 2,000
+bootstrap medians. Each draw resamples 24 paired rounds with replacement
+using the recorded seed. Intervals describe within-run variation; they
+cannot account for system drift or predict a different machine.

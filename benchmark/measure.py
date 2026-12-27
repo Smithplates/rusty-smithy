@@ -1,4 +1,4 @@
-"""Time a local Linux workload, optionally measuring its cgroup v2 peak."""
+"""Time a local Linux workload and optionally collect cgroup v2 counters."""
 
 import os
 import select
@@ -12,6 +12,49 @@ from time import monotonic_ns
 from typing import BinaryIO
 
 
+class OutOfMemory(RuntimeError):
+    """The workload cgroup reported an OOM event."""
+
+
+CPU_FIELDS = {
+    "usage_usec",
+    "user_usec",
+    "system_usec",
+    "nr_periods",
+    "nr_throttled",
+    "throttled_usec",
+}
+
+
+def _counter(path, value):
+    if not value.isascii() or not value.isdecimal():
+        raise ValueError(f"invalid counter in {path}: {value!r}")
+    return int(value)
+
+
+def _counters(path, required):
+    counters = {}
+    for line in path.read_text().splitlines():
+        fields = line.split()
+        if len(fields) != 2 or fields[0] in counters:
+            raise ValueError(f"invalid counter row in {path}: {line!r}")
+        name, value = fields
+        counters[name] = _counter(path, value)
+    if missing := required - counters.keys():
+        raise ValueError(f"missing counters in {path}: {sorted(missing)}")
+    return counters
+
+
+def _read_usage(leaf, accounting):
+    events = _counters(leaf / "memory.events", {"oom", "oom_kill"})
+    path = leaf / "memory.peak"
+    peak = _counter(path, path.read_text().removesuffix("\n"))
+    if accounting is not None:
+        accounting.update(memory_events=events, peak_bytes=peak)
+        accounting["cpu_stat"] = _counters(leaf / "cpu.stat", CPU_FIELDS)
+    return peak, events
+
+
 def _wait(fd, event, deadline):
     poll = select.poll()
     poll.register(fd, event)
@@ -22,7 +65,12 @@ def _wait(fd, event, deadline):
 
 def _wait_empty(leaf, deadline):
     with (leaf / "cgroup.events").open() as events:
-        while "populated 1" in events.read().splitlines():
+        while True:
+            lines = events.read().splitlines()
+            if "populated 0" in lines:
+                return
+            if "populated 1" not in lines:
+                raise RuntimeError("Missing cgroup population state")
             _wait(events, select.POLLPRI, deadline)
             events.seek(0)
 
@@ -36,13 +84,25 @@ def measure(
     env: dict[str, str] | None = None,
     stdout: BinaryIO | None = None,
     stderr: BinaryIO | None = None,
+    accounting: dict | None = None,
 ) -> tuple[int, int | None]:
     """Return elapsed ns and peak bytes. Call from a single-threaded runner.
 
     Redirect output to files only: the runner waits without draining pipes.
+    Pass a dict for full CPU and memory accounting, including failed runs.
+    The parent must have both controllers enabled for its children.
     """
     if not isinstance(command, list) or not command or not command[0]:
         raise ValueError("expected a nonempty command")
+    if accounting is not None:
+        if not isinstance(accounting, dict):
+            raise TypeError("accounting must be a dict")
+        if parent is None or not {"cpu", "memory"}.issubset(
+            (parent / "cgroup.subtree_control").read_text().split()
+        ):
+            raise RuntimeError(
+                "accounting requires delegated cpu and memory controllers"
+            )
 
     with ExitStack() as stack:
         leaf = None
@@ -51,7 +111,10 @@ def measure(
                 raise RuntimeError("cgroup launch requires a single-threaded runner")
             leaf = Path(mkdtemp(prefix="measure-", dir=parent.resolve()))
             stack.callback(leaf.rmdir)
-            (leaf / "memory.peak").stat()  # Fail before exec without +memory.
+            if accounting is None:
+                (leaf / "memory.peak").stat()  # Fail before exec without +memory.
+            else:
+                _read_usage(leaf, {})  # Validate all counters before exec.
             kill = stack.enter_context((leaf / "cgroup.kill").open("wb", buffering=0))
             procs = stack.enter_context((leaf / "cgroup.procs").open("wb", buffering=0))
             fd = procs.fileno()
@@ -88,12 +151,6 @@ def measure(
                 raise RuntimeError("CLI left its process group running")
 
             _wait_empty(leaf, deadline)
-            wall_ns = monotonic_ns() - start
-            lines = (leaf / "memory.events").read_text().splitlines()
-            events = dict(line.split() for line in lines)
-            if int(events["oom"]) or int(events["oom_kill"]):
-                raise RuntimeError("workload cgroup ran out of memory")
-            return wall_ns, int((leaf / "memory.peak").read_text())
         except BaseException as error:
             if leaf is None:
                 with suppress(ProcessLookupError):
@@ -101,6 +158,17 @@ def measure(
             else:
                 kill.write(b"1")
                 _wait_empty(leaf, monotonic_ns() + 5_000_000_000)
+                if accounting is not None:
+                    accounting["wall_ns"] = monotonic_ns() - start
+                    _read_usage(leaf, accounting)
             if isinstance(error, TimeoutError):
                 raise subprocess.TimeoutExpired(command, timeout) from error
             raise
+
+        wall_ns = monotonic_ns() - start
+        if accounting is not None:
+            accounting["wall_ns"] = wall_ns
+        peak, events = _read_usage(leaf, accounting)
+        if events["oom"] or events["oom_kill"]:
+            raise OutOfMemory("workload cgroup ran out of memory")
+        return wall_ns, peak

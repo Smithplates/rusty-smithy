@@ -1,0 +1,261 @@
+"""Synthetic observations only. No generator binaries or network access."""
+
+import json
+import subprocess
+import tempfile
+import unittest
+from itertools import permutations
+from pathlib import Path
+from unittest.mock import patch
+from xml.etree import ElementTree
+
+import full
+import report
+import smoke
+from dependencies import HERE
+from measure import CPU_FIELDS, OutOfMemory
+
+
+def environment():
+    sha = "a" * 64
+    return {
+        "schema": 1,
+        "run_id": "c" * 32,
+        "profile": "full",
+        "suite": "standard",
+        "size": "small",
+        "seed": 31,
+        "target_sha": "1" * 40,
+        "suite_sha": "2" * 40,
+        "policy": report.POLICY,
+        "runner_class": "synthetic",
+        "runner": {
+            "kernel": "test",
+            "machine": "test",
+            "python": "3.11",
+            "affinity": [1],
+            "limits": [
+                {"cpu.max": "max 100000", "memory.max": "max", "memory.swap.max": "0"}
+            ],
+        },
+        "bridge": {"mode": "source"},
+        "models": {"small": {"sha256": sha}},
+        "rust_cli_sha256": sha,
+        "jvms": {
+            host: {
+                "vendor": host,
+                "version": "25",
+                "flags": {"UseCompiler": "true"},
+                "launcher_sha256": sha,
+            }
+            for host in report.HOSTS[:2]
+        },
+        "native_image": {
+            "compiler": "test",
+            "flags": ["-O2"],
+            "jars_sha256": sha,
+            "image_sha256": sha,
+        },
+        "digests": dict.fromkeys(
+            (
+                "smithy-benchmark-types",
+                "jars.sha256",
+                "outputs.json",
+                "package-lock.json",
+            ),
+            sha,
+        ),
+    }
+
+
+def records(env):
+    common = {
+        "schema": 1,
+        "environment_sha256": report.fingerprint(env),
+        "status": "ok",
+    }
+    outputs = json.loads((HERE / "outputs.json").read_text())["standard"]["small"]
+    for case in report.SUITES["standard"]:
+        group = dict(
+            **common,
+            size="small",
+            case=case,
+            artifacts=1,
+            output_bytes=9,
+            output_sha256=outputs[case],
+        )
+        yield dict(**group, phase="preflight")
+        for slot in report.schedule(31, "small", case):
+            n = slot["pair"] if slot["phase"] == "sample" else 1000
+            millis = {
+                "smithy-jvm": 1,
+                "smithy-graalvm-jvm": n,
+                "smithy-graalvm-native": 10 if n <= 12 else 1,
+                "rusty-smithy": n,
+            }
+            yield dict(
+                **group,
+                **slot,
+                wall_ns=millis[slot["host"]] * 1_000_000,
+                peak_bytes=n << 20,
+                cpu_stat=dict.fromkeys(CPU_FIELDS, 1),
+                memory_events={"oom": 0, "oom_kill": 0},
+            )
+    yield dict(**common, phase="finish")
+
+
+class ReportTests(unittest.TestCase):
+    def setUp(self):
+        self.env = environment()
+        self.rows = list(records(self.env))
+
+    def test_schedule_covers_every_order_once(self):
+        def orders(seed):
+            return [
+                s["host"]
+                for s in report.schedule(seed, "small", "model")
+                if s["phase"] == "sample"
+            ]
+
+        hosts = orders(31)
+        self.assertNotEqual(hosts, orders(32))
+        self.assertEqual(hosts, orders(31))
+        self.assertCountEqual(zip(*[iter(hosts)] * 4), permutations(report.HOSTS))
+
+    def test_fixed_samples_replay_and_diagnostic_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "environment.json").write_text(json.dumps(self.env))
+            samples = directory / "samples.jsonl"
+            samples.write_text("".join(json.dumps(r) + "\n" for r in self.rows))
+            self.assertEqual(report.render(directory), "complete")
+            files = {p: p.read_bytes() for p in directory.iterdir()}
+            self.assertEqual(report.render(directory), "complete")
+            self.assertEqual(files, {p: p.read_bytes() for p in directory.iterdir()})
+            case = json.loads((directory / "summary.json").read_text())["cases"][0]
+            rust = case["hosts"]["rusty-smithy"]
+            self.assertEqual(rust["count"], 24)
+            self.assertEqual(rust["throttled"], 24)
+            self.assertEqual(
+                rust["wall_ms"],
+                {"median": 12.5, "q1": 6.75, "q3": 18.25, "iqr": 11.5, "p95": 22.85},
+            )
+            self.assertEqual(rust["peak_mib"], {"median": 12.5, "max": 24})
+            ratios = case["ratios"]
+            self.assertEqual(
+                ratios["smithy-jvm"]["wall"], {"median": 12.5, "ci95": [8, 17.5]}
+            )
+            self.assertEqual(ratios["smithy-graalvm-jvm"]["peak"]["ci95"], [1, 1])
+            # Within-round median (1.2 + 13) / 2 differs from 12.5 / 5.5.
+            self.assertEqual(ratios["smithy-graalvm-native"]["wall"]["median"], 7.1)
+            for path in ("time.svg", "memory.svg"):
+                svg = ElementTree.parse(directory / path)
+                self.assertEqual(svg.getroot().get("role"), "img")
+                self.assertIsNotNone(svg.find("{*}desc"))
+                self.assertIsNotNone(svg.find("{*}title"))
+                self.assertEqual(len(svg.findall("{*}rect")), 20)
+            self.assertIn("12.5", (directory / "README.md").read_text())
+            with samples.open("a") as stream:
+                print(json.dumps(self.rows[0]), file=stream)
+            self.assertEqual(report.render(directory), "incompatible")
+            self.assertNotIn("Paired ratios", (directory / "README.md").read_text())
+            self.assertNotIn("<rect", (directory / "time.svg").read_text())
+
+    def test_wrong_host_or_unverified_success_is_rejected(self):
+        for key, value in (
+            ("host", "other"),
+            ("environment_sha256", "b" * 64),
+            ("schema", 2),
+            ("position", True),
+            ("wall_ns", 0),
+            ("wall_ns", float("nan")),
+            ("peak_bytes", None),
+            ("cpu_stat", {}),
+            ("exit_code", 7),
+            ("memory_events", {"oom": 1, "oom_kill": 0}),
+            ("output_sha256", "b" * 64),
+        ):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                rows = self.rows.copy()
+                rows[9] = {**rows[9], key: value}
+                report.summary(self.env, rows)
+
+    def test_smoke_is_ineligible(self):
+        with self.assertRaises(ValueError):
+            report.summary({**self.env, "profile": "smoke"}, self.rows)
+
+    def test_truncated_or_failed_run_suppresses_every_ratio(self):
+        for cut in (1, 105, len(self.rows) - 1):
+            result = report.summary(self.env, self.rows[:cut])
+            self.assertEqual(result["status"], "incomplete")
+            self.assertFalse(any(case["ratios"] for case in result["cases"]))
+        for i in (1, 9):
+            rows = self.rows.copy()
+            rows[i] = {**rows[i], "status": "timeout"}
+            result = report.summary(self.env, rows)
+            self.assertEqual(result["status"], "failed")
+            stats = result["cases"][0]["hosts"][rows[i]["host"]]
+            self.assertEqual(stats["count"], 24 if i == 1 else 23)
+            self.assertEqual(stats["warmup_failed" if i == 1 else "failed"], 1)
+            self.assertFalse(any(case["ratios"] for case in result["cases"]))
+
+
+class CollectionTests(unittest.TestCase):
+    def test_failures_retain_evidence_and_do_not_replace_samples(self):
+        rows = []
+        errors = iter(
+            [
+                OutOfMemory(),
+                subprocess.CalledProcessError(7, "cli"),
+                subprocess.TimeoutExpired("cli", 120),
+            ]
+        )
+
+        def measure(command, cwd, parent, *, env, accounting):
+            accounting.update(wall_ns=88, peak_bytes=99, cpu_stat={})
+            if error := next(errors, None):
+                raise error
+            output = cwd / "out/source/model"
+            output.mkdir(parents=True)
+            (output / "model.json").write_bytes(
+                b"{}" if len(rows) == 4 else b'{"ok":1}'
+            )
+            return 88, 99
+
+        builds = [("small", "model", {}, {key: ["cli"] for key in report.HOSTS}, "pin")]
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("smoke.WORK", Path(tmp)),
+            patch("smoke.preflight", return_value={"model.json": b'{"ok":1}'}),
+            patch("smoke.measure", side_effect=measure),
+        ):
+            full.collect(
+                environment(),
+                {"smithy-aws-traits": "jar"},
+                builds,
+                Path(tmp),
+                rows.append,
+            )
+        self.assertEqual(len(rows), 105)
+        self.assertEqual(
+            [r["status"] for r in rows[1:6]],
+            ["oom", "exit", "timeout", "invalid", "ok"],
+        )
+        self.assertEqual(rows[2]["exit_code"], 7)
+        self.assertEqual(rows[4]["wall_ns"], 88)
+        self.assertEqual(rows[4]["output_bytes"], 2)
+        self.assertEqual(
+            rows[-1]["output_sha256"], smoke.digest({"model.json": b'{"ok":1}'})
+        )
+
+    def test_preflight_failure_stops_before_warmups(self):
+        rows = []
+        builds = [("small", "model", {}, {}, "pin")]
+        with (
+            patch("smoke.preflight", side_effect=ValueError("mismatch")),
+            self.assertRaises(ValueError),
+        ):
+            full.collect(environment(), {}, builds, None, rows.append)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["phase"], "preflight")
+        self.assertNotEqual(rows[0]["status"], "ok")
