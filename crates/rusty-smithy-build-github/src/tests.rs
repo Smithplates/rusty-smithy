@@ -76,6 +76,10 @@ impl Fixture {
         self.routes.get_mut(FILES).unwrap().as_array_mut().unwrap()
     }
 
+    fn embed(&mut self, asset: Value) {
+        self.routes.get_mut(RELEASE).unwrap()["assets"] = Value::Array(vec![asset]);
+    }
+
     fn publish(&mut self, manifest: &Value) {
         let raw = serde_json::to_vec(manifest).unwrap();
         self.files()[0]["size"] = json!(raw.len());
@@ -144,14 +148,14 @@ fn unregistered_release(omit: &str, selected: &str) {
     assert!(result.downloads.contains_key(selected));
 }
 
-#[test]
-fn exact_annotated_tag_fallback() {
+fn tagged_fixture(raw: Vec<u8>) -> Fixture {
     let mut fixture = Fixture::new();
     drop(fixture.files().remove(0));
     let tag = "a".repeat(40);
     let commit = "b".repeat(40);
     let tree = "c".repeat(40);
-    let blob = "d".repeat(40);
+    // git hash-object fixtures/rusty-smithy.json
+    let blob = "96cc8403c04d621cf6a5356572782b5a56b762ff";
     fixture.routes.extend([
         (format!("/git/ref/tags/{}",REQUEST.tag),json!({"ref":format!("refs/tags/{}",REQUEST.tag),"object":{"type":"tag","sha":tag}})),
         (format!("/git/tags/{tag}"),json!({"sha":tag,"object":{"type":"commit","sha":commit}})),
@@ -159,17 +163,35 @@ fn exact_annotated_tag_fallback() {
         (format!("/git/trees/{tree}"),json!({"sha":tree,"truncated":false,
             "tree":[{"path":METADATA,"mode":"100644","type":"blob","sha":blob,"size":MANIFEST.len()}]})),
     ]);
-    drop(
-        fixture
-            .bytes
-            .insert(format!("/git/blobs/{blob}"), MANIFEST.to_vec()),
-    );
+    drop(fixture.bytes.insert(format!("/git/blobs/{blob}"), raw));
+    fixture
+}
+
+#[test]
+fn exact_annotated_tag_fallback() {
+    let fixture = tagged_fixture(MANIFEST.to_vec());
+    let commit = "b".repeat(40);
     let mut record: Value = serde_json::from_str(HISTORY).unwrap();
     let metadata = &mut record["releases"][0]["metadata"];
     *metadata = json!({"commit":commit,"size":MANIFEST.len(),"sha256":metadata["sha256"]});
     let package = parse_package(&serde_json::to_vec(&record).unwrap()).unwrap();
     let result = resolve(&fixture, reviewed(&package)).unwrap();
     assert!(matches!(result.pin.metadata,Metadata::Tagged{commit:c,..} if c == commit));
+}
+
+#[test]
+fn rejects_same_size_tagged_edit_without_registry_evidence() {
+    let edited = std::str::from_utf8(MANIFEST)
+        .unwrap()
+        .replace("Example tools", "Example Tools");
+    assert_eq!(edited.len(), MANIFEST.len());
+    assert_ne!(edited.as_bytes(), MANIFEST);
+    let fixture = tagged_fixture(edited.into_bytes());
+    assert_eq!(
+        resolve(&fixture, REQUEST).unwrap_err(),
+        "metadata Git blob identity mismatch"
+    );
+    assert_eq!(fixture.downloads.borrow().len(), 1);
 }
 
 #[test]
@@ -191,13 +213,13 @@ fn second_page_prevents_fallback() {
 #[test_case(RELEASE, "/draft",json!(true),"published release"; "draft")]
 #[test_case(RELEASE, "/tag_name",json!("Tools-v1.2.3"),"published release"; "tag case")]
 #[test_case(RELEASE, "/published_at",json!("2026-02-30T00:00:00Z"),"unpublished"; "invalid date")]
-#[test_case(RELEASE, "/assets",json!([{"name":"unknown","id":8}]),"inventory"; "inconsistent inventory")]
+#[test_case(RELEASE, "/assets",json!([row("unknown",8,1)]),"inventory"; "inconsistent inventory")]
 #[test_case(FILES,"/0/name",json!("Rusty-Smithy.json"),"metadata upload"; "incorrect metadata case")]
 #[test_case(FILES,"/0/state",json!("starter"),"metadata upload"; "pending upload")]
 #[test_case(FILES,"/0",row(METADATA,390,MANIFEST.len()),"upload changed"; "replaced metadata")]
 #[test_case(FILES,"/1/name",json!("other"),"missing asset"; "missing model")]
 #[test_case(FILES,"/2/name",json!("REPORT-ARM"),"ambiguous"; "duplicate name")]
-#[test_case(FILES,"/2/id",json!(301),"duplicate"; "duplicate ID")]
+#[test_case(FILES,"/2",row("report-linux",301,19),"duplicate"; "duplicate ID")]
 #[test_case(FILES,"/2/digest",json!("sha256:1234"),"invalid uploaded"; "GitHub digest")]
 #[test_case(FILES,"/3/state",json!("starter"),"invalid uploaded"; "pending other host")]
 #[test_case(FILES,"/3",row("report-arm",399,23),"differs"; "unselected asset ID")]
@@ -213,6 +235,59 @@ fn rejects_changed_release(path: &str, pointer: &str, value: Value, error: &str)
     let reason = resolve(&fixture, reviewed(&package)).unwrap_err();
     assert!(reason.contains(error), "{reason}");
     assert!(fixture.downloads.borrow().iter().all(|s| s == META));
+}
+
+#[test_case("url", json!(format!("{ROOT}/releases/assets/303")), "asset URL"; "wrong canonical URL")]
+#[test_case("size", json!(20), "inconsistent release inventory"; "size mismatch")]
+#[test_case("state", json!("starter"), "inconsistent release inventory"; "state mismatch")]
+#[test_case("digest", json!(42), "invalid GitHub asset digest"; "invalid digest type")]
+#[test_case("digest", json!(format!("sha256:{}", "0".repeat(64))), "inconsistent release inventory"; "conflicting hashes for asset 302")]
+fn rejects_inconsistent_embedded_asset(field: &str, value: Value, error: &str) {
+    let mut fixture = Fixture::new();
+    fixture.files()[2]["digest"] = json!(format!(
+        "sha256:{}",
+        records::digest(b"example executable\n")
+    ));
+    let mut embedded = fixture.files()[2].clone();
+    embedded[field] = value;
+    fixture.embed(embedded);
+    let reason = resolve(&fixture, REQUEST).unwrap_err();
+    assert!(reason.contains(error), "{reason}");
+    assert!(fixture.downloads.borrow().is_empty());
+}
+
+#[test_case(0, METADATA; "metadata")]
+#[test_case(2, "report-linux"; "selected executable")]
+#[test_case(3, "report-arm"; "unselected executable")]
+fn checks_embedded_digest_when_inventory_digest_is_null(index: usize, name: &str) {
+    let mut fixture = Fixture::new();
+    let mut embedded = fixture.files()[index].clone();
+    embedded["digest"] = json!(format!("sha256:{}", "0".repeat(64)));
+    fixture.embed(embedded);
+    assert_eq!(
+        resolve(&fixture, REQUEST).unwrap_err(),
+        format!("invalid uploaded release asset: {name}")
+    );
+    assert_eq!(*fixture.downloads.borrow(), [META]);
+}
+
+#[test_case(true, false; "only embedded")]
+#[test_case(false, true; "only paginated")]
+#[test_case(true, true; "matching hashes")]
+fn accepts_consistent_digests(in_release: bool, in_inventory: bool) {
+    let mut fixture = Fixture::new();
+    let file = &mut fixture.files()[2];
+    drop(file.as_object_mut().unwrap().remove("digest"));
+    let mut embedded = file.clone();
+    let digest = format!("sha256:{}", records::digest(b"example executable\n"));
+    if in_release {
+        embedded["digest"] = json!(digest);
+    }
+    if in_inventory {
+        file["digest"] = json!(digest);
+    }
+    fixture.embed(embedded);
+    assert!(resolve(&fixture, REQUEST).is_ok());
 }
 
 #[test_case(META,b"invalid"; "broken upload never falls back")]
@@ -265,25 +340,95 @@ fn rejects_manifest(key: &str, value: Value) {
     assert_eq!(*fixture.downloads.borrow(), [META]);
 }
 
-#[test_case("example/tools","example/AuX.txt"; "repository device")]
-#[test_case("example/tools","com1/tools"; "owner device")]
-#[test_case("tools-v1.2.3","v2.X"; "floating tag")]
-#[test_case("tools-v1.2.3","latest"; "latest")]
-#[test_case("tools-v1.2.3","tag.lock"; "git lock")]
-#[test_case("report-arm","LPT1.exe"; "asset device")]
-#[test_case("report-arm","../report"; "asset path")]
-#[test_case("check-service","NUL.plugin"; "plugin device")]
-#[test_case("check-service","report"; "repeated plugin")]
-#[test_case("smithy-run-v1","shell"; "unsupported protocol")]
-#[test_case("{output}","--out={output}"; "partial substitution")]
-#[test_case("e37c297c","00000000"; "conflicting shared digest")]
-#[test_case("\"active\"","\"deprecated\""; "missing advisory")]
+#[test_case("example/tools","example/AuX.txt","invalid GitHub repository"; "repository device")]
+#[test_case("example/tools","com1/tools","invalid GitHub repository"; "owner device")]
+#[test_case("tools-v1.2.3","v2.X","expected an exact GitHub tag"; "floating tag")]
+#[test_case("tools-v1.2.3","latest","expected an exact GitHub tag"; "latest")]
+#[test_case("tools-v1.2.3","tag.lock","expected an exact GitHub tag"; "git lock")]
+#[test_case("report-arm","LPT1.exe","missing, invalid or ambiguous release assets"; "asset device")]
+#[test_case("report-arm","../report","missing, invalid or ambiguous release assets"; "asset path")]
+#[test_case("check-service","NUL.plugin","invalid plugin name, protocol or targets"; "plugin device")]
+#[test_case("check-service","report","duplicate plugin"; "repeated plugin")]
+#[test_case("smithy-run-v1","shell","invalid plugin name, protocol or targets"; "unsupported protocol")]
+#[test_case("{output}","--out={output}","invalid plugin argument placeholder"; "partial substitution")]
+#[test_case("\"active\"","\"deprecated\"","missing or empty registry advisory"; "missing advisory")]
+fn invalid_review(before: &str, after: &str, error: &str) {
+    let raw = HISTORY.replace(before, after);
+    assert_ne!(raw, HISTORY);
+    assert_eq!(parse_package(raw.as_bytes()).unwrap_err(), error);
+}
+
+#[test]
+fn conflicting_shared_digest() {
+    let mut record: Value = serde_json::from_str(HISTORY).unwrap();
+    let plugins = &mut record["releases"][0]["manifest"]["plugins"];
+    plugins[1]["targets"][HOST]["sha256"] = json!("0".repeat(64));
+    assert_eq!(
+        parse_package(&serde_json::to_vec(&record).unwrap()).unwrap_err(),
+        "conflicting asset declarations"
+    );
+}
+
 #[test_case("\"repositoryId\": 100","\"repositoryId\": 100.0"; "non integer")]
 #[test_case("\"repositoryId\": 100","/* note */ \"repositoryId\": 100"; "comment")]
-fn invalid_review(before: &str, after: &str) {
-    let raw = HISTORY.replacen(before, after, 1);
+fn invalid_registry_json(before: &str, after: &str) {
+    let raw = HISTORY.replace(before, after);
     assert_ne!(raw, HISTORY);
     assert!(parse_package(raw.as_bytes()).is_err());
+}
+
+#[test_case("0001-01-01T00:00:00Z", true; "minimum year")]
+#[test_case("9999-12-31T23:59:59Z", true; "maximum year")]
+#[test_case("0000-01-01T00:00:00Z", false; "year zero")]
+#[test_case("-0001-01-01T00:00:00Z", false; "negative year")]
+#[test_case("+10000-01-01T00:00:00Z", false; "expanded year")]
+#[test_case("2026-01-02T00:00:00.0Z", false; "fractional second")]
+#[test_case("2026-01-02T00:00:00+00:00", false; "offset")]
+#[test_case("2026-01-02T00:00:60Z", false; "leap second")]
+fn publication_timestamp(value: &str, valid: bool) {
+    assert_eq!(records::is_timestamp(value), valid);
+}
+
+#[test_case(0, false; "empty")]
+#[test_case(1, true; "minimum")]
+#[test_case(MAX_METADATA, true; "maximum")]
+#[test_case(MAX_METADATA + 1, false; "oversized")]
+fn registry_metadata_size(size: u64, valid: bool) {
+    let mut record: Value = serde_json::from_str(HISTORY).unwrap();
+    record["releases"][0]["metadata"]["size"] = json!(size);
+    let result = parse_package(&serde_json::to_vec(&record).unwrap());
+    if valid {
+        assert!(result.is_ok());
+    } else {
+        assert_eq!(result.unwrap_err(), "invalid metadata size or digest");
+    }
+}
+
+#[test_case(false; "uploaded metadata")]
+#[test_case(true; "tagged metadata")]
+fn oversized_pin_metadata(tagged: bool) {
+    let mut pin = resolve(&Fixture::new(), REQUEST).unwrap().pin;
+    let Metadata::Uploaded(file) = &mut pin.metadata else {
+        panic!("expected uploaded fixture metadata");
+    };
+    file.size = MAX_METADATA + 1;
+    if tagged {
+        pin.metadata = Metadata::Tagged {
+            commit: "a".repeat(40),
+            size: file.size,
+            sha256: file.sha256.clone(),
+        };
+    }
+    let error = "invalid metadata size or digest";
+    assert_eq!(pin.required_assets(REQUEST).unwrap_err(), error);
+    assert_eq!(pin.validate_metadata(MANIFEST).unwrap_err(), error);
+    let raw = serde_json::to_vec(&pin).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<ReleasePin>(&raw)
+            .unwrap_err()
+            .to_string(),
+        error
+    );
 }
 
 #[test]

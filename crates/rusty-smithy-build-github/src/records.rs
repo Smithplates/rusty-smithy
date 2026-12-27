@@ -4,7 +4,7 @@ use chrono::NaiveDateTime;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use sha2::{Digest, Sha256};
 
-use crate::{MAX_JSON, METADATA, Manifest, is_hex, json, manifest::coordinate};
+use crate::{MAX_JSON, MAX_METADATA, METADATA, Manifest, is_hex, json, manifest::coordinate};
 
 /// Evidence for one uploaded GitHub release file, including unselected targets.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -103,7 +103,8 @@ pub(crate) fn asset_url(repository: &str, id: u64) -> String {
 
 pub(crate) fn is_timestamp(s: &str) -> bool {
     const FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
-    !s.starts_with("0000")
+    s.len() == 20
+        && !s.starts_with("0000")
         && !s.ends_with(":60Z")
         && NaiveDateTime::parse_from_str(s, FORMAT).is_ok_and(|t| t.format(FORMAT).to_string() == s)
 }
@@ -124,7 +125,7 @@ impl ReleasePin {
             return Err("missing or unordered asset evidence".into());
         }
         let (size, sha) = self.metadata.content();
-        if size == 0 || !is_hex(sha, 64) {
+        if !(1..=MAX_METADATA).contains(&size) || !is_hex(sha, 64) {
             return Err("invalid metadata size or digest".into());
         }
         let uploaded = match &self.metadata {

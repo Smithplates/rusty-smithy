@@ -49,7 +49,9 @@ declared hashes until fetched and verified on that host.
 
 The resolver checks the paginated release inventory before and after downloading.
 Only an absent metadata upload permits reading a regular root blob from the
-peeled tag. A broken upload fails. Manifest JSON has no comments, environment
+peeled tag. The resolver verifies GitHub's SHA-1 object ID over the Git blob
+header and original bytes. Pins and replay use SHA-256 for both metadata
+sources. A broken upload fails. Manifest JSON has no comments, environment
 substitution or duplicate keys.
 
 Limits: 8 MiB per API JSON response or package record, 256 KiB for metadata,

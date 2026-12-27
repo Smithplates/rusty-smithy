@@ -135,14 +135,53 @@ struct Upload {
     name: String,
     id: u64,
     size: u64,
-    uploaded: bool,
+    state: String,
     digest: Option<String>,
 }
 
 impl Upload {
+    fn parse(repo: &str, row: &Value) -> Result<Self, String> {
+        let id = positive_id(row)?;
+        if row["url"] != asset_url(repo, id) {
+            return Err("invalid GitHub asset URL".into());
+        }
+        Ok(Self {
+            name: row["name"]
+                .as_str()
+                .ok_or("missing GitHub asset name")?
+                .into(),
+            id,
+            size: row["size"].as_u64().ok_or("invalid GitHub asset size")?,
+            state: row["state"]
+                .as_str()
+                .ok_or("invalid GitHub asset state")?
+                .into(),
+            digest: match &row["digest"] {
+                Value::Null => None,
+                Value::String(d) => Some(d.clone()),
+                _ => return Err("invalid GitHub asset digest".into()),
+            },
+        })
+    }
+
+    fn reconcile(&mut self, embedded: Self) -> Result<(), String> {
+        if self.id != embedded.id
+            || self.name != embedded.name
+            || self.size != embedded.size
+            || self.state != embedded.state
+            || matches!((&self.digest, &embedded.digest), (Some(a), Some(b)) if a != b)
+        {
+            return Err("inconsistent release inventory".into());
+        }
+        if self.digest.is_none() {
+            self.digest = embedded.digest;
+        }
+        Ok(())
+    }
+
     fn evidence(&self, repo: &str, name: &str, sha: &str) -> Result<AssetEvidence, String> {
         if self.name != name
-            || !self.uploaded
+            || self.state != "uploaded"
             || self.size == 0
             || self
                 .digest
@@ -185,23 +224,12 @@ fn inventory(
             return Err("excessive GitHub asset list".into());
         }
         for row in rows {
-            let id = positive_id(row)?;
-            if !ids.insert(id) || row["url"] != asset_url(repo, id) {
-                return Err("invalid or duplicate GitHub asset ID or URL".into());
+            let upload = Upload::parse(repo, row)?;
+            if !ids.insert(upload.id) {
+                return Err("duplicate GitHub asset ID".into());
             }
-            let name = row["name"].as_str().ok_or("missing GitHub asset name")?;
-            let upload = Upload {
-                name: name.into(),
-                id,
-                size: row["size"].as_u64().ok_or("invalid GitHub asset size")?,
-                uploaded: row["state"] == "uploaded",
-                digest: match &row["digest"] {
-                    Value::Null => None,
-                    Value::String(d) => Some(d.clone()),
-                    _ => return Err("invalid GitHub asset digest".into()),
-                },
-            };
-            if uploads.insert(name.to_ascii_lowercase(), upload).is_some() {
+            let key = upload.name.to_ascii_lowercase();
+            if uploads.insert(key, upload).is_some() {
                 return Err("ambiguous release asset name".into());
             }
         }
@@ -257,21 +285,20 @@ fn snapshot(
     {
         return Err("expected the exact published release".into());
     }
-    let uploads = inventory(transport, repository, &url)?;
+    let mut uploads = inventory(transport, repository, &url)?;
     let mut seen = BTreeSet::new();
     for asset in release["assets"]
         .as_array()
         .ok_or("missing release assets")?
     {
-        let id = positive_id(asset)?;
-        let name = asset["name"].as_str().ok_or("missing release asset name")?;
-        if !seen.insert(id)
-            || !uploads
-                .get(&name.to_ascii_lowercase())
-                .is_some_and(|u| u.id == id && u.name == name)
-        {
+        let embedded = Upload::parse(repository, asset)?;
+        if !seen.insert(embedded.id) {
             return Err("inconsistent release inventory".into());
         }
+        uploads
+            .get_mut(&embedded.name.to_ascii_lowercase())
+            .ok_or("inconsistent release inventory")?
+            .reconcile(embedded)?;
     }
     Ok(Snapshot {
         repository: repository.into(),
@@ -291,7 +318,10 @@ impl Snapshot {
     ) -> Result<(Metadata, Vec<u8>), String> {
         let expected = reviewed.map(|p| &p.metadata);
         if let Some(file) = self.uploads.get(METADATA) {
-            if file.name != METADATA || !file.uploaded || !(1..=MAX_METADATA).contains(&file.size) {
+            if file.name != METADATA
+                || file.state != "uploaded"
+                || !(1..=MAX_METADATA).contains(&file.size)
+            {
                 return Err("invalid metadata upload".into());
             }
             if let Some(proof) = expected {

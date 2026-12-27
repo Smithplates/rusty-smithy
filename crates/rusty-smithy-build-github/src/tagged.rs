@@ -1,4 +1,5 @@
 use serde_json::Value;
+use sha1::{Digest, Sha1};
 
 use crate::{MAX_METADATA, METADATA, Transport, api, is_hex, transport::fetch};
 
@@ -32,6 +33,14 @@ pub(crate) fn metadata(
     )?;
     if raw.len() as u64 != size {
         return Err("metadata blob size mismatch".into());
+    }
+    // GitHub's Git object ID covers the object header and the original bytes.
+    let object = Sha1::new()
+        .chain_update(format!("blob {size}\0"))
+        .chain_update(&raw)
+        .finalize();
+    if hex::encode(object) != blob {
+        return Err("metadata Git blob identity mismatch".into());
     }
     Ok((commit, raw))
 }
