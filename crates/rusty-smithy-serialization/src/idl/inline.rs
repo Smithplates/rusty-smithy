@@ -18,7 +18,13 @@ pub(super) fn collections(model: &Model) -> BTreeMap<&str, Collection> {
         return BTreeMap::new();
     }
     let plan = plan_collections(model);
-    if can_reload(model, &plan, |c| &c.rust) && can_reload(model, &plan, |c| &c.java) {
+    // A rename can empty a capture. Java stops at an empty projection
+    // before (first), so Rust validation alone cannot predict that match.
+    if !plan.is_empty()
+        && model.has_only_simple_trait_selectors()
+        && can_reload(model, &plan, |c| &c.rust)
+        && can_reload(model, &plan, |c| &c.java)
+    {
         plan
     } else {
         // Nested syntax already embeds other entries. Keep the whole graph explicit.

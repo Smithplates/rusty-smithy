@@ -685,6 +685,18 @@ structure S { @field x: {String: [String]}, y: [String] }"#, "map _Syntheticmap_
 #[test_case(r#"@trait(selector: "member:not(> [id|name *= 'internal'])")
 structure field {}
 structure S { @field x: [String] }"#, "x: [smithy.api#String]"; "selector survives either name")]
+#[test_case(r#"@trait(selector: "member:test(> list $target(*))")
+structure field {}
+structure S { @field x: [String] }"#, "list _Syntheticlist_"; "capture inside a selector predicate")]
+#[test_case(r#"@trait(selector: "member:test(> [trait|(keys)|name = synthetic])")
+structure field {}
+structure S { @field x: [String] }"#, "list _Syntheticlist_"; "trait key projection without captures")]
+#[test_case(r#"@trait(selector: "member:not(> [trait|weight = '1.0'])")
+structure field {}
+structure S { @field x: [String] }"#, "list _Syntheticlist_"; "trait value comparison")]
+#[test_case(r#"@trait(selector: "member:not(> [id|name *= '$target'])")
+structure field {}
+structure S { @field x: [String] }"#, "x: [smithy.api#String]"; "dollar in a literal is not a capture")]
 #[test_case("structure S { x: [[[String]]] }", "x: [[[smithy.api#String]]]"; "maximum depth")]
 fn preserves_collection_declarations(body: &str, expected: &str) {
     let source = format!("{JAVA_HEADER}namespace ns\n{body}");
@@ -759,6 +771,11 @@ structure Record {{ labels: [Label] }}"
     check_collection_names(&work.join(case), &model);
 }
 
+#[test_case("empty-projection", r#"namespace example.internal
+string Label
+@trait(selector: "member $private(> [trait|private]) $internal(> [id|name *= 'internal']) :not([@: @{var|private|(first)} {=} @{var|internal}])")
+structure field {}
+structure S { @field x: [Label] }"#; "Java list name empties both selector captures")]
 #[test_case("typed-metadata", r#"metadata entry = "ns#S"
 namespace ns
 @metadata(key: "entry")
@@ -798,7 +815,12 @@ fn live_validation_list_names(case: &str, source: &str) {
     let model = load_idl(&files, Origin::Input);
     let explicit = Output::from_model(&model);
     let baseline = Output::read(&java(&work.join(format!("{case}-20")), &explicit.idl));
-    assert_eq!(from_json_ast(&baseline.json).unwrap(), model);
+    let from_java = from_json_ast(&baseline.json).unwrap();
+    assert_eq!(from_java, model);
+    assert_eq!(
+        to_idl_with_version(&from_java, Version::V2_1).unwrap(),
+        to_idl_with_version(&model, Version::V2_1).unwrap()
+    );
     check_collection_names(&work.join(case), &model);
 }
 
@@ -840,6 +862,10 @@ fn check_collection_names(directory: &Path, model: &Model) {
     message: "Unexpected list", configuration: {selector: "list [id|name *= 'smithy']"}}]"#; "validator matches Rust list name")]
 #[test_case("metadata", r#"metadata severityOverrides = [{id: "Service", namespace: "*", severity: "DANGER"}]"#; "severity overrides")]
 #[test_case("metadata", "metadata entry = \"ns#S\"\nnamespace other\n@metadata(key: \"entry\") string Entry"; "typed metadata")]
+#[test_case("other", r#"namespace other
+@trait(selector: "structure:test(> member > list [@: @{id|name} != Hidden])")
+structure checked {}
+apply ns#S @checked"#; "scoped selector on a Java list name")]
 #[test_case("other", r#"namespace other
 @trait @traitValidators("CheckList": {selector: "> member > list [id|name *= 'smithy']"})
 structure checked {}

@@ -52,9 +52,19 @@ writer keeps **all** collections explicit when the model contains:
   unrelated shapes. Java can follow a reference to a structure and select
   a list through its members. Rust checks ordinary trait values and defaults
   but skips typed metadata, operation examples and custom trait validators.
+- Custom `@trait` selectors with variables, scoped assertions, projections,
+  trait value comparisons or other attribute paths beyond direct ID fields,
+  service ID/version and trait presence. The loaders can disagree on
+  [empty projections](../selectors#variables) and numeric trait text.
+  In `live_validation_list_names`, Java renames the list of `Label` to
+  `_SyntheticListOf_Label`. Its name loses `internal`, leaving both captures
+  empty. Java stops before `(first)` and reports `TraitTarget` on `S$x`;
+  Rust consumes the empty projection and accepts the application.
 
 This fallback preserves IDs without running Java or external validators.
-Plain metadata and ordinary `@trait` selectors still allow inlining.
+Plain metadata, the protocol index selectors and direct name filters such
+as `member:not(> [id|name *= 'internal'])` still allow inlining when both
+predicted models pass validation.
 
 `many_mixed_version_consumers_share_nested_collections` extends the pinned
 service with 1,024 bare-`2` structures in descending order. Both file orders
