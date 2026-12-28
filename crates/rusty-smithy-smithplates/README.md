@@ -1,8 +1,8 @@
 # Generate a client and repository in process
 
-The `smithplates` provider links the [Rust generator and trait definitions](https://github.com/Jacoby6000/Smithplates/tree/119be6587f55234e02433ea1d69fa3dafc8bcd3e/rust)
+The `smithplates` provider links the [Rust generator and trait definitions](https://github.com/Jacoby6000/Smithplates/tree/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/rust)
 into your own Rust host. The stock CLI does not register this provider.
-Java Smithy projects use the [stdin command](https://github.com/Jacoby6000/Smithplates/blob/119be6587f55234e02433ea1d69fa3dafc8bcd3e/docs/usage/rust-run.md).
+Java Smithy projects use the [stdin command](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/docs/usage/rust-run.md).
 
 ## Run the example
 
@@ -70,7 +70,7 @@ each build when removing shapes or changing output paths.
 ## Compare against stdin
 
 Use Python 3.11+, Linux with cgroup v2 and a matching
-[Smithplates executable](https://github.com/Jacoby6000/Smithplates/blob/119be6587f55234e02433ea1d69fa3dafc8bcd3e/docs/usage/rust-install.md).
+[Smithplates executable](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/docs/usage/rust-install.md).
 From the workspace root, after building the release example:
 
 ```sh
@@ -127,7 +127,7 @@ systemd-run --user --wait --pipe --quiet --same-dir \
 
 The script runs the native provider and stdin with each source mode.
 For runtime sources it sets `python.enableExternalTemplates` and
-[`python.templateSourcesDirectory`](https://github.com/Jacoby6000/Smithplates/blob/119be6587f55234e02433ea1d69fa3dafc8bcd3e/docs/usage/rust-custom-templates.md#edit-renderer-sources)
+[`python.templateSourcesDirectory`](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/docs/usage/rust-custom-templates.md#edit-renderer-sources)
 per alias. The generator checks and interprets the Python pages and fragments
 in process. DDL, static deck files, typed view construction and repository
 assembly stay the same. No compiler runs during generation.

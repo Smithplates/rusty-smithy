@@ -49,7 +49,7 @@ and run outside this check. Run examples only from a trusted checkout.
 
 Use a trusted Smithplates checkout at the revision pinned for both `smithplates`
 and `smithplates-traits` in the [provider manifest](crates/rusty-smithy-smithplates/Cargo.toml).
-Follow its [parity guide](https://github.com/Jacoby6000/Smithplates/blob/119be6587f55234e02433ea1d69fa3dafc8bcd3e/docs/contributing/rust-parity.md)
+Follow its [parity guide](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/docs/contributing/rust-parity.md)
 to audit the Scala v0.12.1 references, assemble all 58 projections and
 compare the CLI against 1,083 tracked files with the reviewed exceptions.
 The 55 historical fixtures account for 1,050 files and one expected path
@@ -89,7 +89,7 @@ not accept `templateSourcesDirectory`. For Python, TypeScript and Rust,
 the second run compares runtime output and diagnostics with the bundled
 results. Each language must also render a disposable page edit for a
 public client and reject it for an authenticated client without writing files.
-`--check-queries` runs [timestamp tests](https://github.com/Jacoby6000/Smithplates/blob/119be6587f55234e02433ea1d69fa3dafc8bcd3e/rust/generator/tests/query_timestamps.py)
+`--check-queries` runs [timestamp tests](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/rust/generator/tests/query_timestamps.py)
 for sync and async HTTPX and HTTPX2 clients from both hosts. Mock requests
 check repeated timestamp order, member format precedence, target formats
 and defaults. To skip the transport tests, omit `--check-queries` and use
