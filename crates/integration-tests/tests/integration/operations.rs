@@ -552,7 +552,7 @@ fn operation_private_user_visibility(body: &str, definition: &str, external: boo
 
     let source = format!("{HEADER}use types#T\noperation O {{ {body} }}");
     let api = parse_document(&source).unwrap();
-    let kind = DiagnosticKind::UnknownTarget("types#T".into());
+    let kind = DiagnosticKind::PrivateTarget("types#T".into());
     let report = assemble_with_diagnostics(&[("api", &api), ("types", &types)]);
     let [finding] = report.diagnostics.as_slice() else {
         panic!("{report:?}")

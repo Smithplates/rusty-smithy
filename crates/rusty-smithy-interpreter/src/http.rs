@@ -7,6 +7,17 @@ use crate::{
 
 const HTTP: &str = "smithy.api#http";
 const HTTP_ERROR: &str = "smithy.api#httpError";
+const SUPPRESS: &str = "smithy.api#suppress";
+const NON_BODY_BINDINGS: [&str; 4] = [
+    "smithy.api#httpHeader",
+    "smithy.api#httpPrefixHeaders",
+    "smithy.api#httpResponseCode",
+    "smithy.api#trailer",
+];
+
+pub(super) fn is_response_trait(id: &str) -> bool {
+    matches!(id, HTTP | HTTP_ERROR | SUPPRESS) || NON_BODY_BINDINGS.contains(&id)
+}
 
 /// A request payload on an HTTP method that disallows it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -195,7 +206,7 @@ impl Model {
     }
 
     fn is_http_suppressed(&self, target: &str, traits: &Traits, id: &'static str) -> bool {
-        matches!(traits.get("smithy.api#suppress"), Some(Value::Array(ids))
+        matches!(traits.get(SUPPRESS), Some(Value::Array(ids))
             if ids.iter().any(|rule| matches_id(rule, id)))
             || self.http_rules("suppressions", target, id).next().is_some()
     }
@@ -228,16 +239,7 @@ impl Model {
             return false;
         };
         self.members_with_traits(output, shape).any(|(_, traits)| {
-            traits.is_none_or(|traits| {
-                ![
-                    "smithy.api#httpHeader",
-                    "smithy.api#httpPrefixHeaders",
-                    "smithy.api#httpResponseCode",
-                    "smithy.api#trailer",
-                ]
-                .iter()
-                .any(|id| traits.contains_key(*id))
-            })
+            traits.is_none_or(|traits| !NON_BODY_BINDINGS.iter().any(|id| traits.contains_key(*id)))
         })
     }
 

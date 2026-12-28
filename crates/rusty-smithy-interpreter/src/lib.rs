@@ -1809,12 +1809,6 @@ impl<'d> FileResolver<'_, 'd> {
             .or(root);
         let rejected = |kind| (kind, target::MemberTargetFailure::Rejected);
         let (kind, failure) = match root.filter(|_| !is_member_id(&target)) {
-            Some(_)
-                if target.split_once('#').map(|(ns, _)| ns) != Some(namespace)
-                    && self.has_trait(&target, operation::PRIVATE) =>
-            {
-                rejected(DiagnosticKind::UnknownTarget(target))
-            }
             Some(RootKind::Trait) => rejected(DiagnosticKind::TraitTarget(target)),
             Some(_) if self.has_trait(&target, TRAIT_ID) => {
                 rejected(DiagnosticKind::TraitTarget(target))
@@ -1827,6 +1821,12 @@ impl<'d> FileResolver<'_, 'd> {
                     || operation::is_io(|id| self.has_trait(&target, id)) =>
             {
                 rejected(DiagnosticKind::InvalidMemberTarget(target))
+            }
+            Some(_)
+                if mixins::namespace(&target) != namespace
+                    && self.has_trait(&target, operation::PRIVATE) =>
+            {
+                rejected(DiagnosticKind::PrivateTarget(target))
             }
             Some(_) => {
                 drop(

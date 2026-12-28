@@ -72,7 +72,7 @@ pub(super) fn assemble_metadata<E>(
                 Scope::Metadata,
                 shapes,
                 if is_event_rule_key(&key.value) {
-                    IdContext::EventRule
+                    IdContext::KeepSpelling
                 } else {
                     IdContext::Required
                 },
@@ -250,33 +250,36 @@ impl MetadataValue {
 }
 
 // Lazy relationship lookup and full lowering must agree on whether a missing
-// reference invalidates its application. Only direct conflict IDs are optional.
+// reference invalidates its application.
 #[derive(Clone, Copy)]
 pub(super) enum IdContext {
     Required,
     TraitDefinition,
     Conflicts,
     ConflictId,
-    // Java checks rules with the resolved spelling even for missing shapes.
-    EventRule,
+    // Java checks rules and HTTP bindings with the ID spelling even after
+    // reporting an unresolved reference. The diagnostic prevents publication.
+    KeepSpelling,
 }
 
 impl IdContext {
     pub(super) fn for_trait(id: &str) -> Self {
         if id == crate::TRAIT_ID {
             Self::TraitDefinition
+        } else if crate::http::is_response_trait(id) {
+            Self::KeepSpelling
         } else {
             Self::Required
         }
     }
 
     fn retains_unresolved_id(self) -> bool {
-        matches!(self, Self::ConflictId | Self::EventRule)
+        matches!(self, Self::ConflictId | Self::KeepSpelling)
     }
 
     fn descend(self, field: Option<&str>) -> Self {
         match (self, field) {
-            (Self::EventRule, _) => Self::EventRule,
+            (Self::KeepSpelling, _) => Self::KeepSpelling,
             (Self::TraitDefinition, Some("conflicts")) => Self::Conflicts,
             (Self::Conflicts, None) => Self::ConflictId,
             _ => Self::Required,

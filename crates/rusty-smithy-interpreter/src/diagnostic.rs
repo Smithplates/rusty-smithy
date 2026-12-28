@@ -88,7 +88,7 @@ pub enum DiagnosticKind {
     UnknownImport(String),
     /// Relationship targeting an undefined shape.
     UnknownTarget(String),
-    /// A service or resource directly targets a private shape in another namespace.
+    /// A relationship directly targets a private shape in another namespace.
     PrivateTarget(String),
     /// Invalid service or resource relationship.
     InvalidRelationship {

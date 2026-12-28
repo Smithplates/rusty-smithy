@@ -189,9 +189,6 @@ pub(super) fn validate_target(
     if !is_optional_marker(private) {
         return Err(invalid_target());
     }
-    if private.is_some() && target.split_once('#').map(|(ns, _)| ns) != Some(namespace) {
-        return Err(DiagnosticKind::UnknownTarget(target.into()));
-    }
     let Some(is_structure) = structure.or_else(|| {
         prelude::lookup(target).and_then(|s| {
             s.root_kind_from(namespace)
@@ -215,6 +212,9 @@ pub(super) fn validate_target(
             _ => error == Some(TraitValue::ErrorClass) && !is_io(has_trait),
         }
     {
+        if private.is_some() && crate::mixins::namespace(target) != namespace {
+            return Err(DiagnosticKind::PrivateTarget(target.into()));
+        }
         Ok(())
     } else {
         Err(invalid_target())
@@ -281,7 +281,14 @@ impl Model {
             let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
             let mut errors = HashSet::new();
             for (property, target) in operation.relationships() {
-                self.check_operation_target(namespace, property, target, is_mixin, None)?;
+                if let Err(kind) =
+                    self.check_operation_target(namespace, property, target, is_mixin, None)
+                {
+                    if !kind.is_noncritical_validation_error() {
+                        return Err(kind);
+                    }
+                    report(kind)?;
+                }
                 if property == "errors" && !errors.insert(target) {
                     return Err(DiagnosticKind::DuplicateOperationError {
                         operation: id.clone(),
