@@ -28,10 +28,11 @@ git fetch --no-tags --depth=1 "$upstream" "$revision"
 git checkout --quiet --detach FETCH_HEAD
 test "$(git rev-parse HEAD)" = "$revision"
 
+target=x86_64-unknown-linux-gnu
 export CARGO_TARGET_DIR="$PWD/rust/target"
-(cd rust && cargo build --release --locked -p smithplates --bin smithplates)
+(cd rust && cargo build --release --locked --target "$target" -p smithplates --bin smithplates)
 # Use the upstream flat asset and manifest stagers with the just-built executable.
-"$python" -B - <<'PY'
+"$python" -B - "$target" <<'PY'
 import pathlib
 import runpy
 import sys
@@ -41,12 +42,13 @@ sys.path.insert(0, str(pathlib.Path("scripts/rust-dist").resolve()))
 import assets
 import manifest
 
-target = pathlib.Path("rust/target")
-dist = target / "dist"
+target = sys.argv[1]
+target_dir = pathlib.Path("rust/target")
+dist = target_dir / "dist"
 dist.mkdir()
 version = tomllib.loads(pathlib.Path("rust/generator/Cargo.toml").read_text())["package"]["version"]
 traits = runpy.run_path("rust/traits/package.py")["assets"]()
-distribution = traits | {"bin/smithplates": (target / "release/smithplates").read_bytes()}
-assets.stage(dist, version, manifest.TARGET, distribution)
-manifest.stage(dist, version, manifest.TARGET)
+distribution = traits | {"bin/smithplates": (target_dir / target / "release/smithplates").read_bytes()}
+assets.stage(dist, version, target, distribution)
+manifest.stage(dist, version, target)
 PY
