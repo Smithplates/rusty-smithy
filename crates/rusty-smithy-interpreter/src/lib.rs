@@ -1838,16 +1838,12 @@ impl<'d> FileResolver<'_, 'd> {
             .and_then(|file| self.declarations.get(&target)?.in_file(file))
             .map(RootKind::of_declaration)
             .or(root);
-        let rejected = |kind| (kind, target::MemberTargetFailure::Rejected);
+        let mut failure = target::MemberTargetFailure::Rejected;
         let mut noncritical = false;
-        let (kind, failure) = match root.filter(|_| !is_member_id(&target)) {
-            Some(RootKind::Trait) => rejected(DiagnosticKind::TraitTarget(target)),
-            Some(_) if self.has_trait(&target, TRAIT_ID) => {
-                rejected(DiagnosticKind::TraitTarget(target))
-            }
-            Some(_) if self.has_trait(&target, mixins::MIXIN) => {
-                rejected(DiagnosticKind::MixinTarget(target))
-            }
+        let kind: fn(String) -> DiagnosticKind = match root.filter(|_| !is_member_id(&target)) {
+            Some(RootKind::Trait) => DiagnosticKind::TraitTarget,
+            Some(_) if self.has_trait(&target, TRAIT_ID) => DiagnosticKind::TraitTarget,
+            Some(_) if self.has_trait(&target, mixins::MIXIN) => DiagnosticKind::MixinTarget,
             Some(kind)
                 if matches!(kind, RootKind::ServiceType)
                     || operation::is_io(|id| self.has_trait(&target, id)) =>
@@ -1859,7 +1855,7 @@ impl<'d> FileResolver<'_, 'd> {
                             ShapeKind::Structure { .. }
                         )
                     });
-                rejected(DiagnosticKind::InvalidMemberTarget(target))
+                DiagnosticKind::InvalidMemberTarget
             }
             Some(_)
                 if mixins::namespace(&target) != namespace
@@ -1871,9 +1867,10 @@ impl<'d> FileResolver<'_, 'd> {
                         !aggregate::is_string_kind(decl.shape_for(self.local_file).kind.keyword())
                     })
                 {
-                    rejected(DiagnosticKind::InvalidMapKey(target))
+                    DiagnosticKind::InvalidMapKey
                 } else {
-                    rejected(DiagnosticKind::PrivateTarget(target))
+                    noncritical = true;
+                    DiagnosticKind::PrivateTarget
                 }
             }
             Some(_) => {
@@ -1887,15 +1884,19 @@ impl<'d> FileResolver<'_, 'd> {
             None if prelude::lookup(&target).is_some() => {
                 noncritical = prelude::member_target_from(&target, "smithy.api")
                     .is_some_and(|s| !is_map_key || aggregate::is_string_kind(s.kind));
-                rejected(DiagnosticKind::UnknownTarget(target))
+                DiagnosticKind::UnknownTarget
             }
-            None => (
-                DiagnosticKind::UnknownTarget(target.clone()),
-                target::MemberTargetFailure::Unresolved(target),
-            ),
+            None => {
+                failure = target::MemberTargetFailure::Unresolved(target.clone());
+                DiagnosticKind::UnknownTarget
+            }
         };
+        // Only direct references describe the member's own target.
+        if noncritical && !is_inline_leaf {
+            failure = target::MemberTargetFailure::Restricted(target.clone());
+        }
         let diagnostic = Diagnostic {
-            kind,
+            kind: kind(target),
             primary: SourceRange::new(self.source, &text.span),
             related: import.map(|target| SourceRange::new(self.source, &target.span)),
         };

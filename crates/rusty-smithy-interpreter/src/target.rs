@@ -17,6 +17,8 @@ type ShapeOrigin<'a> = (&'a str, &'a Range<usize>);
 #[derive(Clone)]
 pub(super) enum MemberTargetFailure {
     Unresolved(String),
+    /// A known data target rejected for visibility or dedicated I/O use.
+    Restricted(String),
     Rejected,
 }
 

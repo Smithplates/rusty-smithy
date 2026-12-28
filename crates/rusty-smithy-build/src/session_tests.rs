@@ -287,6 +287,12 @@ operation Read {{}}
 }, "invalid member target", true; "output as member")]
 #[test_case::test_case(|m| {
     m["shapes"]["example#In"] = json!({"type":"structure","traits":{"smithy.api#input":{}}});
+    m["shapes"]["example#Bad"] = json!({"type":"structure","members":{"item":{
+        "target":"example#In","traits":{"smithy.api#httpHeader":"X"}
+    }}});
+}, "invalid member target", false; "dedicated input fails header selector")]
+#[test_case::test_case(|m| {
+    m["shapes"]["example#In"] = json!({"type":"structure","traits":{"smithy.api#input":{}}});
     m["shapes"]["example#Bad"] = json!({"type":"map","key":{"target":"example#In"},"value":{"target":"example#In"}});
 }, "invalid member target", false; "dedicated map key")]
 #[test_case::test_case(|m| m["shapes"]["example#Bad"] = json!({

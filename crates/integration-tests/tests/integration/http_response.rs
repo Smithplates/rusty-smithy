@@ -159,6 +159,8 @@ fn check_redirect_events(rest: &[rusty_smithy_interpreter::Diagnostic], redirect
 }
 
 #[test_case("structure Bad { item: other#Hidden }", "structure Hidden {}", &DiagnosticKind::PrivateTarget("other#Hidden".into()), true; "private member")]
+#[test_case(r#"structure Bad { @httpHeader("X") item: other#Hidden }"#, "string Hidden",
+    &DiagnosticKind::PrivateTarget("other#Hidden".into()), true; "private header string")]
 #[test_case("operation Bad { output: other#Hidden }", "structure Hidden {}", &DiagnosticKind::PrivateTarget("other#Hidden".into()), true; "private output")]
 #[test_case("structure Bad { item: other#Missing }", "structure Hidden {}", &DiagnosticKind::UnknownTarget("other#Missing".into()), false; "missing member")]
 #[test_case("operation Bad { errors: [other#Hidden] }", "structure Hidden {}", &DiagnosticKind::InvalidOperationTarget {
@@ -193,6 +195,32 @@ namespace example
     let other = parse_document(&format!("namespace other\n@private {hidden}")).unwrap();
     let report = assemble_with_diagnostics(&[("api", &api), ("other", &other)]);
     check_redirect(&report, expected, redirect);
+}
+
+#[test_case("namespace example\n@input structure In {}", "In", &DiagnosticKind::InvalidMemberTarget("example#In".into()); "dedicated input")]
+#[test_case("namespace other\n@private structure Hidden {}", "other#Hidden", &DiagnosticKind::PrivateTarget("other#Hidden".into()); "private structure")]
+#[test_case("", "smithy.api#TraitDiffRule", &DiagnosticKind::UnknownTarget("smithy.api#TraitDiffRule".into()); "private prelude structure")]
+fn rejected_header_target(declaration: &str, target: &str, expected: &DiagnosticKind) {
+    let api = parse_document(&format!(
+        r#"$version: "2"
+namespace example
+@http(method: "POST", uri: "/", code: 302) operation Read {{}}
+structure Bad {{ @httpHeader("X") item: {target} }}
+"#
+    ))
+    .unwrap();
+    let other = parse_document(declaration).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &api), ("other", &other)]);
+    assert!(report.model.is_none());
+    let [rejection, selector] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(&rejection.kind, expected);
+    assert!(
+        matches!(&selector.kind, DiagnosticKind::InvalidTraitTarget { target, trait_id, .. }
+        if target == "example#Bad$item" && trait_id == "smithy.api#httpHeader"),
+        "{report:?}"
+    );
 }
 
 #[test_case(99, ""; "below trait range")]
