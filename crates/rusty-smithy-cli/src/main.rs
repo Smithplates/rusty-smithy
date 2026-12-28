@@ -131,19 +131,8 @@ struct ConfigInput {
 
 impl ConfigInput {
     fn load(&self) -> Result<(BuildConfig, DependencyRequests), String> {
-        load_config(&self.config)
+        github::load_config(&self.config)
     }
-}
-
-fn load_config(paths: &[PathBuf]) -> Result<(BuildConfig, DependencyRequests), String> {
-    #[cfg(target_os = "linux")]
-    {
-        rusty_smithy_dependency_cache::with_config_sources(paths, |sources| {
-            BuildConfig::merge_request_sources(sources)
-        })
-    }
-    #[cfg(not(target_os = "linux"))]
-    BuildConfig::load_with_requests(paths)
 }
 
 #[derive(Args)]
@@ -378,7 +367,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use super::load_config;
+    use crate::github::load_config;
 
     #[test]
     fn reports_malformed_config_before_reading_a_later_pipe() {
