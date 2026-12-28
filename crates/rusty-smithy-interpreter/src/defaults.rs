@@ -393,13 +393,15 @@ impl Model {
         self.validate_enum_values()?.validate_defaults()
     }
 
+    // Return whether a rejected target hid a critical default error.
     pub(super) fn check_defaults<E>(
         &self,
         ordered: &[(&str, Aggregate<'_>)],
         sources: &ValidationSources,
         enum_values: &BTreeMap<&str, EnumValues<usize>>,
         emit: &mut Emit<'_, E>,
-    ) -> Result<(), E> {
+    ) -> Result<bool, E> {
+        let mut invalid_default = false;
         let defaults = &sources.defaults;
         let default_value = self.default_lookup();
         let mut cache = schema::ValidationCache::for_assembly(sources);
@@ -443,15 +445,13 @@ impl Model {
                                 id.clone(),
                             )))
                         } else {
+                            let target = member.unwrap_or(root);
+                            let wires = defaults.wires_at(target, evidence.origin.order.0);
                             self.default_finding(
                                 id,
-                                member.unwrap_or(root),
+                                target,
                                 evidence.node.known_root(),
-                                (
-                                    enum_values,
-                                    defaults
-                                        .wires_at(member.unwrap_or(root), evidence.origin.order.0),
-                                ),
+                                (enum_values, wires),
                                 &mut cache,
                             )
                         };
@@ -469,8 +469,14 @@ impl Model {
                 defaults,
                 (enum_values, &default_value),
                 &mut cache,
-                Some(&sources.origins),
+                Some(sources),
                 |index, id, finding| {
+                    let member = index.map(|i| &self.shapes[root].members()[i]);
+                    // The resolution diagnostic owns a rejected member.
+                    if member.is_some_and(|m| m.target.is_empty()) {
+                        invalid_default |= matches!(finding, DefaultFinding::Error(_));
+                        return Ok(());
+                    }
                     let kind = finding.into_kind(id);
                     let primary = defaults.locations.get(id).map_or_else(
                         || {
@@ -480,12 +486,9 @@ impl Model {
                         traits::Site::to_range,
                     );
                     let related = if matches!(kind, Kind::DefaultMismatch(_)) {
-                        index.and_then(|i| {
-                            defaults
-                                .locations
-                                .get(&self.shapes[root].members()[i].target)
-                                .map(traits::Site::to_range)
-                        })
+                        member
+                            .and_then(|m| defaults.locations.get(&m.target))
+                            .map(traits::Site::to_range)
                     } else {
                         None
                     };
@@ -497,7 +500,7 @@ impl Model {
                 },
             )?;
         }
-        Ok(())
+        Ok(invalid_default)
     }
 
     fn visit_defaults<'a, E, T>(
@@ -509,9 +512,10 @@ impl Model {
             &impl Fn(&str) -> Option<&'a Value>,
         ),
         cache: &mut schema::ValidationCache<'a>,
-        origins: Option<&traits::Origins>,
+        assembly: Option<&ValidationSources>,
         mut report: impl FnMut(Option<usize>, &str, DefaultFinding<'a>) -> Result<(), E>,
     ) -> Result<(), E> {
+        let origins = assembly.map(|s| &s.origins);
         let shape = &self.shapes[root];
         // Aggregate validation owns forbidden aggregate and member locations.
         let namespace = mixins::namespace(root);
@@ -534,17 +538,25 @@ impl Model {
         };
         let mut id = String::new();
         for (i, (member, earlier)) in member_spellings(members).enumerate() {
-            if earlier.is_some() || member.target.is_empty() {
+            if earlier.is_some() {
                 continue;
             }
             set_member_id(&mut id, root, &member.name);
             if sources.checked_defaults.borrow().contains(&id) {
                 continue;
             }
+            let target = if member.target.is_empty() {
+                let Some(target) = assembly.and_then(|s| s.restricted_member_target(&id)) else {
+                    continue;
+                };
+                target
+            } else {
+                &member.target
+            };
             let value = default_value(&id);
-            let target_default = default_value(&member.target);
+            let target_default = default_value(target);
             if (value.is_none() && target_default.is_none())
-                || self.is_invalid_structure_default_target(namespace, &member.target)
+                || self.is_invalid_structure_default_target(namespace, target)
             {
                 continue;
             }
@@ -553,12 +565,9 @@ impl Model {
                 .and_then(|value| {
                     self.default_finding(
                         &id,
-                        &member.target,
+                        target,
                         Some(value),
-                        (
-                            enum_values,
-                            sources.application_wires(&id, &member.target, origins),
-                        ),
+                        (enum_values, sources.application_wires(&id, target, origins)),
                         cache,
                     )
                 });
@@ -579,9 +588,8 @@ impl Model {
             // An invalid parent can hide an inherited default, so absence is uncertain.
             let mismatch = (sources.is_effective_default_known(&id, cache)
                 && (value.is_some() || sources.is_inheritance_known(root, &id))
-                && sources.is_effective_default_known(&member.target, cache)
-                && (target_default.is_some()
-                    || sources.is_inheritance_known(&member.target, &member.target)))
+                && sources.is_effective_default_known(target, cache)
+                && (target_default.is_some() || sources.is_inheritance_known(target, target)))
             .then(|| member_default_mismatch(&id, target_default, value))
             .flatten();
             if let Some(kind) = mismatch.map(DefaultFinding::Error).or(deferred) {

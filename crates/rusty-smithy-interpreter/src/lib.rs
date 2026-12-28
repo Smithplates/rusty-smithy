@@ -945,6 +945,13 @@ struct ValidationSources {
 }
 
 impl ValidationSources {
+    fn restricted_member_target(&self, id: &str) -> Option<&str> {
+        match self.member_target_failures.get(id)? {
+            target::MemberTargetFailure::Restricted(target) => Some(target),
+            _ => None,
+        }
+    }
+
     fn dispute_trait(&mut self, id: &str, target: String) {
         if id == defaults::ID || schema::CONSTRAINTS.contains(&id) {
             // Retain the definition for diagnostics but mask its value in schema checks.
@@ -1191,9 +1198,9 @@ fn assemble_pass<'d, E>(
     );
     let mut record = |d| track(d, Some(&model), false);
     expansion.diagnostics.drain(..).try_for_each(&mut record)?;
-    let ((case_conflicts, service), selectors_passed) =
-        model.with_selector_probe(findings, selected.is_none() && !blocked, || {
-            let case_conflicts = validate_expansion(
+    let ((case_conflicts, service, invalid_default), selectors_passed) = model
+        .with_selector_probe(findings, selected.is_none() && !blocked, || {
+            let (case_conflicts, invalid_default) = validate_expansion(
                 &model,
                 &ordered,
                 (&expansion, &sources, &checked),
@@ -1211,11 +1218,11 @@ fn assemble_pass<'d, E>(
                 (&expansion, &rejected),
                 &mut record,
             )?;
-            Ok::<_, E>((case_conflicts, service))
+            Ok::<_, E>((case_conflicts, service, invalid_default))
         })?;
     // Reconciliation delays graph diagnostics until after file-local findings.
     let blocks = |d: &Diagnostic| d.blocks_response_checks(Some(&model));
-    critical |= graph.is_some_and(|checks| checks.entities.iter().any(blocks));
+    critical |= invalid_default || graph.is_some_and(|checks| checks.entities.iter().any(blocks));
     let repair = service.as_deref().filter(|_| !blocked && errors == 1);
     finish_assembly(
         model,
@@ -1245,10 +1252,7 @@ fn finish_assembly<E>(
             target, trait_id, ..
         } = &d.kind
             && trait_id == defaults::ID
-            && matches!(
-                sources.member_target_failures.get(target),
-                Some(target::MemberTargetFailure::Restricted(_))
-            )
+            && sources.restricted_member_target(target).is_some()
         {
             return Ok(());
         }
@@ -1616,7 +1620,7 @@ fn validate_expansion<'a, E>(
     (declarations, rejected, selected): (&Declarations<'_>, &HashSet<String>, Option<&[bool]>),
     incomplete: Option<&BTreeSet<String>>,
     emit: &mut Emit<'_, E>,
-) -> Result<aggregate::MemberCaseConflicts<'a>, E> {
+) -> Result<(aggregate::MemberCaseConflicts<'a>, bool), E> {
     let case_conflicts = model.check_aggregates(
         ordered,
         (&sources.defaults, checked),
@@ -1638,8 +1642,8 @@ fn validate_expansion<'a, E>(
             emit(d)
         },
     )?;
-    model.check_defaults(ordered, sources, checked, emit)?;
-    Ok(case_conflicts)
+    let invalid_default = model.check_defaults(ordered, sources, checked, emit)?;
+    Ok((case_conflicts, invalid_default))
 }
 
 fn emit_file_diagnostics<E>(

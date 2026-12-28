@@ -161,6 +161,10 @@ fn check_redirect_events(rest: &[rusty_smithy_interpreter::Diagnostic], redirect
 #[test_case("structure Bad { item: other#Hidden }", "structure Hidden {}", &DiagnosticKind::PrivateTarget("other#Hidden".into()), true; "private member")]
 #[test_case(r#"structure Bad { @httpHeader("X") item: other#Hidden }"#, "string Hidden",
     &DiagnosticKind::PrivateTarget("other#Hidden".into()), true; "private header string")]
+#[test_case(r#"structure Bad { @default("x") item: other#Hidden }"#, "integer Hidden",
+    &DiagnosticKind::PrivateTarget("other#Hidden".into()), false; "invalid private integer default")]
+#[test_case("structure Bad { @default(1) item: other#Hidden }", "integer Hidden",
+    &DiagnosticKind::PrivateTarget("other#Hidden".into()), true; "valid private integer default")]
 #[test_case("operation Bad { output: other#Hidden }", "structure Hidden {}", &DiagnosticKind::PrivateTarget("other#Hidden".into()), true; "private output")]
 #[test_case("structure Bad { item: other#Missing }", "structure Hidden {}", &DiagnosticKind::UnknownTarget("other#Missing".into()), false; "missing member")]
 #[test_case("operation Bad { errors: [other#Hidden] }", "structure Hidden {}", &DiagnosticKind::InvalidOperationTarget {
