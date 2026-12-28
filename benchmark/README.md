@@ -13,8 +13,8 @@ What does it cost to generate the **same files** on different hosts?
 
 The local smoke suite runs one verification and one measured invocation per
 host and case. Compare hosts within a workload. A single sample
-cannot establish a speedup. See the [architecture plan](PLAN.md) for full
-sampling, reporting and Forgejo publication.
+cannot establish a speedup. Use the [paired runner](#full-paired-runs) for
+repeated samples. Forgejo publication is [separate work](PLAN.md).
 
 | Artifact | OpenJDK and GraalVM JVMs | GraalVM Native Image | rusty-smithy | Check |
 | --- | --- | --- | --- | --- |
@@ -35,18 +35,22 @@ compilation or HTTP requests.
 
 ## Prepare once
 
-Use Linux with pidfds, Python 3.11+, stable Rust, OpenJDK 25, GraalVM 25
+Use Linux with pidfds, Python 3.11+, stable Rust, OpenJDK, GraalVM 25
 with Native Image and its C toolchain, Node.js 20+ and npm. Run from the
 workspace root. Build the target **separately**
 from the suite; use a revision containing `rusty-smithy-cli`. The suite has no
-dependency on the target's Rust crates.
+dependency on the target's Rust crates. Adjust both JDK paths below.
+The examples use OpenJDK 21 for the baseline; prefer matching JDK versions
+for full comparisons. Repeat the environment setup in each new shell.
 
 ```sh
+export JAVA_HOME=/usr/lib/jvm/java-21-openjdk
+export PATH="$JAVA_HOME/bin:$PATH"
+graal_home=/usr/lib/jvm/java-25-graalvm
+
 cargo build --locked --release -p rusty-smithy-benchmark
 python3 benchmark/dependencies.py
 npm ci --prefix benchmark --ignore-scripts --no-audit --no-fund
-export PATH="/usr/lib/jvm/java-25-openjdk/bin:$PATH"
-graal_home=/usr/lib/jvm/java-25-graalvm
 python3 benchmark/native_image.py --graal-home "$graal_home"
 
 # Point this at the checkout under test.
@@ -63,7 +67,7 @@ each JAR goes on the classpath. This tests released binaries, independently
 of the [IDL conformance pin](../PLAN.md). The [npm lock](package-lock.json)
 supplies the generated client's dependencies and compiler for offline checks.
 
-Adjust the JDK paths for your machine. The [image builder](native_image.py)
+The [image builder](native_image.py)
 traces each suite's workloads for reflection and resources, then links its locked
 classpath. Rebuild when changing providers or workloads. Native Image cannot
 discover arbitrary new plugin JARs at runtime. The runner checks the executable
@@ -75,7 +79,7 @@ compiler selection before timing and records both versions and launcher hashes.
 For each build, the runner sets its own `JDK_JAVA_OPTIONS` to apply the same
 `SEVERE` Java logging level to both JVMs and Rust's bridge. Each Java launcher
 prints one options notice. This avoids timing per-file provider logs on Rust.
-Use matching JDK versions when possible. The timings include fresh JVM startup;
+The timings include fresh JVM startup;
 they do not isolate steady-state JIT performance.
 
 For Rust targets supporting precompiled bridge classes, build them once
@@ -164,13 +168,27 @@ are outside its scope.
 ## Run offline
 
 Use trusted local binaries. The smoke runner executes them as your user.
-The command below gives the runner its own cgroup v2 subtree on a systemd
-user session supporting `DelegateSubgroup`. Pass the current `PATH` so the
-transient service uses the same Java, Node and Rust tools as your shell.
+Use a systemd user session supporting `DelegateSubgroup`. The user manager
+can have a different `PATH` from your shell. Setting `PATH` only before
+`systemd-run` can leave GraalVM first inside the service. Pass `PATH`
+explicitly with `--setenv` and forward `JAVA_HOME` for tools that consult it.
+Keep GraalVM separate via `--graal-home`.
+
+Check the service resolves `java` to the selected OpenJDK before running.
+The command must print the OpenJDK version and exit successfully:
 
 ```sh
 systemd-run --user --wait --pipe --quiet --same-dir \
-  --setenv="PATH=$PATH" -p Delegate=memory -p DelegateSubgroup=runner \
+  --setenv="PATH=$PATH" --setenv="JAVA_HOME=$JAVA_HOME" \
+  sh -c 'test "$(command -v java)" -ef "$JAVA_HOME/bin/java" && java -version'
+```
+
+Run the standard smoke suite in its own delegated cgroup v2 subtree:
+
+```sh
+systemd-run --user --wait --pipe --quiet --same-dir \
+  --setenv="PATH=$PATH" --setenv="JAVA_HOME=$JAVA_HOME" \
+  -p Delegate=memory -p DelegateSubgroup=runner \
   python3 benchmark/smoke.py --rust-cli "$cli" --graal-home "$graal_home" --size all
 ```
 
@@ -178,7 +196,8 @@ Run all three Smithplates languages with the precompiled bridge:
 
 ```sh
 systemd-run --user --wait --pipe --quiet --same-dir \
-  --setenv="PATH=$PATH" -p Delegate=memory -p DelegateSubgroup=runner \
+  --setenv="PATH=$PATH" --setenv="JAVA_HOME=$JAVA_HOME" \
+  -p Delegate=memory -p DelegateSubgroup=runner \
   python3 benchmark/smoke.py --rust-cli "$cli" --graal-home "$graal_home" \
     --suite smithplates --size all --bridge-classes target/bridge
 ```
@@ -237,10 +256,90 @@ Compilation and comparison are outside the clock. On success, the command
 prints a fresh `target/benchmark/smoke-*/` directory containing a Markdown
 table and `smoke.json` with raw measurements and input/output identities.
 
-Run the harness tests, including cgroup cleanup, timeout and OOM cases:
+## Full paired runs
+
+Reserve an exclusive Linux runner. Fix CPU affinity, quotas, memory and swap
+limits and keep caches, JVM settings and tool versions consistent. Use a clean
+suite checkout, trusted immutable binaries and the preparation steps above.
+Check the target revision against the binary's build record. `--target-sha`,
+`--runner-class` and `--exclusive` are operator declarations. The runner
+records binary hashes but cannot prove their source or detect other tenants.
+
+First verify CPU and memory delegation, including cgroup cleanup, timeout and
+OOM. Require the delegated tests to run without skips:
 
 ```sh
 systemd-run --user --wait --pipe --quiet --same-dir \
-  -p Delegate=memory -p DelegateSubgroup=runner \
+  --setenv="PATH=$PATH" --setenv="JAVA_HOME=$JAVA_HOME" \
+  -p 'Delegate=cpu memory' -p DelegateSubgroup=runner \
   python3 -m unittest discover -s benchmark
 ```
+
+Run one suite at a time. Replace `lab-a` with the runner class. `--size`
+defaults to `small`. For Smithplates add `--suite smithplates`. Use
+`--bridge-classes` as in smoke. `--time-only` and `--smithplates-run` are
+smoke options.
+
+```sh
+systemd-run --user --wait --pipe --quiet --same-dir \
+  --setenv="PATH=$PATH" --setenv="JAVA_HOME=$JAVA_HOME" \
+  -p 'Delegate=cpu memory' -p DelegateSubgroup=runner \
+  python3 benchmark/full.py --rust-cli "$cli" --graal-home "$graal_home" \
+    --target-sha "$(git -C "$target_repo" rev-parse HEAD)" \
+    --exclusive --runner-class lab-a --size all --seed 31
+```
+
+Each case runs the same pinned preflight as smoke, then two warm-up rounds
+and all 24 permutations of the four hosts once each. The shuffle uses the
+seed, size and case. Processes run one at a time in fresh directories with
+primed filesystem caches. No cache flush or persistent JVM. Warm-ups use
+the same checks and accounting for diagnostics and never enter statistics.
+
+The monotonic interval starts before launching the CLI and ends when the
+leader has exited and the delegated cgroup is empty. It includes the launch
+gate, assembly, generator descendants, serialization and writes. Setup,
+compilation, artifact checks and reporting are outside it. Each invocation
+gets a new leaf and a 120 s timeout. `memory.peak` includes concurrent
+charges for descendants, file cache and kernel memory. It measures neither
+RSS nor heap. Already cached pages may be charged elsewhere. `cpu.stat`
+reports leaf CPU time and throttling; limits on ancestors can throttle work
+without incrementing the leaf counters.
+
+### Replay and interpretation
+
+The runner prints a fresh `target/benchmark/full-*/` directory before
+sampling. Keep its two raw files together. Replay with the same suite and
+Python version. No JVM, cgroup, network or target checkout is needed:
+
+```sh
+python3 benchmark/report.py "$run_directory"
+```
+
+Schema 1:
+
+- `environment.json` identifies the run, revisions, tools, dependency locks,
+  native image, bridge, inputs, runner and policy. Limits start at the
+  delegated parent and proceed up the hierarchy.
+- `samples.jsonl` binds each record to the environment digest. A case starts
+  with `preflight`, followed by `warmup` and `sample` records in execution
+  order. Each identifies a one-based pair (round), position, host and status.
+  Success requires elapsed ns, peak bytes, CPU counters, memory events and
+  verified artifact count, normalized bytes and SHA-256. Failures retain
+  available evidence; they are never retried or trimmed. `verification_exit`
+  and `verification_timeout` identify a failed compiler or type checker
+  after successful generation. `finish` records the final identity check.
+- Replay replaces its generated `summary.json`, `README.md`, `time.svg` and
+  `memory.svg`. It removes those reports if either raw input is missing.
+  Keep notes under separate filenames.
+  Only `complete` runs show comparisons. Failed, interrupted or incompatible
+  runs exit nonzero. Invalid environments are rejected. Never pool runs or
+  compare different suite, runner, fixture, tool or bridge configurations.
+
+Counts cover successful measured invocations, with failures shown separately.
+Quantiles use linear interpolation at `(n - 1) × p`; IQR is Q3 minus Q1.
+For wall time and peak memory separately, divide Rust by each comparator
+in the same round, then take the median of the 24 ratios. Values below one
+favor Rust. The 95% interval uses the 2.5th and 97.5th percentiles of 2,000
+bootstrap medians. Each draw resamples 24 paired rounds with replacement
+using the recorded seed. Intervals describe within-run variation; they
+cannot account for system drift or predict a different machine.

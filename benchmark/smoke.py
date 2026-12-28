@@ -26,15 +26,54 @@ from workloads import (
 )
 
 
+def validate_jvm(jvm, *, graal):
+    vendor = jvm.get("vendor")
+    version = jvm.get("version")
+    expected = {
+        "UseCompiler": "true",
+        "UseJVMCICompiler": "true" if graal else "false",
+        "TieredStopAtLevel": "4",
+    }
+    if (
+        not isinstance(vendor, str)
+        or not vendor.strip()
+        or not isinstance(version, str)
+        or not version.strip()
+        or graal != ("graalvm" in version.lower())
+        or (not graal and "graalvm" in vendor.lower())
+        or jvm.get("flags") != expected
+    ):
+        name = "GraalVM with the Graal JIT" if graal else "a non-Graal HotSpot JVM"
+        raise ValueError(f"Expected {name} with vendor, version and compiler flags")
+
+
 def jvm_identity(java, graal):
     probe = subprocess.run(
-        [java, "-XX:+UnlockExperimentalVMOptions", "-XX:+PrintFlagsFinal", "-version"],
+        [
+            java,
+            "-XshowSettings:properties",
+            "-XX:+UnlockExperimentalVMOptions",
+            "-XX:+PrintFlagsFinal",
+            "-version",
+        ],
         check=True,
         capture_output=True,
         text=True,
         timeout=30,
     )
-    version = " ".join(probe.stderr.splitlines())
+    vendor = next(
+        (
+            line.split(" = ", 1)[1]
+            for line in probe.stderr.splitlines()
+            if line.strip().startswith("java.vendor = ")
+        ),
+        None,
+    )
+    version = " ".join(
+        line
+        for line in probe.stderr.splitlines()
+        if line and not line[0].isspace() and not line.endswith(":")
+    )
     flags = {}
     for line in probe.stdout.splitlines():
         fields = line.split()
@@ -44,15 +83,9 @@ def jvm_identity(java, graal):
             "TieredStopAtLevel",
         }:
             flags[fields[1]] = fields[3]
-    expected = {
-        "UseCompiler": "true",
-        "UseJVMCICompiler": "true" if graal else "false",
-        "TieredStopAtLevel": "4",
-    }
-    if graal != ("graalvm" in version.lower()) or flags != expected:
-        name = "GraalVM with the Graal JIT" if graal else "a non-Graal HotSpot JVM"
-        raise ValueError(f"Expected {name} at {java}; found {version}, {flags}")
-    return {"version": version, "flags": flags, "launcher_sha256": checksum(java)}
+    jvm = {"vendor": vendor, "version": version, "flags": flags}
+    validate_jvm(jvm, graal=graal)
+    return {**jvm, "launcher_sha256": checksum(java)}
 
 
 def runtimes(graal_home):
@@ -76,14 +109,14 @@ def runtimes(graal_home):
     return launchers, identities
 
 
-def memory_parent():
+def memory_parent(*, cpu=False):
     # Require the dedicated subgroup created by the documented systemd-run command.
     entries = Path("/proc/self/cgroup").read_text().splitlines()
     path = next((line[3:] for line in entries if line.startswith("0::")), "")
     if not path.endswith("/runner") or ".." in Path(path).parts:
-        raise ValueError("Use the documented delegated runner or pass --time-only")
+        raise ValueError("Use the documented delegated runner")
     parent = (Path("/sys/fs/cgroup") / path.lstrip("/")).parent
-    (parent / "cgroup.subtree_control").write_text("+memory")
+    (parent / "cgroup.subtree_control").write_text("+memory +cpu" if cpu else "+memory")
     return parent
 
 
@@ -107,6 +140,7 @@ def invoke(
     stdin_digest=None,
     *,
     native_plugin=False,
+    accounting=None,
 ):
     with tempfile.TemporaryDirectory(dir=WORK) as tmp:
         cwd = Path(tmp)
@@ -129,8 +163,11 @@ def invoke(
         if native_plugin:
             env["PATH"] = str(cwd / "empty-path")
             env.pop("JAVA_HOME", None)
-        wall_ns, peak = measure(command, cwd, parent, env=env)
+        options = {} if accounting is None else {"accounting": accounting}
+        wall_ns, peak = measure(command, cwd, parent, env=env, **options)
         files = artifacts(cwd / "out", case, stdin_digest)
+        if accounting is not None:
+            accounting.update(output_identity(files))
         if reference is None:
             verify(case, files, cwd / "out/source" / case, len(inputs))
         else:
@@ -148,7 +185,25 @@ def compare(expected, actual):
         raise ValueError(f"Artifact mismatch: {', '.join(changed[:10])}")
 
 
-def run_case(case, inputs, paths, hosts, parent, expected_digest, model_digest=None):
+def output_identity(files):
+    return {
+        "artifacts": len(files),
+        "output_bytes": sum(map(len, files.values())),
+        "output_sha256": digest(files),
+    }
+
+
+def preflight(
+    case,
+    inputs,
+    paths,
+    hosts,
+    parent,
+    expected_digest,
+    model_digest=None,
+    *,
+    failure_record=None,
+):
     settings = config(case, paths)
     stdin_digest = None
     if case in ("types", "types-ts"):
@@ -158,6 +213,7 @@ def run_case(case, inputs, paths, hosts, parent, expected_digest, model_digest=N
         settings["plugins"][f"run::{case}"]["command"].append("--capture")
     reference = None
     for host, cmd in hosts.items():
+        accounting = {} if failure_record is not None else None
         try:
             native_plugin = host == NATIVE_PLUGIN_HOST
             if native_plugin and model_digest is None:
@@ -170,20 +226,32 @@ def run_case(case, inputs, paths, hosts, parent, expected_digest, model_digest=N
                 parent,
                 stdin_digest=model_digest if native_plugin else stdin_digest,
                 native_plugin=native_plugin,
+                accounting=accounting,
             )
             if reference is None:
                 reference = files
             else:
                 compare(reference, files)
         except Exception as error:
+            if failure_record is not None:
+                failure_record.update(host=host, **accounting)
             error.add_note(f"Preflight failed for {case} on {host}")
             raise
     # Identical hosts can share a generator regression, including missing files.
     actual_digest = digest(reference)
     if actual_digest != expected_digest:
+        if failure_record is not None:
+            failure_record.update(output_identity(reference))
         raise ValueError(
             f"{case} output differs from outputs.json: expected {expected_digest}, got {actual_digest}"
         )
+    return reference
+
+
+def run_case(case, inputs, paths, hosts, parent, expected_digest, model_digest=None):
+    reference = preflight(
+        case, inputs, paths, hosts, parent, expected_digest, model_digest
+    )
     settings = config(case, paths)
     samples = {}
     for host, cmd in hosts.items():
@@ -199,7 +267,7 @@ def run_case(case, inputs, paths, hosts, parent, expected_digest, model_digest=N
     return {
         "case": case,
         "artifacts": len(reference),
-        "output_sha256": actual_digest,
+        "output_sha256": expected_digest,
         "samples": samples,
     }
 
@@ -248,8 +316,7 @@ def markdown(report):
     return "\n".join(lines) + "\n"
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def arguments(parser):
     parser.add_argument("--rust-cli", required=True, type=Path)
     parser.add_argument(
         "--graal-home", required=True, type=Path, help="GraalVM JDK for the JIT host"
@@ -263,17 +330,9 @@ def main():
     parser.add_argument(
         "--suite", choices=("standard", "smithplates"), default="standard"
     )
-    parser.add_argument(
-        "--smithplates-run",
-        action="store_true",
-        help="Also run native Smithplates from Rust",
-    )
-    parser.add_argument(
-        "--time-only", action="store_true", help="Skip cgroup accounting"
-    )
-    args = parser.parse_args()
-    if args.smithplates_run and args.suite != "smithplates":
-        parser.error("--smithplates-run requires --suite smithplates")
+
+
+def prepare(args):
     launchers, identities = runtimes(args.graal_home)
     rust_cli = args.rust_cli.resolve(strict=True)
     bridge_classes = args.bridge_classes
@@ -295,24 +354,22 @@ def main():
         pins.extend([SMITHPLATES_LOCK, HERE / "rust-check/Cargo.lock"])
     else:
         pins.append(GENERATOR)
-    parent = None if args.time_only else memory_parent()
     report = {
-        "profile": "smoke",
         "suite": args.suite,
         "java_logging": "SEVERE",
         "native_image": identity(image),
         "bridge": bridge,
-        "rust_cli": subprocess.check_output([rust_cli, "--version"], text=True).strip(),
+        "rust_cli": subprocess.check_output(
+            [rust_cli, "--version"], text=True, timeout=30
+        ).strip(),
         "jvms": identities,
         "smithy": paths["smithy-cli"].name,
         "digests": {p.name: checksum(p) for p in pins},
         "models": {},
-        "rows": [],
     }
     if smithplates:
         report["smithplates"] = paths["smithplates-plugin"].name
-    if args.smithplates_run:
-        report["native_plugin"] = identity(RUN_IMAGE)
+    builds = []
     for size in SIZES if args.size == "all" else [args.size]:
         inputs = {
             k: v.encode() for k, v in fixtures(size, smithplates=smithplates).items()
@@ -323,9 +380,7 @@ def main():
             "bytes": sum(map(len, inputs.values())),
             "sha256": digest(inputs),
         }
-        model_digest = None
         for case in SMITHPLATES_CASES if smithplates else CASES:
-            print(f"Checking {size}/{case}", flush=True)
             hosts = commands(
                 case,
                 paths,
@@ -335,12 +390,36 @@ def main():
                 bridge_classes,
                 native_plugin=args.smithplates_run,
             )
-            row = run_case(
-                case, inputs, paths, hosts, parent, expected[size][case], model_digest
-            )
-            if case == "model":
-                model_digest = row["output_sha256"]
-            report["rows"].append({"size": size, **row})
+            builds.append((size, case, inputs, hosts, expected[size][case]))
+    return report, paths, builds
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    arguments(parser)
+    parser.add_argument(
+        "--smithplates-run",
+        action="store_true",
+        help="Also run native Smithplates from Rust",
+    )
+    parser.add_argument(
+        "--time-only", action="store_true", help="Skip cgroup accounting"
+    )
+    args = parser.parse_args()
+    if args.smithplates_run and args.suite != "smithplates":
+        parser.error("--smithplates-run requires --suite smithplates")
+    report, paths, builds = prepare(args)
+    parent = None if args.time_only else memory_parent()
+    report.update(profile="smoke", rows=[])
+    if args.smithplates_run:
+        report["native_plugin"] = identity(RUN_IMAGE)
+    model_digest = None
+    for size, case, inputs, hosts, expected in builds:
+        print(f"Checking {size}/{case}", flush=True)
+        row = run_case(case, inputs, paths, hosts, parent, expected, model_digest)
+        if case == "model":
+            model_digest = row["output_sha256"]
+        report["rows"].append({"size": size, **row})
     output = Path(tempfile.mkdtemp(prefix="smoke-", dir=WORK))
     (output / "smoke.json").write_text(json.dumps(report, indent=2) + "\n")
     (output / "README.md").write_text(markdown(report))
