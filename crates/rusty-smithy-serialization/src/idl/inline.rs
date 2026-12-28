@@ -135,7 +135,8 @@ fn plan_collections(model: &Model) -> BTreeMap<&str, Collection> {
                 }
             }
             _ => {
-                for member in shape.members() {
+                // Inherited targets are written in their declaring mixins.
+                for (member, _) in model.member_declarations(owner) {
                     let target = member.target.as_str();
                     if candidates.contains(target) {
                         if target.split_once('#').map(|p| p.0) == owner.split_once('#').map(|p| p.0)

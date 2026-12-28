@@ -285,6 +285,17 @@ impl Model {
         has_trait(&self.traits, id, mixins::MIXIN)
     }
 
+    /// Iterate the member declarations used for sparse output, if the shape exists.
+    pub fn member_declarations(
+        &self,
+        id: &str,
+    ) -> impl Iterator<Item = (&ResolvedMember, Option<&Traits>)> + use<'_> {
+        self.shapes
+            .get_key_value(id)
+            .into_iter()
+            .flat_map(|(id, shape)| self.members_with_traits(id, shape).declarations())
+    }
+
     /// Visit metadata by key, then all shapes by absolute ID. Generated inline
     /// lists and maps are passed to [`ModelVisitor::visit_aggregate`].
     ///

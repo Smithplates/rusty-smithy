@@ -768,6 +768,49 @@ fn collection_files(a: &str, b: &str) -> Files {
     ]
 }
 
+const SHARED_MIXIN_LIST: &str = "@mixin structure Base { items: [String] }
+structure Local { values: [String] }";
+
+#[test_case("", true; "inherited foreign member")]
+#[test_case("other: a#_Syntheticlist_tsmithy_dapi_hString", false; "declared foreign member")]
+#[test_case("items: a#_Syntheticlist_tsmithy_dapi_hString", false; "redeclared foreign member")]
+fn plans_shared_list_from_mixin_declarations(body: &str, inline: bool) {
+    let explicit = "@synthetic list _Syntheticlist_tsmithy_dapi_hString { member: String }
+@mixin structure Base { items: _Syntheticlist_tsmithy_dapi_hString }
+structure Local { values: _Syntheticlist_tsmithy_dapi_hString }";
+    let files = collection_files(
+        if inline { SHARED_MIXIN_LIST } else { explicit },
+        &format!("structure Remote with [a#Base] {{ {body} }}"),
+    );
+    let model = load_idl(&files, Origin::Input);
+    let text = check_native_idl(&model, "a.smithy");
+    let target = if inline {
+        "[smithy.api#String]"
+    } else {
+        "a#_Syntheticlist_tsmithy_dapi_hString"
+    };
+    assert!(text.contains(&format!("items: {target}")), "{text}");
+    assert!(text.contains(&format!("values: {target}")), "{text}");
+    assert_eq!(text.contains("list _Synthetic"), !inline, "{text}");
+}
+
+#[test]
+#[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
+fn live_shared_mixin_list() {
+    let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap());
+    let files = collection_files(SHARED_MIXIN_LIST, "structure Remote with [a#Base] {}");
+    let java_model =
+        from_json_ast(&Output::read(&java(&work.join("mixin-list-input"), &files)).json).unwrap();
+    let rust_model = load_idl(&files, Origin::Input);
+    let output = Output::with_version(&rust_model, Version::V2_1);
+    assert_eq!(
+        Output::with_version(&java_model, Version::V2_1).idl,
+        output.idl
+    );
+    let restored = Output::read(&java(&work.join("mixin-list-output"), &output.idl));
+    assert_eq!(from_json_ast(&restored.json).unwrap(), java_model);
+}
+
 #[test_case("structure Other { values: {String: a#Label} }", true; "Rust name collision from Java JSON")]
 #[test_case("string Label\nstructure Other { values: {String: Label} }", false; "Java name collision from Rust IDL")]
 #[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
