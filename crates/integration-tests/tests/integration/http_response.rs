@@ -55,6 +55,16 @@ fn operation(code: &str, invalid: bool) {
 #[test_case("", "structure Bad { foo: Unit }", &DiagnosticKind::UnitTarget("example#Bad$foo".into()); "unit member")]
 #[test_case("", "@input structure In {}\noperation A { input: In }\noperation B { input: In }",
     &DiagnosticKind::ReusedOperationIo("example#In".into()); "shared input")]
+#[test_case("", "@input structure In {}\noperation Bad { output: In }",
+    &DiagnosticKind::InvalidOperationTarget { property: "output", target: "example#In".into() }; "input as output")]
+#[test_case("", "@output structure Out {}\nstructure Bad { item: Out }",
+    &DiagnosticKind::InvalidMemberTarget("example#Out".into()); "output as member")]
+#[test_case("", "structure Bad { item: smithy.api#Identifier }",
+    &DiagnosticKind::UnknownTarget("smithy.api#Identifier".into()); "private prelude member")]
+#[test_case("", "operation Bad { input: smithy.api#TraitDiffRule }",
+    &DiagnosticKind::UnknownTarget("smithy.api#TraitDiffRule".into()); "private prelude input")]
+#[test_case("", "resource R { identifiers: { id: smithy.api#Identifier } }",
+    &DiagnosticKind::UnknownTarget("smithy.api#Identifier".into()); "private prelude identifier")]
 #[test_case("", "resource R { read: Read }", &DiagnosticKind::InvalidRelationship {
     property: "read", target: "example#Read".into()
 }; "missing lifecycle trait")]
@@ -71,6 +81,37 @@ namespace example
 "#
     ));
     check_redirect(&report, expected, true);
+}
+
+#[test_case("", "Unit", true; "unit")]
+#[test_case("@input structure In {}", "In", true; "dedicated input")]
+#[test_case("", "smithy.api#TraitDiffRule", true; "private prelude structure")]
+#[test_case("", "Read", false; "operation")]
+fn redirect_with_unused_property(declaration: &str, target: &str, redirect: bool) {
+    let report = assemble(&format!(
+        r#"$version: "2"
+namespace example
+@http(method: "POST", uri: "/", code: 302) operation Read {{}}
+{declaration}
+resource R {{ properties: {{ value: {target} }} }}
+"#
+    ));
+    assert!(report.model.is_none());
+    let [first, unused, rest @ ..] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert!(matches!(
+        first.kind,
+        DiagnosticKind::InvalidRelationship {
+            property: "properties",
+            ..
+        } | DiagnosticKind::UnknownTarget(_)
+    ));
+    assert_eq!(
+        unused.kind,
+        DiagnosticKind::InvalidResourceField("value".into())
+    );
+    check_redirect_events(rest, redirect);
 }
 
 #[test_case("resource R { resources: [R] }", &DiagnosticKind::ResourceCycle("example#R".into()), false; "resource cycle")]
@@ -103,7 +144,11 @@ fn check_redirect(report: &AssemblyReport, expected: &DiagnosticKind, redirect: 
         panic!("{report:?}")
     };
     assert_eq!(&other.kind, expected);
-    assert_eq!(rest.len(), usize::from(redirect), "{report:?}");
+    check_redirect_events(rest, redirect);
+}
+
+fn check_redirect_events(rest: &[rusty_smithy_interpreter::Diagnostic], redirect: bool) {
+    assert_eq!(rest.len(), usize::from(redirect), "{rest:?}");
     if let [event] = rest {
         assert_eq!(event.severity(), Severity::Danger);
         assert!(
@@ -155,6 +200,12 @@ namespace example
 #[test_case(302, "operation Bad { input: String }"; "critical target failure")]
 #[test_case(302, "map M { key: Unit, value: String }"; "unit map key")]
 #[test_case(302, "resource R { read: String }"; "invalid lifecycle target")]
+#[test_case(302, "@input structure In {}\nmap M { key: In, value: String }"; "dedicated map key")]
+#[test_case(302, "@input structure In {}\noperation Bad { errors: [In] }"; "input without error trait")]
+#[test_case(302, "resource R { identifiers: { id: Unit } }"; "unit identifier")]
+#[test_case(302, "operation Bad { input: smithy.api#Identifier }"; "private prelude string input")]
+#[test_case(302, "map M { key: smithy.api#TraitDiffRule, value: String }"; "private prelude structure key")]
+#[test_case(302, "resource R { identifiers: { id: smithy.api#TraitDiffRule } }"; "private prelude structure identifier")]
 fn critical_error_prevents_response_check(code: u16, shape: &str) {
     let report = assemble(&format!(
         r#"$version: "2"
@@ -171,6 +222,8 @@ namespace example
         error.kind,
         DiagnosticKind::InvalidTraitValue { .. }
             | DiagnosticKind::InvalidOperationTarget { .. }
+            | DiagnosticKind::InvalidMemberTarget(_)
+            | DiagnosticKind::UnknownTarget(_)
             | DiagnosticKind::UnitTarget(_)
             | DiagnosticKind::InvalidRelationship { .. }
     ));

@@ -342,6 +342,45 @@ operation Read {
     m["shapes"]["other#Hidden"] = json!({"type":"integer","traits":{"smithy.api#private":{}}});
     m["shapes"]["example#Bad"] = json!({"type":"service","operations":[{"target":"other#Hidden"}]});
 }, "invalid operations target", false; "private nonoperation")]
+#[test_case::test_case(|m| {
+    m["shapes"]["example#In"] = json!({"type":"structure","traits":{"smithy.api#input":{}}});
+    m["shapes"]["example#Read"]["output"]["target"] = json!("example#In");
+}, "invalid operation output", true; "input as output")]
+#[test_case::test_case(|m| {
+    m["shapes"]["example#Out"] = json!({"type":"structure","traits":{"smithy.api#output":{}}});
+    m["shapes"]["example#Bad"] = json!({"type":"structure","members":{"item":{"target":"example#Out"}}});
+}, "invalid member target", true; "output as member")]
+#[test_case::test_case(|m| {
+    m["shapes"]["example#In"] = json!({"type":"structure","traits":{"smithy.api#input":{}}});
+    m["shapes"]["example#Bad"] = json!({"type":"map","key":{"target":"example#In"},"value":{"target":"example#In"}});
+}, "invalid member target", false; "dedicated map key")]
+#[test_case::test_case(|m| m["shapes"]["example#Bad"] = json!({
+    "type":"resource","properties":{"value":{"target":"smithy.api#Unit"}}
+}), "invalid properties target", true; "unit property")]
+#[test_case::test_case(|m| {
+    m["shapes"]["example#In"] = json!({"type":"structure","traits":{"smithy.api#input":{}}});
+    m["shapes"]["example#Bad"] = json!({"type":"resource","properties":{"value":{"target":"example#In"}}});
+}, "invalid properties target", true; "input property")]
+#[test_case::test_case(|m| m["shapes"]["example#Bad"] = json!({
+    "type":"resource","identifiers":{"id":{"target":"smithy.api#Unit"}}
+}), "invalid identifiers target", false; "unit identifier")]
+#[test_case::test_case(|m| m["shapes"]["example#Bad"] = json!({
+    "type":"structure","members":{"item":{"target":"smithy.api#Identifier"}}
+}), "unknown target smithy.api#Identifier", true; "private prelude member")]
+#[test_case::test_case(|m| {
+    m["shapes"]["example#Bad"] = json!({"type":"list","member":{"target":"smithy.api#TraitDiffRule"}});
+    m["shapes"]["example#M"] = json!({"type":"map","key":{"target":"smithy.api#TraitDiffRule"},"value":{"target":"smithy.api#String"}});
+}, "unknown target smithy.api#TraitDiffRule", false; "private prelude key after ordinary member")]
+#[test_case::test_case(|m| m["shapes"]["example#Read"]["input"]["target"] = json!("smithy.api#TraitDiffRule"),
+    "unknown target smithy.api#TraitDiffRule", true; "private prelude input")]
+#[test_case::test_case(|m| m["shapes"]["example#Read"]["input"]["target"] = json!("smithy.api#Identifier"),
+    "unknown target smithy.api#Identifier", false; "private prelude string input")]
+#[test_case::test_case(|m| m["shapes"]["example#Bad"] = json!({
+    "type":"resource","identifiers":{"id":{"target":"smithy.api#Identifier"}}
+}), "unknown target smithy.api#Identifier", true; "private prelude identifier")]
+#[test_case::test_case(|m| m["shapes"]["example#Bad"] = json!({
+    "type":"resource","properties":{"value":{"target":"smithy.api#TraitDiffRule"}}
+}), "unknown target smithy.api#TraitDiffRule", true; "private prelude property")]
 fn projected_http_bindings_after_error(
     extra: fn(&mut Value),
     expected: &str,

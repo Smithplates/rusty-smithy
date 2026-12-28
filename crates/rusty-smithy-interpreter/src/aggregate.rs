@@ -193,7 +193,9 @@ impl<'a, 'd> TargetKinds<'a, 'd> {
     ) -> Option<&'static str> {
         let model_kind = || model.member_target_kind(namespace, target);
         let (declarations, file, witness) = match self {
-            Self::Model => return model_kind(),
+            // Decoded models retain rejected edges. A privacy or dedicated
+            // I/O error must not mask a non-string key on the same target.
+            Self::Model => return model.default_target_kind(target),
             Self::Local(declarations, file, _) => (declarations, file, false),
             Self::Witness(declarations, file) => (declarations, file, true),
             Self::Skip => return None,

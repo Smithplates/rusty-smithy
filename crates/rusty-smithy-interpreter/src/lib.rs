@@ -857,6 +857,7 @@ impl FileState<'_> {
             traits,
             relationships,
             member_targets: std::cell::RefCell::default(),
+            noncritical_targets: std::cell::RefCell::default(),
         }
     }
 }
@@ -985,6 +986,7 @@ struct PreparedRoots {
     sources: ValidationSources,
     remaining: traits::Applications,
     syntax: Vec<Vec<Diagnostic>>,
+    noncritical_targets: HashMap<usize, Vec<Diagnostic>>,
 }
 
 fn prepare_mixin_roots<'a>(
@@ -1122,13 +1124,13 @@ fn assemble_pass<'d, E>(
 ) -> Result<AssembledModel, E> {
     let (mut errors, mut critical) = (0, blocked);
     let mut invalid = selector::Rejected::default();
-    let mut track = |d: Diagnostic, model: Option<&Model>| {
+    let mut track = |d: Diagnostic, model: Option<&Model>, deferred: bool| {
         invalid.record(&d.kind);
         errors += usize::from(d.severity() >= Severity::Danger);
-        critical |= d.blocks_http_checks(model);
+        critical |= !deferred && d.blocks_http_checks(model);
         output(d)
     };
-    let emit: &mut Emit<'_, E> = &mut |d| track(d, None);
+    let emit: &mut Emit<'_, E> = &mut |d| track(d, None, false);
     let mut raw_mixins = BTreeMap::new();
     let file_state = collect_file_state(files, &declarations, omitted, &mut raw_mixins, emit)?;
     let mut parents = mixins::unique_parents(&raw_mixins);
@@ -1158,7 +1160,7 @@ fn assemble_pass<'d, E>(
         &declarations,
         &parents,
         (&expansion, &rejected),
-        emit,
+        &mut |d, deferred| track(d, None, deferred),
     )?;
     // Defaults and trait values can traverse mixin edges through @idRef.
     model.mixins = mixins::direct_parents(&parents);
@@ -1168,7 +1170,7 @@ fn assemble_pass<'d, E>(
         &mut expansion,
         &mut sources,
         (&declarations, &rejected, selected),
-        emit,
+        &mut |d| track(d, None, false),
     )?;
     let private_bindings = std::mem::take(&mut expansion.private_bindings);
     let local_mixins = std::mem::take(&mut expansion.local_mixins);
@@ -1187,7 +1189,7 @@ fn assemble_pass<'d, E>(
         },
         ((&sources.defaults, &checked), selected),
     );
-    let mut record = |d| track(d, Some(&model));
+    let mut record = |d| track(d, Some(&model), false);
     expansion.diagnostics.drain(..).try_for_each(&mut record)?;
     let ((case_conflicts, service), selectors_passed) =
         model.with_selector_probe(findings, selected.is_none() && !blocked, || {
@@ -1293,13 +1295,14 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
         declarations: &Declarations<'d>,
         parents: &mixins::Parents<'a>,
         (expansion, rejected): (&mixins::Expansion<'a>, &HashSet<String>),
-        emit: &mut Emit<'_, E>,
+        emit: &mut impl FnMut(Diagnostic, bool) -> Result<(), E>,
     ) -> Result<(mixins::Exclusions, ValidationSources), E> {
         let PreparedRoots {
             exclusions,
             mut sources,
             mut remaining,
             syntax,
+            mut noncritical_targets,
             ..
         } = roots;
         if self.use_local {
@@ -1311,7 +1314,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             self.files.iter().zip(self.states).zip(syntax).enumerate()
         {
             for diagnostic in &state.diagnostics {
-                emit(diagnostic.clone())?;
+                emit(diagnostic.clone(), false)?;
             }
             let file = state.resolver(
                 file_index,
@@ -1329,7 +1332,8 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 &mut syntax,
             );
             expansion.locate_member_trait_diagnostics(declarations, rejected, &mut syntax);
-            emit_file_diagnostics(source, document, syntax, emit)?;
+            let deferred = noncritical_targets.remove(&file_index).unwrap_or_default();
+            emit_file_diagnostics(source, document, syntax, deferred, emit)?;
         }
         let (mut traits, _) = remaining.finish(&mut sources);
         // Move the smaller table into the larger one. Later applications
@@ -1389,7 +1393,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 &roots.exclusions,
                 self.use_local,
             );
-            self.resolve_files(
+            roots.noncritical_targets = self.resolve_files(
                 declarations,
                 &roots.traits,
                 &mut roots.syntax,
@@ -1467,7 +1471,8 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
         syntax: &mut [Vec<Diagnostic>],
         io_uses: &mut operation::IoUses,
         resolver: &mut target::Resolver<'d, '_, '_>,
-    ) {
+    ) -> HashMap<usize, Vec<Diagnostic>> {
+        let mut noncritical = HashMap::new();
         for (file_index, ((&(source, document), state), findings)) in
             self.files.iter().zip(self.states).zip(syntax).enumerate()
         {
@@ -1475,7 +1480,12 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 state.resolver(file_index, source, declarations, traits, self.relationships);
             file.local_file = self.use_local.then_some(file_index);
             file.resolve_shapes(document, resolver, io_uses, findings);
+            let targets = file.noncritical_targets.into_inner();
+            if !targets.is_empty() {
+                drop(noncritical.insert(file_index, targets));
+            }
         }
+        noncritical
     }
 }
 
@@ -1623,7 +1633,8 @@ fn emit_file_diagnostics<E>(
     source: &str,
     document: &Document,
     mut syntax: Vec<Diagnostic>,
-    emit: &mut Emit<'_, E>,
+    deferred: Vec<Diagnostic>,
+    emit: &mut impl FnMut(Diagnostic, bool) -> Result<(), E>,
 ) -> Result<(), E> {
     for span in &document.dangling_documentation {
         syntax.push(Diagnostic {
@@ -1632,8 +1643,15 @@ fn emit_file_diagnostics<E>(
             related: None,
         });
     }
-    syntax.sort_by_key(|diagnostic| diagnostic.primary.span.start);
-    syntax.into_iter().try_for_each(emit)
+    let mut findings: Vec<_> = syntax
+        .into_iter()
+        .map(|d| (d, false))
+        .chain(deferred.into_iter().map(|d| (d, true)))
+        .collect();
+    findings.sort_by_key(|(d, _)| d.primary.span.start);
+    findings
+        .into_iter()
+        .try_for_each(|(d, deferred)| emit(d, deferred))
 }
 
 const TRAIT_ID: &str = "smithy.api#trait";
@@ -1659,6 +1677,7 @@ struct FileResolver<'a, 'd> {
     // Imports, local declarations and relationship markers are fixed for
     // one file in one resolution round. Failures always need their own span.
     member_targets: std::cell::RefCell<HashMap<(&'d str, bool, bool), String>>,
+    noncritical_targets: std::cell::RefCell<Vec<Diagnostic>>,
 }
 
 impl Scope<'_> {
@@ -1672,6 +1691,22 @@ impl Scope<'_> {
 }
 
 impl<'d> FileResolver<'_, 'd> {
+    // Rejected edges are dropped before aggregate checks. Preserve the
+    // distinction between a bad target kind and a usage error at its site.
+    fn report_target(
+        &self,
+        diagnostic: Diagnostic,
+        noncritical: bool,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        if noncritical && !matches!(diagnostic.kind, DiagnosticKind::PrivateTarget(_)) {
+            self.noncritical_targets.borrow_mut().push(diagnostic);
+        } else {
+            // Mixin composition needs the original private binding sites.
+            diagnostics.push(diagnostic);
+        }
+    }
+
     fn resolve_shapes(
         &self,
         document: &'d Document,
@@ -1804,6 +1839,7 @@ impl<'d> FileResolver<'_, 'd> {
             .map(RootKind::of_declaration)
             .or(root);
         let rejected = |kind| (kind, target::MemberTargetFailure::Rejected);
+        let mut noncritical = false;
         let (kind, failure) = match root.filter(|_| !is_member_id(&target)) {
             Some(RootKind::Trait) => rejected(DiagnosticKind::TraitTarget(target)),
             Some(_) if self.has_trait(&target, TRAIT_ID) => {
@@ -1816,6 +1852,13 @@ impl<'d> FileResolver<'_, 'd> {
                 if matches!(kind, RootKind::ServiceType)
                     || operation::is_io(|id| self.has_trait(&target, id)) =>
             {
+                noncritical = !is_map_key
+                    && self.declarations.get(&target).is_some_and(|decl| {
+                        matches!(
+                            decl.shape_for(self.local_file).kind,
+                            ShapeKind::Structure { .. }
+                        )
+                    });
                 rejected(DiagnosticKind::InvalidMemberTarget(target))
             }
             Some(_)
@@ -1842,6 +1885,8 @@ impl<'d> FileResolver<'_, 'd> {
                 return Ok(target);
             }
             None if prelude::lookup(&target).is_some() => {
+                noncritical = prelude::member_target_from(&target, "smithy.api")
+                    .is_some_and(|s| !is_map_key || aggregate::is_string_kind(s.kind));
                 rejected(DiagnosticKind::UnknownTarget(target))
             }
             None => (
@@ -1849,11 +1894,12 @@ impl<'d> FileResolver<'_, 'd> {
                 target::MemberTargetFailure::Unresolved(target),
             ),
         };
-        diagnostics.push(Diagnostic {
+        let diagnostic = Diagnostic {
             kind,
             primary: SourceRange::new(self.source, &text.span),
             related: import.map(|target| SourceRange::new(self.source, &target.span)),
-        });
+        };
+        self.report_target(diagnostic, noncritical, diagnostics);
         // A rejected spelling must not become an edge to a generated shape.
         Err(failure)
     }

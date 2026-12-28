@@ -153,8 +153,15 @@ impl Model {
     }
 
     fn request_payload_message(&self, method: &str, input: &str) -> Option<String> {
-        let shape @ ResolvedShape::Structure(_) = self.shapes.get(input)? else {
-            return None;
+        let Some(shape @ ResolvedShape::Structure(_)) = self.shapes.get(input) else {
+            // Private prelude inputs still participate in HTTP validation.
+            // The pinned prelude has no HTTP bindings on its data members.
+            let shape = crate::prelude::member_target_from(input, "smithy.api")
+                .filter(|shape| shape.kind == "structure")?;
+            return document_payload_message(
+                method,
+                shape.members.iter().map(|m| m.name).collect(),
+            );
         };
         let mut document = Vec::new();
         for (member, traits) in self.members_with_traits(input, shape) {
@@ -190,19 +197,7 @@ impl Model {
             }
             document.push(name);
         }
-        if document.is_empty() {
-            return None;
-        }
-        document.sort_unstable();
-        Some(format!(
-            "This operation uses the `{method}` method in the `http` trait, but the following members \
-             are sent as part of the payload of the request: `{}`. These members are sent as part of the \
-             payload because they are not explicitly configured to be sent in headers, in the query string, \
-             or in a URI segment. Many HTTP clients do not support payloads with {method} requests. Consider \
-             binding these members to other parts of the HTTP request such as query string parameters using \
-             the `httpQuery` trait, headers using the `httpHeader` trait, or URI segments using the `httpLabel` trait.",
-            document.join("`, `")
-        ))
+        document_payload_message(method, document)
     }
 
     fn is_http_suppressed(&self, target: &str, traits: &Traits, id: &'static str) -> bool {
@@ -273,6 +268,22 @@ impl Model {
         }
         Ok(())
     }
+}
+
+fn document_payload_message(method: &str, mut document: Vec<&str>) -> Option<String> {
+    if document.is_empty() {
+        return None;
+    }
+    document.sort_unstable();
+    Some(format!(
+        "This operation uses the `{method}` method in the `http` trait, but the following members \
+         are sent as part of the payload of the request: `{}`. These members are sent as part of the \
+         payload because they are not explicitly configured to be sent in headers, in the query string, \
+         or in a URI segment. Many HTTP clients do not support payloads with {method} requests. Consider \
+         binding these members to other parts of the HTTP request such as query string parameters using \
+         the `httpQuery` trait, headers using the `httpHeader` trait, or URI segments using the `httpLabel` trait.",
+        document.join("`, `")
+    ))
 }
 
 fn status_code(value: &Value) -> Option<i32> {

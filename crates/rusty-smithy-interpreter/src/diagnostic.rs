@@ -332,12 +332,26 @@ impl DiagnosticKind {
             });
         }
         if let Self::InvalidRelationship { property, target } = self {
+            if *property == "properties" {
+                return target == crate::UNIT
+                    || model.is_some_and(|m| {
+                        matches!(m.shapes.get(target), Some(ResolvedShape::Structure(_)))
+                            && m.has_dedicated_io_marker(target)
+                            && !m.is_trait(target)
+                            && !m.is_mixin(target)
+                    });
+            }
             return (matches!(*property, "operations" | "collectionOperations")
                 || rusty_smithy_ast::Lifecycle::from_keyword(property).is_some())
                 && matches!(
                     model.and_then(|m| m.shapes.get(target)),
                     Some(ResolvedShape::Operation(_))
                 );
+        }
+        // Entity checks have already verified the role against the catalog.
+        if let Self::UnknownTarget(target) = self {
+            return model.is_some()
+                && crate::prelude::lookup(target).is_some_and(|s| !s.is_public && !s.is_trait);
         }
         matches!(
             self,

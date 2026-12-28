@@ -143,6 +143,33 @@ apply Read @http(method: "GET", uri: "/")
 }
 
 #[test]
+fn private_prelude_input_keeps_document_members() {
+    let document = parse_document(
+        r#"$version: "2"
+namespace example
+@readonly @http(method: "GET", uri: "/")
+operation Read { input: smithy.api#TraitDiffRule }
+"#,
+    )
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("model", &document)]);
+    assert!(report.model.is_none());
+    let [access, payload] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        access.kind,
+        DiagnosticKind::UnknownTarget("smithy.api#TraitDiffRule".into())
+    );
+    assert!(matches!(
+        &payload.kind,
+        DiagnosticKind::UnexpectedHttpPayload(event)
+            if event.target == "example#Read"
+                && event.message.contains("request: `change`, `message`, `path`, `severity`.")
+    ));
+}
+
+#[test]
 fn request_suppression_preserves_response_danger() {
     let document = parse_document(
         r#"$version: "2"
