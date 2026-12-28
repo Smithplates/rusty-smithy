@@ -33,9 +33,10 @@ fn read_config_sources(paths: &[PathBuf]) -> Result<Vec<String>, String> {
 
 /// Consume config sources lazily in caller order under shared edit locks.
 ///
-/// Named inputs and their resolved symlink targets are bound to their parent
-/// directories before the callback runs. The callback must not reacquire locks
-/// on those directories.
+/// Named regular files and their resolved symlink targets are bound to their
+/// parent directories before the callback runs. The callback must not reacquire
+/// locks on those directories. Streams are opened lazily and checked against
+/// their pinned identities.
 ///
 /// # Errors
 /// Fails if a directory cannot be locked or the callback returns an error.
@@ -59,7 +60,8 @@ struct ConfigSource {
 
 enum ConfigInput {
     Named(Target),
-    Descriptor(File),
+    Stream(File),
+    Unlinked(File),
 }
 
 impl<'a> ConfigSources<'a> {
@@ -95,30 +97,36 @@ impl<'a> ConfigSources<'a> {
         consume(&mut sources.into_iter().map(|(path, source)| {
             (
                 path,
-                source.and_then(|source| Self::read_source(&directories, &source)),
+                source.and_then(|source| Self::read_source(&directories, path, &source)),
             )
         }))
     }
 
     fn read_source(
         directories: &BTreeMap<Identity, File>,
+        path: &Path,
         source: &ConfigSource,
     ) -> io::Result<String> {
         if let Some(alias) = source.alias_directory {
             require_no_edit(&directories[&alias])?;
         }
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOCTTY;
         let mut file = match &source.input {
             ConfigInput::Named(target) => {
                 let dir = &directories[&target.directory];
                 require_no_edit(dir)?;
                 regular_file_at(dir, &target.name)?
             }
-            ConfigInput::Descriptor(descriptor) => {
-                // Reopen the pinned stream in blocking mode without resolving its input path again.
-                let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOCTTY;
+            ConfigInput::Stream(descriptor) => {
+                let file = File::from(open(path, flags, Mode::empty())?);
+                if Identity::from(&file.metadata()?) != Identity::from(&descriptor.metadata()?) {
+                    return Err(stale());
+                }
+                file
+            }
+            ConfigInput::Unlinked(descriptor) => {
                 let file = File::from(open(anchored(descriptor), flags, Mode::empty())?);
-                let metadata = file.metadata()?;
-                if metadata.is_file() && metadata.nlink() != 0 {
+                if file.metadata()?.nlink() != 0 {
                     return Err(stale());
                 }
                 file
@@ -135,15 +143,17 @@ fn resolve_config_source(
     directories: &mut BTreeMap<Identity, File>,
 ) -> io::Result<ConfigSource> {
     let metadata = path.metadata()?;
+    let expected = Identity::from(&metadata);
     let flags = OFlags::PATH | OFlags::CLOEXEC;
     if !metadata.is_file() {
         let descriptor = File::from(open(path, flags, Mode::empty())?);
-        if descriptor.metadata()?.is_file() {
+        let actual = descriptor.metadata()?;
+        if actual.is_file() || Identity::from(&actual) != expected {
             return Err(stale());
         }
         return Ok(ConfigSource {
             alias_directory: None,
-            input: ConfigInput::Descriptor(descriptor),
+            input: ConfigInput::Stream(descriptor),
         });
     }
     let (parent, name) = open_config_parent(CWD, path, OFlags::empty())?;
@@ -156,7 +166,6 @@ fn resolve_config_source(
             input: ConfigInput::Named(input),
         });
     }
-    let expected = Identity::from(&metadata);
     let resolved = if metadata.nlink() == 0 {
         // A procfs link to an unlinked regular file has no target basename.
         let descriptor = File::from(openat(dir, &input.name, flags, Mode::empty())?);
@@ -164,7 +173,7 @@ fn resolve_config_source(
         if actual.nlink() != 0 || Identity::from(&actual) != expected {
             return Err(stale());
         }
-        ConfigInput::Descriptor(descriptor)
+        ConfigInput::Unlinked(descriptor)
     } else {
         let (parent, name) = resolve_config_link(dir, &input.name, expected)?;
         ConfigInput::Named(remember_config_parent(parent, &name, directories)?)

@@ -132,6 +132,25 @@ fn config_read_accepts_an_anonymous_pipe() {
     assert_eq!(read_config_sources(&paths).unwrap(), ["config"]);
 }
 
+#[test]
+fn config_read_rejects_a_retargeted_stream() {
+    use std::os::fd::AsRawFd;
+
+    let root = tempdir().unwrap();
+    let paths = [root.path().join("stream")];
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(writer);
+    symlink(format!("/proc/self/fd/{}", reader.as_raw_fd()), &paths[0]).unwrap();
+    let sources = ConfigSources::resolve(&paths);
+
+    fs::remove_file(&paths[0]).unwrap();
+    symlink("/dev/null", &paths[0]).unwrap();
+    let error = sources
+        .with_sources(|sources| Ok(sources.next().unwrap().1.unwrap_err()))
+        .unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+}
+
 #[test_case(false; "unlinked regular file")]
 #[test_case(true; "linked regular file")]
 fn config_read_requires_a_canonical_target_if_links_remain(keep_link: bool) {
