@@ -29,6 +29,9 @@ See the [discovery reference](reference.md#browse-github-plugins).
 
 ## Run a reviewed GitHub plugin
 
+For a prebuilt CLI, follow the [offline Python client walkthrough](github-plugins.md)
+with a disposable catalog.
+
 From the checkout containing this guide, run
 `cargo build --locked -p rusty-smithy-cli`. Use that checkout's
 `target/debug/rusty-smithy` for the commands below, from your Smithy project.

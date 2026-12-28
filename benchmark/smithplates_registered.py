@@ -74,6 +74,12 @@ def resolve_fixture(args, cwd, cache, phase, parent):
     result, sample = measured(command, cwd, parent)
     diagnostics(result, stdout=result.stdout)
     setup = json.loads(result.stdout)
+    check_resolution(setup, phase)
+    return dict(sample, resolution_ns=setup["resolution_ns"], traffic=setup["metrics"])
+
+
+def check_resolution(setup, phase):
+    online = phase != "offline"
     metrics = setup["metrics"]
     if (
         setup["schema_version"] != 1
@@ -110,7 +116,6 @@ def resolve_fixture(args, cwd, cache, phase, parent):
         publisher_ok = publisher["requests"] == publisher["bytes"] == 0
     if not catalog_ok or not publisher_ok:
         raise ValueError(f"Unexpected {phase} catalog or publisher traffic: {metrics}")
-    return dict(sample, resolution_ns=setup["resolution_ns"], traffic=metrics)
 
 
 def resolution(args, root, parent, rounds):
@@ -183,7 +188,13 @@ def generation(args, root, parent, registered, operations, rounds, edited):
     for index in range(-WARMUPS, rounds):
         for mode, runtime in order(index):
             files, row = generate(
-                root, parent, mode, args, registered, inputs, edited if runtime else None
+                root,
+                parent,
+                mode,
+                args,
+                registered,
+                inputs,
+                edited if runtime else None,
             )
             variant = template_variant(runtime)
             if variant not in references:
@@ -194,7 +205,9 @@ def generation(args, root, parent, registered, operations, rounds, edited):
             expanded = EDIT_PREFIX + b"GetItemInput"
             seen = expanded in files.get(EDIT_OUTPUT, b"").splitlines()
             if seen != runtime:
-                raise ValueError(f"{mode}/{variant} rendered the template edit incorrectly")
+                raise ValueError(
+                    f"{mode}/{variant} rendered the template edit incorrectly"
+                )
             if index >= 0:
                 for phase, sample in row.items():
                     phases = samples[cell_name((mode, runtime))]
@@ -235,7 +248,9 @@ def main():
     for tool in TOOLS:
         parser.add_argument(f"--{tool}-revision", required=True)
     parser.add_argument("--rounds", type=int, default=6, help="positive multiple of 6")
-    parser.add_argument("--smoke", action="store_true", help="one small round, no cgroups")
+    parser.add_argument(
+        "--smoke", action="store_true", help="one small round, no cgroups"
+    )
     parser.add_argument(
         "--scratch", required=True, type=Path, help="directory outside Git checkouts"
     )
@@ -310,7 +325,9 @@ def main():
         "resolution": {
             "transport": "local synthetic GitHub",
             "publishers": [COORDINATE, SECOND_PUBLISHER],
-            "samples": {phase: summarize(rows) for phase, rows in resolution_samples.items()},
+            "samples": {
+                phase: summarize(rows) for phase, rows in resolution_samples.items()
+            },
         },
         "generation": {
             "registered_publishers": [COORDINATE],

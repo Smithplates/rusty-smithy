@@ -200,9 +200,7 @@ fn approved_build_replays_two_aliases_in_a_fresh_checkout() {
         .map(String::as_str);
     assert!(source_ids.eq(["project#Visible"]));
     let marker = fs::read_to_string(project.root.join("started")).unwrap();
-    let mut invocations: Vec<_> = marker.lines().collect();
-    invocations.sort_unstable();
-    assert_eq!(invocations, ["client", "server"]);
+    assert_eq!(marker, "client\nserver\n");
     assert!(!first_checkout.join("started").exists());
     assert_eq!(fs::read(project.root.join(LOCK)).unwrap(), lock);
 }

@@ -155,7 +155,7 @@ measured 1.05× and 1.04× on this workload. Other jobs ran concurrently.
 Small differences varied with load, especially on the catalog. All five
 input and output hashes matched the earlier bundled runs.
 
-### Paired rerun on the current pin
+### Historical paired rerun on Smithplates `119be658`
 
 Rust host `95fae4bdf1df9d87f0ef40aac165d9223291bcb9`, Smithplates
 `119be6587f55234e02433ea1d69fa3dafc8bcd3e` for the linked generator,
@@ -187,7 +187,9 @@ over stdin. Paired CPU ratios were 1.10× and 1.11×; wall ratios were 1.04×
 and 1.09×. CPU time excludes scheduling waits but still depends on clock
 speed and shared resources.
 
-## Check the Scala fixtures
+## Check the Smithplates fixtures
 
 See [Smithplates fixtures](../../CONTRIBUTING.md#smithplates-fixtures)
-for the pinned checkout, both template modes, query tests and expected results.
+for the 55 historical Scala v0.12.1 fixtures and three additional SQL
+fixtures. Both hosts use bundled Java JPA templates. The second run also
+checks runtime sources for Python, TypeScript and Rust.

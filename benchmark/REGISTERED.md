@@ -11,7 +11,9 @@ bash scripts/package-linux-cli.sh
 bash benchmark/smoke-smithplates-registered.sh
 ```
 
-The smoke checks a 1-operation case in all six generation cells, verifies an
+The smoke first runs the [installed CLI walkthrough](../docs/github-plugins.md)
+and writes `installed.json` alongside the measurement report. It then
+checks a 1-operation case in all six generation cells, verifies an
 actual rendered template edit and exercises cold, warm and offline resolution.
 It has no timing thresholds and does not require delegated cgroups. The
 benchmark publication workflow remains [inactive](OPERATIONS.md).
@@ -31,17 +33,20 @@ revision=$(git rev-parse HEAD)
 package=rusty-smithy-$(python3 scripts/release-tag.py)-x86_64-unknown-linux-gnu
 mkdir -p target/tmp
 export CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 TMPDIR="$PWD/target/tmp"
-cargo build --release --locked -p rusty-smithy-smithplates --example catalog
-cargo build --release --locked -p rusty-smithy-cli --example staged-release-fixture
-cargo build --release --locked -p rusty-smithy-benchmark --bin smithy-benchmark-types
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+host=x86_64-unknown-linux-gnu
+helpers="$CARGO_TARGET_DIR/$host/release"
+cargo build --release --locked --target "$host" -p rusty-smithy-smithplates --example catalog
+cargo build --release --locked --target "$host" -p rusty-smithy-cli --example staged-release-fixture
+cargo build --release --locked --target "$host" -p rusty-smithy-benchmark --bin smithy-benchmark-types
 systemd-run --user --wait --pipe --collect --working-directory="$PWD" \
   -p 'Delegate=cpu memory' -p DelegateSubgroup=runner \
   --setenv=TMPDIR="$PWD/target/tmp" /usr/bin/python3 -B \
   benchmark/smithplates_registered.py --scratch /var/tmp --rounds 24 \
-  --linked target/release/examples/catalog --linked-revision "$revision" \
+  --linked "$helpers/examples/catalog" --linked-revision "$revision" \
   --cli "$artifacts/$package/rusty-smithy" --cli-revision "$revision" \
-  --fixture target/release/examples/staged-release-fixture --fixture-revision "$revision" \
-  --structs target/release/smithy-benchmark-types --structs-revision "$revision" \
+  --fixture "$helpers/examples/staged-release-fixture" --fixture-revision "$revision" \
+  --structs "$helpers/smithy-benchmark-types" --structs-revision "$revision" \
   --checkout "$checkout" --dist "$checkout/rust/target/dist" \
   --smithplates-revision "$(git -C "$checkout" rev-parse HEAD)" \
   > target/registered-smithplates.json
@@ -102,8 +107,10 @@ generation wall ms / cgroup peak MiB on the shared validation host:
 
 At 1 operation, stock startup was 20 ms and registered lock creation and
 planning added separate medians of 53–71 ms and 26–28 ms. Registered
-generation took longer at both sizes in this validation. Final measurements
-with aligned release builds remain pending.
+generation took longer at both sizes in this validation.
+[#60](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues/60) tracks
+the 24-round comparison with the linked host and executable pinned to
+the same merged Smithplates commit.
 
 The cold fixture made 39 requests and served about 7.8 MB of response bodies.
 Warm made 14 catalog requests and reused both manifests, five models and
@@ -119,3 +126,9 @@ only, at different pins and without the FastAPI output or consumer edits;
 it has no 1,000-operation point. Retain the 10× large-workload target against
 an applicable JVM baseline, but require the same workload, files and
 diagnostics before making a speedup claim.
+
+The [separate JVM comparison](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues/60#issuecomment-37800)
+used the bundled 1- and 1,000-operation inputs above. At 1,000 operations,
+all 2,024 paths matched. Five files differed from Scala 0.12.1 and nine
+from 0.12.0. The JVM also emitted SLF4J warnings. The 3,000 HTTPX calls
+passed, but those byte and diagnostic differences prevent a speedup claim.
