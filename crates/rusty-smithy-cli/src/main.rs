@@ -1,10 +1,26 @@
 //! Command-line entry point for Smithy builds.
-use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+mod approval;
+#[cfg(target_os = "linux")]
+mod consumer;
+mod github;
+mod plugin;
+#[cfg(target_os = "linux")]
+mod release_imports;
+#[cfg(target_os = "linux")]
+mod release_lock;
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use rusty_smithy_build::{BuildConfig, SmithyBuild};
+use rusty_smithy_build_config::{DependencyRequests, MavenConfig};
 use rusty_smithy_build_jvm::JavaLogging;
+
+#[cfg(target_os = "linux")]
+const HOST: &str = env!("RUSTY_SMITHY_TARGET");
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
@@ -15,6 +31,9 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 struct Cli {
     #[command(flatten)]
     diagnostics: Diagnostics,
+    /// Override the user cache directory.
+    #[arg(long, global = true, value_name = "DIR")]
+    cache_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Action,
 }
@@ -50,97 +69,221 @@ impl Diagnostics {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Browse registry metadata without running a build.
+    Plugin(plugin::Discovery),
+    /// Verify and cache GitHub releases without executing dependencies.
+    #[cfg(target_os = "linux")]
+    Fetch {
+        #[command(flatten)]
+        config: ConfigInput,
+        /// Require the existing lock to match.
+        #[arg(long, conflicts_with = "update")]
+        locked: bool,
+        /// Replace the lock after successful verification.
+        #[arg(long)]
+        update: bool,
+        /// Use only verified local metadata and assets.
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Verify and print an execution plan digest without starting providers.
+    #[cfg(target_os = "linux")]
+    Plan(BuildInput),
     /// Assemble and validate without executing plugins.
     Validate(Inputs),
     /// Build projections. Only use trusted configuration: plugins can run commands.
     Build {
         #[command(flatten)]
-        inputs: Inputs,
-        /// Select one concrete projection.
-        #[arg(long)]
-        projection: Option<String>,
-        /// Select one artifact (the suffix of `name::artifact`).
-        #[arg(long)]
-        plugin: Option<String>,
-        /// Override the build output directory.
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Discover Java build plugins from an explicit, trusted JDK classpath.
-        #[arg(long)]
-        classpath: Option<std::ffi::OsString>,
-        /// Use a trusted directory containing a precompiled SmithyBridge.class.
-        #[arg(long, requires = "classpath")]
-        bridge_classes: Option<PathBuf>,
-        /// Resolve Maven dependencies and load their executable providers.
-        /// GitHub release resolution is unavailable.
-        #[arg(long, requires = "classpath")]
-        resolve_maven: bool,
+        input: BuildInput,
+        #[command(flatten)]
+        policy: BuildPolicy,
     },
 }
 
 #[derive(Args)]
-struct Inputs {
+struct BuildPolicy {
+    /// Require the existing GitHub lock to match, including an empty set.
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    locked: bool,
+    /// Resolve only from the local cache. Incompatible with Maven resolution.
+    #[arg(long)]
+    offline: bool,
+    /// Require this independently approved execution plan, including in CI.
+    #[cfg(target_os = "linux")]
+    #[arg(long, value_name = "SHA256")]
+    approve_plan: Option<rusty_smithy_dependency_cache::Digest>,
+}
+
+#[derive(Args)]
+struct ConfigInput {
     #[command(flatten)]
     diagnostics: Diagnostics,
     /// Configuration file; repeat to merge files in order.
     #[arg(short, long, default_value = "smithy-build.json")]
     config: Vec<PathBuf>,
+    #[cfg(target_os = "linux")]
+    #[command(flatten)]
+    access: consumer::GitHubAccess,
+}
+
+#[derive(Args)]
+struct Inputs {
+    #[command(flatten)]
+    config: ConfigInput,
     /// Additional source files or directories.
     sources: Vec<PathBuf>,
 }
 
 impl Inputs {
-    fn load(self) -> Result<BuildConfig, String> {
-        let mut config = BuildConfig::load_many(&self.config)?;
-        config.sources.extend(self.sources);
-        Ok(config)
+    fn load(&self) -> Result<(BuildConfig, DependencyRequests), String> {
+        let (mut config, requests) = BuildConfig::load_with_requests(&self.config.config)?;
+        config.sources.extend_from_slice(&self.sources);
+        Ok((config, requests))
     }
 }
 
-fn run(action: Action, logging: JavaLogging) -> Result<Vec<String>, String> {
+#[derive(Args)]
+struct BuildInput {
+    #[command(flatten)]
+    inputs: Inputs,
+    /// Select one concrete projection.
+    #[arg(long)]
+    projection: Option<String>,
+    /// Select one artifact (the suffix of `name::artifact`).
+    #[arg(long)]
+    plugin: Option<String>,
+    /// Override the build output directory.
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    /// Discover Java build plugins from an explicit, trusted JDK classpath.
+    #[arg(long)]
+    classpath: Option<OsString>,
+    /// Use a trusted directory containing a precompiled SmithyBridge.class.
+    #[arg(long, requires = "classpath")]
+    bridge_classes: Option<PathBuf>,
+    /// Resolve Maven dependencies and load their executable providers.
+    #[arg(long, requires = "classpath")]
+    resolve_maven: bool,
+}
+
+const MAVEN_PERMISSION: &str =
+    "Maven dependencies require --resolve-maven and --classpath, or use local imports";
+
+impl BuildInput {
+    fn load(&self, offline: bool) -> Result<(BuildConfig, DependencyRequests), String> {
+        let (mut config, requests) = self.inputs.load()?;
+        if !requests.maven.dependencies.is_empty() {
+            if !self.resolve_maven {
+                return Err(MAVEN_PERMISSION.into());
+            }
+            if offline {
+                return Err("Maven resolution is unavailable offline; use local imports".into());
+            }
+        }
+        if let Some(output) = &self.output {
+            config.output_directory = Some(output.clone());
+        }
+        Ok((config, requests))
+    }
+
+    fn register_java(
+        &self,
+        build: &mut SmithyBuild,
+        requests: &MavenConfig,
+        logging: JavaLogging,
+    ) -> Result<(), String> {
+        let Some(classpath) = &self.classpath else {
+            return Ok(());
+        };
+        let resolved;
+        let paths = if requests.dependencies.is_empty() {
+            classpath.as_os_str()
+        } else {
+            let jars = rusty_smithy_build_jvm::resolve_maven(classpath, requests)?;
+            resolved = std::env::join_paths(std::env::split_paths(classpath).chain(jars.iter().cloned()))
+                .map_err(|e| e.to_string())?;
+            build.add_imports(jars);
+            resolved.as_os_str()
+        };
+        rusty_smithy_build_jvm::register_with_logging(
+            build,
+            paths,
+            self.bridge_classes.as_deref(),
+            logging,
+        )
+    }
+}
+
+fn run(action: Action, logging: JavaLogging, cache_dir: Option<&Path>) -> Result<Vec<String>, String> {
     match action {
-        Action::Validate(inputs) => SmithyBuild::new(inputs.load()?)
-            .validate()
-            .map(|(_, warnings)| warnings),
-        Action::Build {
-            inputs,
-            projection,
-            plugin,
-            output,
-            mut classpath,
-            bridge_classes,
-            resolve_maven,
-        } => {
-            let mut config = if resolve_maven {
-                let mut config = BuildConfig::load_with_resolver(&inputs.config, |request| {
-                    let cp = classpath.as_deref().ok_or("missing classpath")?;
-                    let jars = rusty_smithy_build_jvm::resolve_maven(cp, request)?;
-                    classpath = Some(
-                        std::env::join_paths(std::env::split_paths(cp).chain(jars.iter().cloned()))
-                            .map_err(|e| e.to_string())?,
-                    );
-                    Ok(jars)
-                })?;
-                config.sources.extend(inputs.sources);
-                config
-            } else {
-                inputs.load()?
-            };
-            if output.is_some() {
-                config.output_directory = output;
+        Action::Plugin(discovery) => {
+            discovery.run(cache_dir)?;
+            Ok(Vec::new())
+        }
+        #[cfg(target_os = "linux")]
+        Action::Fetch { config, locked, update, offline } => {
+            consumer::fetch(&config, cache_dir, locked, update, offline)?;
+            Ok(Vec::new())
+        }
+        #[cfg(target_os = "linux")]
+        Action::Plan(input) => {
+            consumer::plan(&input, logging, cache_dir)?;
+            Ok(Vec::new())
+        }
+        Action::Validate(inputs) => {
+            let (config, requests) = inputs.load()?;
+            if !requests.maven.dependencies.is_empty() {
+                return Err(format!("validation cannot resolve Maven; {MAVEN_PERMISSION}"));
+            }
+            #[cfg(target_os = "linux")]
+            let mut config = config;
+            #[cfg(target_os = "linux")]
+            let _imports = consumer::validation_imports(&inputs.config, cache_dir, &requests.github, &mut config)?;
+            #[cfg(not(target_os = "linux"))]
+            if !requests.github.dependencies.is_empty() {
+                return Err("GitHub release dependencies require Linux".into());
+            }
+            SmithyBuild::new(config).validate().map(|(_, warnings)| warnings)
+        }
+        Action::Build { input, policy } => {
+            let (config, requests) = input.load(policy.offline)?;
+            #[cfg(target_os = "linux")]
+            let mut config = config;
+            #[cfg(target_os = "linux")]
+            let releases = consumer::build_releases(&input, &config, &requests, logging, cache_dir, &policy)?;
+            #[cfg(target_os = "linux")]
+            let mut imports = releases.as_ref()
+                .map(|releases| releases.imports(&mut config, false))
+                .transpose()?;
+            #[cfg(not(target_os = "linux"))]
+            if !requests.github.dependencies.is_empty() {
+                return Err("GitHub release dependencies require Linux".into());
             }
             let mut build = SmithyBuild::new(config);
-            build.plugin = plugin;
-            build.projection = projection;
-            if let Some(paths) = classpath {
-                rusty_smithy_build_jvm::register_with_logging(
-                    &mut build,
-                    &paths,
-                    bridge_classes.as_deref(),
-                    logging,
-                )?;
+            build.plugin.clone_from(&input.plugin);
+            build.projection.clone_from(&input.projection);
+            #[cfg(target_os = "linux")]
+            if let Some(imports) = imports.as_mut() {
+                imports.register(&mut build)?;
             }
-            Ok(build.build()?.warnings)
+            #[cfg(target_os = "linux")]
+            if let Some(releases) = &releases {
+                releases.recheck(&requests.github)?;
+            }
+            input.register_java(&mut build, &requests.maven, logging)?;
+            #[cfg(target_os = "linux")]
+            if input.classpath.is_some() && let Some(releases) = &releases {
+                releases.recheck(&requests.github)?;
+            }
+            let result = build.build()?;
+            #[cfg(target_os = "linux")]
+            if policy.locked && !requests.maven.dependencies.is_empty() {
+                let mut warnings = result.warnings;
+                warnings.push("the GitHub lock does not pin Maven dependencies".into());
+                return Ok(warnings);
+            }
+            Ok(result.warnings)
         }
     }
 }
@@ -149,17 +292,23 @@ fn main() -> ExitCode {
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     let (_, action_matches) = matches.subcommand().expect("CLI requires a subcommand");
-    let inputs = match &cli.command {
-        Action::Validate(inputs) | Action::Build { inputs, .. } => inputs,
+    let diagnostics = match &cli.command {
+        Action::Plugin(_) => None,
+        #[cfg(target_os = "linux")]
+        Action::Fetch { config, .. } => Some(&config.diagnostics),
+        #[cfg(target_os = "linux")]
+        Action::Plan(input) => Some(&input.inputs.config.diagnostics),
+        Action::Validate(inputs) | Action::Build { input: BuildInput { inputs, .. }, .. } => {
+            Some(&inputs.config.diagnostics)
+        }
     };
     // Argument indices are local to each command; subcommand flags are later.
-    let logging = inputs
-        .diagnostics
-        .logging(action_matches)
+    let logging = diagnostics
+        .and_then(|diagnostics| diagnostics.logging(action_matches))
         .or_else(|| cli.diagnostics.logging(&matches))
         .unwrap_or(JavaLogging::SmithyDefault);
-    let quiet = cli.diagnostics.quiet || inputs.diagnostics.quiet;
-    match run(cli.command, logging) {
+    let quiet = cli.diagnostics.quiet || diagnostics.is_some_and(|diagnostics| diagnostics.quiet);
+    match run(cli.command, logging, cli.cache_dir.as_deref()) {
         Ok(warnings) => {
             if !quiet {
                 for warning in warnings {

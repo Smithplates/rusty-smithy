@@ -11,11 +11,19 @@ path = "src/main.rs"
 clap = { version = "4", features = ["derive"] }
 mimalloc = { version = "0.1.52", features = ["v2"], optional = true }
 rusty-smithy-build = { path = "../rusty-smithy-build" }
+rusty-smithy-build-config = { path = "../rusty-smithy-build-config" }
+rusty-smithy-build-github = { path = "../rusty-smithy-build-github" }
 rusty-smithy-build-jvm = { path = "../rusty-smithy-build-jvm" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rusty-smithy-build-executable = { path = "../rusty-smithy-build-executable" }
+rusty-smithy-dependency-cache = { path = "../rusty-smithy-dependency-cache" }
+sha2 = "0.11"
 
 [dev-dependencies]
 test-case.workspace = true
-serde_json = "1"
 tempfile = "3"
 
 [lints]

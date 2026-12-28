@@ -187,6 +187,11 @@ impl SmithyBuild {
         }
     }
 
+    /// Append dependency models to the shared imports before assembly.
+    pub fn add_imports(&mut self, imports: impl IntoIterator<Item = PathBuf>) {
+        self.config.imports.extend(imports);
+    }
+
     /// Register one provider by its base name. `source` identifies it in diagnostics.
     ///
     /// # Errors
