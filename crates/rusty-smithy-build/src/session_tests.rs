@@ -280,6 +280,10 @@ namespace {namespace}
 }), "union example#Bad", false; "later invalid map key")]
 #[test_case::test_case(|m| m["shapes"]["example#Read"]["traits"]["smithy.api#http"]["code"] = json!(99),
     "union example#Bad", false; "later invalid http code")]
+#[test_case::test_case(|m| {
+    m["shapes"]["example#Bad"] = json!({"type":"string"});
+    m["shapes"]["example#Read"]["traits"]["smithy.api#http"]["uri"] = json!("foo");
+}, "$.uri", false; "malformed uri blocks generation")]
 #[test_case::test_case(|m| m["metadata"]["suppressions"] = json!([{"id":"Other","namespace":"*","reason":false}]),
     "union example#Bad", false; "malformed event rule")]
 #[test_case::test_case(|m| m["shapes"]["example#Read"]["output"]["target"] = json!("smithy.api#String"),

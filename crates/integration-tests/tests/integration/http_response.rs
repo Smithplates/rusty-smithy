@@ -49,6 +49,43 @@ fn operation(code: &str, invalid: bool) {
     );
 }
 
+#[test_case("foo"; "relative path")]
+#[test_case("/x#frag"; "fragment")]
+#[test_case("/x//y"; "empty path segment")]
+#[test_case("/x/{bad-name}"; "invalid label")]
+#[test_case("/{id}/{ID+}"; "repeated label")]
+#[test_case("/x?"; "trailing question mark")]
+#[test_case("/x?k={id}"; "query label")]
+#[test_case("/x?k&k=v"; "repeated query key")]
+fn malformed_http_uri(uri: &str) {
+    let report = assemble(&format!(
+        "$version: \"2\"\nnamespace example\n@http(method: \"POST\", uri: \"{uri}\", code: 302) operation Read {{}}\n"
+    ));
+    assert!(report.model.is_none());
+    let [invalid] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(invalid.severity(), Severity::Error);
+    assert!(
+        matches!(&invalid.kind, DiagnosticKind::InvalidTraitValue { trait_id, reason, .. }
+        if trait_id == "smithy.api#http" && reason.contains("$.uri")),
+        "{invalid:?}"
+    );
+}
+
+#[test]
+fn labeled_path_and_query_literals_keep_redirect() {
+    check(
+        r#"$version: "2"
+namespace example
+@http(method: "POST", uri: "/x/{id}/{key+}/?a&b=x/y", code: 302)
+operation Read { input := { @required @httpLabel id: String, @required @httpLabel key: String } }
+"#,
+        Some(Severity::Danger),
+        "302",
+    );
+}
+
 #[test_case("metadata test = example#Missing", "", &DiagnosticKind::UnknownMetadataTarget("example#Missing".into()); "unresolved metadata")]
 #[test_case("", "structure Bad { @required next: Bad }", &DiagnosticKind::InvalidRecursion("example#Bad".into()); "required cycle")]
 #[test_case("", "union Bad {}", &DiagnosticKind::EmptyUnion("example#Bad".into()); "empty union")]
@@ -377,6 +414,7 @@ fn unresolved_trait_reference(body: &str, redirect: bool) {
 
 #[test_case(r#"@http(method: "POST", uri: "/", code: example#Missing) operation Bad {}
 @http(method: "POST", uri: "/", code: 302) operation Read {}"#, "example#Bad", "smithy.api#http"; "unresolved http code blocks other redirect")]
+#[test_case(r#"@http(method: "POST", uri: Missing, code: 302) operation Read {}"#, "example#Read", "smithy.api#http"; "unresolved uri blocks redirect")]
 #[test_case(r#"@http(method: "POST", uri: "/", code: 204)
 operation Read { output := { @httpPayload(Missing) data: Blob } }"#, "example#ReadOutput$data", "smithy.api#httpPayload"; "malformed payload blocks body warning")]
 #[test_case(r#"@error(Missing) structure Bad {}

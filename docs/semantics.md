@@ -280,6 +280,7 @@ on effective traits, including applied and inherited bindings.
 
 | Condition | Diagnostic |
 | --- | --- |
+| Malformed `@http` URI pattern | Trait-value `ERROR` before response checks |
 | `@http` code outside 100–999 | Trait-value `ERROR` |
 | `@http` code in 100–999 but outside 200–299 | `DANGER` (an omitted code defaults to 200) |
 | `@httpError` outside 400–499 for a client error or 500–599 for a server error | `DANGER` |

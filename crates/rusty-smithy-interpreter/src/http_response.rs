@@ -1,11 +1,13 @@
-use std::fmt;
+use std::{collections::HashSet, fmt};
+
+use rusty_smithy_ast::is_valid_identifier;
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue as Value, Model, ResolvedShape,
     Severity, Traits, ValidationSources, operation::ERROR, prelude,
 };
 
-const HTTP: &str = "smithy.api#http";
+pub(super) const HTTP: &str = "smithy.api#http";
 const HTTP_ERROR: &str = "smithy.api#httpError";
 const SUPPRESS: &str = "smithy.api#suppress";
 const NON_BODY_BINDINGS: [&str; 4] = [
@@ -20,6 +22,42 @@ pub(super) fn is_response_trait(id: &str) -> bool {
         id,
         HTTP | HTTP_ERROR | ERROR | "smithy.api#httpPayload" | SUPPRESS
     ) || NON_BODY_BINDINGS.contains(&id)
+}
+
+// Only the checks made by Java 1.75.1's UriPattern.parse during trait construction.
+pub(super) fn uri_pattern_error(uri: &str) -> Option<&'static str> {
+    if uri.ends_with('?') {
+        return Some("URI pattern must not end with '?'");
+    }
+    if !uri.starts_with('/') {
+        return Some("URI pattern must start with '/'");
+    }
+    if uri.contains('#') {
+        return Some("URI pattern must not contain a fragment");
+    }
+    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    let mut labels = HashSet::new();
+    // Java's split drops trailing empty segments.
+    for segment in path.trim_end_matches('/').split('/').skip(1) {
+        if let Some(label) = segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            let name = label.strip_suffix('+').unwrap_or(label);
+            if !is_valid_identifier(name) || !labels.insert(name.to_ascii_lowercase()) {
+                return Some("invalid or repeated URI label");
+            }
+        } else if segment.is_empty() || segment.contains(['{', '}']) {
+            return Some("empty or malformed URI segment");
+        }
+    }
+    if query.contains(['{', '}']) {
+        return Some("URI labels must not appear in the query string");
+    }
+    let mut keys = HashSet::new();
+    for pair in query.trim_end_matches('&').split_terminator('&') {
+        if !keys.insert(pair.split_once('=').map_or(pair, |(key, _)| key)) {
+            return Some("repeated literal query parameter");
+        }
+    }
+    None
 }
 
 /// A response-code finding on an effective operation or error structure.

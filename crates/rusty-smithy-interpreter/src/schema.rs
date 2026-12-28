@@ -15,7 +15,7 @@ mod equality;
 
 use crate::{
     Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues, MetadataValue as Value,
-    Model, ResolvedMember, Traits, ValidationSources, defaults,
+    Model, ResolvedMember, Traits, ValidationSources, defaults, http_response,
     metadata::{self, GapStep, NodeStep, NumberParts},
     prelude,
     shape_id::ShapeId,
@@ -580,6 +580,14 @@ impl Model {
                 let reason = format!("$: {reason}");
                 visitor.invalid(reason)?;
             }
+        }
+        if id == http_response::HTTP
+            && let Value::Object(http) = value
+            && let Some(Value::String(uri)) = http.get("uri")
+            && !uri.is_empty()
+            && let Some(reason) = http_response::uri_pattern_error(uri)
+        {
+            visitor.invalid(format!("$.uri: {reason}"))?;
         }
         if id == PATTERN
             && let Value::String(pattern) = value
