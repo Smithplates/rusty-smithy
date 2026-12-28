@@ -1,6 +1,6 @@
 # Smithy semantics and compatibility
 
-This reference describes Rust checkout `50700051`. The [IDL specification](https://smithy.io/2.0/spec/idl.html)
+This reference describes Rust checkout `82b74c86`. The [IDL specification](https://smithy.io/2.0/spec/idl.html)
 and [model rules](https://smithy.io/2.0/spec/model.html) are normative.
 All Java comparisons use [smithy-lang/smithy `4a9450b5a32d46e16cec876c0c1c0ec0948d593a`](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a).
 See the [Rust model tutorial](model.md) for API examples and the

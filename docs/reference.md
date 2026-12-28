@@ -1,6 +1,6 @@
 # CLI and build configuration reference
 
-Applies to `50700051`. See [Install from source](../README.md#install-from-source),
+Applies to `82b74c86`. See [Install from source](../README.md#install-from-source),
 [Build your first model](../README.md#build-your-first-model) and the
 [plugin guide](plugins.md).
 
@@ -140,11 +140,10 @@ without Maven resolution.
   `x-v1.2.3` are exact tags. Unknown GitHub and registry fields are errors.
   Each file may contain only one `github` key. Keys inside it must also be
   unique, including after environment expansion.
-- Omitting `github.repositories` everywhere returns `None` for the default
-  catalog (`Jacoby6000/rusty-smithy-plugin-registry` at `db`). Explicit lists
-  replace that default and append in file order. `[]` contributes no
-  registries; by itself it disables the default. The caller handles catalog
-  lookup. Registry declarations alone request no downloads.
+- Omitting `github.repositories` everywhere selects the [default catalog](#github-catalogs).
+  Explicit lists replace that default and append in file order. `[]`
+  contributes no registries; by itself it disables registry queries.
+  Loading the configuration alone makes no network requests.
 - Each registry needs an `id` and `repository`. IDs start with an ASCII
   letter or digit and may also contain `.`, `_` and `-`. The case-sensitive
   `ref` defaults to `db`. Refs allow slash-separated components using the
@@ -157,6 +156,29 @@ parse `owner/repo:tag` with `str::parse::<GitHubDependency>()`. Use
 `validate_github_coordinate(repository, tag)` for separate fields and
 `is_github_repository(repository)` for a catalog.
 
+### GitHub catalogs
+
+In Rust, pass the merged `requests.github` to
+[`Catalog::online`](../crates/rusty-smithy-build-github/README.md#browse-a-registry)
+with a GitHub transport. The stock CLI has no catalog command. The default
+registry is `default` (`Jacoby6000/rusty-smithy-plugin-registry`, branch `db`).
+Bare names select branches. Use `refs/heads/...`, `refs/tags/...` or a full
+40-digit commit SHA for an explicit selection.
+
+Each registry's indexes and package records come from one immutable commit.
+`snapshots()` lists releases, including withdrawals. Use `package()` to read
+the full history. If registries claim the same repository name or numeric ID,
+select one by its case-sensitive registry ID. Check the configured registry
+and commit before trusting a record. Browsing fetches metadata only and
+grants no permission to run code.
+
+On Linux, [CatalogCache](../crates/rusty-smithy-build-github/README.md#offline-replay-on-linux)
+can refresh the indexes, replay the latest cached snapshots with `offline`
+or reopen a specific source with `pinned`. Only requested package histories
+are cached. Keep private receipts outside the project. A project lock alone
+cannot establish provenance. Check the latest known withdrawals before using
+an older pin; offline data may be stale.
+
 ### GitHub release verification and offline replay
 
 These are separate Rust APIs. Neither CLI command reads `rusty-smithy.lock`
@@ -164,7 +186,7 @@ or uses the dependency cache to satisfy GitHub dependencies.
 
 1. Read the full package record from a trusted registry commit and select
    the exact reviewed tag. Keep the registry source and commit with the pin.
-   [rusty-smithy-build-github](../crates/rusty-smithy-build-github/README.md)
+   [rusty-smithy-build-github](../crates/rusty-smithy-build-github/README.md#verify-a-release)
    accepts a release request with the host target triple, declared
    prerequisites and trust decision. Use `ReleaseTrust::UnregisteredExplicit` only with
    explicit consent to trust the publisher for that coordinate. Never fall
@@ -330,7 +352,7 @@ defaults. An alias replaces the artifact directory name.
 | [rusty-smithy-build-transforms](../crates/rusty-smithy-build-transforms/src/lib.rs) | Native transforms |
 | [rusty-smithy-build](../crates/rusty-smithy-build/src/lib.rs) | Discovery, `SmithyBuild`, plugin contexts, manifests and standard plugins |
 | [rusty-smithy-build-executable](../crates/rusty-smithy-build-executable/README.md) | Opt-in local `smithy-run-v1` providers |
-| [rusty-smithy-build-github](../crates/rusty-smithy-build-github/README.md) | Exact release verification and offline replay |
+| [rusty-smithy-build-github](../crates/rusty-smithy-build-github/README.md) | Registry snapshots, exact release verification and offline replay |
 | [rusty-smithy-dependency-cache](../crates/rusty-smithy-dependency-cache/README.md) | Project locks and verified file storage on Linux |
 | [rusty-smithy-smithplates](../crates/rusty-smithy-smithplates/README.md) | Opt-in native Smithplates generator |
 | [rusty-smithy-build-jvm](../crates/rusty-smithy-build-jvm/README.md) | Opt-in Java SPI providers and Maven resolution |
