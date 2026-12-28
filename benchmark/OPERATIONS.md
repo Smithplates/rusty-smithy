@@ -16,13 +16,16 @@ Forgejo v17.0.3 discovers workflows in the tagged commit's tree. A tag on a
 commit without `.forgejo/workflows/benchmark.yml` cannot start a benchmark,
 even if the commit can build the CLI. Before rollout, require an authorized
 protected tag policy: admission for every matching tag must reject creates
-and updates unless the target commit contains the trusted installed workflow.
-Enforce this before accepting the tag; runner admission alone cannot reject
-tags for which no job is created. Keep activation blocked until this narrower
-policy is approved and enforced. #32's all-tags requirement remains blocked
-unless tag events are routed independently through trusted code or an
-authorized decision narrows that requirement. A manual full dispatch from
-`main` can measure an older ref, but cannot advance the tag baseline.
+and updates unless the peeled target commit contains the trusted installed
+workflow and its full commit message contains none of the instance's effective
+`[actions].SKIP_WORKFLOW_STRINGS` (case-sensitive substrings, e.g. `[skip ci]`).
+Forgejo applies those markers before workflow discovery. Enforce both checks
+before accepting the tag; runner admission cannot catch tags that create no
+job. Keep activation blocked until this narrower policy is approved and
+enforced. #32's all-tags requirement remains blocked unless tag events are
+routed independently through trusted code or an authorized decision narrows
+that requirement. A manual full dispatch from `main` can measure an older ref,
+but cannot advance the tag baseline.
 
 ## Implementation
 
@@ -72,6 +75,11 @@ authorized decision narrows that requirement. A manual full dispatch from
    temporary storage, processes, memory and job lifetimes; reap the entire job
    cgroup on cancellation. Reserve four vCPUs, 8 GiB guest RAM, fixed host
    affinity, quotas and swap policy. Lock down the image and record its digest.
+   Require an effective `runner.timeout` on `benchmark-kvm` and Forgejo
+   `[actions].ENDLESS_TASK_TIMEOUT` of at least `6h30m` each. Their `3h`
+   defaults can cut off the six-hour VM before it writes the handoff.
+   The workflow's 390-minute `measure` limit leaves 30 minutes for setup and
+   handoff; the writer needs its separate 15-minute budget.
 3. Supply an inbox at `/var/lib/bench/inbox` with atomic hard links, exclusive
    file locking and setgid group inheritance. Allow the controller to write
    and the publisher group to read `0640` files through a read-only mount.
@@ -115,11 +123,17 @@ authorized decision narrows that requirement. A manual full dispatch from
 - In an authorized **disposable** project with release CI disabled, adapt the
   fixed repository URL in `workflow.py` and the results link. Verify runner
   admission rejects forged jobs, the reader cannot push, and the writer cannot
-  change other branches or tags. Verify protected tag admission rejects commits
-  without the trusted installed workflow. Verify Forgejo Runner v7+ contexts,
-  `after` for annotated tags, writer-only retries, outputs, queueing and timeouts.
+  change other branches or tags. Verify tag creates and updates are rejected
+  for a commit missing the trusted workflow and for a commit with the trusted
+  workflow but a configured skip marker. Confirm an eligible tag creates a
+  benchmark run. Verify Forgejo Runner v7+ contexts, `after` for annotated
+  tags, writer-only retries, outputs and queueing.
   Test a manual full run, smoke, competing tags, deletion, replay and read-back.
   Confirm results pushes cause neither recursive runs nor releases.
+- Check the effective runner and server timeout settings on the rollout
+  instance, including service-level limits. Keep activation blocked if any
+  outer limit cuts either job's budget short. In the disposable project
+  verify a measurement can run past three hours and publish its handoff.
 - Require separate approval for production activation and measurements.
   Only then install the reviewed template as `.forgejo/workflows/benchmark.yml`
   via PR. Verify Actions → Benchmark → Run workflow on `main` with the desired
