@@ -251,6 +251,28 @@ def workload_streams(silent_mode):
             raise ValueError(message)
 
 
+def project_config(cwd, inputs, smithplates=None, sources=None):
+    config = json.loads(inputs["smithy-build.json"])
+    for source in config["sources"]:
+        (cwd / source).write_bytes(inputs[source])
+    config["outputDirectory"] = "out"
+    plugins = config["projections"]["public"]["plugins"]
+    for key, plugin in list(plugins.items()):
+        if sources is not None:
+            plugin["python"].update(
+                enableExternalTemplates=True,
+                templateSourcesDirectory=str(sources),
+            )
+        if smithplates is not None:
+            alias = key.removeprefix("smithplates::")
+            settings = cwd / f"{alias}.json"
+            settings.write_text(json.dumps(plugins.pop(key)))
+            plugins[f"run::{alias}"] = {
+                "command": [str(smithplates), "--settings", str(settings)]
+            }
+    return config
+
+
 def invoke(
     host,
     smithplates,
@@ -262,24 +284,7 @@ def invoke(
 ):
     with TemporaryDirectory() as tmp:
         cwd = Path(tmp).resolve()
-        config = json.loads(inputs["smithy-build.json"])
-        for source in config["sources"]:
-            (cwd / source).write_bytes(inputs[source])
-        config["outputDirectory"] = "out"
-        plugins = config["projections"]["public"]["plugins"]
-        for key, plugin in list(plugins.items()):
-            if sources is not None:
-                plugin["python"].update(
-                    enableExternalTemplates=True,
-                    templateSourcesDirectory=str(sources),
-                )
-            if smithplates is not None:
-                alias = key.removeprefix("smithplates::")
-                settings = cwd / f"{alias}.json"
-                settings.write_text(json.dumps(plugins.pop(key)))
-                plugins[f"run::{alias}"] = {
-                    "command": [str(smithplates), "--settings", str(settings)]
-                }
+        config = project_config(cwd, inputs, smithplates, sources)
         build = cwd / "smithy-build.json"
         build.write_text(json.dumps(config))
         command = [str(host), str(build)]

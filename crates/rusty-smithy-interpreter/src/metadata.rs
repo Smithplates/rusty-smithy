@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rusty_smithy_ast::{Document, MAX_NODE_DEPTH, Node, NodeKind, SpannedText, StatementKind};
 use rusty_smithy_parser::is_valid_number;
 
-use crate::{Declarations, Diagnostic, DiagnosticKind, Emit, Scope, SourceRange, shape_id};
+use crate::{Declarations, Diagnostic, DiagnosticKind, Emit, Model, Scope, SourceRange, shape_id};
 
 /// A resolved node in metadata or a trait application.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,7 +44,7 @@ pub(super) enum GapStep {
 
 pub(super) struct LoweredNode {
     pub value: MetadataValue,
-    // Null placeholders at these paths are for traversal only.
+    // Retain unresolved spellings for schema checks, never for merging.
     pub gaps: Vec<Vec<GapStep>>,
     pub malformed: bool,
 }
@@ -71,13 +71,28 @@ pub(super) fn assemble_metadata<E>(
                 value,
                 Scope::Metadata,
                 shapes,
-                IdContext::Required,
+                if is_event_rule_key(&key.value) {
+                    IdContext::KeepSpelling
+                } else {
+                    IdContext::Required
+                },
                 emit,
             )?
             else {
                 // An invalid value cannot establish a definition or cause a conflict.
                 continue;
             };
+            check_event_rules(&key.value, &resolved, |index, kind| {
+                let span = match &value.kind {
+                    NodeKind::Array(items) => items.get(index).map(|item| &item.span),
+                    _ => None,
+                };
+                emit(Diagnostic {
+                    kind,
+                    primary: SourceRange::new(source, span.unwrap_or(&value.span)),
+                    related: None,
+                })
+            })?;
             match metadata.entry(key.value.as_str()) {
                 Entry::Vacant(entry) => {
                     let _ = entry.insert((resolved, source, &value.span));
@@ -99,6 +114,63 @@ pub(super) fn assemble_metadata<E>(
         .into_iter()
         .map(|(key, (value, _, _))| (key.to_owned(), value))
         .collect())
+}
+
+impl Model {
+    /// Check suppression and severity override metadata after projection transforms.
+    ///
+    /// # Errors
+    /// Returns the first malformed rule, including rules for other validators.
+    pub fn validate_event_rules(&self) -> Result<(), DiagnosticKind> {
+        for (key, value) in &self.metadata {
+            check_event_rules(key, value, |_, kind| Err(kind))?;
+        }
+        Ok(())
+    }
+}
+
+fn is_event_rule_key(key: &str) -> bool {
+    matches!(key, "suppressions" | "severityOverrides")
+}
+
+fn check_event_rules<E>(
+    key: &str,
+    value: &MetadataValue,
+    mut emit: impl FnMut(usize, DiagnosticKind) -> Result<(), E>,
+) -> Result<(), E> {
+    use MetadataValue::{Array, Object, String};
+
+    if !is_event_rule_key(key) {
+        return Ok(());
+    }
+    let invalid = |reason| DiagnosticKind::InvalidEventRule(key.into(), reason);
+    let Array(rules) = value else {
+        return emit(0, invalid("expected an array".into()));
+    };
+    if let Some(index) = rules.iter().position(|rule| !matches!(rule, Object(_))) {
+        return emit(
+            index,
+            invalid(format!("expected an object at index {index}")),
+        );
+    }
+    for (index, rule) in rules.iter().enumerate() {
+        let Object(fields) = rule else { continue };
+        let reason = if !matches!(fields.get("id"), Some(String(_))) {
+            "expected a string `id`"
+        } else if !matches!(fields.get("namespace"), Some(String(_))) {
+            "expected a string `namespace`"
+        } else if key == "suppressions" && !matches!(fields.get("reason"), None | Some(String(_))) {
+            "expected a string `reason`"
+        } else if key == "severityOverrides"
+            && !matches!(fields.get("severity"), Some(String(s)) if matches!(s.as_str(), "WARNING" | "DANGER"))
+        {
+            "expected `severity` to be WARNING or DANGER"
+        } else {
+            continue;
+        };
+        emit(index, invalid(format!("rule {index}: {reason}")))?;
+    }
+    Ok(())
 }
 
 impl MetadataValue {
@@ -178,26 +250,36 @@ impl MetadataValue {
 }
 
 // Lazy relationship lookup and full lowering must agree on whether a missing
-// reference invalidates its application. Only direct conflict IDs are optional.
+// reference invalidates its application.
 #[derive(Clone, Copy)]
 pub(super) enum IdContext {
     Required,
     TraitDefinition,
     Conflicts,
     ConflictId,
+    // Java checks rules and HTTP bindings with the ID spelling even after
+    // reporting an unresolved reference. The diagnostic prevents publication.
+    KeepSpelling,
 }
 
 impl IdContext {
     pub(super) fn for_trait(id: &str) -> Self {
         if id == crate::TRAIT_ID {
             Self::TraitDefinition
+        } else if crate::http::is_http_validation_trait(id) {
+            Self::KeepSpelling
         } else {
             Self::Required
         }
     }
 
+    fn retains_unresolved_id(self) -> bool {
+        matches!(self, Self::ConflictId | Self::KeepSpelling)
+    }
+
     fn descend(self, field: Option<&str>) -> Self {
         match (self, field) {
+            (Self::KeepSpelling, _) => Self::KeepSpelling,
             (Self::TraitDefinition, Some("conflicts")) => Self::Conflicts,
             (Self::Conflicts, None) => Self::ConflictId,
             _ => Self::Required,
@@ -307,9 +389,8 @@ impl<E> NodeResolver<'_, '_, E> {
                 Scope::File(_) => DiagnosticKind::UnknownTraitValueTarget(id.clone()),
             };
             self.reject(kind, &node.span, import.map(|target| &target.span))?;
-            if !matches!(context, IdContext::ConflictId) {
+            if !context.retains_unresolved_id() {
                 self.gaps.push(path.to_vec());
-                return Ok(MetadataValue::Null);
             }
         }
         Ok(MetadataValue::String(id))
@@ -383,7 +464,7 @@ pub(super) fn can_lower_trait_node(
     match &node.kind {
         _ if exceeds_node_depth(node, depth) => false,
         NodeKind::ShapeId(value) => {
-            matches!(context, IdContext::ConflictId) || shape_id::resolve(value, scope, shapes).1
+            context.retains_unresolved_id() || shape_id::resolve(value, scope, shapes).1
         }
         NodeKind::Array(values) => values.iter().all(|value| {
             can_lower_trait_node(value, scope, shapes, context.descend(None), depth + 1)

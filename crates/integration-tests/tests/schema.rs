@@ -970,6 +970,8 @@ fn partial_mixin_placement(apply_first: bool, definition: &str, application: &st
 #[test_case(false, "enum E { A }", "apply E$A @enumValue(Missing)"; "unknown string wire")]
 #[test_case(true, "intEnum E { A = 1\n}", "apply E$A @enumValue(Missing)"; "unknown integer wire")]
 #[test_case(true, "string S", "apply S @default(Missing)"; "unknown default")]
+#[test_case(false, "string S", "apply S @idRef(selector: Missing)"; "unresolved selector")]
+#[test_case(false, "string S", r#"apply S @enum([{name: Missing, value: "a"}, {value: "b"}])"#; "unresolved enum name")]
 fn partial_builtin_only_reports_resolution(apply_first: bool, definition: &str, application: &str) {
     let report = assemble_schema_pair(apply_first, definition, application);
     let [unknown] = report.diagnostics.as_slice() else {

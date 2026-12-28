@@ -1,28 +1,32 @@
 # Assemble and exchange a Smithy model in Rust
 
-Resolve the `city` member of `example.weather#Forecast` across two files, then
-round-trip the model through the Smithy JSON AST and print canonical IDL.
+Resolve `example.weather#Forecast$city` across two files, round-trip the
+model through the Smithy JSON AST, then write and reload Smithy 2.1 IDL.
 
-Use Rust 1.100.1 and [check out revision `c21ad01f`](../README.md#install-from-source)
-in a directory named `rusty-smithy`. Start in its parent directory.
+Use Rust 1.100.1 and the checkout containing this guide. Name its directory
+`rusty-smithy` and start in its parent directory. The [CLI installation
+example](../README.md#install-from-source) pins `c21ad01f`, which predates
+`to_idl_with_version`.
 
 ## Create the project and inputs
 
-`weather.smithy` imports `City` from the namespace declared in `places.smithy`.
-The `use` statement names a shape. Your program supplies the files to search.
+`weather.smithy` uses 2.1 syntax for a list of alerts. It imports `City`
+from the 2.0 file `places.smithy`. The `use` statement names a shape.
+Your program supplies the files to search.
 
 ```sh
 mkdir -p model-demo/src
 cd model-demo
 cp ../rusty-smithy/Cargo.lock .
 cat > weather.smithy <<'SMITHY'
-$version: "2.0"
+$version: "2.1"
 namespace example.weather
 
 use example.places#City
 
 structure Forecast {
     city: City
+    alerts: [String]
 }
 SMITHY
 cat > places.smithy <<'SMITHY'
@@ -64,9 +68,11 @@ Save this as `src/main.rs`:
 use std::error::Error;
 use std::fs;
 
-use rusty_smithy_interpreter::{DiagnosticKind, Severity, assemble_with_diagnostics};
+use rusty_smithy_interpreter::{DiagnosticKind, Severity, assemble, assemble_with_diagnostics};
 use rusty_smithy_parser::parse_document;
-use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
+use rusty_smithy_serialization::{
+    Version, from_json_ast, to_idl, to_idl_with_version, to_json_ast,
+};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let source = fs::read_to_string("weather.smithy")?;
@@ -109,11 +115,27 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!(restored, model);
     println!("JSON round-trip passed");
 
-    let files = to_idl(&restored)?;
-    assert!(files["example.weather.smithy"].contains("city: example.places#City"));
-    for (name, text) in files {
+    let default = to_idl(&restored)?;
+    assert_eq!(default, to_idl_with_version(&restored, Version::V2_0)?);
+    assert!(default["example.weather.smithy"].contains("list "));
+
+    let files = to_idl_with_version(&restored, Version::V2_1)?;
+    let forecast = &files["example.weather.smithy"];
+    assert!(forecast.contains("city: example.places#City"));
+    assert!(forecast.contains("alerts: [smithy.api#String]"));
+    for (name, text) in &files {
+        assert!(text.starts_with("$version: \"2.1\""));
         println!("{name}:\n{text}");
     }
+
+    let weather = parse_document(forecast)?;
+    let places = parse_document(&files["example.places.smithy"])?;
+    let reloaded = assemble(&[
+        ("example.weather.smithy", &weather),
+        ("example.places.smithy", &places),
+    ])?;
+    assert_eq!(reloaded, model);
+    println!("IDL 2.1 round-trip passed");
     Ok(())
 }
 ```
@@ -126,11 +148,18 @@ cargo run
 
 The first `UnknownTarget` is intentional. Look for
 `example.weather#Forecast$city -> example.places#City` and
-`JSON round-trip passed` after it. The program then prints
-`example.places.smithy` and `example.weather.smithy`.
+`JSON round-trip passed` after it. The program prints `example.places.smithy`
+and `example.weather.smithy`, then `IDL 2.1 round-trip passed`.
 
-`to_idl` returns a map of filenames to Smithy 2.0 text. Here it groups shapes
-by namespace and writes the absolute target in place of the import. Model
-equality checks semantic content; original file layout, comments and source
-positions stay outside the interchange formats. See [model semantics](semantics.md)
-for resolution and validation rules.
+## Choose the IDL output version
+
+`to_idl` and `to_idl_with_version(&restored, Version::V2_0)` return
+byte-identical files. In 2.0, `alerts` targets a separate `list` declaration.
+Pass `Version::V2_1` to get `alerts: [smithy.api#String]` in this example.
+Both files now have a 2.1 header, even though `places.smithy` started at 2.0.
+
+The writer groups shapes by namespace and replaces the import with an
+absolute target. Model equality checks semantic content; original file
+layout, comments and source positions stay outside the interchange formats.
+See [interchange rules](semantics.md#interchange) for when a collection
+keeps its name and how to compare generated IDs across loaders.

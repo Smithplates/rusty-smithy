@@ -336,7 +336,9 @@ fn model_info(ctx: &PluginContext<'_>) -> Result<Value, String> {
     let mut events: Vec<_> = ctx
         .warnings
         .iter()
-        .map(|message| json!({"severity":"WARNING","message":message}))
+        .enumerate()
+        .filter(|(i, _)| !ctx.response_warnings.contains_key(i))
+        .map(|(_, message)| json!({"severity":"WARNING","message":message}))
         .collect();
     if let Some((message, _)) = ctx.invalid {
         events.push(json!({"severity":"ERROR","message":message}));

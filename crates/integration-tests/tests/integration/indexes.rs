@@ -45,7 +45,7 @@ fn requires_an_eligible_index_path(reverse: bool, output: &str) {
     }
     let report = assemble_with_diagnostics(&files);
     let (local, indexes) = report.diagnostics.split_at(2);
-    assert_eq!(local[0].kind, DiagnosticKind::UnknownTarget("b#T".into()));
+    assert_eq!(local[0].kind, DiagnosticKind::PrivateTarget("b#T".into()));
     assert_eq!(
         local[1].kind,
         DiagnosticKind::IncompatibleShape("b#P".into())
@@ -2385,7 +2385,7 @@ fn private_explicit_override_preserves_index_origin(inherited_target: &str) {
     let [privacy, index] = report.diagnostics.as_slice() else {
         panic!("{report:?}");
     };
-    assert_eq!(privacy.kind, DiagnosticKind::UnknownTarget(target.into()));
+    assert_eq!(privacy.kind, DiagnosticKind::PrivateTarget(target.into()));
     assert_eq!(privacy.primary.source, "api");
     assert_eq!(&source[privacy.primary.span.clone()], target);
     if inherited_target == "Key" {

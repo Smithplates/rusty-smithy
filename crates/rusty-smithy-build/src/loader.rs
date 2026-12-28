@@ -6,7 +6,9 @@ use std::path::{Component, Path, PathBuf};
 use rusty_smithy_ast::{
     Document, OperationIo, OperationPropertyKind, Shape, ShapeKind, StatementKind, Target,
 };
-use rusty_smithy_interpreter::{AssembledModel, Model, SourceRange};
+use rusty_smithy_interpreter::{
+    AssembledModel, DiagnosticKind, HttpResponseCodeEvent, Model, SourceRange,
+};
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::json_ast_to_idl;
 use zip::ZipArchive;
@@ -27,6 +29,8 @@ pub(crate) struct Loaded {
     pub source_ids: BTreeSet<String>,
     pub source_metadata: BTreeSet<String>,
     pub warnings: Vec<String>,
+    // Keep source locations in warnings, but report these events on the final model only.
+    pub response_warnings: BTreeMap<usize, HttpResponseCodeEvent>,
 }
 
 // Source bytes already live in Loaded::sources. Imports have no output path
@@ -171,6 +175,7 @@ impl Inputs<'_> {
             .map(|(name, doc)| (name.as_str(), doc))
             .collect();
         let (model, diagnostics) = AssembledModel::assemble(&files);
+        let mut response_warnings = BTreeMap::new();
         for diagnostic in diagnostics {
             let mut message = format!(
                 "{}: {}: {}",
@@ -183,6 +188,9 @@ impl Inputs<'_> {
                 message.push_str(&location(&related));
                 message.push(')');
             }
+            if let DiagnosticKind::HttpResponseCodeSemantics(event) = diagnostic.kind {
+                drop(response_warnings.insert(self.warnings.len(), event));
+            }
             self.warnings.push(message);
         }
         let model = model.ok_or_else(|| self.warnings.join("\n"))?;
@@ -192,6 +200,7 @@ impl Inputs<'_> {
             source_ids: BTreeSet::new(),
             source_metadata: BTreeSet::new(),
             warnings: self.warnings,
+            response_warnings,
         };
         for (_, document) in self.documents.iter().take(source_count) {
             collect_source_declarations(document, &mut loaded);

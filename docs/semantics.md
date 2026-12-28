@@ -1,6 +1,7 @@
 # Smithy semantics and compatibility
 
-This reference describes Rust checkout `c21ad01f`. The [IDL specification](https://smithy.io/2.0/spec/idl.html)
+This reference describes the Rust checkout containing this guide.
+The [IDL specification](https://smithy.io/2.0/spec/idl.html)
 and [model rules](https://smithy.io/2.0/spec/model.html) are normative.
 All Java comparisons use [smithy-lang/smithy `4a9450b5a32d46e16cec876c0c1c0ec0948d593a`](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a).
 See the [Rust model tutorial](model.md) for API examples and the
@@ -20,8 +21,10 @@ test a tagged literal, an inline list and a member index under each header.
 
 Use an explicit version for portable input. For example, Rust accepts
 unversioned inline operation input where Java starts in 1.0 and rejects it.
-Rust rejects explicit 1.0 and legacy `set` declarations. Both Rust writers
-emit **explicit 2.0** even for mixed-version input. Java writes 2.1 IDL.
+Rust rejects explicit 1.0 and legacy `set` declarations. Input versions do
+not select the output version. Rust writes JSON AST 2.0 and defaults to
+IDL 2.0. [Select IDL 2.1](model.md#choose-the-idl-output-version) with
+`to_idl_with_version`. Java writes 2.1 IDL.
 See [Java version selection](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/Version.java#L63-L89)
 and the [mixed-version checks](../crates/integration-tests/fixtures/compatibility/README.md).
 
@@ -271,6 +274,58 @@ use compatible selections of documents to avoid combining mutually exclusive
 edges. Graph checks stop once every document has participated or after eight
 passes. They need not cover every possible selection.
 
+### HTTP request payloads
+
+GET, HEAD, TRACE and DELETE operations with a request body produce
+`HttpMethodSemantics.UnexpectedPayload` (`DANGER`) at `@http`. The check
+ignores method casing. It names the `@httpPayload` member or lists the
+unbound document members in sorted order. Bind inputs to URI labels,
+query parameters or headers to keep them out of the request body.
+
+To allow a body on one operation, put
+`@suppress(["HttpMethodSemantics.UnexpectedPayload"])` on that operation.
+Suppression on a shared input has no effect. The parent ID
+`HttpMethodSemantics` covers all its subevents. Neither ID suppresses
+response diagnostics. A `WARNING` override cannot lower this `DANGER`.
+
+Assembly and final projections check effective bindings. Removing
+`@httpQuery` or a suppression can block generation. `build-info` can
+retain both the payload event and an independent response warning.
+Native validation omits suppressed events and findings in the exact
+`smithy.api` namespace. See the [Java comparison](../crates/integration-tests/fixtures/http-method/README.md)
+for method warnings and malformed payload bindings that Java checks separately.
+
+### HTTP response codes
+
+Assembly and final build projections check `HttpResponseCodeSemantics`
+on effective traits, including applied and inherited bindings.
+
+| Condition | Diagnostic |
+| --- | --- |
+| Malformed `@http` URI pattern | Trait-value `ERROR` before request and response checks |
+| `@http` code outside 100–999 | Trait-value `ERROR` |
+| `@http` code in 100–999 but outside 200–299 | `DANGER` (an omitted code defaults to 200) |
+| `@httpError` outside 400–499 for a client error or 500–599 for a server error | `DANGER` |
+| Document or payload output with status 204 or 205 | `WARNING` |
+
+Use `@suppress(["HttpResponseCodeSemantics"])` on the affected shape or
+`metadata suppressions` with its namespace or `"*"`. `metadata severityOverrides`
+can raise a body warning to `DANGER`. Native diagnostics omit suppressed
+events and response findings in the exact `smithy.api` namespace.
+
+Warnings alone allow generation. A `DANGER` exposed by a transform blocks
+generators. Native `build-info` can include independent response events
+alongside the first projected validation error when critical checks and
+event rules pass.
+
+For a bare unresolved ID, assembly reports the reference and checks its
+absolute spelling against the trait or default schema. For example,
+`data: Integer = Missing` blocks both HTTP checks; `data: String = Missing`
+leaves a 204 body warning visible. Java 1.75.1 also reports a separate
+default error for the integer. Both models fail assembly. See the
+[response cases](../crates/integration-tests/tests/integration/http_response.rs)
+and [Smithy Java 1.75.1 validator](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/validation/validators/HttpResponseCodeSemanticsValidator.java).
+
 ## Interchange
 
 The [model API](../crates/rusty-smithy-interpreter/src/lib.rs) exchanges
@@ -286,23 +341,38 @@ and preserve member and array order. Metadata keys sort by UTF-16 code units.
   duplicate keys. `to_json_ast` writes `"smithy":"2.0"` and sorts shapes by
   case-sensitive absolute ID. Both directions reject the reserved object key
   `$serde_json::private::RawValue`. IDL allows it.
-- [IDL](../crates/rusty-smithy-serialization/src/idl.rs): `to_idl` returns
-  one `$version: "2.0"` file per namespace, with named structures and explicit
-  I/O. Shape names sort ignoring ASCII case first, then by spelling.
+- [IDL](../crates/rusty-smithy-serialization/src/idl.rs): `to_idl` and
+  `to_idl_with_version(&model, Version::V2_0)` produce byte-identical
+  `$version: "2.0"` files. `Version::V2_1` selects `$version: "2.1"` for
+  every file, including metadata. Both modes write one file per namespace
+  with named structures and explicit I/O. Shape names sort ignoring ASCII
+  case first, then by spelling.
   Metadata goes in `metadata.smithy` or, on collision, `model-metadata.smithy`.
 
-Both writers emit explicit collection definitions and resolved targets,
-retain direct mixins and use member `apply` for local trait overrides on
-inherited members. Only local service bindings and operation errors are
+JSON and IDL 2.0 write explicit collection definitions and resolved targets.
+IDL 2.1 can write shared synthetic lists and maps inline, up to three levels
+deep. It writes `1. name: Target` for a declared member with
+`@smithy.protocols#idx(1)`. An index on an inherited member stays in `apply`.
+Both IDL versions write decoded literals: `#hex "c3 a9"` becomes `"w6k="`.
+
+Named collections stay named. A synthetic collection keeps its declaration
+when inlining would lose traits, identity or references. The writer can
+clone and revalidate the model to check predicted Rust and Java IDs.
+Name collisions, name-sensitive selectors and Java validation rules can
+keep **all** collections explicit. See [collection names and validation](../crates/integration-tests/fixtures/compatibility/README.md#collection-names-and-validation)
+for the fallback conditions.
+
+Both writers retain direct mixins and use member `apply` for local trait
+overrides on inherited members. Only local service bindings and operation errors are
 written, including explicit repeats of inherited values. Reloading can lose
 details needed for later parent replacement, such as a [resource binding
 on an inherited member](../crates/integration-tests/fixtures/mixins/README.md).
 
 The [alternating Java/Rust exchanges](../crates/integration-tests/fixtures/compatibility/README.md)
 reload both formats unchanged in both input orders. Each writer must reproduce
-its own output over four hops. Java writes inline collections and preserves
-authored trait object key order; Rust sorts those keys. JSON retains generated
-IDs. Compare independently generated collections by their incoming edges:
+its own output over four hops. Java preserves authored trait object key order;
+Rust sorts those keys. JSON retains generated IDs. Compare independently
+generated collections by their incoming edges:
 Java flattens namespace dots to underscores and rejects collisions, while
 Rust escapes dots and underscores separately.
 

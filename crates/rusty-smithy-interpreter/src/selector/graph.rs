@@ -805,7 +805,10 @@ impl<'a> Graph<'a> {
                 let source = self.indexed_vertex(member_slot);
                 let supported = accepted.get(name).map(|&target| {
                     if target.is_empty()
-                        && let Some(MemberTargetFailure::Unresolved(target)) = recovery
+                        && let Some(
+                            MemberTargetFailure::Unresolved(target)
+                            | MemberTargetFailure::Restricted(target),
+                        ) = recovery
                             .member_target_failures
                             .get(self.indexed_id(member_slot))
                     {
@@ -1587,15 +1590,21 @@ impl<'a> Graph<'a> {
         } in edges
         {
             if target.is_empty() {
-                // Rejected member spellings imply no usable target identity.
-                let dest = self.placeholder(VertexId::Anonymous, kind);
-                self.link(owner, label, dest);
-                if let VertexId::Known(member) = &self.nodes[owner].id
-                    && matches!(
-                        failures.and_then(|map| map.get(member.as_ref())),
-                        Some(MemberTargetFailure::Rejected)
-                    )
+                let failure = match &self.nodes[owner].id {
+                    VertexId::Known(member) => failures.and_then(|map| map.get(member.as_ref())),
+                    _ => None,
+                };
+                // Keep the actual target for selectors without accepting the model edge.
+                let dest = if let Some(MemberTargetFailure::Restricted(id)) = failure
+                    && let Some(&dest) = self.ids.get(id.as_str())
                 {
+                    self.nodes_mut()[owner].unresolved_member = false;
+                    dest
+                } else {
+                    self.placeholder(VertexId::Anonymous, kind)
+                };
+                self.link(owner, label, dest);
+                if failure.is_some() {
                     self.rejected_member_edges
                         .push((owner, label.as_str(), dest));
                 }

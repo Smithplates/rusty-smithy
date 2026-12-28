@@ -10,7 +10,9 @@ use rusty_smithy_interpreter::{
     DiagnosticKind, MetadataValue, Model, ResolvedShape, assemble, assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
-use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
+use rusty_smithy_serialization::{
+    Version, from_json_ast, to_idl, to_idl_with_version, to_json_ast,
+};
 use serde_json::Value;
 use test_case::test_case;
 
@@ -64,7 +66,7 @@ impl Fixture {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Origin {
     Input,
-    Rust,
+    Rust(Version),
     Java,
 }
 
@@ -78,13 +80,13 @@ pub(super) fn load_idl(files: &[(String, String)], origin: Origin) -> Model {
             .map(|(name, source)| {
                 match origin {
                     Origin::Input => {}
-                    Origin::Rust => assert!(
+                    Origin::Rust(Version::V2_0) => assert!(
                         source.starts_with(RUST_HEADER),
                         "expected Rust 2.0 header in {name}"
                     ),
-                    Origin::Java => assert!(
+                    Origin::Java | Origin::Rust(Version::V2_1) => assert!(
                         source.starts_with(JAVA_HEADER),
-                        "expected Java 2.1 header in {name}"
+                        "expected 2.1 header in {name}"
                     ),
                 }
                 let document = parse_document(source).unwrap();
@@ -129,10 +131,17 @@ struct Output {
 
 impl Output {
     fn from_model(model: &Model) -> Self {
+        Self::with_version(model, Version::V2_0)
+    }
+
+    fn with_version(model: &Model, version: Version) -> Self {
         Self {
-            origin: Origin::Rust,
+            origin: Origin::Rust(version),
             json: to_json_ast(model).unwrap(),
-            idl: to_idl(model).unwrap().into_iter().collect(),
+            idl: to_idl_with_version(model, version)
+                .unwrap()
+                .into_iter()
+                .collect(),
         }
     }
 
@@ -545,7 +554,7 @@ fn check_model_roundtrip(files: &[(String, String)], expected: &Model) {
     let model = load_idl(files, Origin::Input);
     let output = Output::from_model(&model);
     assert_eq!(from_json_ast(&output.json).unwrap(), model);
-    assert_eq!(load_idl(&output.idl, Origin::Rust), model);
+    assert_eq!(load_idl(&output.idl, output.origin), model);
     compare_inline(model, expected);
 }
 
@@ -596,6 +605,426 @@ fn mixed_wire_index(member: &str, index: &str) {
     );
 }
 
+#[test_case(Version::V2_0, false; "default bytes from mixed IDL")]
+#[test_case(Version::V2_0, true; "default bytes from Java JSON")]
+#[test_case(Version::V2_1, false; "inline mixed IDL")]
+#[test_case(Version::V2_1, true; "inline Java JSON")]
+fn mixed_idl_output(version: Version, from_java: bool) {
+    let model = if from_java {
+        load_mixed_projection()
+    } else {
+        load_idl(&Fixture::Mixed.inputs(false), Origin::Input)
+    };
+    let files = to_idl_with_version(&model, version).unwrap();
+    match version {
+        Version::V2_0 => {
+            assert_eq!(files, to_idl(&model).unwrap());
+        }
+        Version::V2_1 => {
+            let api = &files["example.api.smithy"];
+            assert!(api.contains("2. searchFilters: {smithy.api#String: [example.types#Label]}"));
+            assert!(api.contains("1. query: example.types#Label"));
+            assert!(api.contains("1. results: [example.types#Label]"));
+            assert!(!api.contains("@smithy.protocols#idx"));
+            assert!(!api.contains("_Synthetic"));
+            assert!(files["metadata.smithy"].contains("metadata \"signature\" = \"w6k=\""));
+        }
+    }
+    let files: Files = files.into_iter().collect();
+    let restored = load_idl(&files, Origin::Rust(version));
+    assert!(
+        to_idl_with_version(&restored, version)
+            .unwrap()
+            .into_iter()
+            .eq(files)
+    );
+    compare_inline(restored, &model);
+}
+
+#[test_case(Version::V2_0; "explicit 2.0")]
+#[test_case(Version::V2_1; "native 2.1")]
+fn rejects_invalid_constructed_index(version: Version) {
+    let mut model = load_mixed_projection();
+    *model
+        .traits
+        .get_mut("example.api#SearchInput$query")
+        .unwrap()
+        .get_mut("smithy.protocols#idx")
+        .unwrap() = MetadataValue::Number("0".into());
+    let error = to_idl(&model).unwrap_err();
+    assert!(error.contains("example.api#SearchInput$query"), "{error}");
+    assert_eq!(to_idl_with_version(&model, version).unwrap_err(), error);
+}
+
+fn check_native_idl(model: &Model, namespace_file: &str) -> String {
+    let files: Files = to_idl_with_version(model, Version::V2_1)
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(&load_idl(&files, Origin::Rust(Version::V2_1)), model);
+    files
+        .into_iter()
+        .find(|(name, _)| name == namespace_file)
+        .unwrap()
+        .1
+}
+
+const BOX_SELECTOR: &str = r#"@trait(selector: "member:not(> list [id|name *= 'ListOf'] > member > [trait|box])")
+structure field {}
+structure S { @field items: [Integer] }"#;
+const QUALIFIED_BOX_SELECTOR: &str = r#"@trait(selector: "member:not(> list [id|name *= 'ListOf'] > member > [trait|smithy.api#box])")
+structure field {}
+structure S { @field items: [Integer] }"#;
+
+#[test_case("@length(min: 1) list Names { member: String }\nstructure S { x: Names }", "list Names"; "named constrained list")]
+#[test_case("@synthetic list _SyntheticCustom { member: String }\nstructure S { x: _SyntheticCustom }", "list _SyntheticCustom"; "custom identity")]
+#[test_case("@synthetic list _SyntheticListOf__String { member: String }", "list _SyntheticListOf__String"; "no incoming edges")]
+#[test_case("@synthetic @sparse list _SyntheticListOf__String { member: String }\nstructure S { x: _SyntheticListOf__String }", "list _SyntheticListOf__String"; "extra shape trait")]
+#[test_case("@synthetic list _SyntheticListOf__String { @documentation(\"element\") member: String }\nstructure S { x: _SyntheticListOf__String }", "list _SyntheticListOf__String"; "member trait")]
+#[test_case("string _SyntheticListOf__String\nstructure S { x: [String] }", "list _Syntheticlist_"; "Java name collision")]
+#[test_case(r#"service Api { operations: [Read], rename: {"ns#Label": "_syntheticlistof__string"} }
+operation Read { output: S }
+string Label
+structure S { x: [String], y: Label }"#, "list _Syntheticlist_"; "contextual rename collides ignoring case")]
+#[test_case(r#"@trait(selector: "member:not(> [id|name *= 'MapOf'])")
+structure field {}
+structure S { @field x: {String: [String]}, y: [String] }"#, "map _Syntheticmap_"; "selector rejects Java map name")]
+#[test_case(r#"@trait(selector: "member:not(> [id|name *= 'internal'])")
+structure field {}
+structure S { @field x: [String] }"#, "list _Syntheticlist_"; "name filter survives either spelling")]
+#[test_case(r#"@trait(selector: "member:not(> [id = 'ns#Hidden'])")
+structure field {}
+structure S { @field x: [String] }"#, "list _Syntheticlist_"; "direct ID filter")]
+#[test_case(BOX_SELECTOR, "list _Syntheticlist_"; "name filter with Java box")]
+#[test_case(QUALIFIED_BOX_SELECTOR, "list _Syntheticlist_"; "name filter with qualified Java box")]
+#[test_case(r#"@trait(selector: "member:test(> list [trait|synthetic])")
+structure field {}
+structure S { @field x: [String] }"#, "x: [smithy.api#String]"; "trait presence survives either name")]
+#[test_case(r#"@trait(selector: "member:test(> list $target(*))")
+structure field {}
+structure S { @field x: [String] }"#, "list _Syntheticlist_"; "capture inside a selector predicate")]
+#[test_case(r#"@trait(selector: "member:test(> [trait|(keys)|name = synthetic])")
+structure field {}
+structure S { @field x: [String] }"#, "list _Syntheticlist_"; "trait key projection without captures")]
+#[test_case(r#"@trait(selector: "member:not(> [trait|weight = '1.0'])")
+structure field {}
+structure S { @field x: [String] }"#, "list _Syntheticlist_"; "trait value comparison")]
+#[test_case(r#"@trait(selector: "service[service|version = '$target']")
+structure checked {}
+@checked service Api { version: "$target" }
+structure S { x: [String] }"#, "x: [smithy.api#String]"; "dollar in a literal is not a capture")]
+#[test_case("structure S { x: [[[String]]] }", "x: [[[smithy.api#String]]]"; "maximum depth")]
+fn preserves_collection_declarations(body: &str, expected: &str) {
+    let source = format!("{JAVA_HEADER}namespace ns\n{body}");
+    let model = load_idl(&[("ns.smithy".into(), source)], Origin::Input);
+    let output = check_native_idl(&model, "ns.smithy");
+    assert!(output.contains(expected), "{output}");
+}
+
+#[test]
+fn inlines_shared_list_with_overlapping_mixin_declarations() {
+    let source = format!(
+        "{JAVA_HEADER}namespace ns
+@mixin structure Base {{ flag: String }}
+structure S with [Base] {{ flag: String, items: [String] }}
+structure Other {{ values: [String] }}"
+    );
+    let model = load_idl(&[("ns.smithy".into(), source)], Origin::Input);
+    let output = Output::with_version(&model, Version::V2_1);
+    assert_eq!(output.idl.len(), 1);
+    let text = &output.idl[0].1;
+    assert!(text.contains("items: [smithy.api#String]"), "{text}");
+    assert!(text.contains("values: [smithy.api#String]"), "{text}");
+    assert!(!text.contains("_Synthetic"), "{text}");
+
+    let restored = load_idl(&output.idl, output.origin);
+    assert_eq!(
+        restored.overlapping_declarations["ns#S"],
+        model.overlapping_declarations["ns#S"]
+    );
+    assert_eq!(Output::with_version(&restored, Version::V2_1), output);
+}
+
+#[test]
+fn retains_java_list_name_used_by_selector() {
+    let model = from_json_ast(r#"{"smithy":"2.0","shapes":{
+        "example.internal#Label":{"type":"string"},
+        "example.internal#Record":{"type":"structure","members":{"labels":{
+            "target":"example.internal#_SyntheticListOf_Label","traits":{"example.internal#publicField":{}}
+        }}},
+        "example.internal#_SyntheticListOf_Label":{"type":"list","member":{"target":"example.internal#Label"},"traits":{"smithy.api#synthetic":{}}},
+        "example.internal#publicField":{"type":"structure","members":{},"traits":{
+            "smithy.api#trait":{"selector":"member:not(> [id|name *= 'internal'])"}
+        }}
+    }}"#).unwrap();
+    let output = check_native_idl(&model, "example.internal.smithy");
+    assert!(output.contains("labels: example.internal#_SyntheticListOf_Label"));
+}
+
+fn collection_files(a: &str, b: &str) -> Files {
+    vec![
+        ("a.smithy".into(), format!("{JAVA_HEADER}namespace a\n{a}")),
+        ("b.smithy".into(), format!("{JAVA_HEADER}namespace b\n{b}")),
+    ]
+}
+
+const SHARED_MIXIN_LIST: &str = "@mixin structure Base { items: [String] }
+structure Local { values: [String] }";
+
+#[test_case("", true; "inherited foreign member")]
+#[test_case("other: a#_Syntheticlist_tsmithy_dapi_hString", false; "declared foreign member")]
+#[test_case("items: a#_Syntheticlist_tsmithy_dapi_hString", false; "redeclared foreign member")]
+fn plans_shared_list_from_mixin_declarations(body: &str, inline: bool) {
+    let explicit = "@synthetic list _Syntheticlist_tsmithy_dapi_hString { member: String }
+@mixin structure Base { items: _Syntheticlist_tsmithy_dapi_hString }
+structure Local { values: _Syntheticlist_tsmithy_dapi_hString }";
+    let files = collection_files(
+        if inline { SHARED_MIXIN_LIST } else { explicit },
+        &format!("structure Remote with [a#Base] {{ {body} }}"),
+    );
+    let model = load_idl(&files, Origin::Input);
+    let text = check_native_idl(&model, "a.smithy");
+    let target = if inline {
+        "[smithy.api#String]"
+    } else {
+        "a#_Syntheticlist_tsmithy_dapi_hString"
+    };
+    assert!(text.contains(&format!("items: {target}")), "{text}");
+    assert!(text.contains(&format!("values: {target}")), "{text}");
+    assert_eq!(text.contains("list _Synthetic"), !inline, "{text}");
+}
+
+#[test]
+#[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
+fn live_shared_mixin_list() {
+    let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap());
+    let files = collection_files(SHARED_MIXIN_LIST, "structure Remote with [a#Base] {}");
+    let java_model =
+        from_json_ast(&Output::read(&java(&work.join("mixin-list-input"), &files)).json).unwrap();
+    let rust_model = load_idl(&files, Origin::Input);
+    let output = Output::with_version(&rust_model, Version::V2_1);
+    assert_eq!(
+        Output::with_version(&java_model, Version::V2_1).idl,
+        output.idl
+    );
+    let restored = Output::read(&java(&work.join("mixin-list-output"), &output.idl));
+    assert_eq!(from_json_ast(&restored.json).unwrap(), java_model);
+}
+
+#[test_case("structure Other { values: {String: a#Label} }", true; "Rust name collision from Java JSON")]
+#[test_case("string Label\nstructure Other { values: {String: Label} }", false; "Java name collision from Rust IDL")]
+#[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
+fn live_service_map_names(other: &str, from_java: bool) {
+    let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap());
+    let files = collection_files(
+        r#"service S { version: "1", operations: [Read] }
+operation Read { output: Result }
+structure Result { one: {String: Label}, two: b#Other }
+string Label"#,
+        other,
+    );
+    let model = if from_java {
+        from_json_ast(&Output::read(&java(&work.join("maps"), &files)).json).unwrap()
+    } else {
+        load_idl(&files, Origin::Input)
+    };
+    check_collection_names(&work.join(format!("maps-{from_java}")), &model);
+}
+
+#[test_case("closure-selector", r#"shapeClosures = [{id: "ns#API",
+    includeBySelector: "structure:test(> member > [id|name *= 'internal'])",
+    rename: {"example.internal#Record": "Public"}}]"#; "closure selector loses the renamed record")]
+#[test_case("closure-rename", r#"shapeClosures = [{id: "ns#API",
+    includeNamespaces: ["example.internal"],
+    rename: {"example.internal#Record": "_syntheticlistof_label"}}]"#; "closure rename collides ignoring case")]
+#[test_case("validator", r#"validators = [{name: "EmitEachSelector", severity: "DANGER",
+    message: "Unexpected list", configuration: {selector: "list [id|name *= 'ListOf']"}}]"#; "validator rejects the generated name")]
+#[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
+fn live_metadata_list_names(case: &str, directive: &str) {
+    let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap());
+    let source = format!(
+        "{JAVA_HEADER}metadata {directive}
+namespace example.internal
+string Label
+structure Record {{ labels: [Label] }}"
+    );
+    let model = load_idl(&[("record.smithy".into(), source)], Origin::Input);
+    check_collection_names(&work.join(case), &model);
+}
+
+#[test_case("box", &format!("namespace ns\n{BOX_SELECTOR}"); "Java box on Integer")]
+#[test_case("qualified-box", &format!("namespace ns\n{QUALIFIED_BOX_SELECTOR}"); "qualified Java box on Integer")]
+#[test_case("list-key", r#"metadata "ns#_Syntheticlist_tsmithy_dapi_hString" = true
+namespace ns
+structure S { items: [String] }"#; "metadata keyed by Rust list ID")]
+#[test_case("future-member-key", r#"metadata "ns#_SyntheticListOf__String$member" = true
+namespace ns
+structure S { items: [String] }"#; "metadata keyed by predicted Java member ID")]
+#[test_case("empty-projection", r#"namespace example.internal
+string Label
+@trait(selector: "member $private(> [trait|private]) $internal(> [id|name *= 'internal']) :not([@: @{var|private|(first)} {=} @{var|internal}])")
+structure field {}
+structure S { @field x: [Label] }"#; "Java list name empties both selector captures")]
+#[test_case("typed-metadata", r#"metadata entry = "ns#S"
+namespace ns
+@metadata(key: "entry")
+@idRef(selector: "structure:not(> member > list [id|name *= 'ListOf'])")
+string Entry
+structure S { items: [String] }"#; "typed metadata follows the list through a structure")]
+#[test_case("trait-validators", r#"namespace ns
+@trait(selector: "member")
+@traitValidators("CheckList": {selector: "> list [id|name *= 'ListOf']"})
+structure checked {}
+structure S { @checked items: [String] }"#; "trait validator selects the list from its member")]
+#[test_case("example-id-ref", r#"namespace ns
+@examples([{title: "Read", input: {ref: "ns#S"}}])
+operation Read { input: Request }
+structure Request {
+    @idRef(selector: "structure:not(> member > list [id|name *= 'ListOf'])")
+    ref: String
+}
+structure S { items: [String] }"#; "operation example uses a member idRef")]
+#[test_case("trait-id-ref", r#"namespace ns
+@trait
+@idRef(selector: "structure:not(> member > list [id|name *= 'ListOf'])")
+string ref
+@ref("ns#S")
+structure S { items: [String] }"#; "ordinary trait value uses a shape idRef")]
+#[test_case("severity-override", r#"metadata severityOverrides = [
+    {id: "OperationNameAmbiguity", namespace: "ns", severity: "DANGER"}
+]
+namespace ns
+operation _SyntheticListOf_Label {}
+string LabelInput
+structure S { items: [LabelInput] }"#; "operation name warning promoted to danger")]
+#[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
+fn live_validation_list_names(case: &str, source: &str) {
+    let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap());
+    let files = [("ns.smithy".into(), format!("{JAVA_HEADER}{source}"))];
+    let model = load_idl(&files, Origin::Input);
+    let explicit = Output::from_model(&model);
+    let baseline = Output::read(&java(&work.join(format!("{case}-20")), &explicit.idl));
+    let from_java = from_json_ast(&baseline.json).unwrap();
+    assert_eq!(from_java, model);
+    assert_eq!(
+        to_idl_with_version(&from_java, Version::V2_1).unwrap(),
+        to_idl_with_version(&model, Version::V2_1).unwrap()
+    );
+    check_collection_names(&work.join(case), &model);
+}
+
+#[test_case("", "structure Other { z: [String] }", "x: [smithy.api#String]"; "separate namespaces without a service")]
+#[test_case("service S { operations: [Read] }", "structure Other { z: [String] }", "list _Syntheticlist_"; "two regenerated service list names")]
+#[test_case("service S { operations: [Read] }", "@synthetic list _syntheticlistof__string { member: String }\nstructure Other { z: _syntheticlistof__string }", "list _Syntheticlist_"; "declared compatible list ignoring case")]
+fn reserves_service_list_names(service: &str, other: &str, expected: &str) {
+    let source = format!(
+        "{service}
+operation Read {{ output: Result }}
+structure Result {{ x: [String], y: b#Other }}"
+    );
+    let files = collection_files(&source, other);
+    let output = check_native_idl(&load_idl(&files, Origin::Input), "a.smithy");
+    assert!(output.contains(expected), "{output}");
+}
+
+#[test_case("mixin-name", r#"service S { version: "1", operations: [Read] }
+operation Read { output: Result }
+structure Result with [b#_syntheticListOf__String] { items: [String] }"#,
+"@mixin structure _syntheticListOf__String {}"; "mixin name ignoring case")]
+#[test_case("signed-zero", r#"service S { version: "1", operations: [Read], rename: {"b#Label": "OtherLabel"} }
+operation Read { output: Result }
+structure Result { x: [Label], y: b#Other }
+@range(min: 0.0) double Label"#,
+"structure Other { z: [Label] }\n@range(min: -0.0) double Label"; "Java distinguishes signed zero in list element ranges")]
+#[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
+fn live_service_list_names(case: &str, service: &str, other: &str) {
+    let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap());
+    let files = collection_files(service, other);
+    check_collection_names(&work.join(case), &load_idl(&files, Origin::Input));
+}
+
+fn check_collection_names(directory: &Path, model: &Model) {
+    let output = Output::with_version(model, Version::V2_1);
+    let restored = load_idl(&output.idl, output.origin);
+    assert_eq!(&restored, model);
+    assert_eq!(Output::with_version(&restored, Version::V2_1), output);
+    let reloaded = Output::read(&java(directory, &output.idl));
+    assert_eq!(&from_json_ast(&reloaded.json).unwrap(), model);
+}
+
+#[test_case("SearchOutput", ""; "shared Java list ID")]
+#[test_case("SearchOutput", "$member"; "shared Java list member ID")]
+#[test_case("SearchInput", ""; "Java map ID")]
+#[test_case("SearchInput", "$value"; "Java map value ID")]
+fn preserves_metadata_lookup_by_collection_id(owner: &str, suffix: &str) {
+    let mut model = load_mixed_projection();
+    let key = |model: &Model| {
+        let target = &model.shapes[&format!("example.api#{owner}")].members()[0].target;
+        format!("{target}{suffix}")
+    };
+    assert!(
+        model
+            .metadata
+            .insert(key(&model), MetadataValue::Boolean(true))
+            .is_none()
+    );
+    let output = Output::with_version(&model, Version::V2_1);
+    let restored = load_idl(&output.idl, output.origin);
+    assert_eq!(
+        restored.metadata.get(&key(&restored)),
+        Some(&MetadataValue::Boolean(true))
+    );
+    assert_eq!(
+        Output::with_version(&restored, Version::V2_1).idl,
+        output.idl
+    );
+}
+
+#[test_case("metadata", "metadata ref = \"ns#_SyntheticListOf__String$member\""; "metadata member ID")]
+#[test_case("metadata", "metadata ref = \"ns#_Syntheticlist_tsmithy_dapi_hString\""; "metadata spells the regenerated ID")]
+#[test_case("metadata", r#"metadata "ns#_Syntheticlist_tsmithy_dapi_hString" = true"#; "metadata key spells the predicted Rust ID")]
+#[test_case("metadata", r#"metadata "ns#_Syntheticlist_tsmithy_dapi_hString$member" = true"#; "metadata key spells the predicted Rust member ID")]
+#[test_case("other", r#"namespace other
+service Api { version: "ns#_SyntheticListOf__String$member" }"#; "service version spells a member ID")]
+#[test_case("metadata", r#"metadata shapeClosures = [{id: "ns#API", includeBySelector: "list [id|name *= 'ListOf']"}]"#; "closure selects Java list name")]
+#[test_case("metadata", r#"metadata validators = [{name: "EmitEachSelector", severity: "DANGER",
+    message: "Unexpected list", configuration: {selector: "list [id|name *= 'smithy']"}}]"#; "validator matches Rust list name")]
+#[test_case("metadata", r#"metadata severityOverrides = [{id: "Service", namespace: "*", severity: "DANGER"}]"#; "severity overrides")]
+#[test_case("metadata", "metadata entry = \"ns#S\"\nnamespace other\n@metadata(key: \"entry\") string Entry"; "typed metadata")]
+#[test_case("other", r#"namespace other
+@trait(selector: "structure:test(> member > list [@: @{id|name} != Hidden])")
+structure checked {}
+apply ns#S @checked"#; "scoped selector on a Java list name")]
+#[test_case("other", r#"namespace other
+@trait @traitValidators("CheckList": {selector: "> member > list [id|name *= 'smithy']"})
+structure checked {}
+apply ns#S @checked"#; "trait validator matches Rust list name")]
+#[test_case("other", r#"namespace other
+@examples([{title: "Read", input: {ref: "ns#S"}}])
+operation Read { input: Request }
+structure Request { @idRef(selector: "structure:not(> member > list [id|name *= 'smithy'])") ref: String }"#; "example idRef excludes Rust list name")]
+#[test_case("other", "namespace other\nstructure T { x: ns#_SyntheticListOf__String }"; "foreign member")]
+fn retains_all_uses_of_a_referenced_collection(name: &str, reference: &str) {
+    let source = "namespace ns\n@synthetic list _SyntheticListOf__String { member: String }\nstructure S { x: _SyntheticListOf__String }";
+    let model = load_idl(
+        &[
+            ("ns".into(), source.into()),
+            (name.into(), reference.into()),
+        ],
+        Origin::Input,
+    );
+    assert!(check_native_idl(&model, "ns.smithy").contains("x: ns#_SyntheticListOf__String"));
+}
+
+#[test]
+fn keeps_inherited_indexes_as_applications() {
+    let model = from_json_ast(include_str!("../../fixtures/protocol-index/elided.json")).unwrap();
+    let api = check_native_idl(&model, "example.smithy");
+    assert!(api.contains("apply example#ReadInput$id @smithy.protocols#idx(1)"));
+    assert!(api.contains("1. title: smithy.api#String"));
+    assert_eq!(api.matches("@smithy.protocols#idx").count(), 1);
+}
+
 #[test_case(false; "bare major last")]
 #[test_case(true; "bare major first")]
 fn many_mixed_version_consumers_share_nested_collections(reverse: bool) {
@@ -643,7 +1072,7 @@ fn live_mixin_exchange(fixture: &str, json: bool) {
         output = match output.origin {
             Origin::Java if json => Output::from_model(&from_json_ast(&output.json).unwrap()),
             Origin::Java => Output::from_model(&load_idl(&output.idl, Origin::Java)),
-            Origin::Rust => {
+            Origin::Rust(_) => {
                 let files = if json {
                     vec![("model.json".into(), output.json)]
                 } else {
@@ -710,6 +1139,19 @@ fn live_interchange() {
 #[test_case(Fixture::Mixed, true, true, true; "mixed reversed java json")]
 #[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
 fn live_round_trip(fixture: Fixture, reverse: bool, start_java: bool, json: bool) {
+    round_trip(fixture, reverse, start_java, json, Version::V2_0);
+}
+
+#[test_case(false, false; "Rust first")]
+#[test_case(true, false; "Rust first reversed")]
+#[test_case(false, true; "Java first")]
+#[test_case(true, true; "Java first reversed")]
+#[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
+fn live_mixed_idl_21(reverse: bool, start_java: bool) {
+    round_trip(Fixture::Mixed, reverse, start_java, false, Version::V2_1);
+}
+
+fn round_trip(fixture: Fixture, reverse: bool, start_java: bool, json: bool, version: Version) {
     let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap());
     let mut files = fixture.inputs(reverse);
     let mut origin = Origin::Input;
@@ -720,7 +1162,9 @@ fn live_round_trip(fixture: Fixture, reverse: bool, start_java: bool, json: bool
     for hop in 0..4 + usize::from(authored) {
         let use_java = (hop % 2 == 0) == start_java;
         let output = if use_java {
-            let path = work.join(format!("{fixture:?}-{reverse}-{start_java}-{json}-{hop}"));
+            let path = work.join(format!(
+                "{fixture:?}-{reverse}-{start_java}-{json}-{version:?}-{hop}"
+            ));
             Output::read(&java(&path, &files))
         } else {
             let model = if hop > 0 && json {
@@ -728,7 +1172,7 @@ fn live_round_trip(fixture: Fixture, reverse: bool, start_java: bool, json: bool
             } else {
                 load_idl(&files, origin)
             };
-            Output::from_model(&model)
+            Output::with_version(&model, version)
         };
         match fixture {
             Fixture::Weather => output.verify(EXPECTED),

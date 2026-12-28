@@ -1553,7 +1553,7 @@ fn recursion_cannot_cross_a_target_with_unproven_visibility(reverse: bool) {
     let control = assemble_with_diagnostics(&files[..3]);
     assert_eq!(
         control.diagnostics[0].kind,
-        Kind::UnknownTarget("b#T".into())
+        Kind::PrivateTarget("b#T".into())
     );
     if reverse {
         files.reverse();
@@ -1562,7 +1562,7 @@ fn recursion_cannot_cross_a_target_with_unproven_visibility(reverse: bool) {
     let [privacy, conflict] = report.diagnostics.as_slice() else {
         panic!("{report:?}");
     };
-    assert_eq!(privacy.kind, Kind::UnknownTarget("b#T".into()));
+    assert_eq!(privacy.kind, Kind::PrivateTarget("b#T".into()));
     assert_eq!(privacy.primary.source, "consumer");
     assert_eq!(conflict.kind, Kind::IncompatibleShape("b#P".into()));
 }
@@ -2629,8 +2629,8 @@ fn partial_witness_io(reverse: bool, extra: &str) {
         expected.push(Kind::ReusedOperationIo("a#I".into()));
     }
     expected.extend([
-        Kind::UnknownTarget("b#T".into()),
-        Kind::UnknownTarget("b#T".into()),
+        Kind::PrivateTarget("b#T".into()),
+        Kind::PrivateTarget("b#T".into()),
         Kind::IncompatibleShape("b#P".into()),
     ]);
     assert!(
@@ -3096,11 +3096,7 @@ fn rejected_elision_identity(reverse: bool, distinct: bool) {
     let report = assemble_with_diagnostics(&files);
     let mut expected = vec![
         Kind::PrivateTarget("b#Key".into()),
-        if distinct {
-            Kind::PrivateTarget("c#Key".into())
-        } else {
-            Kind::UnknownTarget("b#Key".into())
-        },
+        Kind::PrivateTarget(if distinct { "c#Key" } else { "b#Key" }.into()),
     ];
     if reverse {
         expected.reverse();
@@ -3139,7 +3135,7 @@ fn private_inherited_operation_error_identity(reverse: bool, target: &str) {
     }
     let report = assemble_with_diagnostics(&files);
     let mut expected = vec![
-        Kind::UnknownTarget(format!("b#{target}")),
+        Kind::PrivateTarget(format!("b#{target}")),
         Kind::PrivateInheritedOperationError {
             operation: "a#S".into(),
             target: "b#E".into(),
@@ -3179,7 +3175,7 @@ fn rejected_inherited_elision_identity(reverse: bool, target: &str) {
     }
     let report = assemble_with_diagnostics(&files);
     let mut expected = vec![
-        Kind::UnknownTarget(format!("b#{target}")),
+        Kind::PrivateTarget(format!("b#{target}")),
         Kind::PrivateTarget("b#Key".into()),
         Kind::PrivateInheritedTarget {
             member: "example#S$id".into(),
@@ -3547,7 +3543,7 @@ fn combines_independent_resource_files(reverse: bool, service: bool) {
 #[test_case("structure S with [data#Hidden] {}", &Kind::PrivateMixin("data#Hidden".into()), "data#Hidden"; "private parent")]
 #[test_case("structure S for data#R {$id}", &Kind::PrivateResource("data#R".into()), "data#R"; "private resource")]
 #[test_case("structure S with [data#Fields] {$id}", &Kind::PrivateTarget("data#Key".into()), "$id"; "private inherited target")]
-#[test_case("structure S {id: data#Key}", &Kind::UnknownTarget("data#Key".into()), "data#Key"; "private explicit target")]
+#[test_case("structure S {id: data#Key}", &Kind::PrivateTarget("data#Key".into()), "data#Key"; "private explicit target")]
 fn checks_visibility_on_repeated_bindings(body: &str, expected: &Kind, token: &str) {
     let data = parse_document("namespace data\n@private string Key\n@mixin structure Fields {id: Key}\n@private @mixin structure Hidden {}\n@private resource R {identifiers: {id: Key}}").unwrap();
     let first = parse_document(&format!("{HEADER}structure S {{}}")).unwrap();
