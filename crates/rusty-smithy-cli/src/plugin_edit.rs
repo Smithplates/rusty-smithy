@@ -245,6 +245,10 @@ fn destination(inputs: &[PathBuf], requested: Option<&Path>) -> Result<usize, St
         ([_], None) => Ok(0),
         (_, None) => Err("--edit-config FILE is required with layered build configurations".into()),
         (_, Some(path)) => {
+            let spelling = path.as_os_str().as_encoded_bytes();
+            if spelling.ends_with(b"/") || spelling.ends_with(b"/.") || path.file_name().is_none() {
+                return Err("--edit-config requires a config filename".into());
+            }
             let path = absolute(path)?;
             for (index, input) in inputs.iter().enumerate() {
                 if absolute(input)? == path {

@@ -62,6 +62,21 @@ fn digest(output: &Output) -> &str {
     digest
 }
 
+#[test_case("smithy-build.json/", false; "trailing slash")]
+#[test_case("smithy-build.json/.", false; "trailing dot component")]
+#[test_case("./smithy-build.json", true; "leading dot component")]
+fn edit_config_requires_a_filename(path: &str, valid: bool) {
+    let project = Project::new(&["report"]);
+    fs::write(project.root.join(CONFIG), BASE).unwrap();
+    let args = ["add", COORDINATE, "--edit-config", path];
+    let preview = edit(&project, &[CONFIG], &args);
+    if valid {
+        success(&preview);
+    } else {
+        failure(&preview, "--edit-config requires a config filename");
+    }
+}
+
 #[test]
 fn layered_edits_preserve_text_and_modes_and_do_not_execute() {
     let project = Project::new(&["report"]);
