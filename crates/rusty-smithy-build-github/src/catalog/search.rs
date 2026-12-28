@@ -40,6 +40,12 @@ pub struct SearchRelease {
 }
 
 impl SearchRelease {
+    /// Whether this release's declared minimum CLI version permits this build.
+    #[must_use]
+    pub fn is_cli_compatible(&self) -> bool {
+        crate::manifest::is_cli_compatible(self.minimum_cli_version.as_deref())
+    }
+
     fn validate(&self) -> Result<(), String> {
         rusty_smithy_build_config::validate_github_coordinate(&self.repository, &self.tag)?;
         if self.repository_id == 0

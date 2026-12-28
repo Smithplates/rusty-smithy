@@ -908,8 +908,12 @@ dependencies = [
  "clap",
  "mimalloc",
  "rusty-smithy-build",
+ "rusty-smithy-build-config",
+ "rusty-smithy-build-github",
  "rusty-smithy-build-jvm",
+ "serde",
  "serde_json",
+ "sha1",
  "tempfile",
  "test-case",
 ]

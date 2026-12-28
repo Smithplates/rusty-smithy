@@ -108,6 +108,13 @@ fn is_version(s: &str) -> bool {
             .all(|part| is_decimal(part) && (part == "0" || !part.starts_with('0')))
 }
 
+pub(crate) fn is_cli_compatible(minimum_version: Option<&str>) -> bool {
+    fn parts(version: &str) -> impl Iterator<Item = (usize, &str)> {
+        version.split('.').map(|part| (part.len(), part))
+    }
+    minimum_version.is_none_or(|min| parts(min).le(parts(env!("CARGO_PKG_VERSION"))))
+}
+
 fn is_documentation(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("https://") else {
         return false;
@@ -207,6 +214,12 @@ impl Plugin {
 }
 
 impl Manifest {
+    /// Whether this release's declared minimum CLI version permits this build.
+    #[must_use]
+    pub fn is_cli_compatible(&self) -> bool {
+        is_cli_compatible(self.minimum_cli_version.as_deref())
+    }
+
     pub(crate) fn parse(raw: &[u8]) -> Result<Self, String> {
         json::document(raw, MAX_METADATA)
     }
@@ -293,16 +306,7 @@ impl Manifest {
         host: &str,
         declared: &[Dependency],
     ) -> Result<BTreeSet<&str>, String> {
-        let parts = |s: &str| {
-            s.split('.')
-                .map(|p| (p.len(), p.to_owned()))
-                .collect::<Vec<_>>()
-        };
-        if self
-            .minimum_cli_version
-            .as_ref()
-            .is_some_and(|min| parts(min) > parts(env!("CARGO_PKG_VERSION")))
-        {
+        if !self.is_cli_compatible() {
             return Err("release requires a newer CLI".into());
         }
         for dep in self.dependencies.iter().flatten() {

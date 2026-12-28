@@ -1,4 +1,7 @@
 //! Command-line entry point for Smithy builds.
+mod github;
+mod plugin;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -15,6 +18,9 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 struct Cli {
     #[command(flatten)]
     diagnostics: Diagnostics,
+    /// Override the user cache directory.
+    #[arg(long, global = true, value_name = "DIR")]
+    cache_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Action,
 }
@@ -50,6 +56,8 @@ impl Diagnostics {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Browse registry metadata without running a build.
+    Plugin(plugin::Discovery),
     /// Assemble and validate without executing plugins.
     Validate(Inputs),
     /// Build projections. Only use trusted configuration: plugins can run commands.
@@ -97,8 +105,16 @@ impl Inputs {
     }
 }
 
-fn run(action: Action, logging: JavaLogging) -> Result<Vec<String>, String> {
+fn run(
+    action: Action,
+    logging: JavaLogging,
+    cache_dir: Option<&std::path::Path>,
+) -> Result<Vec<String>, String> {
     match action {
+        Action::Plugin(discovery) => {
+            discovery.run(cache_dir)?;
+            Ok(Vec::new())
+        }
         Action::Validate(inputs) => SmithyBuild::new(inputs.load()?)
             .validate()
             .map(|(_, warnings)| warnings),
@@ -149,17 +165,17 @@ fn main() -> ExitCode {
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     let (_, action_matches) = matches.subcommand().expect("CLI requires a subcommand");
-    let inputs = match &cli.command {
-        Action::Validate(inputs) | Action::Build { inputs, .. } => inputs,
+    let diagnostics = match &cli.command {
+        Action::Validate(inputs) | Action::Build { inputs, .. } => Some(&inputs.diagnostics),
+        Action::Plugin(_) => None,
     };
     // Argument indices are local to each command; subcommand flags are later.
-    let logging = inputs
-        .diagnostics
-        .logging(action_matches)
+    let logging = diagnostics
+        .and_then(|diagnostics| diagnostics.logging(action_matches))
         .or_else(|| cli.diagnostics.logging(&matches))
         .unwrap_or(JavaLogging::SmithyDefault);
-    let quiet = cli.diagnostics.quiet || inputs.diagnostics.quiet;
-    match run(cli.command, logging) {
+    let quiet = cli.diagnostics.quiet || diagnostics.is_some_and(|diagnostics| diagnostics.quiet);
+    match run(cli.command, logging, cli.cache_dir.as_deref()) {
         Ok(warnings) => {
             if !quiet {
                 for warning in warnings {
