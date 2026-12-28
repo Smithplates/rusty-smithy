@@ -8,8 +8,11 @@ use serde_json::Value;
 
 use crate::{
     FileManifest, ProjectionConfig, ProjectionValidation, ProjectionValidator, Snapshot,
-    loader::Loaded, manifest::check_name,
+    check_output_directory_path, check_output_name_collisions, is_portable_output_name,
+    loader::Loaded, manifest::check_name, output_name_key,
 };
+
+const SHARED_ARTIFACT: &str = "shared";
 
 /// Optional execution constraints, using full plugin IDs including aliases.
 #[derive(Debug, Default)]
@@ -36,6 +39,14 @@ pub trait SmithyBuildPlugin {
     /// Untransformed projections may then omit loading the catalog.
     fn requires_prelude(&self, _settings: &Value) -> bool {
         true
+    }
+    /// Require portable artifact and projection directory names before execution.
+    ///
+    /// Reject conflicts with selected siblings and existing projection directories
+    /// after ignoring case and trailing dots and spaces.
+    /// This also reserves `shared` (in any ASCII case) for the shared manifest.
+    fn requires_portable_output_names(&self) -> bool {
+        false
     }
     /// Process one validated projection.
     ///
@@ -292,6 +303,64 @@ fn ordered<'a>(
     Ok(result)
 }
 
+pub(super) fn check_output_names<'a>(
+    output: &Path,
+    plans: impl IntoIterator<Item = (&'a str, &'a [Invocation<'a>])>,
+) -> Result<(), String> {
+    let mut projections = BTreeMap::new();
+    for (projection, plugins) in plans {
+        let mut artifacts = BTreeMap::new();
+        let mut portable_projection = false;
+        for invocation in plugins {
+            let artifact = invocation.artifact.as_str();
+            let portable = invocation.plugin.requires_portable_output_names();
+            portable_projection |= portable;
+            if portable && artifact.eq_ignore_ascii_case(SHARED_ARTIFACT) {
+                return Err(format!(
+                    "projection {projection}: artifact `{artifact}` conflicts with reserved shared output"
+                ));
+            }
+            check_output_name(&mut artifacts, artifact, portable, "artifact")
+                .map_err(|error| format!("projection {projection}: {error}"))?;
+        }
+        check_output_name(
+            &mut projections,
+            projection,
+            portable_projection,
+            "projection",
+        )?;
+    }
+    projections.retain(|_, (_, portable)| *portable);
+    if !projections.is_empty() {
+        let directory = check_output_directory_path(output).map_err(|e| e.to_string())?;
+        check_output_name_collisions(&directory, |key| {
+            projections.get(key).map(|&(name, _)| name)
+        })
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn check_output_name<'a>(
+    names: &mut BTreeMap<String, (&'a str, bool)>,
+    name: &'a str,
+    portable: bool,
+    kind: &str,
+) -> Result<(), String> {
+    if portable && !is_portable_output_name(name) {
+        return Err(format!("invalid {kind} name `{name}`"));
+    }
+    if let Some((previous, previous_portable)) =
+        names.insert(output_name_key(name), (name, portable))
+        && (portable || previous_portable)
+    {
+        return Err(format!(
+            "{kind} output name collision: `{name}` and `{previous}`"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Projection<'a> {
     pub invalid: Option<&'a (String, Value)>,
@@ -336,7 +405,7 @@ pub(super) fn execute(
             validation.error = validation.error.or(result.error);
         }
     }
-    let mut shared = FileManifest::new(output, name, "shared")?;
+    let mut shared = FileManifest::new(output, name, SHARED_ARTIFACT)?;
     let mut outputs = BTreeMap::new();
     let mut failures = Vec::new();
     // Keep the tree only for this execution, even in a long-lived session.
