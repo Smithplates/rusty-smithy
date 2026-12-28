@@ -13,8 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 FENCE = re.compile(r"^```([^\n]*)\n(.*?)^```[ \t]*$", re.MULTILINE | re.DOTALL)
 INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
 LINK = re.compile(
-    r"\]\([ \t]*(?:\n[ \t]*)?<?([^\s)>]+)"
-    r"|^ {0,3}\[([^\]\n]+)\]:[ \t]*(?:\n[ \t]*)?<?([^\s>]+)",
+    r"(?:\]\(|^ {0,3}\[([^\]\n]+)\]:)[ \t]*(?:\n[ \t]*)?"
+    r"(?:<([^>\n]*)>|((?!<)(?:[^\s()]|\([^\s()]*\))+))",
     re.MULTILINE,
 )
 REFERENCE = re.compile(r"\]\[([^\[\]\n]+)\]")
@@ -80,10 +80,10 @@ def check_links():
         definitions = set()
         text = INLINE_CODE.sub(blank_code, text)
         for match in LINK.finditer(text):
-            inline_url, name, destination = match.groups()
+            name, bracketed, bare = match.groups()
             if name:
                 definitions.add(label(name))
-            url = inline_url or destination
+            url = bracketed if bracketed is not None else bare
             if not valid(page, url):
                 number = text.count("\n", 0, match.start()) + 1
                 raise SystemExit(f"{page}:{number}: broken link: {url}")

@@ -27,6 +27,10 @@ CLI, runs the [first build](README.md#build-your-first-model) and
 and [embedded build](docs/embedded.md) tutorials in temporary projects.
 It checks relative Markdown links, including reference definitions,
 heading anchors and source line ranges, without contacting linked sites.
+Use inline links or explicit `[text][label]` references and `#`-style
+headings. Enclose destinations containing spaces or nested parentheses
+in angle brackets. The checker handles one level of parentheses in bare
+destinations.
 
 Keep each walkthrough's fenced blocks in execution order. The runner
 selects pages and requires the listed fence languages. For each Rust
