@@ -162,8 +162,12 @@ impl<T: Serialize + DeserializeOwned> Lock<T> {
         let dir = directory(project, false)?;
         dir.lock_shared()?;
         let _lock = UnlockOnDrop(&dir);
-        require_no_edit(&dir)?;
-        Self::decode(&read_bytes(&anchored(&dir).join(NAME))?)
+        Self::load_guarded(&dir)
+    }
+
+    pub(super) fn load_guarded(dir: &std::fs::File) -> io::Result<Self> {
+        require_no_edit(dir)?;
+        Self::decode(&read_bytes(&anchored(dir).join(NAME))?)
     }
 }
 

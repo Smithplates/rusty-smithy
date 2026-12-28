@@ -56,7 +56,13 @@ pub(crate) enum ResolutionMode {
 }
 
 pub(crate) fn load_lock(project: &Path) -> Result<Option<ReleaseLock>, String> {
-    match ReleaseLock::load(project) {
+    optional_lock(ReleaseLock::load(project))
+}
+
+pub(crate) fn optional_lock(
+    result: std::io::Result<ReleaseLock>,
+) -> Result<Option<ReleaseLock>, String> {
+    match result {
         Ok(lock) => Ok(Some(lock)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("rusty-smithy.lock: {error}")),

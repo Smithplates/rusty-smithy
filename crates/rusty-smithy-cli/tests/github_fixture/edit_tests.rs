@@ -149,6 +149,20 @@ fn layered_edits_preserve_text_and_modes_and_do_not_execute() {
 }
 
 #[test]
+fn locked_fetch_reports_a_missing_lock_before_reading_invalid_config() {
+    let project = Project::new(&["report"]);
+    fs::write(project.root.join(CONFIG), "invalid").unwrap();
+    failure(
+        &project.run("fetch", &["--locked"]),
+        &format!(
+            "missing {}: run rusty-smithy fetch first",
+            project.root.join(LOCK).display()
+        ),
+    );
+    assert!(!project.root.join(LOCK).exists());
+}
+
+#[test]
 fn approved_edit_and_fetch_update_share_the_project_lock() {
     let mut project = Project::new(&["report"]);
     project.config["projections"]["public"]["plugins"] = serde_json::json!({"sources::inputs": {}});

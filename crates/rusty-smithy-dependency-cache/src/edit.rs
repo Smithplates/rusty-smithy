@@ -45,7 +45,33 @@ pub fn with_config_sources<'a, T>(
     paths: &'a [PathBuf],
     consume: impl FnOnce(&mut dyn Iterator<Item = (&'a Path, io::Result<String>)>) -> Result<T, String>,
 ) -> Result<T, String> {
-    ConfigSources::resolve(paths).with_sources(consume)
+    ConfigSources::resolve(paths).with_sources(|_, sources| consume(sources))
+}
+
+impl<T: Serialize + DeserializeOwned> Lock<T> {
+    /// Read the project lock and consume ordered config sources under one set
+    /// of shared directory locks, including the project even for streamed input.
+    /// The callback must not reacquire these locks.
+    ///
+    /// # Errors
+    /// Fails on directory locking or callback errors. The callback receives the
+    /// result of the lock read (including a missing lock) before reading sources.
+    pub fn load_with_config_sources<'a, R>(
+        project: &Path,
+        paths: &'a [PathBuf],
+        consume: impl FnOnce(
+            io::Result<Self>,
+            &mut dyn Iterator<Item = (&'a Path, io::Result<String>)>,
+        ) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let mut configs = ConfigSources::resolve(paths);
+        let project = directory(project, false)
+            .and_then(|dir| remember_directory(dir, &mut configs.directories));
+        configs.with_sources(|directories, sources| {
+            let previous = project.and_then(|id| Self::load_guarded(&directories[&id]));
+            consume(previous, sources)
+        })
+    }
 }
 
 struct ConfigSources<'a> {
@@ -85,6 +111,7 @@ impl<'a> ConfigSources<'a> {
     fn with_sources<T>(
         self,
         consume: impl FnOnce(
+            &BTreeMap<Identity, File>,
             &mut dyn Iterator<Item = (&'a Path, io::Result<String>)>,
         ) -> Result<T, String>,
     ) -> Result<T, String> {
@@ -94,12 +121,13 @@ impl<'a> ConfigSources<'a> {
         } = self;
         let _locks =
             lock_directories(directories.values(), false).map_err(|error| error.to_string())?;
-        consume(&mut sources.into_iter().map(|(path, source)| {
+        let mut sources = sources.into_iter().map(|(path, source)| {
             (
                 path,
                 source.and_then(|source| Self::read_source(&directories, path, &source)),
             )
-        }))
+        });
+        consume(&directories, &mut sources)
     }
 
     fn read_source(
@@ -233,12 +261,19 @@ fn remember_config_parent(
     name: &OsStr,
     directories: &mut BTreeMap<Identity, File>,
 ) -> io::Result<Target> {
-    let directory = Identity::from(&parent.metadata()?);
-    let _ = directories.entry(directory).or_insert(parent);
     Ok(Target {
-        directory,
+        directory: remember_directory(parent, directories)?,
         name: name.into(),
     })
+}
+
+fn remember_directory(
+    dir: File,
+    directories: &mut BTreeMap<Identity, File>,
+) -> io::Result<Identity> {
+    let id = Identity::from(&dir.metadata()?);
+    let _ = directories.entry(id).or_insert(dir);
+    Ok(id)
 }
 
 fn lock_directories<'a>(

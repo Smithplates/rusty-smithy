@@ -8,7 +8,9 @@ use rusty_smithy_build_github::Transport;
 use rusty_smithy_build_jvm::JavaLogging;
 
 use crate::release_imports::{self, ReleaseImports};
-use crate::release_lock::{ReleaseLock, ReleaseStore, ResolutionMode, empty_lock, load_lock};
+use crate::release_lock::{
+    ReleaseLock, ReleaseStore, ResolutionMode, empty_lock, load_lock, optional_lock,
+};
 use crate::{BuildInput, BuildPolicy, ConfigInput, HOST, approval, github};
 
 #[derive(Args)]
@@ -62,12 +64,14 @@ fn project_directory(input: &ConfigInput) -> Result<PathBuf, String> {
 }
 
 fn require_lock(project: &Path) -> Result<ReleaseLock, String> {
-    load_lock(project)?.ok_or_else(|| {
-        format!(
-            "missing {}: run rusty-smithy fetch first",
-            project.join("rusty-smithy.lock").display()
-        )
-    })
+    load_lock(project)?.ok_or_else(|| missing_lock(project))
+}
+
+fn missing_lock(project: &Path) -> String {
+    format!(
+        "missing {}: run rusty-smithy fetch first",
+        project.join("rusty-smithy.lock").display()
+    )
 }
 
 fn configuration_roots(input: &ConfigInput) -> Result<Vec<PathBuf>, String> {
@@ -139,14 +143,17 @@ pub(crate) fn fetch(
     offline: bool,
 ) -> Result<(), String> {
     let project = project_directory(input)?;
-    // Capture the CAS baseline before reading config: an intervening edit must
-    // not let fetch replace its new lock using older config.
-    let previous = if locked {
-        Some(require_lock(&project)?)
-    } else {
-        load_lock(&project)?
-    };
-    let (_, requests) = input.load()?;
+    // An add followed by a removal can restore the original lock bytes.
+    // Capture the CAS baseline and its config together before resolution.
+    let (previous, requests) =
+        ReleaseLock::load_with_config_sources(&project, &input.config, |result, sources| {
+            let previous = optional_lock(result)?;
+            if locked && previous.is_none() {
+                return Err(missing_lock(&project));
+            }
+            let (_, requests) = BuildConfig::merge_request_sources(sources)?;
+            Ok((previous, requests))
+        })?;
     let replay = if update { None } else { previous.as_ref() };
     let next = if requests.github.dependencies.is_empty() {
         empty_lock()

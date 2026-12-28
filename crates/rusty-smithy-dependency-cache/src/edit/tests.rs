@@ -75,7 +75,7 @@ fn config_read_holds_shared_locks_on_link_and_target_directories() {
     let target_dir = directory(target.path(), false).unwrap();
     let paths = [alias];
     ConfigSources::resolve(&paths)
-        .with_sources(|sources| {
+        .with_sources(|_, sources| {
             assert!(alias_dir.try_lock().is_err());
             assert!(target_dir.try_lock().is_err());
             alias_dir.try_lock_shared().unwrap();
@@ -86,6 +86,50 @@ fn config_read_holds_shared_locks_on_link_and_target_directories() {
         .unwrap();
     alias_dir.try_lock().unwrap();
     target_dir.try_lock().unwrap();
+}
+
+#[test]
+fn fetch_holds_project_and_layer_locks_together_before_removal() {
+    let root = tempdir().unwrap();
+    let layer = tempdir().unwrap();
+    let paths = [root.path().join("base"), layer.path().join("config")];
+    fs::write(&paths[0], "").unwrap();
+    fs::write(&paths[1], "").unwrap();
+    let empty = Lock::<u8> {
+        schema_version: 1,
+        packages: std::collections::BTreeMap::new(),
+    };
+    empty.write(root.path(), None).unwrap();
+    let added = lock(2);
+    EditSnapshot::read(&paths)
+        .unwrap()
+        .publish(1, b"added", &added, || Ok(()))
+        .unwrap();
+    let removal = EditSnapshot::read(&paths).unwrap();
+
+    // A stream does not contribute its parent to the config directory locks.
+    let stream = root.path().join("stream");
+    symlink("/dev/null", &stream).unwrap();
+    let inputs = [stream, paths[1].clone()];
+    let project_dir = directory(root.path(), false).unwrap();
+    let layer_dir = directory(layer.path(), false).unwrap();
+    let previous = Lock::load_with_config_sources(root.path(), &inputs, |previous, sources| {
+        let previous = previous.unwrap();
+        assert_eq!(previous, added);
+        assert!(project_dir.try_lock().is_err());
+        assert!(layer_dir.try_lock().is_err());
+        assert_eq!(sources.next().unwrap().1.unwrap(), "");
+        assert_eq!(sources.next().unwrap().1.unwrap(), "added");
+        Ok(previous)
+    })
+    .unwrap();
+
+    removal.publish(1, b"", &empty, || Ok(())).unwrap();
+    let error = added
+        .write_or_require_locked(root.path(), Some(&previous))
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    empty.require_locked(root.path()).unwrap();
 }
 
 #[test]
@@ -106,7 +150,7 @@ fn config_read_keeps_the_resolved_target_when_a_symlink_changes() {
     symlink(&pending_config, &paths[0]).unwrap();
 
     sources
-        .with_sources(|sources| {
+        .with_sources(|_, sources| {
             assert_eq!(sources.next().unwrap().1.unwrap(), "committed");
             Ok(())
         })
@@ -146,7 +190,7 @@ fn config_read_rejects_a_retargeted_stream() {
     fs::remove_file(&paths[0]).unwrap();
     symlink("/dev/null", &paths[0]).unwrap();
     let error = sources
-        .with_sources(|sources| Ok(sources.next().unwrap().1.unwrap_err()))
+        .with_sources(|_, sources| Ok(sources.next().unwrap().1.unwrap_err()))
         .unwrap();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 }
@@ -218,7 +262,7 @@ fn config_read_locks_a_symlinked_parent_below_a_search_only_ancestor() {
     let paths = [alias.join("config")];
     let original = root.path().metadata().unwrap().permissions();
     fs::set_permissions(root.path(), Permissions::from_mode(0o100)).unwrap();
-    let result = ConfigSources::resolve(&paths).with_sources(|sources| {
+    let result = ConfigSources::resolve(&paths).with_sources(|_, sources| {
         assert!(dir.try_lock().is_err());
         Ok(sources.next().unwrap().1)
     });
