@@ -352,6 +352,20 @@ fn rejects_changed_release(path: &str, pointer: &str, value: Value, error: &str)
     assert!(fixture.downloads.borrow().iter().all(|s| s == META));
 }
 
+#[test_case("checK-linux"; "ASCII uppercase K")]
+#[test_case("chec\u{212A}-linux"; "Unicode Kelvin sign")]
+fn rejects_duplicate_unadvertised_asset_names(alias: &str) {
+    let mut fixture = Fixture::new();
+    fixture
+        .files()
+        .extend([row("check-linux", 304, 1), row(alias, 305, 1)]);
+    assert_eq!(
+        resolve(&fixture, REQUEST).unwrap_err(),
+        "ambiguous release asset name"
+    );
+    assert!(fixture.downloads.borrow().is_empty());
+}
+
 #[test_case("url", json!(format!("{ROOT}/releases/assets/303")), "asset URL"; "wrong canonical URL")]
 #[test_case("size", json!(20), "inconsistent release inventory"; "size mismatch")]
 #[test_case("state", json!("starter"), "inconsistent release inventory"; "state mismatch")]

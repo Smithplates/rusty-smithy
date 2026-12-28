@@ -266,7 +266,7 @@ fn inventory(
             if !ids.insert(upload.id) {
                 return Err("duplicate GitHub asset ID".into());
             }
-            let key = upload.name.to_ascii_lowercase();
+            let key = upload.name.to_lowercase();
             if uploads.insert(key, upload).is_some() {
                 return Err("ambiguous release asset name".into());
             }
@@ -344,7 +344,7 @@ fn snapshot(
             return Err("inconsistent release inventory".into());
         }
         uploads
-            .get_mut(&embedded.name.to_ascii_lowercase())
+            .get_mut(&embedded.name.to_lowercase())
             .ok_or("inconsistent release inventory")?
             .reconcile(embedded)?;
     }
@@ -432,7 +432,7 @@ pub fn resolve(
     for (name, sha) in manifest.advertised(&source.repository)? {
         let upload = source
             .uploads
-            .get(&name.to_ascii_lowercase())
+            .get(&name.to_lowercase())
             .ok_or_else(|| format!("missing asset: {name}"))?;
         assets.push(upload.evidence(&source.repository, name, sha)?);
     }
