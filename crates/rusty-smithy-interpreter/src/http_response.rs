@@ -44,9 +44,12 @@ impl fmt::Display for HttpResponseCodeEvent {
 
 impl Model {
     /// Check effective HTTP bindings after trait validation and [`Self::validate_event_rules`].
-    /// Suppressed events are omitted.
+    /// Suppressed events and findings in the exact `smithy.api` namespace are omitted.
     pub fn http_response_code_events(&self) -> impl Iterator<Item = HttpResponseCodeEvent> {
         self.traits.iter().filter_map(|(target, traits)| {
+            if target.starts_with("smithy.api#") {
+                return None;
+            }
             let (trait_id, message) = if let Some(Value::Object(http)) = traits.get(HTTP) {
                 // An omitted code defaults to 200.
                 let code = status_code(http.get("code")?)?;

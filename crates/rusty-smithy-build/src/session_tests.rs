@@ -184,6 +184,20 @@ operation Read { output := { data: String } }
     assert_eq!(events[0]["message"] == "provider detail", provider);
 }
 
+fn build_without_suppressions(root: &Path, source: PathBuf) -> SmithyBuild {
+    let mut settings = config(root, source);
+    settings
+        .projections
+        .get_mut("source")
+        .unwrap()
+        .transforms
+        .push(TransformConfig {
+            name: "excludeTraits".into(),
+            args: json!({"traits":["suppress"]}),
+        });
+    SmithyBuild::new(settings)
+}
+
 #[test_case::test_case(true; "source rejects redirect")]
 #[test_case::test_case(false; "projection removes suppression")]
 fn blocks_http_response_danger(at_source: bool) {
@@ -206,17 +220,7 @@ operation Read {{}}
         ),
     )
     .unwrap();
-    let mut settings = config(dir.path(), source);
-    settings
-        .projections
-        .get_mut("source")
-        .unwrap()
-        .transforms
-        .push(TransformConfig {
-            name: "excludeTraits".into(),
-            args: json!({"traits":["suppress"]}),
-        });
-    let mut build = SmithyBuild::new(settings);
+    let mut build = build_without_suppressions(dir.path(), source);
     build.register_projection_validator(|ast, _| {
         assert!(ast.contains("example#Read"));
         Ok(crate::ProjectionValidation::default())
@@ -231,6 +235,42 @@ operation Read {{}}
     let error = build.build().unwrap_err();
     assert!(error.contains(expected), "{error}");
     assert!(!dir.path().join("out/source/model/model.json").exists());
+}
+
+#[test_case::test_case("smithy.api", true; "exact prelude namespace")]
+#[test_case::test_case("smithy.api.something", false; "nested namespace")]
+fn http_response_namespace(namespace: &str, filtered: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("model.smithy");
+    fs::write(
+        &source,
+        format!(
+            r#"$version: "2"
+namespace {namespace}
+@http(method: "POST", uri: "/", code: 302) operation Read {{}}
+@suppress(["HttpResponseCodeSemantics"])
+@error("client") @httpError(500) structure Bad {{}}
+"#
+        ),
+    )
+    .unwrap();
+    let build = build_without_suppressions(dir.path(), source);
+    if filtered {
+        assert!(build.validate().unwrap().1.is_empty());
+        let result = build.build().unwrap();
+        assert!(result.warnings.is_empty());
+        let model = built_model(&result);
+        let traits = &model["shapes"]["smithy.api#Bad"]["traits"];
+        assert_eq!(traits["smithy.api#httpError"], 500);
+        assert!(traits.get("smithy.api#suppress").is_none());
+    } else {
+        assert!(
+            build
+                .validate()
+                .unwrap_err()
+                .contains("HttpResponseCodeSemantics on smithy.api.something#Read")
+        );
+    }
 }
 
 #[test_case::test_case(|_| {}, "union example#Bad", true; "empty union leaves redirect visible")]
