@@ -436,6 +436,63 @@ fn unresolved_trait_schema_error(body: &str, expected_target: &str, expected_tra
     );
 }
 
+#[test_case("", "@required(Missing) data: String", false; "required annotation")]
+#[test_case("", "@sensitive(Missing) data: String", false; "sensitive annotation")]
+#[test_case("@readonly(Missing)", "data: String", false; "readonly annotation")]
+#[test_case("", "@documentation(Missing) data: String", true; "documentation string")]
+#[test_case("", "data: Integer = Missing", false; "integer assignment")]
+#[test_case("", "@default(Missing) data: Integer", false; "explicit integer default")]
+#[test_case("", "@httpResponseCode status: Integer = Missing\ndata: String", false; "status default")]
+#[test_case("", "data: String = Missing", true; "string assignment")]
+fn unresolved_response_value(operation: &str, members: &str, warn: bool) {
+    let report = assemble(&format!(
+        r#"$version: "2"
+namespace example
+{operation} @http(method: "POST", uri: "/", code: 204)
+operation Read {{ output := {{ {members}
+}} }}
+"#
+    ));
+    assert!(report.model.is_none());
+    let [missing, rest @ ..] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        missing.kind,
+        DiagnosticKind::UnknownTraitValueTarget("example#Missing".into())
+    );
+    assert_eq!(rest.len(), usize::from(warn), "{rest:?}");
+    if let [warning] = rest {
+        assert_eq!(warning.severity(), Severity::Warning);
+        assert!(
+            matches!(&warning.kind, DiagnosticKind::HttpResponseCodeSemantics(event)
+            if event.target == "example#Read" && event.message.contains("204"))
+        );
+    }
+}
+
+#[test]
+fn unresolved_default_keeps_forbidden_target_error() {
+    let report = assemble(
+        r#"$version: "2"
+namespace example
+@default(Missing) @http(method: "POST", uri: "/", code: 302) operation Read {}
+"#,
+    );
+    assert!(report.model.is_none());
+    let [missing, invalid] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        missing.kind,
+        DiagnosticKind::UnknownTraitValueTarget("example#Missing".into())
+    );
+    assert_eq!(
+        invalid.kind,
+        DiagnosticKind::InvalidDefaultTarget("example#Read".into())
+    );
+}
+
 #[test_case("example", 302, None; "matching namespace")]
 #[test_case("*", 204, None; "wildcard precedes escalation")]
 #[test_case("example.other", 302, Some(Severity::Danger); "no namespace prefix match")]
