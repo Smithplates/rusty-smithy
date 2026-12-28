@@ -4,7 +4,9 @@ Read [AGENTS.md](AGENTS.md) for the contribution workflow and
 [DESIGN.md](DESIGN.md) for crate responsibilities.
 The [generation benchmarks](benchmark/README.md) compare OpenJDK, the GraalVM
 JVM, GraalVM Native Image and Rust. They include Smithplates HTTP client
-generation for Python, Rust and TypeScript.
+generation for Python, Rust and TypeScript. The Forgejo benchmark template
+is inactive. See [Forgejo setup and results index](benchmark/OPERATIONS.md)
+for rollout requirements and the status of #32.
 
 ## Checks
 
