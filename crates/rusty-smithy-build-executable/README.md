@@ -3,20 +3,21 @@
 Register one provider per base plugin ID. The caller resolves the release
 manifest, selects the host asset, verifies its bytes and obtains permission
 to run it. Keep the executable and its path stable throughout the build.
-Check for conflicting registrations first: `register_plugin` replaces an
-existing provider with the same name.
+Use `try_register_plugin` to reject conflicting registrations. The source
+label identifies the release in diagnostics.
 
 ```rust
 use rusty_smithy_build_executable::{ExecutableInput, ExecutablePlugin};
 
-build.register_plugin(ExecutablePlugin::new(ExecutableInput {
+let provider = ExecutablePlugin::new(ExecutableInput {
     name: "report".into(),
     protocol: "smithy-run-v1".into(),
     args: vec!["--config".into(), "{settings}".into(), "{output}".into()],
     before: vec![],
     after: vec!["inventory::public".into()],
     executable: verified_path,
-})?);
+})?;
+build.try_register_plugin("example/tools:v1", provider)?;
 ```
 
 Configure `report::client` and `report::server` in `plugins` to run the

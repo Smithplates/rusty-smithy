@@ -153,8 +153,13 @@ impl<'a> PluginContext<'a> {
     }
 }
 
+struct Registration {
+    source: String,
+    plugin: Box<dyn SmithyBuildPlugin>,
+}
+
 #[derive(Default)]
-pub(super) struct Registry(BTreeMap<String, Box<dyn SmithyBuildPlugin>>);
+pub(super) struct Registry(BTreeMap<String, Registration>);
 
 impl std::fmt::Debug for Registry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -176,8 +181,40 @@ impl Invocation<'_> {
 }
 
 impl Registry {
-    pub(super) fn register(&mut self, plugin: impl SmithyBuildPlugin + 'static) {
-        drop(self.0.insert(plugin.name().to_owned(), Box::new(plugin)));
+    pub(super) fn replace(&mut self, source: &str, plugin: impl SmithyBuildPlugin + 'static) {
+        let name = plugin.name().to_owned();
+        let entry = Registration {
+            source: source.to_owned(),
+            plugin: Box::new(plugin),
+        };
+        drop(self.0.insert(name, entry));
+    }
+
+    pub(super) fn try_register<S: Into<String>, P: SmithyBuildPlugin + 'static>(
+        &mut self,
+        plugins: impl IntoIterator<Item = (S, P)>,
+    ) -> Result<(), String> {
+        let mut pending = BTreeMap::new();
+        for (source, plugin) in plugins {
+            let source = source.into();
+            let name = plugin.name();
+            check_name(name).map_err(|e| format!("plugin from `{source}`: {e}"))?;
+            if let Some(previous) = self.0.get(name).or_else(|| pending.get(name)) {
+                return Err(format!(
+                    "duplicate plugin `{name}`: provided by `{}` and `{source}`",
+                    previous.source
+                ));
+            }
+            drop(pending.insert(
+                name.to_owned(),
+                Registration {
+                    source,
+                    plugin: Box::new(plugin),
+                },
+            ));
+        }
+        self.0.append(&mut pending);
+        Ok(())
     }
 
     pub(super) fn resolve(
@@ -196,7 +233,7 @@ impl Registry {
             if !artifacts.insert(artifact.to_owned()) {
                 return Err(format!("multiple plugins use artifact `{artifact}`"));
             }
-            let Some(plugin) = self.0.get(name) else {
+            let Some(Registration { plugin, .. }) = self.0.get(name) else {
                 let message = format!("unknown plugin `{id}`");
                 if ignore_missing {
                     warnings.push(message);
@@ -423,5 +460,158 @@ pub(super) fn execute(
         Ok(outputs)
     } else {
         Err(failures.join("\n"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BuildConfig, SmithyBuild};
+    use serde_json::json;
+    use test_case::test_case;
+
+    struct Probe(&'static str);
+
+    impl SmithyBuildPlugin for Probe {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+
+        fn order(&self) -> PluginOrder<'_> {
+            if self.0 == "middle" {
+                PluginOrder {
+                    after: vec!["probe::z"],
+                    before: vec!["probe::a"],
+                }
+            } else {
+                PluginOrder::default()
+            }
+        }
+
+        fn execute(&self, context: &mut PluginContext<'_>) -> Result<(), String> {
+            let message = context.settings["message"].as_str().unwrap();
+            context.warn(message);
+            context.manifest.write("result", message)
+        }
+    }
+
+    #[test_case("embedded", "executable"; "embedded first")]
+    #[test_case("executable", "embedded"; "executable first")]
+    fn conflict_preserves_original_and_discards_batch(first: &str, second: &str) {
+        let mut build = SmithyBuild::new(BuildConfig::default());
+        build.try_register_plugin(first, Probe("probe")).unwrap();
+        let error = build
+            .try_register_plugins([(second, Probe("other")), (second, Probe("probe"))])
+            .unwrap_err();
+        assert_eq!(
+            error,
+            format!("duplicate plugin `probe`: provided by `{first}` and `{second}`")
+        );
+        build.try_register_plugin(first, Probe("other")).unwrap();
+        assert_eq!(
+            build
+                .try_register_plugin(second, Probe("probe"))
+                .unwrap_err(),
+            error
+        );
+    }
+
+    #[test_case("probe", "duplicate plugin `probe`"; "same batch")]
+    #[test_case("probe::alias", "invalid build name `probe::alias`"; "artifact suffix")]
+    #[test_case("../out", "invalid build name `../out`"; "path")]
+    #[test_case("", "invalid build name ``"; "empty")]
+    fn invalid_batch_leaves_no_registrations(name: &'static str, expected: &str) {
+        let mut build = SmithyBuild::new(BuildConfig::default());
+        let error = build
+            .try_register_plugins([("one", Probe("probe")), ("two", Probe(name))])
+            .unwrap_err();
+        assert!(
+            error.contains(expected) && error.contains("`two`"),
+            "{error}"
+        );
+        build.try_register_plugin("retry", Probe("probe")).unwrap();
+    }
+
+    #[test_case("model"; "model")]
+    #[test_case("sources"; "sources")]
+    #[test_case("build-info"; "build info")]
+    #[test_case("nullabilityReport"; "nullability report")]
+    #[test_case("run"; "run")]
+    fn protects_standard_plugins(name: &'static str) {
+        let mut build = SmithyBuild::new(BuildConfig::default());
+        let error = build.try_register_plugin("host", Probe(name)).unwrap_err();
+        assert_eq!(
+            error,
+            format!("duplicate plugin `{name}`: provided by `built-in` and `host`")
+        );
+    }
+
+    fn configured(root: &Path, plugins: &[(&str, &str)]) -> SmithyBuild {
+        SmithyBuild::new(BuildConfig {
+            output_directory: Some(root.join("out")),
+            projections: [("source".into(), ProjectionConfig::default())].into(),
+            plugins: plugins
+                .iter()
+                .map(|&(id, message)| (id.to_owned(), json!({"message": message})))
+                .collect(),
+            ..BuildConfig::default()
+        })
+    }
+
+    #[test]
+    fn legacy_registration_can_replace_a_builtin() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut build = configured(dir.path(), &[("model", "replacement")]);
+        build.register_plugin(Probe("model"));
+        let error = build
+            .try_register_plugin("host", Probe("model"))
+            .unwrap_err();
+        assert!(error.contains(std::any::type_name::<Probe>()), "{error}");
+        assert_eq!(
+            build.build().unwrap().warnings,
+            ["projection source: plugin model: replacement"]
+        );
+    }
+
+    #[test]
+    fn aliases_keep_settings_order_and_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut build = configured(
+            dir.path(),
+            &[
+                ("probe::a", "last"),
+                ("middle", "between"),
+                ("probe::z", "first"),
+            ],
+        );
+        build
+            .try_register_plugins([("host", Probe("probe")), ("host", Probe("middle"))])
+            .unwrap();
+        let result = build.build().unwrap();
+        assert_eq!(
+            result.warnings,
+            [
+                "projection source: plugin probe::z: first",
+                "projection source: plugin middle: between",
+                "projection source: plugin probe::a: last",
+            ]
+        );
+        let outputs = &result.artifacts["source"];
+        let root = dir.path().join("out/source");
+        assert_eq!(outputs["a"], [root.join("a/result")].into());
+        assert_eq!(outputs["z"], [root.join("z/result")].into());
+    }
+
+    #[test]
+    fn duplicate_output_alias_fails_before_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut build = configured(dir.path(), &[("probe::out", "one"), ("model::out", "two")]);
+        build.try_register_plugin("host", Probe("probe")).unwrap();
+        let error = build.build().unwrap_err();
+        assert_eq!(
+            error,
+            "projection source: multiple plugins use artifact `out`"
+        );
+        assert!(!dir.path().join("out").exists());
     }
 }

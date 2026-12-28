@@ -32,7 +32,7 @@ pub struct ExecutableInput {
     pub executable: PathBuf,
 }
 
-/// An executable provider for [`rusty_smithy_build::SmithyBuild::register_plugin`].
+/// An executable provider for [`rusty_smithy_build::SmithyBuild::try_register_plugin`].
 #[derive(Debug)]
 pub struct ExecutablePlugin(ExecutableInput);
 
@@ -45,13 +45,14 @@ impl ExecutablePlugin {
         if input.protocol != "smithy-run-v1" {
             return Err("unsupported executable protocol: expected smithy-run-v1".into());
         }
-        if !is_name(&input.name) || !is_portable_output_name(&input.name) {
+        let is_plugin_name = |name: &str| is_name(name) && is_portable_output_name(name);
+        if !is_plugin_name(&input.name) {
             return Err(format!("invalid executable plugin name `{}`", input.name));
         }
         for order in [&input.before, &input.after] {
             let mut seen = BTreeSet::new();
             for id in order {
-                if !id.splitn(2, "::").all(is_name) || !seen.insert(id) {
+                if !id.splitn(2, "::").all(is_plugin_name) || !seen.insert(id) {
                     return Err(format!("invalid or duplicate plugin order ID `{id}`"));
                 }
             }

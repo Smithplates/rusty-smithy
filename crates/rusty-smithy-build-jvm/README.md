@@ -22,6 +22,12 @@ Use `std::env::join_paths` to combine local JARs and directories. Configure
 providers by name under `plugins`, e.g. `"my-plugin::client": {}`. Java
 `ProjectionTransformer` providers can also queue additional projections.
 `model`, `sources`, `build-info`, `nullabilityReport`, and `run` stay native.
+Discovery skips Java providers with those names. For other names the bridge
+reports every provider class. Smithy Java `4a9450b` selects the first match;
+Rust rejects conflicts before installing any plugins, transforms or validators
+from this JVM. For example, two classes advertising `client` produce
+``duplicate plugin `client`: provided by `Java a.Client` and `Java b.Client` ``.
+Recompile older bridge classes that omit the provider class from discovery.
 
 ```sh
 rusty-smithy build --classpath "$cp"

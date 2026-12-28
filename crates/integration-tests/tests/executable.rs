@@ -58,6 +58,15 @@ fn fixture(name: &str, args: &[&str]) -> ExecutableInput {
     }
 }
 
+#[test_case("nul.txt::client"; "device in base name")]
+#[test_case("report::client."; "trailing dot in alias")]
+fn rejects_nonportable_ordering_ids(id: &str) {
+    let mut input = fixture("adapter", &[]);
+    input.before.push(id.into());
+    let error = ExecutablePlugin::new(input).unwrap_err();
+    assert!(error.contains("plugin order ID"), "{error}");
+}
+
 #[test]
 fn aliases_receive_the_effective_projection() {
     const CHILD: &str = "SMITHY_EXECUTABLE_ALIAS_TEST_CHILD";
@@ -110,9 +119,16 @@ fn aliases_receive_the_effective_projection() {
     report.before.push("a-finish::finish".into());
     report.after.push("z-init::start".into());
     let mut build = SmithyBuild::new(config);
-    build.register_plugin(ExecutablePlugin::new(report).unwrap());
-    build.register_plugin(ExecutablePlugin::new(fixture("z-init", &["mark", log_arg])).unwrap());
-    build.register_plugin(ExecutablePlugin::new(fixture("a-finish", &["mark", log_arg])).unwrap());
+    let providers = [
+        report,
+        fixture("z-init", &["mark", log_arg]),
+        fixture("a-finish", &["mark", log_arg]),
+    ];
+    build
+        .try_register_plugins(
+            providers.map(|input| ("example/tools:v1", ExecutablePlugin::new(input).unwrap())),
+        )
+        .unwrap();
     let result = build.build().unwrap();
 
     assert_eq!(
