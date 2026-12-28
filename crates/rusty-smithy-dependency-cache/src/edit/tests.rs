@@ -58,7 +58,7 @@ fn config_read_holds_shared_locks_on_link_and_target_directories() {
     symlink(&config, &alias).unwrap();
     let alias_dir = directory(root.path(), false).unwrap();
     let target_dir = directory(target.path(), false).unwrap();
-    let paths = [alias.clone(), config];
+    let paths = [alias.clone()];
     with_config_read(&paths, || {
         assert!(alias_dir.try_lock().is_err());
         assert!(target_dir.try_lock().is_err());
@@ -73,13 +73,41 @@ fn config_read_holds_shared_locks_on_link_and_target_directories() {
 }
 
 #[test]
-fn config_read_allows_a_search_only_parent() {
+fn config_read_rejects_a_search_only_parent() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
     let root = tempdir().unwrap();
     let paths = [root.path().join("config")];
     fs::write(&paths[0], b"config").unwrap();
     let original = root.path().metadata().unwrap().permissions();
     fs::set_permissions(root.path(), Permissions::from_mode(0o100)).unwrap();
+    let mut read = false;
     let result = with_config_read(&paths, || {
+        read = true;
+        Ok(())
+    });
+    let bytes = fs::read(&paths[0]);
+    fs::set_permissions(root.path(), original).unwrap();
+    assert_eq!(bytes.unwrap(), b"config");
+    assert!(!read);
+    assert!(result.unwrap_err().contains("Permission denied"));
+}
+
+#[test]
+fn config_read_locks_a_symlinked_parent_below_a_search_only_ancestor() {
+    let root = tempdir().unwrap();
+    let child = root.path().join("child");
+    fs::create_dir(&child).unwrap();
+    fs::write(child.join("config"), b"config").unwrap();
+    let alias = root.path().join("alias");
+    symlink(&child, &alias).unwrap();
+    let dir = directory(&child, false).unwrap();
+    let paths = [alias.join("config")];
+    let original = root.path().metadata().unwrap().permissions();
+    fs::set_permissions(root.path(), Permissions::from_mode(0o100)).unwrap();
+    let result = with_config_read(&paths, || {
+        assert!(dir.try_lock().is_err());
         fs::read(&paths[0]).map_err(|error| error.to_string())
     });
     fs::set_permissions(root.path(), original).unwrap();

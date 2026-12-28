@@ -4,8 +4,8 @@ use std::io::{self, Error, ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
 
 use rustix::fs::{
-    AtFlags, Gid, Mode, RenameFlags, Uid, fchmod, fchown, readlinkat, renameat_with, statat,
-    symlinkat, unlinkat,
+    AtFlags, Gid, Mode, RenameFlags, Uid, XattrFlags, fchmod, fchown, fgetxattr, fgetxattr_query,
+    fremovexattr, fsetxattr, readlinkat, renameat_with, statat, symlinkat, unlinkat,
 };
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,7 @@ use crate::storage::{anchored, regular_file};
 const JOURNAL: &str = ".rusty-smithy-edit-journal";
 const MARKER: &str = ".rusty-smithy-edit-marker";
 const STAGE_SUFFIX_LEN: usize = 16;
+const ACCESS_ACL: &str = "system.posix_acl_access";
 
 pub(super) fn is_reserved(name: &OsStr) -> bool {
     name == NAME || name.as_bytes().starts_with(EDIT_FILE_PREFIX.as_bytes())
@@ -76,19 +77,16 @@ impl Journal {
     ) -> io::Result<Self> {
         let target = &inputs.configs[destination];
         let config_dir = inputs.dir(target);
-        // The exchanged-out files are the rollback copies.
-        regular_file(&anchored(config_dir).join(&target.name))?.sync_all()?;
-        if snapshot.lock.is_some() {
-            regular_file(&anchored(inputs.first_dir()).join(&inputs.lock.name))?.sync_all()?;
-        }
         let original = &snapshot.config_stamps[destination];
         let (mut staged_config, config) = Pair::stage(
             config_dir,
+            &target.name,
             config,
             Some((&snapshot.configs[destination], original)),
         )?;
         let (mut staged_lock, lock) = Pair::stage(
             inputs.first_dir(),
+            &inputs.lock.name,
             lock,
             snapshot
                 .lock
@@ -321,6 +319,7 @@ struct Pair {
 impl Pair {
     fn stage(
         dir: &File,
+        name: &OsStr,
         bytes: &[u8],
         original: Option<(&[u8], &Stamp)>,
     ) -> io::Result<(NamedTempFile, Self)> {
@@ -329,9 +328,16 @@ impl Pair {
         let file = staged.as_file();
         let mode = original.map_or(0o600, |(_, stamp)| stamp.metadata.mode);
         if let Some((_, stamp)) = original {
-            preserve_owner(file, &stamp.metadata)?;
+            let source = regular_file(&anchored(dir).join(name))?;
+            if Stamp::read(&source)? != *stamp {
+                return Err(interference());
+            }
+            // The exchanged-out file is the rollback copy.
+            source.sync_all()?;
+            preserve_permissions(file, &source, &stamp.metadata)?;
+        } else {
+            fchmod(file, Mode::from_bits_truncate(mode))?;
         }
-        fchmod(file, Mode::from_bits_truncate(mode))?;
         file.sync_all()?;
         dir.sync_all()?;
         let stamp = Stamp::read(file)?;
@@ -361,6 +367,41 @@ impl Pair {
                 .as_ref()
                 .is_none_or(|before| before.metadata.identity != self.after.metadata.identity)
     }
+}
+
+fn preserve_permissions(file: &File, source: &File, original: &FileMetadata) -> io::Result<()> {
+    let acl = read_access_acl(source)?;
+    // Close access before changing owners, and replace any inherited ACL
+    // before widening the mode to the original file's permissions.
+    fchmod(file, Mode::empty())?;
+    preserve_owner(file, original)?;
+    if read_access_acl(file)? != acl {
+        match acl.as_deref() {
+            Some(acl) => fsetxattr(file, ACCESS_ACL, acl, XattrFlags::empty())?,
+            None => fremovexattr(file, ACCESS_ACL)?,
+        }
+    }
+    fchmod(file, Mode::from_bits_truncate(original.mode))?;
+    if read_access_acl(file)? != acl {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "cannot preserve edit file access ACL",
+        ));
+    }
+    Ok(())
+}
+
+fn read_access_acl(file: &File) -> io::Result<Option<Vec<u8>>> {
+    let len = match fgetxattr_query(file, ACCESS_ACL) {
+        Ok(len) => len,
+        // An unsupported Linux ACL namespace cannot have an access ACL.
+        Err(Errno::NODATA | Errno::NOTSUP) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut acl = vec![0; len];
+    let len = fgetxattr(file, ACCESS_ACL, acl.as_mut_slice())?;
+    acl.truncate(len);
+    Ok(Some(acl))
 }
 
 fn preserve_owner(file: &File, original: &FileMetadata) -> io::Result<()> {
@@ -467,14 +508,18 @@ impl Tracked<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::fs::{self, File};
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
 
+    use rustix::fs::{XattrFlags, fgetxattr, fremovexattr, fsetxattr};
+    use rustix::io::Errno;
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
-    use super::{EditSnapshot, Inputs, JOURNAL, Journal, MARKER, Phase, State, anchored};
+    use super::{
+        EditSnapshot, Inputs, JOURNAL, Journal, MARKER, Phase, State, anchored, temp_file,
+    };
     use crate::edit::tests::lock;
     use crate::lock::NAME;
     use crate::{Lock, with_config_read};
@@ -522,6 +567,80 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test_case(true; "config has an access ACL and lock has none")]
+    #[test_case(false; "lock has an access ACL and config has none")]
+    fn publication_preserves_access_acls(config_has_acl: bool) {
+        let fixture = Fixture::new(true);
+        let lock_path = fixture.root.path().join(NAME);
+        let (extended, plain) = if config_has_acl {
+            (&fixture.paths[1], &lock_path)
+        } else {
+            (&lock_path, &fixture.paths[1])
+        };
+        let access = "system.posix_acl_access";
+        let acl = named_user_acl();
+        let extended_file = File::open(extended).unwrap();
+        match fsetxattr(&extended_file, access, &acl, XattrFlags::empty()) {
+            Err(Errno::NOTSUP) => {
+                eprintln!("test filesystem does not support POSIX ACLs");
+                return;
+            }
+            result => result.unwrap(),
+        }
+        match fremovexattr(File::open(plain).unwrap(), access) {
+            Err(Errno::NODATA) => {}
+            result => result.unwrap(),
+        }
+        let plain_dir = File::open(plain.parent().unwrap()).unwrap();
+        fsetxattr(
+            &plain_dir,
+            "system.posix_acl_default",
+            &acl,
+            XattrFlags::empty(),
+        )
+        .unwrap();
+        let mut actual = [0; 64];
+        let probe = temp_file(&plain_dir).unwrap();
+        assert!(fgetxattr(probe.as_file(), access, &mut actual[..]).is_ok());
+        drop(probe);
+
+        let modes = [extended, plain].map(|path| fs::metadata(path).unwrap().permissions());
+        EditSnapshot::read(&fixture.paths)
+            .unwrap()
+            .publish(1, b"edited", &lock(2), || Ok(()))
+            .unwrap();
+
+        let len = fgetxattr(File::open(extended).unwrap(), access, &mut actual[..]).unwrap();
+        assert_eq!(&actual[..len], acl);
+        assert_eq!(
+            fgetxattr(File::open(plain).unwrap(), access, &mut actual[..]),
+            Err(Errno::NODATA)
+        );
+        assert_eq!(
+            [extended, plain].map(|path| fs::metadata(path).unwrap().permissions()),
+            modes
+        );
+    }
+
+    fn named_user_acl() -> Vec<u8> {
+        // Linux xattr ABI: version, then (tag, permissions, ID) entries.
+        let mut acl = 2_u32.to_le_bytes().to_vec();
+        let undefined = u32::MAX;
+        let user = rustix::process::geteuid().as_raw();
+        for (tag, permissions, id) in [
+            (0x01_u16, 0o6_u16, undefined), // owner
+            (0x02, 0o4, user),              // named user
+            (0x04, 0o0, undefined),         // owning group
+            (0x10, 0o4, undefined),         // mask
+            (0x20, 0o0, undefined),         // other
+        ] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(permissions.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        acl
     }
 
     #[test_case(false; "lock absent before an interrupted publication")]

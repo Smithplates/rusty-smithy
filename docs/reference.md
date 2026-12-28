@@ -91,6 +91,10 @@ the directory of the file declaring them. Relative `--config` paths,
 positional sources, `outputDirectory` and `--output` start at the directory
 where you invoke the CLI.
 
+On Linux, reading configs requires shared edit locks on their parent
+directories, including the parents of symbolic link targets. These directories
+need read and search permission; their ancestors need only search permission.
+
 **Illustrative merge:** `rusty-smithy build -c a/base.json -c b/public.json extra`
 with `"sources":["model"]` in both files reads `a/model`, `b/model`, then
 `extra`. If `b/public.json` sets `"outputDirectory":"out"`, output goes

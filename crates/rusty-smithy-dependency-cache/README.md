@@ -32,9 +32,9 @@ Keep credentials and execution consent out of the lock.
 `EditSnapshot::read` takes a read-only snapshot of the ordered config inputs and
 the lock beside the first config. Publication takes advisory directory locks in
 filesystem identity order and rechecks the bytes and file metadata. It stages
-the replacement config and lock in their own directories, preserving ownership
-and mode bits where a file already exists. Each replacement is atomic; a
-durable journal coordinates rollback and cleanup across the pair.
+the replacement config and lock in their own directories, preserving ownership,
+mode bits and POSIX access ACLs where a file already exists. Each replacement
+is atomic; a durable journal coordinates rollback and cleanup across the pair.
 
 Normal lock operations and edit previews refuse a pending journal. Run `plugin
 recover-edit` with the original ordered `-c` inputs to restore an interrupted

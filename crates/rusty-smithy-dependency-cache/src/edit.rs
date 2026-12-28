@@ -6,8 +6,7 @@ use std::io::{self, Error, ErrorKind, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{AtFlags, Mode, OFlags, open, openat, statat};
-use rustix::io::Errno;
+use rustix::fs::{AtFlags, Mode, OFlags, open, statat};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha256};
 
@@ -22,12 +21,14 @@ pub(super) use journal::require_no_edit;
 
 /// Read configs while holding shared edit locks on their directories.
 ///
-/// Both the input path's parent and a symlink target's parent are checked.
-/// Search-only directories can be checked for pending edits without locking.
+/// Both the input path's parent and a symlink target's parent are locked.
+/// They need read and search permission; their ancestors need only search
+/// permission.
 /// The callback must not reacquire edit locks.
 ///
 /// # Errors
-/// Fails if a directory cannot be checked, an edit is pending, or the callback fails.
+/// Fails if an existing directory cannot be opened, locked or checked, an edit
+/// is pending, or the callback fails.
 pub fn with_config_read<T>(
     paths: &[PathBuf],
     read: impl FnOnce() -> Result<T, String>,
@@ -36,57 +37,27 @@ pub fn with_config_read<T>(
     let mut directories = BTreeMap::new();
     for path in paths {
         let mut add = |path: &Path| add_read_parent(path, &mut directories);
-        let result = add(path.as_path()).and_then(|()| match path.canonicalize() {
-            Ok(resolved) => add(&resolved),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        });
+        let result = add(path).and_then(|()| add(&path.canonicalize()?));
         result.map_err(|error| format!("{}: {error}", path.display()))?;
     }
-    let _locks = lock_directories(
-        directories
-            .values()
-            .filter_map(|(dir, readable)| readable.then_some(dir)),
-        false,
-    )
-    .map_err(storage_error)?;
-    for (dir, _) in directories.values() {
+    let _locks = lock_directories(directories.values(), false).map_err(storage_error)?;
+    for dir in directories.values() {
         require_no_edit(dir).map_err(storage_error)?;
     }
-    let result = read()?;
-    for (dir, readable) in directories.values() {
-        if !readable {
-            require_no_edit(dir).map_err(storage_error)?;
-        }
-    }
-    Ok(result)
+    read()
 }
 
-fn add_read_parent(
-    path: &Path,
-    directories: &mut BTreeMap<Identity, (File, bool)>,
-) -> io::Result<()> {
+fn add_read_parent(path: &Path, directories: &mut BTreeMap<Identity, File>) -> io::Result<()> {
     let parent = path.parent().filter(|path| !path.as_os_str().is_empty());
     let flags = OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let parent = match open(
+    let parent = File::from(open(
         parent.unwrap_or_else(|| Path::new(".")),
-        flags | OFlags::PATH,
+        flags,
         Mode::empty(),
-    ) {
-        Ok(parent) => parent,
-        Err(Errno::NOENT) => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    let parent = File::from(parent);
-    let identity = Identity::from(&parent.metadata()?);
-    if let std::collections::btree_map::Entry::Vacant(entry) = directories.entry(identity) {
-        let dir = match openat(&parent, ".", flags, Mode::empty()) {
-            Ok(dir) => (File::from(dir), true),
-            Err(Errno::ACCESS) => (parent, false),
-            Err(error) => return Err(error.into()),
-        };
-        let _ = entry.insert(dir);
-    }
+    )?);
+    let _ = directories
+        .entry(Identity::from(&parent.metadata()?))
+        .or_insert(parent);
     Ok(())
 }
 
