@@ -103,12 +103,7 @@ impl CatalogCache {
             schema_version: 1,
             packages,
         };
-        match receipt.write(&dir, None) {
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                receipt.require_locked(&dir).map_err(storage)
-            }
-            result => result.map_err(storage),
-        }
+        receipt.write_or_require_locked(&dir, None).map_err(storage)
     }
 
     fn read(&self, source: &Source, group: &str, name: &str) -> Result<Vec<u8>, String> {
@@ -182,11 +177,13 @@ impl CatalogCache {
             schema_version: 1,
             packages: [(registry.id.clone(), source.clone())].into(),
         };
-        next.write(&dir, previous.as_ref()).map_err(storage)?;
+        next.write_or_require_locked(&dir, previous.as_ref())
+            .map_err(storage)?;
         Ok(snapshot)
     }
 
     /// Refresh each ref once. Publish each selection after both indexes agree.
+    /// Accept an identical selection already published by a concurrent refresh.
     /// Fetch and retain package records on demand at the selected commit.
     ///
     /// # Errors

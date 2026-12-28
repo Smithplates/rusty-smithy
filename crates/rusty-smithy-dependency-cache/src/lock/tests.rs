@@ -172,13 +172,50 @@ fn stale_checks_and_writes_preserve_current_bytes() {
     let dir = tempdir().unwrap();
     let project = dir.path();
     let old = fixture("a");
+    let current = fixture("b");
     old.write(project, None).unwrap();
-    fixture("b").write(project, Some(&old)).unwrap();
+    current.write(project, Some(&old)).unwrap();
     let bytes = fs::read(project.join(FILE)).unwrap();
     assert!(old.require_locked(project).is_err());
-    assert!(old.write(project, None).is_err());
-    assert!(fixture("c").write(project, Some(&old)).is_err());
+    assert_eq!(
+        current.write(project, None).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        current.write(project, Some(&old)).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
     assert_eq!(fs::read(project.join(FILE)).unwrap(), bytes);
+}
+
+#[test_case(false; "create conflict")]
+#[test_case(true; "replacement conflict")]
+fn identical_lock_must_be_canonical(warm: bool) {
+    let dir = tempdir().unwrap();
+    let previous = fixture("a");
+    let next = fixture("b");
+    let mut bytes = next.encode().unwrap();
+    bytes.push(b'\n');
+    let path = dir.path().join(FILE);
+    fs::write(&path, &bytes).unwrap();
+    assert!(
+        next.write_or_require_locked(dir.path(), warm.then_some(&previous))
+            .is_err()
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn invalid_previous_lock_is_not_a_conflict_even_if_next_is_current() {
+    let dir = tempdir().unwrap();
+    let next = fixture("b");
+    next.write(dir.path(), None).unwrap();
+    let mut previous = fixture("a");
+    previous.schema_version = 2;
+    let error = next
+        .write_or_require_locked(dir.path(), Some(&previous))
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 }
 
 #[test]

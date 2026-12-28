@@ -1,3 +1,6 @@
+use std::sync::Barrier;
+use std::{fs, thread};
+
 use test_case::test_case;
 
 use super::*;
@@ -6,6 +9,100 @@ fn cache() -> (tempfile::TempDir, CatalogCache) {
     let temp = tempfile::tempdir().unwrap();
     let cache = CatalogCache::new(temp.path().join("catalog")).unwrap();
     (temp, cache)
+}
+
+struct AtRef<'a, F> {
+    git: &'a Git,
+    action: F,
+}
+
+impl<F: Fn()> Transport for AtRef<'_, F> {
+    fn get(&self, url: &str, accept: &str) -> Result<Response, String> {
+        // Refresh has already read the previous pointer when it resolves the ref.
+        if url.ends_with("/git/ref/heads/db") {
+            (self.action)();
+        }
+        self.git.get(url, accept)
+    }
+}
+
+const THIRD: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const EMPTY_ROWS: &str = r#"{"schemaVersion":1,"releases":[]}"#;
+
+#[test_case(false, SECOND; "cold identical writers")]
+#[test_case(false, THIRD; "cold divergent writers")]
+#[test_case(true, SECOND; "warm identical writers")]
+#[test_case(true, THIRD; "warm divergent writers")]
+fn concurrent_refresh(warm: bool, right_commit: &str) {
+    let (temp, cache) = cache();
+    let cfg = GitHubConfig::default();
+    if warm {
+        let mut empty = Git::default();
+        empty.catalog(DEFAULT, 42, FIRST, b"", EMPTY_ROWS, TOOLS);
+        assert_eq!(
+            cache.refresh(&cfg, &empty).unwrap().snapshots()[0].releases,
+            []
+        );
+    }
+
+    let both_read = Barrier::new(2);
+    let refresh = |commit| {
+        let cache = CatalogCache::new(temp.path().join("catalog")).unwrap();
+        let mut git = Git::default();
+        git.catalog(DEFAULT, 42, commit, NAMES, ROWS, TOOLS);
+        let transport = AtRef {
+            git: &git,
+            action: || {
+                let _ = both_read.wait();
+            },
+        };
+        cache.refresh(&cfg, &transport).map(|catalog| {
+            let picked = &catalog.snapshots()[0];
+            assert_eq!(picked.source.commit, commit);
+            (picked.source.clone(), picked.releases.clone())
+        })
+    };
+    let outcomes = thread::scope(|scope| {
+        let left = scope.spawn(|| refresh(SECOND));
+        let right = refresh(right_commit);
+        [left.join().unwrap(), right]
+    });
+    assert_eq!(
+        outcomes.iter().filter(|result| result.is_ok()).count(),
+        1 + usize::from(right_commit == SECOND),
+        "{outcomes:?}"
+    );
+    let offline = cache.offline(&cfg).unwrap();
+    let picked = &offline.snapshots()[0];
+    for (source, releases) in outcomes.into_iter().flatten() {
+        assert_eq!(picked.source, source);
+        assert_eq!(picked.releases, releases);
+    }
+}
+
+#[test]
+fn invalid_pointer_file_during_refresh_is_a_storage_error() {
+    let (temp, cache) = cache();
+    let cfg = GitHubConfig::default();
+    let git = Git::standard();
+    let transport = AtRef {
+        git: &git,
+        action: || {
+            let pointer_dir = fs::read_dir(temp.path().join("catalog"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            fs::create_dir(pointer_dir.join("rusty-smithy.lock")).unwrap();
+        },
+    };
+    let error = cache.refresh(&cfg, &transport).unwrap_err();
+    assert!(
+        error.ends_with("registry cache: expected a regular file"),
+        "{error}"
+    );
+    assert!(cache.offline(&cfg).is_err());
 }
 
 #[test]
@@ -109,7 +206,7 @@ fn altered_bytes_and_forged_pins_fail_locally() {
         .path()
         .join("catalog")
         .join(crate::records::digest(&record.raw));
-    std::fs::write(blob, vec![b' '; record.raw.len()]).unwrap();
+    fs::write(blob, vec![b' '; record.raw.len()]).unwrap();
     let error = cache
         .pinned(&cfg, &record.source)
         .unwrap()
