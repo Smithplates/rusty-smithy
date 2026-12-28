@@ -17,6 +17,8 @@ type ShapeOrigin<'a> = (&'a str, &'a Range<usize>);
 #[derive(Clone)]
 pub(super) enum MemberTargetFailure {
     Unresolved(String),
+    /// A known data target rejected for visibility or dedicated I/O use.
+    Restricted(String),
     Rejected,
 }
 
@@ -420,8 +422,14 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 // Preserve a malformed member without inventing a Unit edge.
                 (String::new(), true, Aggregate::default())
             } else {
-                let (target, rejected, inline) =
-                    self.resolve(file, &member.target, 0, &mut failure, diagnostics);
+                let (target, rejected, inline) = self.resolve(
+                    file,
+                    &member.target,
+                    0,
+                    crate::aggregate::is_map_key(shape.kind.keyword(), name),
+                    &mut failure,
+                    diagnostics,
+                );
                 if !rejected {
                     self.contributions.extend(contribution(&target, false));
                 }
@@ -535,26 +543,28 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         file: &FileResolver<'_, 'a>,
         target: &'a Target,
         depth: usize,
+        is_map_key: bool,
         failure: &mut Option<MemberTargetFailure>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> (String, bool, Aggregate<'a>) {
         let mut aggregate = Aggregate::default();
+        let mut reject = |kind, span: &Range<usize>| {
+            *failure = Some(MemberTargetFailure::Rejected);
+            diagnostics.push(Diagnostic {
+                kind,
+                primary: SourceRange::new(file.source, span),
+                related: None,
+            });
+            (String::new(), true, Aggregate::default())
+        };
         let (first, second, span) = match target {
-            Target::Elided(span) => {
-                *failure = Some(MemberTargetFailure::Rejected);
-                diagnostics.push(Diagnostic {
-                    kind: DiagnosticKind::NestedElision,
-                    primary: SourceRange::new(file.source, span),
-                    related: None,
-                });
-                return (String::new(), true, aggregate);
-            }
+            Target::Elided(span) => return reject(DiagnosticKind::NestedElision, span),
             Target::EnumValue(_) => return (UNIT.into(), false, aggregate),
             Target::Absolute(text) | Target::Relative(text) => {
                 return match file.resolve_member_target(
                     text,
-                    matches!(target, Target::Absolute(_)),
-                    depth != 0,
+                    (matches!(target, Target::Absolute(_)), depth != 0),
+                    is_map_key,
                     diagnostics,
                 ) {
                     Ok(id) => (id, false, aggregate),
@@ -567,13 +577,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 };
             }
             Target::List { span, .. } | Target::Map { span, .. } if depth >= MAX_INLINE_DEPTH => {
-                *failure = Some(MemberTargetFailure::Rejected);
-                diagnostics.push(Diagnostic {
-                    kind: DiagnosticKind::InlineDepthExceeded,
-                    primary: SourceRange::new(file.source, span),
-                    related: None,
-                });
-                return (String::new(), true, aggregate);
+                return reject(DiagnosticKind::InlineDepthExceeded, span);
             }
             Target::List { member, span } => (("member", member), None, span),
             Target::Map { key, value, span } => (("key", key), Some(("value", value)), span),
@@ -581,7 +585,8 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         let mut complete = true;
         let mut members = Vec::with_capacity(1 + usize::from(second.is_some()));
         for (index, (name, child)) in std::iter::once(first).chain(second).enumerate() {
-            let (id, rejected, inline) = self.resolve(file, child, depth + 1, failure, diagnostics);
+            let (id, rejected, inline) =
+                self.resolve(file, child, depth + 1, name == "key", failure, diagnostics);
             aggregate.add_inline(index, inline);
             complete &= !rejected;
             members.push(ResolvedMember {

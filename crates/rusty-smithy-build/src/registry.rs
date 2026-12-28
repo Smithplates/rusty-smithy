@@ -3,8 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use rusty_smithy_interpreter::Model;
-use serde_json::Value;
+use rusty_smithy_interpreter::{
+    DiagnosticKind, HttpResponseCodeEvent, Model, Severity, UnexpectedPayloadEvent,
+};
+use serde_json::{Value, json};
 
 use crate::{
     FileManifest, ProjectionConfig, ProjectionValidation, ProjectionValidator, Snapshot,
@@ -93,6 +95,7 @@ pub struct PluginContext<'a> {
     pub source_metadata: &'a BTreeSet<String>,
     /// Assembly warnings.
     pub warnings: &'a [String],
+    pub(super) response_warnings: &'a BTreeMap<usize, HttpResponseCodeEvent>,
     plugin_warnings: &'a mut Vec<String>,
     /// This plugin's output.
     pub manifest: &'a mut FileManifest,
@@ -375,6 +378,68 @@ pub(super) struct Projection<'a> {
     pub output: &'a Path,
 }
 
+impl ProjectionValidation {
+    fn check_http_bindings(&mut self, projection: Projection<'_>, warnings: &mut Vec<String>) {
+        let original = &projection.original.response_warnings;
+        // The JVM can supply the same finding with richer source information.
+        let provided: BTreeSet<_> = self
+            .events
+            .iter()
+            .filter_map(|e| {
+                Some((
+                    e["id"].as_str()?,
+                    e["shapeId"].as_str()?,
+                    e["severity"].as_str()?,
+                ))
+            })
+            .collect();
+        let mut native = Vec::new();
+        let mut record = |id: &str, target: &str, severity: Severity, message: &str| {
+            let severity = severity.to_string();
+            if !provided.contains(&(id, target, severity.as_str())) {
+                native.push(json!({
+                    "id": id, "shapeId": target,
+                    "severity": severity, "message": message
+                }));
+            }
+        };
+        let mut response = |event: &HttpResponseCodeEvent| {
+            record(
+                HttpResponseCodeEvent::ID,
+                &event.target,
+                event.severity,
+                &event.message,
+            );
+        };
+        if projection.config.transforms.is_empty() {
+            original.values().for_each(response);
+            self.events.extend(native);
+            return;
+        }
+        let prior: BTreeSet<_> = original.values().map(|e| (&e.target, &e.message)).collect();
+        for event in projection.snapshot.model().http_response_code_events() {
+            if event.severity == Severity::Danger {
+                let _ = self.error.get_or_insert_with(|| format!("DANGER: {event}"));
+            } else if !prior.contains(&(&event.target, &event.message)) {
+                warnings.push(format!("projection {}: WARNING: {event}", projection.name));
+            }
+            response(&event);
+        }
+        for event in projection.snapshot.model().unexpected_payload_events() {
+            record(
+                UnexpectedPayloadEvent::ID,
+                &event.target,
+                Severity::Danger,
+                &event.message,
+            );
+            let _ = self.error.get_or_insert_with(|| {
+                format!("DANGER: {}", DiagnosticKind::UnexpectedHttpPayload(event))
+            });
+        }
+        self.events.extend(native);
+    }
+}
+
 pub(super) fn execute(
     projection: Projection<'_>,
     plugins: &[Invocation<'_>],
@@ -404,6 +469,11 @@ pub(super) fn execute(
             validation.events.extend(result.events);
             validation.error = validation.error.or(result.error);
         }
+    }
+    if invalid.is_none()
+        || (!snapshot.input.has_critical_error() && snapshot.model().validate_event_rules().is_ok())
+    {
+        validation.check_http_bindings(projection, plugin_warnings);
     }
     let mut shared = FileManifest::new(output, name, SHARED_ARTIFACT)?;
     let mut outputs = BTreeMap::new();
@@ -447,6 +517,7 @@ pub(super) fn execute(
             source_ids: &original.source_ids,
             source_metadata: &original.source_metadata,
             warnings: &original.warnings,
+            response_warnings: &original.response_warnings,
             plugin_warnings,
             manifest: &mut manifest,
             shared: &mut shared,

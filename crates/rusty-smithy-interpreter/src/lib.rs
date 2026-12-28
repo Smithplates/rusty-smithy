@@ -18,6 +18,7 @@ mod diagnostic;
 mod entity;
 mod enums;
 mod graph;
+mod http;
 mod indexes;
 mod metadata;
 mod mixins;
@@ -34,6 +35,7 @@ use shape_id::{Scope, is_member_id, resolve_relative_root, root_case_collision};
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
 pub use entity::{EntityRef, ResolvedResource, ResolvedService};
 pub use enums::{CheckedEnums, ENUM_VALUE, EnumValues, UNIT};
+pub use http::{HttpResponseCodeEvent, UnexpectedPayloadEvent};
 pub use indexes::IDX;
 pub use metadata::MetadataValue;
 pub use operation::ResolvedOperation;
@@ -868,6 +870,7 @@ impl FileState<'_> {
             traits,
             relationships,
             member_targets: std::cell::RefCell::default(),
+            noncritical_targets: std::cell::RefCell::default(),
         }
     }
 }
@@ -955,6 +958,13 @@ struct ValidationSources {
 }
 
 impl ValidationSources {
+    fn restricted_member_target(&self, id: &str) -> Option<&str> {
+        match self.member_target_failures.get(id)? {
+            target::MemberTargetFailure::Restricted(target) => Some(target),
+            _ => None,
+        }
+    }
+
     fn dispute_trait(&mut self, id: &str, target: String) {
         if id == defaults::ID || schema::CONSTRAINTS.contains(&id) {
             // Retain the definition for diagnostics but mask its value in schema checks.
@@ -996,6 +1006,7 @@ struct PreparedRoots {
     sources: ValidationSources,
     remaining: traits::Applications,
     syntax: Vec<Vec<Diagnostic>>,
+    noncritical_targets: HashMap<usize, Vec<Diagnostic>>,
 }
 
 fn prepare_mixin_roots<'a>(
@@ -1131,17 +1142,22 @@ fn assemble_pass<'d, E>(
     findings: Findings,
     output: &mut Emit<'_, E>,
 ) -> Result<AssembledModel, E> {
-    let mut errors = 0;
-    let emit: &mut Emit<'_, E> = &mut |d| {
+    let (mut errors, mut critical) = (0, blocked);
+    let mut invalid = selector::Rejected::default();
+    let mut track = |d: Diagnostic, model: Option<&Model>, deferred: bool| {
+        invalid.record(&d.kind);
         errors += usize::from(d.severity() >= Severity::Danger);
+        critical |= !deferred && d.blocks_http_checks(model);
         output(d)
     };
+    let emit: &mut Emit<'_, E> = &mut |d| track(d, None, false);
     let mut raw_mixins = BTreeMap::new();
     let file_state = collect_file_state(files, &declarations, omitted, &mut raw_mixins, emit)?;
     let mut parents = mixins::unique_parents(&raw_mixins);
     let order = mixins::index(&mut parents, &mut declarations, emit)?;
     reconcile::propagate_omissions(&mut graph, &order, &parents);
     let relationships = traits::Relationships::index(files, &file_state, &declarations);
+    let selected = graph.as_ref().and_then(|checks| checks.selected);
     // The first reconciliation pass validates co-located definitions. Witnesses
     // resolve graph edges against the selected definitions.
     let pass = TargetPass {
@@ -1150,9 +1166,7 @@ fn assemble_pass<'d, E>(
         early: &relationships.early_roots(&parents, &declarations),
         relationships: &relationships,
         order: &order,
-        use_local: graph
-            .as_ref()
-            .is_some_and(|checks| checks.selected.is_none()),
+        use_local: graph.is_some() && selected.is_none(),
     };
     let ResolvedTargets {
         resolution: (mut model, ordered, entities, candidates, rejections),
@@ -1160,20 +1174,14 @@ fn assemble_pass<'d, E>(
         rejected,
         roots,
     } = pass.resolve(&mut declarations, folded_ids, &mut parents);
-    let mut invalid = selector::Rejected::default();
-    let mut record = |diagnostic: Diagnostic| {
-        invalid.record(&diagnostic.kind);
-        emit(diagnostic)
-    };
     let (exclusions, mut sources) = pass.merge_traits(
         roots,
         &mut model,
         &declarations,
         &parents,
         (&expansion, &rejected),
-        &mut record,
+        &mut |d, deferred| track(d, None, deferred),
     )?;
-    let selected = graph.as_ref().and_then(|checks| checks.selected);
     // Defaults and trait values can traverse mixin edges through @idRef.
     model.mixins = mixins::direct_parents(&parents);
     let checked = check_expanded_enums(
@@ -1182,7 +1190,7 @@ fn assemble_pass<'d, E>(
         &mut expansion,
         &mut sources,
         (&declarations, &rejected, selected),
-        &mut record,
+        &mut |d| track(d, None, false),
     )?;
     let private_bindings = std::mem::take(&mut expansion.private_bindings);
     let local_mixins = std::mem::take(&mut expansion.local_mixins);
@@ -1201,10 +1209,11 @@ fn assemble_pass<'d, E>(
         },
         ((&sources.defaults, &checked), selected),
     );
+    let mut record = |d| track(d, Some(&model), false);
     expansion.diagnostics.drain(..).try_for_each(&mut record)?;
-    let ((case_conflicts, service), selectors_passed) =
+    let ((case_conflicts, service, invalid_value), selectors_passed) =
         model.with_selector_probe(findings, selected.is_none() && !blocked, || {
-            let case_conflicts = validate_expansion(
+            let (case_conflicts, invalid_default) = validate_expansion(
                 &model,
                 &ordered,
                 (&expansion, &sources, &checked),
@@ -1213,38 +1222,55 @@ fn assemble_pass<'d, E>(
                 &mut record,
             )?;
             comparisons.into_iter().try_for_each(&mut record)?;
-            let service = validate_relationships(
+            let (service, invalid_trait) = validate_relationships(
                 &model,
                 &declarations,
-                (&entities, &parents, graph),
+                (&entities, &parents, graph.as_mut()),
                 (&sources, &case_conflicts),
                 checked,
                 (&expansion, &rejected),
                 &mut record,
             )?;
-            Ok::<_, E>((case_conflicts, service))
+            Ok::<_, E>((case_conflicts, service, invalid_default || invalid_trait))
         })?;
+    // Reconciliation delays graph diagnostics until after file-local findings.
+    let blocks = |d: &Diagnostic| d.blocks_http_checks(Some(&model));
+    critical |= invalid_value || graph.is_some_and(|checks| checks.entities.iter().any(blocks));
     let repair = service.as_deref().filter(|_| !blocked && errors == 1);
-    check_selectors_and_metadata(
+    finish_assembly(
         model,
         files,
         &declarations,
         &sources,
         (&invalid, &case_conflicts),
-        (repair, selectors_passed),
+        (repair, selectors_passed, critical),
         output,
     )
 }
 
-fn check_selectors_and_metadata<E>(
+fn finish_assembly<E>(
     mut model: Model,
     files: &[(&str, &Document)],
     declarations: &Declarations<'_>,
     sources: &ValidationSources,
     checks: (&selector::Rejected, &aggregate::MemberCaseConflicts<'_>),
-    (repair, selectors_passed): (Option<&str>, bool),
+    (repair, selectors_passed, mut critical): (Option<&str>, bool, bool),
     output: &mut Emit<'_, E>,
 ) -> Result<AssembledModel, E> {
+    let emit: &mut Emit<'_, E> = &mut |d| {
+        critical |= d.blocks_http_checks(None);
+        // An invalid default selector still blocks HTTP checks. Rejected member
+        // targets already have a resolution error and skip default diagnostics.
+        if let DiagnosticKind::InvalidTraitTarget {
+            target, trait_id, ..
+        } = &d.kind
+            && trait_id == defaults::ID
+            && sources.restricted_member_target(target).is_some()
+        {
+            return Ok(());
+        }
+        output(d)
+    };
     let selectors_checked = if let Some(owner) = repair {
         // Metadata errors also block repair. Keep their diagnostics last.
         let mut metadata = Vec::new();
@@ -1256,22 +1282,19 @@ fn check_selectors_and_metadata<E>(
             .iter()
             .all(|d| d.severity() == Severity::Warning)
             .then_some(owner);
-        let _ = model.check_selectors(sources, declarations, checks, retry, false, output)?;
-        metadata.into_iter().try_for_each(output)?;
+        let _ = model.check_selectors(sources, declarations, checks, retry, false, emit)?;
+        metadata.into_iter().try_for_each(emit)?;
         false
     } else {
         // Selectors see shapes, traits and relationships, never file metadata.
-        let checked = model.check_selectors(
-            sources,
-            declarations,
-            checks,
-            None,
-            selectors_passed,
-            output,
-        )?;
-        model.metadata = metadata::assemble_metadata(files, declarations, output)?;
+        let checked =
+            model.check_selectors(sources, declarations, checks, None, selectors_passed, emit)?;
+        model.metadata = metadata::assemble_metadata(files, declarations, emit)?;
         checked
     };
+    if !critical {
+        model.check_http_bindings(declarations, sources, output)?;
+    }
     Ok(AssembledModel {
         model,
         selectors_checked,
@@ -1302,13 +1325,14 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
         declarations: &Declarations<'d>,
         parents: &mixins::Parents<'a>,
         (expansion, rejected): (&mixins::Expansion<'a>, &HashSet<String>),
-        emit: &mut Emit<'_, E>,
+        emit: &mut impl FnMut(Diagnostic, bool) -> Result<(), E>,
     ) -> Result<(mixins::Exclusions, ValidationSources), E> {
         let PreparedRoots {
             exclusions,
             mut sources,
             mut remaining,
             syntax,
+            mut noncritical_targets,
             ..
         } = roots;
         if self.use_local {
@@ -1320,7 +1344,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             self.files.iter().zip(self.states).zip(syntax).enumerate()
         {
             for diagnostic in &state.diagnostics {
-                emit(diagnostic.clone())?;
+                emit(diagnostic.clone(), false)?;
             }
             let file = state.resolver(
                 file_index,
@@ -1338,7 +1362,8 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 &mut syntax,
             );
             expansion.locate_member_trait_diagnostics(declarations, rejected, &mut syntax);
-            emit_file_diagnostics(source, document, syntax, emit)?;
+            let deferred = noncritical_targets.remove(&file_index).unwrap_or_default();
+            emit_file_diagnostics(source, document, syntax, deferred, emit)?;
         }
         let (mut traits, _) = remaining.finish(&mut sources);
         // Move the smaller table into the larger one. Later applications
@@ -1398,7 +1423,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 &roots.exclusions,
                 self.use_local,
             );
-            self.resolve_files(
+            roots.noncritical_targets = self.resolve_files(
                 declarations,
                 &roots.traits,
                 &mut roots.syntax,
@@ -1476,7 +1501,8 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
         syntax: &mut [Vec<Diagnostic>],
         io_uses: &mut operation::IoUses,
         resolver: &mut target::Resolver<'d, '_, '_>,
-    ) {
+    ) -> HashMap<usize, Vec<Diagnostic>> {
+        let mut noncritical = HashMap::new();
         for (file_index, ((&(source, document), state), findings)) in
             self.files.iter().zip(self.states).zip(syntax).enumerate()
         {
@@ -1484,7 +1510,12 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 state.resolver(file_index, source, declarations, traits, self.relationships);
             file.local_file = self.use_local.then_some(file_index);
             file.resolve_shapes(document, resolver, io_uses, findings);
+            let targets = file.noncritical_targets.into_inner();
+            if !targets.is_empty() {
+                drop(noncritical.insert(file_index, targets));
+            }
         }
+        noncritical
     }
 }
 
@@ -1494,13 +1525,13 @@ fn validate_relationships<'a, E>(
     (entities, parents, graph): (
         &entity::Locations,
         &mixins::Parents<'_>,
-        Option<reconcile::GraphChecks<'_>>,
+        Option<&mut reconcile::GraphChecks<'_>>,
     ),
     (sources, case_conflicts): (&ValidationSources, &aggregate::MemberCaseConflicts<'_>),
     enums: BTreeMap<&str, EnumValues<usize>>,
     (expansion, rejected): (&mixins::Expansion<'a>, &HashSet<String>),
     emit: &mut Emit<'_, E>,
-) -> Result<Option<String>, E> {
+) -> Result<(Option<String>, bool), E> {
     let use_local = graph
         .as_ref()
         .is_some_and(|checks| checks.selected.is_none());
@@ -1521,7 +1552,7 @@ fn validate_relationships<'a, E>(
         emit,
     )?;
     let (incomplete, mut findings) = graph
-        .map(|checks| (checks.incomplete, checks.entities))
+        .map(|checks| (&*checks.incomplete, &mut *checks.entities))
         .unzip();
     let mut collect = |d, emit: &mut Emit<'_, E>| {
         if let Some(findings) = &mut findings {
@@ -1534,35 +1565,30 @@ fn validate_relationships<'a, E>(
     entities.check(
         declarations,
         |_| None,
-        |report| model.check_entity_graph(incomplete.as_deref(), report),
+        |report| model.check_entity_graph(incomplete, report),
         &mut |d| collect(d, emit),
     )?;
     let location = |id: &str| expansion.target_range(id, declarations, rejected);
-    model.check_indexes(
-        location,
-        sources,
-        case_conflicts,
-        incomplete.as_deref(),
-        emit,
-    )?;
-    model.check_trait_values(sources, enums, emit)?;
+    model.check_indexes(location, sources, case_conflicts, incomplete, emit)?;
+    let invalid_trait = model.check_trait_values(sources, enums, emit)?;
     entities.check(
         declarations,
         |_| None,
         |report| {
             model.check_resource_bindings(
-                incomplete.as_deref(),
+                incomplete,
                 entity::ResourceBindingReport::Diagnostics(report),
             )
         },
         &mut |d| collect(d, emit),
     )?;
     model.check_conflicts(location, sources, emit)?;
-    Ok(service.filter(|owner| {
+    let service = service.filter(|owner| {
         findings.is_none_or(|events| events.is_empty())
             // Replacing a mixin binding would also change its expanded consumers.
             && !parents.values().flatten().any(|parent| parent.id == owner.as_str())
-    }))
+    });
+    Ok((service, invalid_trait))
 }
 
 fn check_expanded_enums<'a, E>(
@@ -1608,7 +1634,7 @@ fn validate_expansion<'a, E>(
     (declarations, rejected, selected): (&Declarations<'_>, &HashSet<String>, Option<&[bool]>),
     incomplete: Option<&BTreeSet<String>>,
     emit: &mut Emit<'_, E>,
-) -> Result<aggregate::MemberCaseConflicts<'a>, E> {
+) -> Result<(aggregate::MemberCaseConflicts<'a>, bool), E> {
     let case_conflicts = model.check_aggregates(
         ordered,
         (&sources.defaults, checked),
@@ -1630,15 +1656,16 @@ fn validate_expansion<'a, E>(
             emit(d)
         },
     )?;
-    model.check_defaults(ordered, sources, checked, emit)?;
-    Ok(case_conflicts)
+    let invalid_default = model.check_defaults(ordered, sources, checked, emit)?;
+    Ok((case_conflicts, invalid_default))
 }
 
 fn emit_file_diagnostics<E>(
     source: &str,
     document: &Document,
     mut syntax: Vec<Diagnostic>,
-    emit: &mut Emit<'_, E>,
+    deferred: Vec<Diagnostic>,
+    emit: &mut impl FnMut(Diagnostic, bool) -> Result<(), E>,
 ) -> Result<(), E> {
     for span in &document.dangling_documentation {
         syntax.push(Diagnostic {
@@ -1647,8 +1674,15 @@ fn emit_file_diagnostics<E>(
             related: None,
         });
     }
-    syntax.sort_by_key(|diagnostic| diagnostic.primary.span.start);
-    syntax.into_iter().try_for_each(emit)
+    let mut findings: Vec<_> = syntax
+        .into_iter()
+        .map(|d| (d, false))
+        .chain(deferred.into_iter().map(|d| (d, true)))
+        .collect();
+    findings.sort_by_key(|(d, _)| d.primary.span.start);
+    findings
+        .into_iter()
+        .try_for_each(|(d, deferred)| emit(d, deferred))
 }
 
 const TRAIT_ID: &str = "smithy.api#trait";
@@ -1674,6 +1708,7 @@ struct FileResolver<'a, 'd> {
     // Imports, local declarations and relationship markers are fixed for
     // one file in one resolution round. Failures always need their own span.
     member_targets: std::cell::RefCell<HashMap<(&'d str, bool, bool), String>>,
+    noncritical_targets: std::cell::RefCell<Vec<Diagnostic>>,
 }
 
 impl Scope<'_> {
@@ -1687,6 +1722,22 @@ impl Scope<'_> {
 }
 
 impl<'d> FileResolver<'_, 'd> {
+    // Rejected edges are dropped before aggregate checks. Preserve the
+    // distinction between a bad target kind and a usage error at its site.
+    fn report_target(
+        &self,
+        diagnostic: Diagnostic,
+        noncritical: bool,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        if noncritical && !matches!(diagnostic.kind, DiagnosticKind::PrivateTarget(_)) {
+            self.noncritical_targets.borrow_mut().push(diagnostic);
+        } else {
+            // Mixin composition needs the original private binding sites.
+            diagnostics.push(diagnostic);
+        }
+    }
+
     fn resolve_shapes(
         &self,
         document: &'d Document,
@@ -1789,8 +1840,8 @@ impl<'d> FileResolver<'_, 'd> {
     fn resolve_member_target(
         &self,
         text: &'d SpannedText,
-        is_absolute: bool,
-        is_inline_leaf: bool,
+        (is_absolute, is_inline_leaf): (bool, bool),
+        is_map_key: bool,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<String, target::MemberTargetFailure> {
         let spelling = (text.value.as_str(), is_absolute, is_inline_leaf);
@@ -1818,26 +1869,40 @@ impl<'d> FileResolver<'_, 'd> {
             .and_then(|file| self.declarations.get(&target)?.in_file(file))
             .map(RootKind::of_declaration)
             .or(root);
-        let rejected = |kind| (kind, target::MemberTargetFailure::Rejected);
-        let (kind, failure) = match root.filter(|_| !is_member_id(&target)) {
-            Some(_)
-                if target.split_once('#').map(|(ns, _)| ns) != Some(namespace)
-                    && self.has_trait(&target, operation::PRIVATE) =>
-            {
-                rejected(DiagnosticKind::UnknownTarget(target))
-            }
-            Some(RootKind::Trait) => rejected(DiagnosticKind::TraitTarget(target)),
-            Some(_) if self.has_trait(&target, TRAIT_ID) => {
-                rejected(DiagnosticKind::TraitTarget(target))
-            }
-            Some(_) if self.has_trait(&target, mixins::MIXIN) => {
-                rejected(DiagnosticKind::MixinTarget(target))
-            }
+        let mut failure = target::MemberTargetFailure::Rejected;
+        let mut noncritical = false;
+        let kind: fn(String) -> DiagnosticKind = match root.filter(|_| !is_member_id(&target)) {
+            Some(RootKind::Trait) => DiagnosticKind::TraitTarget,
+            Some(_) if self.has_trait(&target, TRAIT_ID) => DiagnosticKind::TraitTarget,
+            Some(_) if self.has_trait(&target, mixins::MIXIN) => DiagnosticKind::MixinTarget,
             Some(kind)
                 if matches!(kind, RootKind::ServiceType)
                     || operation::is_io(|id| self.has_trait(&target, id)) =>
             {
-                rejected(DiagnosticKind::InvalidMemberTarget(target))
+                noncritical = !is_map_key
+                    && self.declarations.get(&target).is_some_and(|decl| {
+                        matches!(
+                            decl.shape_for(self.local_file).kind,
+                            ShapeKind::Structure { .. }
+                        )
+                    });
+                DiagnosticKind::InvalidMemberTarget
+            }
+            Some(_)
+                if mixins::namespace(&target) != namespace
+                    && self.has_trait(&target, operation::PRIVATE) =>
+            {
+                // Rejected targets lose their edges before aggregate validation.
+                if is_map_key
+                    && self.declarations.get(&target).is_some_and(|decl| {
+                        !aggregate::is_string_kind(decl.shape_for(self.local_file).kind.keyword())
+                    })
+                {
+                    DiagnosticKind::InvalidMapKey
+                } else {
+                    noncritical = true;
+                    DiagnosticKind::PrivateTarget
+                }
             }
             Some(_) => {
                 drop(
@@ -1848,18 +1913,25 @@ impl<'d> FileResolver<'_, 'd> {
                 return Ok(target);
             }
             None if prelude::lookup(&target).is_some() => {
-                rejected(DiagnosticKind::UnknownTarget(target))
+                noncritical = prelude::member_target_from(&target, "smithy.api")
+                    .is_some_and(|s| !is_map_key || aggregate::is_string_kind(s.kind));
+                DiagnosticKind::UnknownTarget
             }
-            None => (
-                DiagnosticKind::UnknownTarget(target.clone()),
-                target::MemberTargetFailure::Unresolved(target),
-            ),
+            None => {
+                failure = target::MemberTargetFailure::Unresolved(target.clone());
+                DiagnosticKind::UnknownTarget
+            }
         };
-        diagnostics.push(Diagnostic {
-            kind,
+        // Only direct references describe the member's own target.
+        if noncritical && !is_inline_leaf {
+            failure = target::MemberTargetFailure::Restricted(target.clone());
+        }
+        let diagnostic = Diagnostic {
+            kind: kind(target),
             primary: SourceRange::new(self.source, &text.span),
             related: import.map(|target| SourceRange::new(self.source, &target.span)),
-        });
+        };
+        self.report_target(diagnostic, noncritical, diagnostics);
         // A rejected spelling must not become an edge to a generated shape.
         Err(failure)
     }

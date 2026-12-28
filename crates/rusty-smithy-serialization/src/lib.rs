@@ -136,7 +136,7 @@ fn validate_projection_for_write(
     removed_traits: &BTreeSet<String>,
 ) -> Result<(), String> {
     model.validate_mixins().map_err(|error| error.to_string())?;
-    validate_model(ValidationInput::Model(model), &[], removed_traits)
+    validate_model(ValidationInput::Model(model), &[], removed_traits, Err)
 }
 
 #[derive(Clone, Copy)]
@@ -149,18 +149,21 @@ fn validate_model(
     input: ValidationInput<'_>,
     empty_applies: &[String],
     removed_traits: &BTreeSet<String>,
+    mut report: impl FnMut(String) -> Result<(), String>,
 ) -> Result<(), String> {
     let model = match input {
         ValidationInput::Model(model) => model,
         ValidationInput::Assembled(assembled) => assembled.model(),
     };
-    model
-        .validate_operation_targets()
-        .and_then(|()| match input {
-            ValidationInput::Model(model) => model.validate_entities(),
-            ValidationInput::Assembled(assembled) => assembled.validate_entities(),
-        })
-        .map_err(|error| error.to_string())?;
+    match input {
+        ValidationInput::Model(model) => {
+            model.validate_relationships(|kind| report(kind.to_string()).map_err(|_| kind))
+        }
+        ValidationInput::Assembled(assembled) => model
+            .validate_operation_targets()
+            .and_then(|()| assembled.validate_entities()),
+    }
+    .map_err(|error| error.to_string())?;
     let mut member_ids = HashSet::new();
     let mut checked_targets = HashSet::new();
     for (id, shape) in &model.shapes {
@@ -178,16 +181,21 @@ fn validate_model(
             {
                 continue;
             }
+            let target = model.shapes.get(&member.target);
             if model.is_operation_or_io(&member.target)
                 || matches!(
-                    model.shapes.get(&member.target),
+                    target,
                     Some(ResolvedShape::Service(_) | ResolvedShape::Resource(_))
                 )
             {
-                return Err(format!(
+                let error = format!(
                     "invalid member target {} for {id}${}",
                     member.target, member.name
-                ));
+                );
+                if !matches!(target, Some(ResolvedShape::Structure(_))) {
+                    return Err(error);
+                }
+                report(error)?;
             }
             if model.is_trait(&member.target) {
                 return Err(format!(
@@ -201,19 +209,27 @@ fn validate_model(
                     member.target, member.name
                 ));
             }
-            if model.is_target_private_from(&member.target, namespace)
-                || !model.shapes.contains_key(&member.target)
-                    && !prelude::is_member_target_from(&member.target, namespace)
-            {
-                return Err(format!(
-                    "unknown target {} for {id}${}",
-                    member.target, member.name
-                ));
+            if target.is_none() && !prelude::is_member_target_from(&member.target, namespace) {
+                let error = format!("unknown target {} for {id}${}", member.target, member.name);
+                if !prelude::is_member_target_from(&member.target, "smithy.api") {
+                    return Err(error);
+                }
+                report(error)?;
+            }
+            if model.is_target_private_from(&member.target, namespace) {
+                report(DiagnosticKind::PrivateTarget(member.target.clone()).to_string())?;
             }
         }
     }
+    let mut report = |kind: DiagnosticKind| {
+        if kind.is_noncritical_validation_error(Some(model)) {
+            report(kind.to_string()).map_err(|_| kind)
+        } else {
+            Err(kind)
+        }
+    };
     model
-        .validate_aggregates()
+        .visit_aggregate_errors(&mut report)
         .map_err(|error| error.to_string())?;
     let enums = model
         .validate_enum_values()
@@ -221,7 +237,7 @@ fn validate_model(
     validate_applications(model, &member_ids, empty_applies, removed_traits)?;
     enums
         .validate_defaults()
-        .and_then(|()| model.validate_indexes())
+        .and_then(|()| model.visit_protocol_index_errors(|_, kind| report(kind)))
         .and_then(|()| model.validate_trait_values())
         .and_then(|()| match input {
             ValidationInput::Model(model) => model

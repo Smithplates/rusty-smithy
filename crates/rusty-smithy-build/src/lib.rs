@@ -435,6 +435,13 @@ impl SmithyBuild {
         let error = model
             .error()
             .map(str::to_owned)
+            .or_else(|| {
+                model
+                    .model()
+                    .validate_event_rules()
+                    .err()
+                    .map(|e| e.to_string())
+            })
             .or_else(|| dangling_auth_reference(model.model()));
         Ok(Projected {
             invalid: error.map(|error| (error, document)),

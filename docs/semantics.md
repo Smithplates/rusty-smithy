@@ -274,6 +274,58 @@ use compatible selections of documents to avoid combining mutually exclusive
 edges. Graph checks stop once every document has participated or after eight
 passes. They need not cover every possible selection.
 
+### HTTP request payloads
+
+GET, HEAD, TRACE and DELETE operations with a request body produce
+`HttpMethodSemantics.UnexpectedPayload` (`DANGER`) at `@http`. The check
+ignores method casing. It names the `@httpPayload` member or lists the
+unbound document members in sorted order. Bind inputs to URI labels,
+query parameters or headers to keep them out of the request body.
+
+To allow a body on one operation, put
+`@suppress(["HttpMethodSemantics.UnexpectedPayload"])` on that operation.
+Suppression on a shared input has no effect. The parent ID
+`HttpMethodSemantics` covers all its subevents. Neither ID suppresses
+response diagnostics. A `WARNING` override cannot lower this `DANGER`.
+
+Assembly and final projections check effective bindings. Removing
+`@httpQuery` or a suppression can block generation. `build-info` can
+retain both the payload event and an independent response warning.
+Native validation omits suppressed events and findings in the exact
+`smithy.api` namespace. See the [Java comparison](../crates/integration-tests/fixtures/http-method/README.md)
+for method warnings and malformed payload bindings that Java checks separately.
+
+### HTTP response codes
+
+Assembly and final build projections check `HttpResponseCodeSemantics`
+on effective traits, including applied and inherited bindings.
+
+| Condition | Diagnostic |
+| --- | --- |
+| Malformed `@http` URI pattern | Trait-value `ERROR` before request and response checks |
+| `@http` code outside 100–999 | Trait-value `ERROR` |
+| `@http` code in 100–999 but outside 200–299 | `DANGER` (an omitted code defaults to 200) |
+| `@httpError` outside 400–499 for a client error or 500–599 for a server error | `DANGER` |
+| Document or payload output with status 204 or 205 | `WARNING` |
+
+Use `@suppress(["HttpResponseCodeSemantics"])` on the affected shape or
+`metadata suppressions` with its namespace or `"*"`. `metadata severityOverrides`
+can raise a body warning to `DANGER`. Native diagnostics omit suppressed
+events and response findings in the exact `smithy.api` namespace.
+
+Warnings alone allow generation. A `DANGER` exposed by a transform blocks
+generators. Native `build-info` can include independent response events
+alongside the first projected validation error when critical checks and
+event rules pass.
+
+For a bare unresolved ID, assembly reports the reference and checks its
+absolute spelling against the trait or default schema. For example,
+`data: Integer = Missing` blocks both HTTP checks; `data: String = Missing`
+leaves a 204 body warning visible. Java 1.75.1 also reports a separate
+default error for the integer. Both models fail assembly. See the
+[response cases](../crates/integration-tests/tests/integration/http_response.rs)
+and [Smithy Java 1.75.1 validator](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/validation/validators/HttpResponseCodeSemanticsValidator.java).
+
 ## Interchange
 
 The [model API](../crates/rusty-smithy-interpreter/src/lib.rs) exchanges

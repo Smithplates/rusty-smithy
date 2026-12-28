@@ -803,7 +803,7 @@ fn checks_effective_mixin_target_visibility(body: &str, file: &str, token: &str)
         assert_eq!(rest, []);
     } else {
         let target = if token == "Key" { "data#Key" } else { token };
-        assert_eq!(finding.kind, Kind::UnknownTarget(target.into()));
+        assert_eq!(finding.kind, Kind::PrivateTarget(target.into()));
         if body.contains("with [") {
             let [parent] = rest else { panic!("{report:?}") };
             assert_eq!(parent.kind, inherited);
