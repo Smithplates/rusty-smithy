@@ -1,0 +1,89 @@
+{
+  "releases": [
+    {
+      "authors": [
+        "A. Publisher"
+      ],
+      "description": "Render Python reports and check service conventions.",
+      "keywords": [
+        "reports"
+      ],
+      "languages": [
+        "python"
+      ],
+      "minimumCliVersion": "0.1.0",
+      "name": "Example tools",
+      "plugins": {
+        "check-service": [
+          "x86_64-unknown-linux-gnu"
+        ],
+        "report": [
+          "aarch64-unknown-linux-gnu",
+          "x86_64-unknown-linux-gnu"
+        ]
+      },
+      "publishedAt": "2026-01-02T00:00:00Z",
+      "repository": "Example/Tools",
+      "repositoryId": 100,
+      "status": "active",
+      "tag": "tools-v1.2.4",
+      "version": "1.2.4"
+    },
+    {
+      "authors": [
+        "A. Publisher"
+      ],
+      "description": "Render Python reports and check service conventions.",
+      "keywords": [
+        "reports"
+      ],
+      "languages": [
+        "python"
+      ],
+      "minimumCliVersion": "0.1.0",
+      "name": "Example tools",
+      "plugins": {
+        "check-service": [
+          "x86_64-unknown-linux-gnu"
+        ],
+        "report": [
+          "aarch64-unknown-linux-gnu",
+          "x86_64-unknown-linux-gnu"
+        ]
+      },
+      "publishedAt": "2026-01-02T00:00:00Z",
+      "repository": "Example/Tools",
+      "repositoryId": 100,
+      "status": "withdrawn",
+      "tag": "tools-v1.2.3",
+      "version": "1.2.3"
+    },
+    {
+      "authors": [
+        "B. Publisher"
+      ],
+      "description": "Check Rust conventions.",
+      "keywords": [
+        "checks",
+        "style"
+      ],
+      "languages": [
+        "rust"
+      ],
+      "minimumCliVersion": "0.1.0",
+      "name": "Checks",
+      "plugins": {
+        "check-service": [
+          "x86_64-unknown-linux-gnu"
+        ]
+      },
+      "publishedAt": "2026-01-02T00:00:00Z",
+      "repository": "Other/Checks",
+      "repositoryId": 1100,
+      "status": "active",
+      "tag": "tools-v1.2.3",
+      "version": "1.2.3"
+    }
+  ],
+  "schemaVersion": 1
+}

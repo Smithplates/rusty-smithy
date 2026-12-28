@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub use github::{
-    GitHubConfig, GitHubDependency, GitHubRegistry, is_github_device_name, is_github_repository,
-    validate_github_coordinate,
+    GitHubConfig, GitHubDependency, GitHubRegistry, is_github_device_name, is_github_registry_ref,
+    is_github_repository, validate_github_coordinate,
 };
 use json::LiteralValue;
 pub use json::substitute_values;

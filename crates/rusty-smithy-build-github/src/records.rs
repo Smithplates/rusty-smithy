@@ -254,6 +254,10 @@ struct Entry {
 /// # Errors
 /// Rejects malformed JSON, invalid records and conflicting identities across releases.
 pub fn parse_package(raw: &[u8]) -> Result<ReviewedPackage, String> {
+    parse_history(raw, false)
+}
+
+pub(crate) fn parse_history(raw: &[u8], generated: bool) -> Result<ReviewedPackage, String> {
     let history: History = json::document(raw, MAX_JSON)?;
     if history.schema_version != 1 || history.releases.is_empty() {
         return Err("expected a nonempty v1 registry package".into());
@@ -275,7 +279,9 @@ pub fn parse_package(raw: &[u8]) -> Result<ReviewedPackage, String> {
         {
             return Err("missing or empty registry advisory".into());
         }
-        entry.assets.sort_by(|a, b| a.asset.cmp(&b.asset));
+        if !generated {
+            entry.assets.sort_by(|a, b| a.asset.cmp(&b.asset));
+        }
         let pin = ReleasePin {
             repository: history.repository.clone(),
             repository_id: history.repository_id,
