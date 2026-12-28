@@ -476,7 +476,8 @@ mod tests {
     #[test_case(true, 5, 2; "independent second executable")]
     fn measures_cold_warm_and_offline(include_structs: bool, models: u64, executables: u64) {
         let root = tempfile::tempdir().unwrap();
-        let dist = root.path().join("dist");
+        let root_path = root.path().canonicalize().unwrap();
+        let dist = root_path.join("dist");
         fs::create_dir(&dist).unwrap();
         let raw = stage(&dist);
         let structs = include_structs.then(|| {
@@ -484,7 +485,7 @@ mod tests {
             fs::write(&path, b"another non-runnable provider").unwrap();
             path
         });
-        let cache = root.path().join("private");
+        let cache = root_path.join("private");
         let online = Source::Online { dist, structs };
         let cold = prepare(&cache, &online).unwrap();
         let cold_metrics = &cold["metrics"];
@@ -521,19 +522,20 @@ mod tests {
             json!({"requests":0,"bytes":0,"cache_hits":4})
         );
         assert_eq!(offline["metrics"]["publisher_api"]["requests"], 0);
-        assert!(!root.path().join("rusty-smithy.lock").exists());
+        assert!(!root_path.join("rusty-smithy.lock").exists());
     }
 
     #[test_case(true; "online before reading staged files")]
     #[test_case(false; "offline before opening the cache")]
     fn rejects_cache_with_parent_component(online: bool) {
         let root = tempfile::tempdir().unwrap();
-        let nested = root.path().join("nested");
+        let root_path = root.path().canonicalize().unwrap();
+        let nested = root_path.join("nested");
         fs::create_dir(&nested).unwrap();
         let cache = nested.join("../private");
         let source = if online {
             Source::Online {
-                dist: root.path().join("missing-dist"),
+                dist: root_path.join("missing-dist"),
                 structs: None,
             }
         } else {
@@ -550,11 +552,12 @@ mod tests {
     #[test_case("smithplates"; "executable")]
     fn rejects_changed_staged_bytes(name: &str) {
         let root = tempfile::tempdir().unwrap();
-        drop(stage(root.path()));
-        fs::write(root.path().join(name), b"changed").unwrap();
-        let cache = root.path().join("private");
+        let root_path = root.path().canonicalize().unwrap();
+        drop(stage(&root_path));
+        fs::write(root_path.join(name), b"changed").unwrap();
+        let cache = root_path.join("private");
         let online = Source::Online {
-            dist: root.path().into(),
+            dist: root_path,
             structs: None,
         };
         assert_eq!(
