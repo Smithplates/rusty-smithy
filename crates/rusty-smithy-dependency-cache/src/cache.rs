@@ -89,10 +89,22 @@ impl Cache {
     /// # Errors
     /// Rejects symlinks, foreign ownership, modes other than 0700 and I/O errors.
     pub fn new(root: impl AsRef<Path>) -> io::Result<Self> {
+        Self::from_root(root.as_ref(), true)
+    }
+
+    /// Open an existing dedicated cache root without creating directories.
+    ///
+    /// # Errors
+    /// Rejects missing or insecure paths and I/O errors.
+    pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
+        Self::from_root(root.as_ref(), false)
+    }
+
+    fn from_root(root: &Path, create: bool) -> io::Result<Self> {
         let cache = Self {
             root: std::path::absolute(root)?,
         };
-        drop(cache.open_root(true)?);
+        drop(cache.open_root(create)?);
         Ok(cache)
     }
 
@@ -126,12 +138,20 @@ impl Cache {
         publish(&dir, staged, &path)
     }
 
-    fn copy_object(&self, blob: Blob, output: &mut File) -> io::Result<()> {
+    fn copy_object(&self, blob: Blob, output: impl Write) -> io::Result<()> {
         let dir = self.open_root(false)?;
         dir.lock_shared()?;
         let _lock = UnlockOnDrop(&dir);
         let file = object(&anchored(&dir).join(blob.sha256.to_string()))?;
         copy_verified(blob, file, output)
+    }
+
+    /// Check the object's pinned size and digest without retaining a copy.
+    ///
+    /// # Errors
+    /// Fails locally for missing, unsafe, corrupt or unreadable objects.
+    pub fn check_verified(&self, blob: Blob) -> io::Result<()> {
+        self.copy_object(blob, io::sink())
     }
 
     /// Return a rewound, anonymous snapshot independent of the mutable cache.
@@ -143,6 +163,22 @@ impl Cache {
         self.copy_object(blob, &mut file)?;
         file.rewind()?;
         Ok(file)
+    }
+
+    /// Read a small verified object without writing a temporary file.
+    ///
+    /// # Errors
+    /// Rejects objects larger than `limit`, missing or invalid objects, and I/O failures.
+    pub fn read_verified(&self, blob: Blob, limit: u64) -> io::Result<Vec<u8>> {
+        if blob.size > limit {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "artifact exceeds size limit",
+            ));
+        }
+        let mut bytes = Vec::new();
+        self.copy_object(blob, &mut bytes)?;
+        Ok(bytes)
     }
 
     /// Copy an asset under its original flat filename in a private directory.
@@ -157,6 +193,20 @@ impl Cache {
         name: &str,
         executable: bool,
     ) -> io::Result<Materialized> {
+        self.materialize_in(blob, name, executable, &std::env::temp_dir())
+    }
+
+    /// Materialize a private verified copy below the caller's staging directory.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::materialize`], using the specified directory.
+    pub fn materialize_in(
+        &self,
+        blob: Blob,
+        name: &str,
+        executable: bool,
+        staging: &Path,
+    ) -> io::Result<Materialized> {
         if !name.starts_with(|c: char| c.is_ascii_alphanumeric())
             || name.ends_with('.')
             || !name
@@ -170,7 +220,7 @@ impl Cache {
         }
         let dir = Builder::new()
             .permissions(Permissions::from_mode(0o700))
-            .tempdir_in(std::path::absolute(std::env::temp_dir())?)?;
+            .tempdir_in(std::path::absolute(staging)?)?;
         if let Err(error) = check_private(&dir.path().symlink_metadata()?, 0o700) {
             // TempDir cannot enumerate files for cleanup if the umask removed owner read.
             fs::remove_dir(dir.keep())?;

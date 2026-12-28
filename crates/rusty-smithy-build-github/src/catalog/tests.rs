@@ -1,26 +1,21 @@
 use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::io::{self, Cursor};
+use std::io;
 
 use serde_json::{Value, json};
-use sha1::{Digest as _, Sha1};
 use test_case::test_case;
 
 use super::*;
 use crate::{HeaderMap, Response, Status};
 
+#[path = "../../fixtures/catalog/responses.rs"]
+mod responses;
+use responses::{CHECKS, CatalogFiles, CatalogResponses, FIRST, NAMES, ROWS, SECOND, TOOLS};
+
 const DEFAULT: &str = "Jacoby6000/rusty-smithy-plugin-registry";
-const NAMES: &[u8] = include_bytes!("../../fixtures/catalog/plugin_list_index.txt");
-const ROWS: &str = include_str!("../../fixtures/catalog/search-index.json");
-const TOOLS: &str = include_str!("../../fixtures/catalog/packages/example/tools.json");
-const CHECKS: &[u8] = include_bytes!("../../fixtures/catalog/packages/other/checks.json");
-const FIRST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const SECOND: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 #[derive(Default)]
 struct Git {
-    json: BTreeMap<String, Value>,
-    blobs: BTreeMap<String, Vec<u8>>,
+    responses: CatalogResponses,
     calls: RefCell<Vec<String>>,
 }
 
@@ -34,57 +29,17 @@ impl Git {
         rows: &str,
         tools: &str,
     ) {
-        let root = format!("https://api.github.com/repos/{repo}");
-        let mut file = |name: &str, bytes: &[u8]| {
-            let sha = hex::encode(Sha1::digest(
-                [format!("blob {}\0", bytes.len()).as_bytes(), bytes].concat(),
-            ));
-            drop(
-                self.blobs
-                    .insert(format!("{root}/git/blobs/{sha}"), bytes.to_vec()),
-            );
-            json!({"path":name,"mode":"100644","type":"blob","sha":sha,"size":bytes.len()})
-        };
-        let hash = |sha: &str| {
-            if commit == FIRST {
-                sha.repeat(40)
-            } else {
-                format!("2{}", sha.repeat(39))
-            }
-        };
-        let directory = |name: &str, sha: &str| json!({"path":name,"mode":"040000","type":"tree","sha":hash(sha)});
-        let tree = |sha: &str, entries: Value| {
-            (
-                format!("{root}/git/trees/{}", hash(sha)),
-                json!({"sha":hash(sha),"truncated":false,"tree":entries}),
-            )
-        };
-        let mut db = vec![file(LIST, names), file(SEARCH, rows.as_bytes())];
-        if let Some(key) = std::str::from_utf8(names).unwrap().lines().next() {
-            let (owner, name) = key.split_once('/').unwrap();
-            db.push(directory("packages", "e"));
-            self.json.extend([
-                tree("e", json!([directory(owner, "f"), directory("other", "1")])),
-                tree(
-                    "f",
-                    json!([file(&format!("{name}.json"), tools.as_bytes())]),
-                ),
-                tree("1", json!([file("checks.json", CHECKS)])),
-            ]);
-        }
-        self.json.extend([
-            (root.clone(), json!({"full_name":repo,"id":id})),
-            (
-                format!("{root}/git/ref/heads/db"),
-                json!({"ref":"refs/heads/db","object":{"type":"commit","sha":commit}}),
-            ),
-            (
-                format!("{root}/git/commits/{commit}"),
-                json!({"sha":commit,"tree":{"sha":hash("c")}}),
-            ),
-            tree("c", json!([directory("plugin_db", "d")])),
-            tree("d", Value::Array(db)),
-        ]);
+        self.responses.add_catalog(
+            repo,
+            id,
+            commit,
+            &CatalogFiles {
+                names,
+                rows: rows.as_bytes(),
+                tools: tools.as_bytes(),
+                checks: CHECKS,
+            },
+        );
     }
 
     fn standard() -> Self {
@@ -97,20 +52,7 @@ impl Git {
 impl Transport for Git {
     fn get(&self, url: &str, accept: &str) -> Result<Response, String> {
         self.calls.borrow_mut().push(url.to_owned());
-        let raw = if let Some(value) = self.json.get(url) {
-            assert_eq!(accept, "application/vnd.github+json");
-            serde_json::to_vec(value).unwrap()
-        } else if let Some(bytes) = self.blobs.get(url) {
-            assert_eq!(accept, "application/vnd.github.raw+json");
-            bytes.clone()
-        } else {
-            panic!("unexpected request: {url}");
-        };
-        Ok(Response {
-            status: 200,
-            headers: HeaderMap::new(),
-            body: Box::new(Cursor::new(raw)),
-        })
+        self.responses.get(url, accept)
     }
 }
 
@@ -282,7 +224,7 @@ fn numeric_lookup_rejects_different_ids_for_one_name() {
 #[test_case("A/db","heads/A/db","refs/heads/A/db"; "bare branch")]
 fn exact_ref(requested: &str, endpoint: &str, reference: &str) {
     let mut git = Git::standard();
-    drop(git.json.insert(
+    drop(git.responses.json.insert(
         format!("https://api.github.com/repos/{DEFAULT}/git/ref/{endpoint}"),
         json!({"ref":reference,"object":{"type":"commit","sha":FIRST}}),
     ));
@@ -324,7 +266,12 @@ fn invalid_snapshot(kind: &str, path: &str, value: Value, message: &str) {
         "ref" => format!("{root}/git/ref/heads/db"),
         _ => root,
     };
-    *git.json.get_mut(&url).unwrap().pointer_mut(path).unwrap() = value;
+    *git.responses
+        .json
+        .get_mut(&url)
+        .unwrap()
+        .pointer_mut(path)
+        .unwrap() = value;
     let error = Catalog::online(&GitHubConfig::default(), &git).unwrap_err();
     assert!(error.contains(message), "{error}");
 }

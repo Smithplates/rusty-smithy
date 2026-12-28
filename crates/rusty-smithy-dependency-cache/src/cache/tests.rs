@@ -161,11 +161,37 @@ fn revalidates_every_read(tampered: &[u8]) {
     cache.put_verified(blob(), DATA).unwrap();
     let snapshot = cache.open_verified(blob()).unwrap();
     fs::write(&path, tampered).unwrap();
+    assert!(cache.check_verified(blob()).is_err());
     assert!(cache.open_verified(blob()).is_err());
     assert!(cache.materialize(blob(), "tool", true).is_err());
     assert_eq!(io::read_to_string(snapshot).unwrap(), "abc");
     cache.put_verified(blob(), DATA).unwrap();
     assert_eq!(fs::read(path).unwrap(), DATA);
+}
+
+#[test]
+fn verifies_without_a_snapshot_directory() {
+    const ROOT: &str = "RUSTY_SMITHY_VERIFY_TEST_CACHE";
+    if let Some(root) = env::var_os(ROOT) {
+        let cache = Cache::open(root).unwrap();
+        assert_eq!(
+            cache.open_verified(blob()).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        cache.check_verified(blob()).unwrap();
+        return;
+    }
+
+    let (temp, cache, _) = setup();
+    cache.put_verified(blob(), DATA).unwrap();
+    let child = Command::new(env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(thread::current().name().unwrap())
+        .env(ROOT, &cache.root)
+        .env("TMPDIR", temp.path().join("absent"))
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "{child:?}");
 }
 
 #[test_case("models.jar", false; "jar")]

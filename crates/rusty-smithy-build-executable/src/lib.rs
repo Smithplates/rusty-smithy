@@ -34,7 +34,10 @@ pub struct ExecutableInput {
 
 /// An executable provider for [`rusty_smithy_build::SmithyBuild::try_register_plugin`].
 #[derive(Debug)]
-pub struct ExecutablePlugin(ExecutableInput);
+pub struct ExecutablePlugin {
+    input: ExecutableInput,
+    staging: Option<PathBuf>,
+}
 
 impl ExecutablePlugin {
     /// Check the invocation contract without executing the provider.
@@ -83,20 +86,30 @@ impl ExecutablePlugin {
         {
             return Err("expected a Windows .exe provider".into());
         }
-        Ok(Self(input))
+        Ok(Self {
+            input,
+            staging: None,
+        })
+    }
+
+    /// Create invocation scratch below an existing caller-managed directory.
+    #[must_use]
+    pub fn with_staging_directory(mut self, directory: PathBuf) -> Self {
+        self.staging = Some(directory);
+        self
     }
 
     fn invoke(&self, ctx: &mut PluginContext<'_>, private: &Path) -> Result<(), String> {
         let output = private.join("output");
         fs::create_dir(&output).map_err(|e| e.to_string())?;
-        let settings = if self.0.args.iter().any(|arg| arg == "{settings}") {
+        let settings = if self.input.args.iter().any(|arg| arg == "{settings}") {
             let mut file = tempfile::NamedTempFile::new_in(private).map_err(|e| e.to_string())?;
             serde_json::to_writer(&mut file, ctx.settings).map_err(|e| e.to_string())?;
             Some(file.into_temp_path())
         } else {
             None
         };
-        let mut command = Command::new(&self.0.executable);
+        let mut command = Command::new(&self.input.executable);
         let _ = command
             .current_dir(&output)
             .env_clear()
@@ -106,7 +119,7 @@ impl ExecutablePlugin {
             .env("SMITHY_ARTIFACT_NAME", ctx.artifact_name)
             .env("SMITHY_INCLUDES_PRELUDE", "false")
             .args(
-                self.0
+                self.input
                     .args
                     .iter()
                     .map(|arg| match (arg.as_str(), &settings) {
@@ -115,7 +128,12 @@ impl ExecutablePlugin {
                         (literal, _) => OsStr::new(literal),
                     }),
             );
-        let diagnostics = process::run(command, ctx.projected_json()?, Duration::from_secs(300))?;
+        let diagnostics = process::run(
+            command,
+            ctx.projected_json()?,
+            private,
+            Duration::from_secs(300),
+        )?;
         if !diagnostics.is_empty() {
             ctx.warn(&diagnostics);
         }
@@ -125,13 +143,13 @@ impl ExecutablePlugin {
 
 impl SmithyBuildPlugin for ExecutablePlugin {
     fn name(&self) -> &str {
-        &self.0.name
+        self.input.name.as_str()
     }
 
     fn order(&self) -> PluginOrder<'_> {
         PluginOrder {
-            before: self.0.before.iter().map(String::as_str).collect(),
-            after: self.0.after.iter().map(String::as_str).collect(),
+            before: self.input.before.iter().map(String::as_str).collect(),
+            after: self.input.after.iter().map(String::as_str).collect(),
         }
     }
 
@@ -150,10 +168,12 @@ impl SmithyBuildPlugin for ExecutablePlugin {
             use std::os::unix::fs::PermissionsExt;
             let _ = builder.permissions(fs::Permissions::from_mode(0o700));
         }
-        let private = builder
-            .prefix("smithy-")
-            .tempdir()
-            .map_err(|e| e.to_string())?;
+        let _ = builder.prefix("smithy-");
+        let private = match &self.staging {
+            Some(directory) => builder.tempdir_in(directory),
+            None => builder.tempdir(),
+        }
+        .map_err(|e| e.to_string())?;
         let directory = private.path().canonicalize().map_err(|e| e.to_string())?;
         let result = self.invoke(ctx, &directory);
         let cleanup = private

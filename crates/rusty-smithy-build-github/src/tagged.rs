@@ -7,7 +7,7 @@ use crate::{MAX_METADATA, METADATA, Transport, api, is_hex, transport::fetch};
 
 /// Read the root manifest at the commit from the release snapshot.
 pub(crate) fn metadata(
-    transport: &impl Transport,
+    transport: &dyn Transport,
     root: &str,
     commit: &str,
 ) -> Result<Vec<u8>, String> {
