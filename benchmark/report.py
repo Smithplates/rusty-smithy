@@ -323,6 +323,10 @@ def render(directory):
         }
         result.update(status="incompatible", cases=[])
         print(f"Cannot compare these samples: {error}")
+    return write_report(directory, result)
+
+
+def write_report(directory, result):
     write_charts(directory, result)
     result["generator"] = GENERATOR
     (directory / "summary.json").write_text(

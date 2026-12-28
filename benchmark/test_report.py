@@ -83,24 +83,24 @@ def environment():
     }
 
 
-def records(env):
+def records(env, size="small"):
     common = {
         "schema": 1,
         "environment_sha256": report.fingerprint(env),
         "status": "ok",
     }
-    outputs = json.loads((HERE / "outputs.json").read_text())["standard"]["small"]
+    outputs = json.loads((HERE / "outputs.json").read_text())["standard"][size]
     for case in report.SUITES["standard"]:
         group = dict(
             **common,
-            size="small",
+            size=size,
             case=case,
             artifacts=1,
             output_bytes=9,
             output_sha256=outputs[case],
         )
         yield dict(**group, phase="preflight")
-        for slot in report.schedule(31, "small", case):
+        for slot in report.schedule(31, size, case):
             n = slot["pair"] if slot["phase"] == "sample" else 1000
             millis = {
                 "smithy-jvm": 1,

@@ -488,7 +488,8 @@ The CLI does not yet download GitHub release assets or ask for permission to run
 
 The [generation benchmarks](benchmark/README.md) compare OpenJDK, the GraalVM
 JVM, GraalVM Native Image and Rust. They include Smithplates HTTP client
-generation for Python, Rust and TypeScript.
+generation for Python, Rust and TypeScript. See the
+[Forgejo setup and results index](benchmark/OPERATIONS.md) for rollout status.
 
 Use stable Rust with rustfmt and Clippy. From the workspace root:
 

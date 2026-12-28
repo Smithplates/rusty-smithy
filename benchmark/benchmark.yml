@@ -1,0 +1,57 @@
+# Inactive. Read OPERATIONS.md before considering installation.
+name: Benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: Branch, tag or full commit SHA
+        required: true
+        type: string
+        default: main
+      profile:
+        description: Standard suite
+        required: true
+        type: choice
+        default: smoke
+        options: [smoke, full]
+  push:
+    tags: ['**']
+
+concurrency:
+  group: benchmark
+  cancel-in-progress: false
+
+jobs:
+  measure:
+    if: >-
+      (forgejo.event_name == 'workflow_dispatch' && forgejo.ref == 'refs/heads/main') ||
+      (forgejo.event_name == 'push' && startsWith(forgejo.ref, 'refs/tags/') &&
+       !forgejo.event.deleted && forgejo.event.after != '0000000000000000000000000000000000000000')
+    runs-on: benchmark-kvm
+    timeout-minutes: 390
+    outputs:
+      digest: ${{ steps.collect.outputs.digest }}
+    steps:
+      - id: collect
+        env:
+          AFTER: ${{ forgejo.event.after }}
+          TARGET: ${{ inputs.target_ref }}
+          PROFILE: ${{ inputs.profile }}
+        run: |
+          cd /opt/bench/suite
+          env -i PATH=/usr/bin:/bin HOME=/opt/bench/reader GIT_TERMINAL_PROMPT=0 \
+            python3 -B benchmark/workflow.py measure "$FORGEJO_RUN_ID" "$FORGEJO_RUN_ATTEMPT" \
+            "$FORGEJO_EVENT_NAME" "$FORGEJO_REF" "$AFTER" "$TARGET" "$PROFILE" >> "$FORGEJO_OUTPUT"
+  publish:
+    needs: measure
+    if: success() && needs.measure.outputs.digest != ''
+    runs-on: benchmark-writer
+    timeout-minutes: 15
+    steps:
+      - env:
+          DIGEST: ${{ needs.measure.outputs.digest }}
+        run: |
+          cd /opt/bench/suite
+          env -i PATH=/usr/bin:/bin HOME=/opt/bench/writer GIT_TERMINAL_PROMPT=0 \
+            python3 -B benchmark/workflow.py publish "$FORGEJO_RUN_ID" "$FORGEJO_RUN_ATTEMPT" \
+            "$FORGEJO_RUN_NUMBER" "$DIGEST"
