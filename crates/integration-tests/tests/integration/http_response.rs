@@ -381,6 +381,11 @@ fn unresolved_trait_reference(body: &str, redirect: bool) {
 operation Read { output := { @httpPayload(Missing) data: Blob } }"#, "example#ReadOutput$data", "smithy.api#httpPayload"; "malformed payload blocks body warning")]
 #[test_case(r#"@error(Missing) structure Bad {}
 @http(method: "POST", uri: "/", code: 302) operation Read {}"#, "example#Bad", "smithy.api#error"; "malformed error blocks redirect")]
+#[test_case(r#"structure Bad { @required @httpLabel(Missing) id: String }
+@http(method: "GET", uri: "/", code: 302) operation Read { input := { data: String } }"#, "example#Bad$id", "smithy.api#httpLabel"; "malformed label blocks both HTTP events")]
+#[test_case(r#"map Tags { key: String, value: String }
+structure Bad { @httpQueryParams(Missing) tags: Tags }
+@http(method: "GET", uri: "/", code: 302) operation Read { input := { data: String } }"#, "example#Bad$tags", "smithy.api#httpQueryParams"; "malformed query map blocks both HTTP events")]
 fn unresolved_trait_schema_error(body: &str, expected_target: &str, expected_trait: &str) {
     let report = assemble(&format!("$version: \"2\"\nnamespace example\n{body}\n"));
     assert!(report.model.is_none());

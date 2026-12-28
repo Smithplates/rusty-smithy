@@ -84,6 +84,30 @@ operation Read {{ {io} }}
     );
 }
 
+#[test_case("structure Request { @httpQuery(example#Missing) q: String }"; "direct query")]
+#[test_case("structure Request { q: String }\napply Request$q @httpQuery(example#Missing)"; "applied query")]
+#[test_case("@mixin structure Params { @httpQuery(example#Missing) q: String }\nstructure Request with [Params] {}"; "inherited query")]
+fn unresolved_query_preserves_binding(request: &str) {
+    let document = parse_document(&format!(
+        r#"$version: "2"
+namespace example
+{request}
+@readonly @http(method: "GET", uri: "/")
+operation Read {{ input: Request }}
+"#
+    ))
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("model", &document)]);
+    assert!(report.model.is_none());
+    let [missing] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        missing.kind,
+        DiagnosticKind::UnknownTraitValueTarget("example#Missing".into())
+    );
+}
+
 #[test_case("HttpMethodSemantics.UnexpectedPayload", true; "exact")]
 #[test_case("HttpMethodSemantics", true; "parent")]
 #[test_case("HttpMethod", false; "partial parent")]

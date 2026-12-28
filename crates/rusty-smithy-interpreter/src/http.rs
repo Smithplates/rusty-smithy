@@ -8,6 +8,9 @@ use crate::{
 const HTTP: &str = "smithy.api#http";
 const HTTP_ERROR: &str = "smithy.api#httpError";
 const HTTP_PAYLOAD: &str = "smithy.api#httpPayload";
+const HTTP_LABEL: &str = "smithy.api#httpLabel";
+const HTTP_QUERY: &str = "smithy.api#httpQuery";
+const HTTP_QUERY_PARAMS: &str = "smithy.api#httpQueryParams";
 const SUPPRESS: &str = "smithy.api#suppress";
 const NON_BODY_BINDINGS: [&str; 4] = [
     "smithy.api#httpHeader",
@@ -16,9 +19,17 @@ const NON_BODY_BINDINGS: [&str; 4] = [
     "smithy.api#trailer",
 ];
 
-pub(super) fn is_response_trait(id: &str) -> bool {
-    matches!(id, HTTP | HTTP_ERROR | ERROR | HTTP_PAYLOAD | SUPPRESS)
-        || NON_BODY_BINDINGS.contains(&id)
+pub(super) fn is_http_validation_trait(id: &str) -> bool {
+    matches!(
+        id,
+        HTTP | HTTP_ERROR
+            | ERROR
+            | HTTP_PAYLOAD
+            | HTTP_LABEL
+            | HTTP_QUERY
+            | HTTP_QUERY_PARAMS
+            | SUPPRESS
+    ) || NON_BODY_BINDINGS.contains(&id)
 }
 
 /// A request payload on an HTTP method that disallows it.
@@ -179,8 +190,8 @@ impl Model {
                 if [
                     "smithy.api#httpHeader",
                     "smithy.api#httpPrefixHeaders",
-                    "smithy.api#httpQuery",
-                    "smithy.api#httpQueryParams",
+                    HTTP_QUERY,
+                    HTTP_QUERY_PARAMS,
                 ]
                 .iter()
                 .any(|id| traits.contains_key(*id))
@@ -198,9 +209,7 @@ impl Model {
                          `httpLabel` trait."
                     ));
                 }
-                if traits.contains_key("smithy.api#httpLabel")
-                    || traits.contains_key("smithy.api#trailer")
-                {
+                if traits.contains_key(HTTP_LABEL) || traits.contains_key("smithy.api#trailer") {
                     continue;
                 }
             }

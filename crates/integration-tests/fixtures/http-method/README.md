@@ -27,6 +27,12 @@ projection blocked generation (exit 1) in native and JVM-backed builds.
 Each `build-info` report retained one payload `DANGER` and one independent
 `HttpResponseCodeSemantics` warning for a 204 response with a document.
 
+For `@httpQuery(example#Missing)`, both report an unresolved reference and
+exit 1. The query member stays out of the request document, including
+through `apply` and mixins. `@httpLabel(Missing)` and `@httpQueryParams(Missing)`
+also fail trait validation: both require objects. These errors block both
+HTTP checks, even on a separate operation.
+
 With `@suppress(["HttpMethodSemantics.UnexpectedPayload"])` on GET, Rust
 accepted two [invalid payload bindings](https://smithy.io/2.0/spec/http-bindings.html#http-payload-binding)
 at both `ecf09438` and `2f9073cb`. Java still reported an `ERROR` on
