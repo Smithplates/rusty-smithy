@@ -355,6 +355,7 @@ This permission covers Maven only.
 | `rusty-smithy-build-config` | Config parsing, environment substitution, projection traversal |
 | `rusty-smithy-build-transforms` | Built-in model transforms |
 | `rusty-smithy-build` | Model discovery, `SmithyBuild`, `SmithyBuildPlugin`, contexts, manifests and standard plugins |
+| `rusty-smithy-build-executable` | [Run verified local `smithy-run-v1` providers](crates/rusty-smithy-build-executable) |
 | `rusty-smithy-smithplates` | [Opt-in native Smithplates generator and runnable catalog example](crates/rusty-smithy-smithplates) |
 | `rusty-smithy-build-jvm` | [Opt-in Java SPI providers and Maven resolution](crates/rusty-smithy-build-jvm) |
 | `rusty-smithy-build-github` | [Exact release verification and offline replay](crates/rusty-smithy-build-github) |
@@ -490,7 +491,8 @@ The [generation benchmarks](benchmark/README.md) compare OpenJDK, the GraalVM
 JVM, GraalVM Native Image and Rust. They include Smithplates HTTP client
 generation for Python, Rust and TypeScript.
 
-Use stable Rust with rustfmt and Clippy. From the workspace root:
+Use stable Rust with rustfmt and Clippy. Unix integration tests use
+`/usr/bin/python3` for the executable provider fixture. From the workspace root:
 
 ```sh
 cargo fmt --all

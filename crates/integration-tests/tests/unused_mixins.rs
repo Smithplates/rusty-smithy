@@ -1,6 +1,7 @@
 //! Unreferenced mixin validation and source-ordered trait application.
 
 use rusty_smithy_build as _;
+use rusty_smithy_build_executable as _;
 use rusty_smithy_interpreter::{
     DiagnosticKind as Kind, MetadataValue as Value, assemble, assemble_with_diagnostics,
 };

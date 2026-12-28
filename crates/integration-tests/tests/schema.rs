@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, fmt::Write};
 
 use rusty_smithy_ast::{MAX_NODE_DEPTH, Node, NodeKind, StatementKind};
 use rusty_smithy_build as _;
+use rusty_smithy_build_executable as _;
 use rusty_smithy_interpreter::{
     AssemblyReport, DiagnosticKind, MetadataValue, ResolvedShape, Severity, assemble,
     assemble_with_diagnostics,

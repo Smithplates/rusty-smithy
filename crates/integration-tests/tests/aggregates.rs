@@ -6,6 +6,7 @@ use std::fs;
 
 use rusty_smithy_ast::{ShapeKind, SimpleType, StatementKind};
 use rusty_smithy_build as _;
+use rusty_smithy_build_executable as _;
 use rusty_smithy_interpreter::{
     DiagnosticKind, MetadataValue, Model, ModelVisitor, ResolvedMember, ResolvedShape, Traits,
     assemble, assemble_with_diagnostics,

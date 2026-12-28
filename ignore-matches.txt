@@ -1,1 +1,3 @@
+rusty_smithy_build_executable::ExecutablePlugin::requires_prelude
+rusty_smithy_build_executable::ExecutablePlugin::requires_portable_output_names
 rusty_smithy_build_github::records::ReviewedRelease::pin
