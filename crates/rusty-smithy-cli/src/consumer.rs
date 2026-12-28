@@ -6,6 +6,7 @@ use rusty_smithy_build::BuildConfig;
 use rusty_smithy_build_config::{DependencyRequests, GitHubConfig, GitHubDependency};
 use rusty_smithy_build_github::Transport;
 use rusty_smithy_build_jvm::JavaLogging;
+use rusty_smithy_dependency_cache::EditSnapshot;
 
 use crate::release_imports::{self, ReleaseImports};
 use crate::release_lock::{ReleaseLock, ReleaseStore, ResolutionMode, empty_lock, load_lock};
@@ -18,7 +19,7 @@ pub(crate) struct GitHubAccess {
     trust_registry: Vec<String>,
     /// Allow publisher-only verification of this unlisted OWNER/REPO:TAG.
     #[arg(long, value_name = "COORDINATE")]
-    allow_unregistered: Vec<GitHubDependency>,
+    pub(crate) allow_unregistered: Vec<GitHubDependency>,
 }
 
 impl GitHubAccess {
@@ -61,6 +62,16 @@ fn project_directory(input: &ConfigInput) -> Result<PathBuf, String> {
         .ok_or_else(|| "cannot locate the project lock directory".into())
 }
 
+pub(crate) fn require_no_pending_edit(input: &ConfigInput) -> Result<(), String> {
+    for path in &input.config {
+        let directory = path
+            .parent()
+            .ok_or("cannot locate the build configuration directory")?;
+        EditSnapshot::require_no_pending(directory).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 fn require_lock(project: &Path) -> Result<ReleaseLock, String> {
     load_lock(project)?.ok_or_else(|| {
         format!(
@@ -91,7 +102,7 @@ fn configuration_roots(input: &ConfigInput) -> Result<Vec<PathBuf>, String> {
     Ok(roots)
 }
 
-fn store(
+pub(crate) fn store(
     input: &ConfigInput,
     request: &GitHubConfig,
     cache_dir: Option<&Path>,
@@ -112,7 +123,7 @@ fn store(
     ReleaseStore::new(&cache)
 }
 
-fn verify(
+pub(crate) fn verify(
     store: &ReleaseStore,
     input: &ConfigInput,
     config: &GitHubConfig,
@@ -138,13 +149,16 @@ pub(crate) fn fetch(
     update: bool,
     offline: bool,
 ) -> Result<(), String> {
-    let (_, requests) = BuildConfig::load_with_requests(&input.config)?;
     let project = project_directory(input)?;
+    // Capture the CAS baseline before reading config: an intervening edit must
+    // not let fetch replace its new lock using older config.
     let previous = if locked {
         Some(require_lock(&project)?)
     } else {
         load_lock(&project)?
     };
+    let (_, requests) = BuildConfig::load_with_requests(&input.config)?;
+    require_no_pending_edit(input)?;
     let replay = if update { None } else { previous.as_ref() };
     let next = if requests.github.dependencies.is_empty() {
         empty_lock()

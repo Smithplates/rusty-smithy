@@ -23,6 +23,7 @@ pub use manifest::{
     FileManifest, check_output_directory_path, check_output_name_collisions, is_output_directory,
     is_portable_output_name, output_name_key,
 };
+pub use plugins::is_builtin_plugin;
 pub use registry::{PluginContext, PluginOrder, SmithyBuildPlugin};
 pub use rusty_smithy_build_config::{BuildConfig, MavenConfig, ProjectionConfig, TransformConfig};
 pub use rusty_smithy_serialization::parse_json_value;

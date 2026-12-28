@@ -8,7 +8,7 @@ use serde_json::{Map, Value, value::RawValue};
 pub(super) fn parse(text: &str) -> Result<Value, String> {
     let should_expand = text.contains("${");
     let scope = Scope::Config { should_expand };
-    let mut value = parse_value(&without_comments(text), scope).map_err(|e| e.to_string())?;
+    let mut value = parse_value(&mask_comments(text), scope).map_err(|e| e.to_string())?;
     if should_expand {
         expand(&mut value, scope)?;
     }
@@ -123,13 +123,17 @@ impl<'de> Visitor<'de> for ReadObject {
     }
 }
 
-fn without_comments(text: &str) -> String {
+/// Mask line comments without moving any token's byte offset.
+pub(super) fn mask_comments(text: &str) -> String {
     let mut chars = text.chars().peekable();
     let mut result = String::with_capacity(text.len());
     let mut quoted = false;
     while let Some(c) = chars.next() {
         if !quoted && c == '/' && chars.peek() == Some(&'/') {
-            while chars.next_if(|c| !matches!(c, '\r' | '\n')).is_some() {}
+            result.push(' ');
+            while let Some(c) = chars.next_if(|c| !matches!(c, '\r' | '\n')) {
+                result.extend(std::iter::repeat_n(' ', c.len_utf8()));
+            }
             continue;
         }
         result.push(c);
@@ -163,7 +167,7 @@ fn expand(value: &mut Value, scope: Scope) -> Result<(), String> {
     Ok(())
 }
 
-fn expand_string(mut text: &str) -> Result<String, String> {
+pub(super) fn expand_string(mut text: &str) -> Result<String, String> {
     let mut result = String::new();
     let mut after_match = false;
     while let Some((prefix, rest)) = text.split_once("${") {

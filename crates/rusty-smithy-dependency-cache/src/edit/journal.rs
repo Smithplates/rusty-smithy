@@ -1,0 +1,597 @@
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, Error, ErrorKind, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+use rustix::fs::{
+    AtFlags, CWD, Gid, Mode, RenameFlags, Stat, Uid, fchmod, fchown, renameat_with, statat,
+    unlinkat,
+};
+use rustix::io::Errno;
+use serde::{Deserialize, Serialize};
+use tempfile::{Builder, NamedTempFile};
+
+use super::{EditSnapshot, FileMetadata, Fingerprint, Inputs, Stamp, Target, read_file};
+use crate::lock::{MAX_BYTES, NAME};
+use crate::storage::{anchored, regular_file};
+
+const JOURNAL: &str = ".rusty-smithy-edit.json";
+const STAGE_PREFIX: &str = ".rusty-smithy-edit-";
+const STAGE_SUFFIX_LEN: usize = 16;
+
+pub(super) fn is_reserved(name: &OsStr) -> bool {
+    name == NAME || name == JOURNAL || name.as_bytes().starts_with(STAGE_PREFIX.as_bytes())
+}
+
+fn pending() -> Error {
+    Error::new(
+        ErrorKind::InvalidData,
+        "interrupted plugin edit; run plugin recover-edit with the original ordered config inputs",
+    )
+}
+
+pub(crate) fn require_no_edit(dir: &File) -> io::Result<()> {
+    require_absent(statat(dir, JOURNAL, AtFlags::SYMLINK_NOFOLLOW))
+}
+
+pub(super) fn require_no_edit_at_path(project: &Path) -> io::Result<()> {
+    require_absent(statat(
+        CWD,
+        project.join(JOURNAL),
+        AtFlags::SYMLINK_NOFOLLOW,
+    ))
+}
+
+fn require_absent(metadata: Result<Stat, Errno>) -> io::Result<()> {
+    match metadata {
+        Err(Errno::NOENT) => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err(pending()),
+    }
+}
+
+fn interference() -> Error {
+    Error::new(
+        ErrorKind::InvalidData,
+        "edit journal or files changed during transaction",
+    )
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+enum Phase {
+    Pending,
+    Committed,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Journal {
+    version: u32,
+    inputs: Vec<Target>,
+    destination: usize,
+    config: Pair,
+    lock: Pair,
+    phase: Phase,
+}
+
+impl Journal {
+    pub(super) fn begin(
+        inputs: &Inputs,
+        snapshot: &EditSnapshot,
+        destination: usize,
+        config: &[u8],
+        lock: &[u8],
+    ) -> io::Result<Self> {
+        let target = &inputs.configs[destination];
+        let config_dir = inputs.dir(target);
+        // The exchanged-out files are the rollback copies.
+        regular_file(&anchored(config_dir).join(&target.name))?.sync_all()?;
+        if snapshot.lock.is_some() {
+            regular_file(&anchored(inputs.first_dir()).join(&inputs.lock.name))?.sync_all()?;
+        }
+        let original = &snapshot.config_stamps[destination];
+        let (mut staged_config, config) = Pair::stage(
+            config_dir,
+            config,
+            Some((&snapshot.configs[destination], original)),
+        )?;
+        let (mut staged_lock, lock) = Pair::stage(
+            inputs.first_dir(),
+            lock,
+            snapshot
+                .lock
+                .as_ref()
+                .map(|image| (image.bytes.as_slice(), &image.stamp)),
+        )?;
+        snapshot.recheck(inputs)?;
+        let journal = Self {
+            version: 1,
+            inputs: inputs.configs.clone(),
+            destination,
+            config,
+            lock,
+            phase: Phase::Pending,
+        };
+        let staged = journal.stage_journal(inputs)?;
+        drop(
+            staged
+                .persist_noclobber(anchored(inputs.first_dir()).join(JOURNAL))
+                .map_err(|error| error.error)?,
+        );
+
+        // Once the record is visible, only the journal can remove its stages.
+        staged_config.disable_cleanup(true);
+        staged_lock.disable_cleanup(true);
+        inputs.first_dir().sync_all()?;
+        Ok(journal)
+    }
+
+    pub(super) fn publish(mut self, inputs: &Inputs, snapshot: &EditSnapshot) -> io::Result<()> {
+        let committed = match self.apply(inputs, snapshot) {
+            Ok(staged) => staged,
+            Err(error) => return Err(self.rollback_after(inputs, &error)),
+        };
+        if let Err(error) = committed.persist(anchored(inputs.first_dir()).join(JOURNAL)) {
+            return Err(self.rollback_after(inputs, &error.error));
+        }
+        self.phase = Phase::Committed;
+        // A failed sync after replacing the record leaves cleanup to recovery.
+        // Both public files were already synced before the commit record.
+        inputs
+            .first_dir()
+            .sync_all()
+            .and_then(|()| self.finish(inputs))
+            .map_err(|error| {
+                Error::new(
+                    error.kind(),
+                    format!("both edit files published; journal cleanup incomplete: {error}"),
+                )
+            })
+    }
+
+    fn apply(&mut self, inputs: &Inputs, snapshot: &EditSnapshot) -> io::Result<NamedTempFile> {
+        self.check_record(inputs)?;
+        snapshot.recheck(inputs)?;
+        let [config, lock] = self.files(inputs);
+        config.apply()?;
+        lock.apply()?;
+        if config.state(Phase::Pending)? != State::Published
+            || lock.state(Phase::Pending)? != State::Published
+        {
+            return Err(interference());
+        }
+        inputs.check_paths(&snapshot.paths)?;
+        for index in 0..inputs.configs.len() {
+            if index != self.destination {
+                snapshot.check_config(inputs, index)?;
+            }
+        }
+        self.check_record(inputs)?;
+        self.phase = Phase::Committed;
+        let result = self.stage_journal(inputs);
+        self.phase = Phase::Pending;
+        result
+    }
+
+    pub(super) fn recover(inputs: &Inputs) -> io::Result<()> {
+        if let Some(journal) = Self::read(inputs)? {
+            journal.finish(inputs)?;
+        }
+        Ok(())
+    }
+
+    fn rollback_after(&self, inputs: &Inputs, failure: &Error) -> Error {
+        match self.finish(inputs) {
+            Ok(()) => Error::new(failure.kind(), failure.to_string()),
+            Err(rollback) => Error::new(
+                failure.kind(),
+                format!("{failure}; edit recovery required: {rollback}"),
+            ),
+        }
+    }
+
+    fn finish(&self, inputs: &Inputs) -> io::Result<()> {
+        self.check_record(inputs)?;
+        let files = self.files(inputs);
+        // Validate both pairs before any recovery mutation.
+        for tracked in &files {
+            let _ = tracked.state(self.phase)?;
+        }
+        for tracked in files.iter().rev() {
+            tracked.finish(self.phase)?;
+        }
+        self.check_record(inputs)?;
+        unlinkat(inputs.first_dir(), JOURNAL, AtFlags::empty())?;
+        inputs.first_dir().sync_all()
+    }
+
+    fn files<'a>(&'a self, inputs: &'a Inputs) -> [Tracked<'a>; 2] {
+        let target = &inputs.configs[self.destination];
+        [
+            Tracked {
+                dir: inputs.dir(target),
+                target: &target.name,
+                pair: &self.config,
+                limit: None,
+            },
+            Tracked {
+                dir: inputs.first_dir(),
+                target: &inputs.lock.name,
+                pair: &self.lock,
+                limit: Some(MAX_BYTES),
+            },
+        ]
+    }
+
+    fn read(inputs: &Inputs) -> io::Result<Option<Self>> {
+        let Some(image) = read_file(inputs.first_dir(), OsStr::new(JOURNAL), Some(MAX_BYTES))?
+        else {
+            return Ok(None);
+        };
+        let metadata = &image.stamp.metadata;
+        if image.bytes.len() > MAX_BYTES
+            || metadata.mode != 0o600
+            || metadata.uid != rustix::process::geteuid().as_raw()
+        {
+            return Err(interference());
+        }
+        let record: Self = serde_json::from_slice(&image.bytes)?;
+        if record.version != 1
+            || record.inputs != inputs.configs
+            || record.destination >= inputs.configs.len()
+            || record.config.before.is_none()
+            || !record.config.is_valid()
+            || !record.lock.is_valid()
+            || record.config.stage == record.lock.stage
+        {
+            return Err(interference());
+        }
+        Ok(Some(record))
+    }
+
+    fn check_record(&self, inputs: &Inputs) -> io::Result<()> {
+        if Self::read(inputs)?.as_ref() != Some(self) {
+            return Err(interference());
+        }
+        Ok(())
+    }
+
+    fn stage_journal(&self, inputs: &Inputs) -> io::Result<NamedTempFile> {
+        let mut staged = temp_file(inputs.first_dir())?;
+        let bytes = serde_json::to_vec(self)?;
+        if bytes.len() > MAX_BYTES {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "edit journal exceeds 16 MiB",
+            ));
+        }
+        staged.write_all(&bytes)?;
+        fchmod(staged.as_file(), Mode::RUSR | Mode::WUSR)?;
+        staged.as_file().sync_all()?;
+        Ok(staged)
+    }
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Pair {
+    stage: OsString,
+    before: Option<Fingerprint>,
+    after: Fingerprint,
+}
+
+impl Pair {
+    fn stage(
+        dir: &File,
+        bytes: &[u8],
+        original: Option<(&[u8], &Stamp)>,
+    ) -> io::Result<(NamedTempFile, Self)> {
+        let mut staged = temp_file(dir)?;
+        staged.write_all(bytes)?;
+        let file = staged.as_file();
+        let mode = original.map_or(0o600, |(_, stamp)| stamp.metadata.mode);
+        if let Some((_, stamp)) = original {
+            preserve_owner(file, &stamp.metadata)?;
+        }
+        fchmod(file, Mode::from_bits_truncate(mode))?;
+        file.sync_all()?;
+        dir.sync_all()?;
+        let stamp = Stamp::read(file)?;
+        if stamp.metadata.mode != mode {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "cannot preserve edit file mode",
+            ));
+        }
+        let pair = Self {
+            stage: staged.path().file_name().ok_or_else(interference)?.into(),
+            before: original.map(|(old, stamp)| Fingerprint::new(old, stamp)),
+            after: Fingerprint::new(bytes, &stamp),
+        };
+        Ok((staged, pair))
+    }
+
+    fn is_valid(&self) -> bool {
+        self.stage
+            .as_bytes()
+            .strip_prefix(STAGE_PREFIX.as_bytes())
+            .is_some_and(|suffix| {
+                suffix.len() == STAGE_SUFFIX_LEN && suffix.iter().all(u8::is_ascii_alphanumeric)
+            })
+            && self
+                .before
+                .as_ref()
+                .is_none_or(|before| before.metadata.identity != self.after.metadata.identity)
+    }
+}
+
+fn preserve_owner(file: &File, original: &FileMetadata) -> io::Result<()> {
+    let staged = Stamp::read(file)?.metadata;
+    let uid = (original.uid != staged.uid).then(|| Uid::from_raw(original.uid));
+    let gid = (original.gid != staged.gid).then(|| Gid::from_raw(original.gid));
+    if uid.is_some() || gid.is_some() {
+        fchown(file, uid, gid)?;
+    }
+    Ok(())
+}
+
+fn temp_file(dir: &File) -> io::Result<NamedTempFile> {
+    Builder::new()
+        .prefix(STAGE_PREFIX)
+        .rand_bytes(STAGE_SUFFIX_LEN)
+        .tempfile_in(anchored(dir))
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum State {
+    Ready,
+    Published,
+    Clean,
+}
+
+struct Tracked<'a> {
+    dir: &'a File,
+    target: &'a OsStr,
+    pair: &'a Pair,
+    limit: Option<usize>,
+}
+
+impl Tracked<'_> {
+    fn state(&self, phase: Phase) -> io::Result<State> {
+        let current = Fingerprint::read(self.dir, self.target, self.limit)?;
+        let staged = Fingerprint::read(self.dir, &self.pair.stage, self.limit)?;
+        let before = self.pair.before.as_ref();
+        let after = Some(&self.pair.after);
+        match (phase, current.as_ref(), staged.as_ref()) {
+            (Phase::Pending, live, temp) if live == before && temp == after => Ok(State::Ready),
+            (Phase::Pending, live, None) if live == before => Ok(State::Clean),
+            (Phase::Pending | Phase::Committed, live, temp) if live == after && temp == before => {
+                Ok(State::Published)
+            }
+            (Phase::Committed, live, None) if live == after => Ok(State::Clean),
+            _ => Err(interference()),
+        }
+    }
+
+    fn apply(&self) -> io::Result<()> {
+        if self.state(Phase::Pending)? != State::Ready {
+            return Err(interference());
+        }
+        self.rename(&self.pair.stage, self.target)?;
+        match self.state(Phase::Pending) {
+            Ok(State::Published) => Ok(()),
+            result => {
+                self.restore_displaced()?;
+                Err(result.err().unwrap_or_else(interference))
+            }
+        }
+    }
+
+    // If an external writer won between validation and exchange, the displaced
+    // entry is still at the staging name. Put it back if our file is still live.
+    fn restore_displaced(&self) -> io::Result<()> {
+        if self.pair.before.is_some()
+            && Fingerprint::read(self.dir, self.target, self.limit)?.as_ref()
+                == Some(&self.pair.after)
+            && statat(self.dir, &self.pair.stage, AtFlags::SYMLINK_NOFOLLOW).is_ok()
+        {
+            self.rename(self.target, &self.pair.stage)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&self, phase: Phase) -> io::Result<()> {
+        let current = self.state(phase)?;
+        if phase == Phase::Pending && current == State::Published {
+            self.rename(self.target, &self.pair.stage)?;
+        }
+        match self.state(phase)? {
+            State::Ready => unlinkat(self.dir, &self.pair.stage, AtFlags::empty())?,
+            State::Published if phase == Phase::Committed && self.pair.before.is_some() => {
+                unlinkat(self.dir, &self.pair.stage, AtFlags::empty())?;
+            }
+            State::Published if phase == Phase::Pending => return Err(interference()),
+            State::Clean | State::Published => {}
+        }
+        self.dir.sync_all()
+    }
+
+    fn rename(&self, source: &OsStr, target: &OsStr) -> io::Result<()> {
+        let flags = if self.pair.before.is_some() {
+            RenameFlags::EXCHANGE
+        } else {
+            RenameFlags::NOREPLACE
+        };
+        renameat_with(self.dir, source, self.dir, target, flags)?;
+        self.dir.sync_all()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use tempfile::{TempDir, tempdir};
+    use test_case::test_case;
+
+    use super::{EditSnapshot, Inputs, JOURNAL, Journal, Phase, State, anchored};
+    use crate::Lock;
+    use crate::edit::tests::lock;
+    use crate::lock::NAME;
+
+    struct Fixture {
+        paths: [PathBuf; 2],
+        root: TempDir,
+        snapshot: EditSnapshot,
+        inputs: Inputs,
+    }
+
+    impl Fixture {
+        fn new(has_lock: bool) -> Self {
+            let root = tempdir().unwrap();
+            let later = root.path().join("later");
+            fs::create_dir(&later).unwrap();
+            let paths = [root.path().join("config"), later.join("layer")];
+            fs::write(&paths[0], b"first").unwrap();
+            fs::write(&paths[1], b"second").unwrap();
+            if has_lock {
+                lock(1).write(root.path(), None).unwrap();
+            }
+            let snapshot = EditSnapshot::read(&paths).unwrap();
+            let inputs = Inputs::open(&paths).unwrap();
+            Self {
+                paths,
+                root,
+                snapshot,
+                inputs,
+            }
+        }
+
+        fn begin(&self) -> Journal {
+            let next = lock(2).encode().unwrap();
+            Journal::begin(&self.inputs, &self.snapshot, 1, b"edited", &next).unwrap()
+        }
+
+        fn assert_no_artifacts(&self, has_lock: bool) {
+            assert_eq!(
+                self.root.path().read_dir().unwrap().count(),
+                2 + usize::from(has_lock)
+            );
+            assert_eq!(
+                self.paths[1].parent().unwrap().read_dir().unwrap().count(),
+                1
+            );
+        }
+    }
+
+    #[test_case(false; "lock absent before an interrupted publication")]
+    #[test_case(true; "lock present before an interrupted publication")]
+    fn unfinished_pair_is_hidden_and_restored(has_lock: bool) {
+        let fixture = Fixture::new(has_lock);
+        {
+            let _locks = fixture.inputs.lock(true).unwrap();
+            let journal = fixture.begin();
+            let [config, lock] = journal.files(&fixture.inputs);
+            config.apply().unwrap();
+            lock.apply().unwrap();
+        }
+        let project = fixture.root.path();
+        assert!(
+            Lock::<u8>::load(project)
+                .unwrap_err()
+                .to_string()
+                .contains("plugin recover-edit")
+        );
+        assert!(lock(2).require_locked(project).is_err());
+        assert!(lock(3).write(project, Some(&lock(2))).is_err());
+        assert!(EditSnapshot::read(&fixture.paths).is_err());
+        assert!(EditSnapshot::recover(&fixture.paths[..1]).is_err());
+        assert_eq!(fs::read(&fixture.paths[1]).unwrap(), b"edited");
+
+        EditSnapshot::recover(&fixture.paths).unwrap();
+        EditSnapshot::recover(&fixture.paths).unwrap();
+        assert_eq!(fs::read(&fixture.paths[1]).unwrap(), b"second");
+        if has_lock {
+            assert_eq!(Lock::load(project).unwrap(), lock(1));
+        } else {
+            assert!(!project.join(NAME).exists());
+        }
+        fixture.assert_no_artifacts(has_lock);
+    }
+
+    #[test]
+    fn failed_second_publication_restores_the_first() {
+        let fixture = Fixture::new(false);
+        {
+            let _locks = fixture.inputs.lock(true).unwrap();
+            let journal = fixture.begin();
+            fs::remove_file(fixture.root.path().join(&journal.lock.stage)).unwrap();
+            assert!(journal.publish(&fixture.inputs, &fixture.snapshot).is_err());
+        }
+        assert_eq!(fs::read(&fixture.paths[1]).unwrap(), b"second");
+        assert!(!fixture.root.path().join(NAME).exists());
+        fixture.assert_no_artifacts(false);
+    }
+
+    #[test]
+    fn returns_a_racing_writer_to_the_public_name_after_exchange() {
+        let fixture = Fixture::new(false);
+        let _locks = fixture.inputs.lock(true).unwrap();
+        let journal = fixture.begin();
+        let [config, _lock] = journal.files(&fixture.inputs);
+        assert_eq!(config.state(Phase::Pending).unwrap(), State::Ready);
+
+        let external = fixture.paths[1].with_file_name("external");
+        fs::write(&external, b"external edit").unwrap();
+        fs::rename(external, &fixture.paths[1]).unwrap();
+        config.rename(&config.pair.stage, config.target).unwrap();
+        assert!(config.state(Phase::Pending).is_err());
+
+        config.restore_displaced().unwrap();
+        assert_eq!(fs::read(&fixture.paths[1]).unwrap(), b"external edit");
+        assert_eq!(
+            fs::read(anchored(config.dir).join(&config.pair.stage)).unwrap(),
+            b"edited"
+        );
+    }
+
+    #[test]
+    fn committed_pair_survives_interrupted_cleanup() {
+        let fixture = Fixture::new(true);
+        {
+            let _locks = fixture.inputs.lock(true).unwrap();
+            let mut journal = fixture.begin();
+            let staged = journal.apply(&fixture.inputs, &fixture.snapshot).unwrap();
+            let project = fixture.inputs.first_dir();
+            drop(staged.persist(anchored(project).join(JOURNAL)).unwrap());
+            project.sync_all().unwrap();
+            fs::remove_file(fixture.root.path().join(&journal.lock.stage)).unwrap();
+        }
+        EditSnapshot::recover(&fixture.paths).unwrap();
+        assert_eq!(fs::read(&fixture.paths[1]).unwrap(), b"edited");
+        assert_eq!(Lock::load(fixture.root.path()).unwrap(), lock(2));
+        fixture.assert_no_artifacts(true);
+    }
+
+    #[test]
+    fn recovery_preserves_interfering_files_and_the_other_half() {
+        let fixture = Fixture::new(true);
+        {
+            let _locks = fixture.inputs.lock(true).unwrap();
+            let journal = fixture.begin();
+            let [config, lock] = journal.files(&fixture.inputs);
+            config.apply().unwrap();
+            lock.apply().unwrap();
+        }
+        fs::write(&fixture.paths[1], b"external edit").unwrap();
+        assert!(EditSnapshot::recover(&fixture.paths).is_err());
+        assert_eq!(fs::read(&fixture.paths[1]).unwrap(), b"external edit");
+        assert_eq!(
+            fs::read(fixture.root.path().join(NAME)).unwrap(),
+            lock(2).encode().unwrap()
+        );
+        assert!(fixture.root.path().join(JOURNAL).exists());
+    }
+}

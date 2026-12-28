@@ -18,7 +18,7 @@ It requires a C compiler and can trade higher peak memory for shorter builds.
 | `rusty-smithy build [OPTIONS] [SOURCES]...` | Validate the base model, then build the selected concrete projections serially. |
 | `rusty-smithy fetch [OPTIONS]` | On Linux, verify GitHub releases and record exact pins without running any providers. |
 | `rusty-smithy plan [OPTIONS] [SOURCES]...` | On Linux, verify cached GitHub evidence and print the execution digest without starting providers. |
-| `rusty-smithy plugin [OPTIONS] <COMMAND>` | [Browse GitHub metadata](#browse-github-plugins) without building a project. |
+| `rusty-smithy plugin [OPTIONS] <COMMAND>` | [Browse GitHub metadata](#browse-github-plugins) or [edit GitHub dependencies](#edit-github-dependencies) on Linux. |
 
 **Build only trusted projects.** Commands and providers execute with your
 privileges. Java discovery can run code before plugin selection.
@@ -48,7 +48,7 @@ Use `-h` or `--help` at the top level or after a command. Use
 | `--allow-unregistered OWNER/REPO:TAG` | Explicitly permit an unlisted publisher-only release. Repeat for each permitted coordinate. |
 | `--locked` | Require a matching GitHub lock for `fetch` or `build`, even for an empty dependency set. Also requires `--approve-plan` on `build`. |
 | `--update` | Let `fetch` replace pins after successful verification. Incompatible with `--locked`. |
-| `--offline` | Use only the cache for `fetch` and `build`. `validate` and `plan` are always offline. Maven resolution is unavailable offline. |
+| `--offline` | Use only the cache for `fetch`, `build`, and `plugin` edits. `validate` and `plan` are always offline. Maven resolution is unavailable offline. |
 | `--approve-plan SHA256` | Require the exact execution digest on `build`. Required for GitHub dependencies and all locked builds. Use protected approval in CI. |
 
 Global `--cache-dir DIR` selects the [user cache](#browse-github-plugins).
@@ -260,7 +260,8 @@ an older pin; offline data may be stale.
 
 Use the [stock CLI walkthrough](plugins.md#run-a-reviewed-github-plugin) on
 Linux. The project lock records the declared order, registry provenance and
-record digests, exact release evidence and asset pins. Only `fetch` writes it.
+record digests, exact release evidence and asset pins. `fetch` and approved
+`plugin` edits can write it.
 The cache holds manifest, model and selected executable files under
 `github/releases`, separate from `github/catalog`. Keep the cache outside
 the checkout. Verified release copies and provider scratch use a private
@@ -285,6 +286,51 @@ approval. If it is missing, restore it or review a new online `fetch --update`.
 Registry errors, withdrawals and publishers listed without a review of
 the exact tag cannot use this opt-in. To use no catalog, explicitly set
 `github.repositories` to `[]`.
+
+#### Edit GitHub dependencies
+
+On Linux, `plugin -c FILE add OWNER/REPO:TAG` and
+`plugin -c FILE remove OWNER/REPO` preview changes to `github.dependencies`
+and `rusty-smithy.lock`. Repeat `-c FILE` in merge order before the verb.
+For layered configurations, use `--edit-config FILE` after the verb to select
+the input to edit; it is required when multiple inputs are supplied. The lock
+stays beside the first input. If the project already declares GitHub
+dependencies, run `fetch` first to create a matching lock. Ambiguous
+dependency ownership is rejected.
+
+Use an exact, case-sensitive tag with `add`. To change a declared tag, add the
+same repository with the new tag and `--replace`. `remove` takes only the
+repository. The edit preserves unrelated source text, comments, interpolation,
+Maven settings, opaque settings and file permissions, and retains verified
+unchanged pins. Repeating an edit that is already in effect preserves bytes.
+Missing prerequisites and references to removed providers must be resolved
+before applying the edit.
+
+Pass `--trust-registry` after the verb. To add a new unlisted release, preview
+and apply online with `--allow-unregistered OWNER/REPO:TAG`. The opt-in is for
+that exact tag. An online preview caches verified evidence but does not create
+a project pin for offline replay. Offline edits need existing verified evidence
+and assets in the cache.
+
+A preview shows the file to edit, release provenance, verified model and
+executable identities, and affected plugin names. Repeat the invocation with
+`--approve-edit SHA256` using the digest printed to stdout. If approval is stale
+or inputs have changed, preview again and review the new digest. Edit approval
+grants no permission to execute providers; use `plan` and `build --approve-plan`
+separately.
+
+To recover from a withdrawn pin, remove it or replace it with an allowed
+exact tag. The edit verifies the old pin using its original cached receipt to
+identify affected providers; it does not need the old executable or model
+files. Restore that receipt from a trusted cache if it is missing. Pins
+remaining after the edit are still checked for known withdrawals.
+
+If verification or staging fails, correct the error and preview again. If
+publication was interrupted, keep the staged recovery files and run
+`rusty-smithy plugin -c FILE recover-edit` with the original `-c` inputs in
+the same order. Recovery rolls back an uncommitted edit or finishes cleanup
+for a committed edit. It needs no trust flags or network access. Then preview
+again before approving any further change.
 
 ### GitHub release verification and offline replay
 

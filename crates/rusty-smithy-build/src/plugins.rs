@@ -35,13 +35,25 @@ impl SmithyBuildPlugin for Builtin {
     }
 }
 
+const STANDARD: [Builtin; 5] = [
+    Builtin("model", model),
+    Builtin("sources", sources),
+    Builtin("build-info", info),
+    Builtin("nullabilityReport", nullability_report),
+    Builtin("run", run::execute),
+];
+
+/// Whether the stock build engine provides this plugin name.
+#[must_use]
+pub fn is_builtin_plugin(name: &str) -> bool {
+    STANDARD.iter().any(|plugin| plugin.name() == name)
+}
+
 pub(super) fn standard() -> Registry {
     let mut registry = Registry::default();
-    registry.replace("built-in", Builtin("model", model));
-    registry.replace("built-in", Builtin("sources", sources));
-    registry.replace("built-in", Builtin("build-info", info));
-    registry.replace("built-in", Builtin("nullabilityReport", nullability_report));
-    registry.replace("built-in", Builtin("run", run::execute));
+    for plugin in STANDARD {
+        registry.replace("built-in", plugin);
+    }
     registry
 }
 

@@ -93,6 +93,25 @@ does not pin model or template edits, local commands, or JVM library contents.
 See the [dependency reference](reference.md#github-release-consumer) for cache
 location, publisher-only development tags, and recovering an older lock.
 
+### Add, upgrade or remove a GitHub dependency
+
+On Linux, start with a valid build configuration. Replace the example
+coordinate with a reviewed exact tag and declare any prerequisites separately.
+
+```console
+$ rusty-smithy plugin -c smithy-build.json add team/generator:rust-v0.1.0 --trust-registry default
+$ rusty-smithy plugin -c smithy-build.json add team/generator:rust-v0.1.0 --trust-registry default --approve-edit "$APPROVED_EDIT"
+```
+
+Review the preview and set `APPROVED_EDIT` to its digest. To upgrade, preview
+`add` with the new exact tag and `--replace`. To remove, preview
+`plugin -c smithy-build.json remove team/generator --trust-registry default`
+after removing any settings that still reference the provider. Each change
+needs its own approval. Editing verifies releases without running code. Follow
+the [execution approval steps](#run-a-reviewed-github-plugin) to run a provider.
+See the [edit reference](reference.md#edit-github-dependencies) for layered
+configs, offline use and recovery.
+
 ## Use built-in artifacts
 
 The weather project's first build already wrote three artifacts under

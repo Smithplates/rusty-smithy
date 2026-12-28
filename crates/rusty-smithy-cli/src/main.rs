@@ -6,6 +6,8 @@ mod consumer;
 mod github;
 mod plugin;
 #[cfg(target_os = "linux")]
+mod plugin_edit;
+#[cfg(target_os = "linux")]
 mod release_imports;
 #[cfg(target_os = "linux")]
 mod release_lock;
@@ -38,7 +40,7 @@ struct Cli {
     command: Action,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 struct Diagnostics {
     /// Hide CLI warnings and set Java provider logging to SEVERE.
     #[arg(long, overrides_with = "quiet")]
@@ -69,8 +71,8 @@ impl Diagnostics {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Browse registry metadata without running a build.
-    Plugin(plugin::Discovery),
+    /// Browse registry metadata, or edit GitHub dependencies on Linux.
+    Plugin(plugin::Plugin),
     /// Verify and cache GitHub releases without executing dependencies.
     #[cfg(target_os = "linux")]
     Fetch {
@@ -138,6 +140,8 @@ struct Inputs {
 impl Inputs {
     fn load(&self) -> Result<(BuildConfig, DependencyRequests), String> {
         let (mut config, requests) = BuildConfig::load_with_requests(&self.config.config)?;
+        #[cfg(target_os = "linux")]
+        consumer::require_no_pending_edit(&self.config)?;
         config.sources.extend_from_slice(&self.sources);
         Ok((config, requests))
     }
@@ -222,8 +226,8 @@ fn run(
     cache_dir: Option<&Path>,
 ) -> Result<Vec<String>, String> {
     match action {
-        Action::Plugin(discovery) => {
-            discovery.run(cache_dir)?;
+        Action::Plugin(plugin) => {
+            plugin.run(cache_dir)?;
             Ok(Vec::new())
         }
         #[cfg(target_os = "linux")]

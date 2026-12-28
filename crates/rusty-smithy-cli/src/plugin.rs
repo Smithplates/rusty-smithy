@@ -2,24 +2,30 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
+#[cfg(target_os = "linux")]
+use rusty_smithy_build_config::{DependencyEdit, GitHubDependency, is_github_repository};
 use rusty_smithy_build_github::catalog::{Catalog, PackageRecord, SearchRelease, Source};
 use rusty_smithy_build_github::{Metadata, ReleasePin, ReviewedRelease, Status, Transport};
+#[cfg(target_os = "linux")]
+use rusty_smithy_dependency_cache::{Digest, EditSnapshot};
 use serde::Serialize;
 use unicase::UniCase;
 
 use crate::github;
+#[cfg(target_os = "linux")]
+use crate::{ConfigInput, Diagnostics, consumer::GitHubAccess, plugin_edit};
 
 const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Args)]
-pub(crate) struct Discovery {
-    /// Read registry settings from a Smithy build configuration; repeat to merge.
+pub(crate) struct Plugin {
+    /// Read a Smithy build configuration; repeat to merge in order.
     #[arg(short, long, value_name = "FILE")]
     config: Vec<PathBuf>,
-    /// Read only cached registry metadata, which may be stale (Linux).
+    /// Use only cached GitHub evidence, which may be stale (Linux).
     #[arg(long, global = true)]
     offline: bool,
-    /// Write a JSON document.
+    /// Write discovery results as a JSON document.
     #[arg(long, global = true)]
     json: bool,
     /// Show results from this exact configured registry ID.
@@ -34,6 +40,15 @@ pub(crate) struct Discovery {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(flatten)]
+    Discovery(Discovery),
+    #[cfg(target_os = "linux")]
+    #[command(flatten)]
+    Edit(Edit),
+}
+
+#[derive(Subcommand)]
+enum Discovery {
     /// List indexed plugin releases and their capabilities.
     List(Filters),
     /// Search releases by repository, package/plugin name, author or description.
@@ -53,6 +68,53 @@ enum Command {
         #[arg(value_name = "OWNER/REPO")]
         repository: String,
     },
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Subcommand)]
+enum Edit {
+    /// Preview or apply an exact GitHub dependency addition.
+    Add {
+        #[arg(value_name = "OWNER/REPO:TAG")]
+        dependency: GitHubDependency,
+        /// Allow changing the exact tag of an existing dependency.
+        #[arg(long)]
+        replace: bool,
+        #[command(flatten)]
+        options: EditOptions,
+    },
+    /// Preview or apply removal of a GitHub dependency.
+    Remove {
+        #[arg(value_name = "OWNER/REPO", value_parser = parse_repository)]
+        repository: String,
+        #[command(flatten)]
+        options: EditOptions,
+    },
+    /// Recover an interrupted edit using the original ordered --config inputs.
+    #[command(name = "recover-edit")]
+    Recover,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Args)]
+struct EditOptions {
+    /// Apply only the edit matching this reviewed digest.
+    #[arg(long, value_name = "SHA256")]
+    approve_edit: Option<Digest>,
+    /// Edit this file from the ordered --config inputs.
+    #[arg(long, value_name = "FILE")]
+    edit_config: Option<PathBuf>,
+    #[command(flatten)]
+    access: GitHubAccess,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_repository(value: &str) -> Result<String, &'static str> {
+    if is_github_repository(value) {
+        Ok(value.into())
+    } else {
+        Err("expected owner/repo")
+    }
 }
 
 #[derive(Args)]
@@ -78,8 +140,57 @@ fn matches_keyword(row: &SearchRelease, needle: &str) -> bool {
         .any(|field| fold_case(field).contains(needle))
 }
 
-impl Discovery {
-    pub(crate) fn run(&self, cache_dir: Option<&Path>) -> Result<(), String> {
+impl Plugin {
+    pub(crate) fn run(self, cache_dir: Option<&Path>) -> Result<(), String> {
+        match self.command {
+            Command::Discovery(ref command) => self.discover(command, cache_dir),
+            #[cfg(target_os = "linux")]
+            Command::Edit(command) => {
+                if self.json || self.registry.is_some() || self.platform.is_some() {
+                    return Err("--json, --registry and --platform are for discovery only".into());
+                }
+                if self.config.is_empty() {
+                    return Err("plugin edits require --config FILE before the subcommand".into());
+                }
+                let (edit, options) = match command {
+                    Edit::Add {
+                        dependency,
+                        replace,
+                        options,
+                    } => (
+                        DependencyEdit::Add {
+                            dependency,
+                            replace,
+                        },
+                        options,
+                    ),
+                    Edit::Remove {
+                        repository,
+                        options,
+                    } => (DependencyEdit::Remove { repository }, options),
+                    Edit::Recover => {
+                        return EditSnapshot::recover(&self.config)
+                            .map_err(|error| error.to_string());
+                    }
+                };
+                let input = ConfigInput {
+                    diagnostics: Diagnostics::default(),
+                    config: self.config,
+                    access: options.access,
+                };
+                plugin_edit::run(
+                    &input,
+                    cache_dir,
+                    self.offline,
+                    options.edit_config.as_deref(),
+                    options.approve_edit,
+                    &edit,
+                )
+            }
+        }
+    }
+
+    fn discover(&self, command: &Discovery, cache_dir: Option<&Path>) -> Result<(), String> {
         let config = github::load_catalog_config(&self.config)?;
         let transport = (!self.offline).then(github::transport).transpose()?;
         let transport = transport
@@ -99,16 +210,21 @@ impl Discovery {
                 transport.ok_or("offline registry discovery requires Linux")?,
             )?
         };
-        self.write(&catalog, &mut io::stdout().lock())
+        self.write(command, &catalog, &mut io::stdout().lock())
     }
 
-    fn write(&self, catalog: &Catalog<'_>, out: &mut impl Write) -> Result<(), String> {
-        match &self.command {
-            Command::List(filters) => self.write_index(catalog, None, filters, out),
-            Command::Search { query, filters } => {
+    fn write(
+        &self,
+        command: &Discovery,
+        catalog: &Catalog<'_>,
+        out: &mut impl Write,
+    ) -> Result<(), String> {
+        match command {
+            Discovery::List(filters) => self.write_index(catalog, None, filters, out),
+            Discovery::Search { query, filters } => {
                 self.write_index(catalog, Some(query), filters, out)
             }
-            Command::Info { repository } | Command::Versions { repository } => {
+            Discovery::Info { repository } | Discovery::Versions { repository } => {
                 let record = catalog
                     .package(repository, self.registry.as_deref())?
                     .ok_or_else(|| format!("package {repository} not found"))?;
@@ -117,7 +233,7 @@ impl Discovery {
                 if self.json {
                     write_json(out, &report)
                 } else {
-                    report.write_text(out, matches!(self.command, Command::Info { .. }))
+                    report.write_text(out, matches!(command, Discovery::Info { .. }))
                 }
                 .map_err(|e| e.to_string())
             }

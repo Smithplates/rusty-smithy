@@ -11,12 +11,16 @@ use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 mod cache;
 #[cfg(target_os = "linux")]
+mod edit;
+#[cfg(target_os = "linux")]
 mod lock;
 #[cfg(target_os = "linux")]
 mod storage;
 
 #[cfg(target_os = "linux")]
 pub use cache::{Cache, Materialized};
+#[cfg(target_os = "linux")]
+pub use edit::EditSnapshot;
 #[cfg(target_os = "linux")]
 pub use lock::Lock;
 
