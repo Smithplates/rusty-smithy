@@ -23,6 +23,7 @@ from workloads import digest, tree
 MODES = ("linked", "stdin", "registered")
 CELLS = tuple((mode, runtime) for runtime in (False, True) for mode in MODES)
 PHASES = ("cold", "warm", "offline")
+TOOLS = ("linked", "cli", "smithplates", "fixture", "structs")
 SECOND_PUBLISHER = "other/checks:v1.0.0"
 WARMUPS = POLICY["warmups"]
 EDIT_PAGE = "py_models/structure.py"
@@ -233,7 +234,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("linked", "cli", "fixture", "checkout", "dist", "structs"):
         parser.add_argument(f"--{option}", type=Path, required=True)
-    for tool in ("linked", "cli", "smithplates", "fixture", "structs"):
+    for tool in TOOLS:
         parser.add_argument(f"--{tool}-revision", required=True)
     parser.add_argument("--rounds", type=int, default=6, help="positive multiple of 6")
     parser.add_argument("--smoke", action="store_true", help="one small round, no cgroups")
@@ -252,6 +253,16 @@ def main():
     ):
         parser.error("--scratch must be outside Git checkouts for the stock CLI")
     args.smithplates = args.dist / f"smithplates-{HOST}"
+    manifest = args.dist / "rusty-smithy.json"
+    manifest_hash = checksum(manifest)
+    tools = {
+        name: {
+            "sha256": checksum(getattr(args, name)),
+            "revision": getattr(args, f"{name}_revision"),
+        }
+        for name in TOOLS
+    }
+    revision = check_output(["git", "rev-parse", "HEAD"], cwd=HERE, text=True).strip()
     source = args.checkout / "rust/generator/templates"
     parent = None if args.smoke else memory_parent(cpu=True)
     limits = runner(parent) if parent is not None else None
@@ -275,14 +286,11 @@ def main():
         }
         if digest(template_files(edited)) != template_hash:
             raise ValueError("Runtime template inputs changed")
-    revision = check_output(["git", "rev-parse", "HEAD"], cwd=HERE, text=True).strip()
-    tools = {
-        name: {
-            "sha256": checksum(getattr(args, name)),
-            "revision": getattr(args, f"{name}_revision"),
-        }
-        for name in ("linked", "cli", "smithplates", "fixture", "structs")
-    }
+    for name, tool in tools.items():
+        if checksum(getattr(args, name)) != tool["sha256"]:
+            raise ValueError(f"{name} executable changed during measurement")
+    if checksum(manifest) != manifest_hash:
+        raise ValueError("Staged manifest changed during measurement")
     tools["cli"]["version"] = version
     report = {
         "schema_version": 1,
@@ -299,7 +307,7 @@ def main():
             "checkout_revision": revision,
         },
         "tools": tools,
-        "staged_manifest_sha256": checksum(args.dist / "rusty-smithy.json"),
+        "staged_manifest_sha256": manifest_hash,
         "model_sha256": registered.models,
         "resolution": {
             "transport": "local synthetic GitHub",
