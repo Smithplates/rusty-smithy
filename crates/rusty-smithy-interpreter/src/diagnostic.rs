@@ -1,7 +1,9 @@
 use std::fmt;
 use std::ops::Range;
 
-use crate::{AssemblyError, Model};
+use crate::{
+    AssemblyError, HttpResponseCodeEvent, Model, ResolvedShape, UnexpectedPayloadEvent, aggregate,
+};
 
 /// Outcome of validating all input documents.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,7 +15,7 @@ pub struct AssemblyReport {
 }
 
 /// Severity of a model validation event.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {
     /// Non-blocking in the collecting API.
     Warning,
@@ -66,6 +68,10 @@ pub struct Diagnostic {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DiagnosticKind {
+    /// An operation or error has an incompatible HTTP response code.
+    HttpResponseCodeSemantics(HttpResponseCodeEvent),
+    /// The operation sends a payload with GET, HEAD, TRACE or DELETE.
+    UnexpectedHttpPayload(UnexpectedPayloadEvent),
     /// Standalone documentation without an eligible declaration.
     DanglingDocumentation,
     /// Repeated declaration or collision involving a built-in or generated shape.
@@ -84,7 +90,7 @@ pub enum DiagnosticKind {
     UnknownImport(String),
     /// Relationship targeting an undefined shape.
     UnknownTarget(String),
-    /// A service or resource directly targets a private shape in another namespace.
+    /// A relationship directly targets a private shape in another namespace.
     PrivateTarget(String),
     /// Invalid service or resource relationship.
     InvalidRelationship {
@@ -307,19 +313,82 @@ pub enum DiagnosticKind {
     },
     /// Literal key with incompatible metadata values.
     MetadataConflict(String),
+    /// Malformed suppression or severity override metadata.
+    InvalidEventRule(String, String),
+}
+
+impl DiagnosticKind {
+    /// Errors from validators that run alongside HTTP checks in Smithy Java
+    /// 1.75.1 (`ValidationUtils.CRITICAL_VALIDATORS`). Treat loader errors and
+    /// unknown failures as blocking: effective traits or targets may be missing.
+    #[must_use]
+    pub fn is_noncritical_validation_error(&self, model: Option<&Model>) -> bool {
+        // The same public diagnostics cover both target and semantic checks.
+        if let Self::UnitTarget(member) = self {
+            return member.split_once('$').is_some_and(|(owner, name)| {
+                model
+                    .and_then(|m| m.shapes.get(owner))
+                    .is_some_and(|shape| !aggregate::is_map_key(shape.keyword(), name))
+            });
+        }
+        if let Self::InvalidRelationship { property, target } = self {
+            if *property == "properties" {
+                return target == crate::UNIT
+                    || model.is_some_and(|m| {
+                        matches!(m.shapes.get(target), Some(ResolvedShape::Structure(_)))
+                            && m.has_dedicated_io_marker(target)
+                            && !m.is_trait(target)
+                            && !m.is_mixin(target)
+                    });
+            }
+            return (matches!(*property, "operations" | "collectionOperations")
+                || rusty_smithy_ast::Lifecycle::from_keyword(property).is_some())
+                && matches!(
+                    model.and_then(|m| m.shapes.get(target)),
+                    Some(ResolvedShape::Operation(_))
+                );
+        }
+        // Entity checks have already verified the role against the catalog.
+        if let Self::UnknownTarget(target) = self {
+            return model.is_some()
+                && crate::prelude::lookup(target).is_some_and(|s| !s.is_public && !s.is_trait);
+        }
+        matches!(
+            self,
+            Self::InvalidRecursion(_)
+                | Self::EmptyUnion(_)
+                | Self::ReusedOperationIo(_)
+                | Self::InvalidResourceField(_)
+                | Self::InvalidRename(_)
+                | Self::ClosureCollision(..)
+                | Self::PrivateTarget(_)
+                | Self::PrivateMixin(_)
+                | Self::PrivateInheritedTarget { .. }
+                | Self::PrivateInheritedOperationError { .. }
+                | Self::MissingIndex(_)
+                | Self::DuplicateIndex(..)
+                | Self::IndexGap(..)
+        )
+    }
 }
 
 impl Diagnostic {
+    pub(super) fn blocks_http_checks(&self, model: Option<&Model>) -> bool {
+        self.severity() == Severity::Error && !self.kind.is_noncritical_validation_error(model)
+    }
+
     /// Return the severity associated with the category.
     #[must_use]
     pub fn severity(&self) -> Severity {
         match self.kind {
+            DiagnosticKind::HttpResponseCodeSemantics(ref event) => event.severity,
             DiagnosticKind::UnknownImport(_)
             | DiagnosticKind::UnknownTraitField(..)
             | DiagnosticKind::DanglingDocumentation
             | DiagnosticKind::ZeroDefaultOutOfRange(..)
             | DiagnosticKind::InvalidBlobEncoding(_) => Severity::Warning,
             DiagnosticKind::UnknownMetadataTarget(_)
+            | DiagnosticKind::UnexpectedHttpPayload(_)
             | DiagnosticKind::PrivateResource(_)
             | DiagnosticKind::UnknownTraitValueTarget(_) => Severity::Danger,
             _ => Severity::Error,
@@ -353,6 +422,10 @@ impl fmt::Display for DiagnosticKind {
     )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::HttpResponseCodeSemantics(event) => event.fmt(f),
+            Self::UnexpectedHttpPayload(event) => crate::http::write_event(
+                f, UnexpectedPayloadEvent::ID, &event.target, &event.message,
+            ),
             Self::InvalidTraitValue {
                 target,
                 trait_id: id,
@@ -496,6 +569,7 @@ impl fmt::Display for DiagnosticKind {
                 write!(f, "{id} must repeat its target's default or use null")
             }
             Self::MetadataConflict(key) => write!(f, "metadata conflict for key `{key}`"),
+            Self::InvalidEventRule(key, reason) => write!(f, "invalid metadata `{key}`: {reason}"),
         }
     }
 }

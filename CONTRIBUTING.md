@@ -45,6 +45,73 @@ Mark illustrative fragments with `,ignore`. Installation, release,
 benchmark and optional provider instructions require separate environments
 and run outside this check. Run examples only from a trusted checkout.
 
+## Smithplates fixtures
+
+Use a trusted Smithplates checkout at `119be6587f55234e02433ea1d69fa3dafc8bcd3e`.
+Follow its [parity guide](https://github.com/Jacoby6000/Smithplates/blob/119be6587f55234e02433ea1d69fa3dafc8bcd3e/docs/contributing/rust-parity.md)
+to audit the v0.12.1 references, assemble all 55 historical projections and
+compare the CLI against 1,050 tracked files and one expected collision.
+Keep the original IDLs, Scala references and reviewed exceptions.
+
+From this workspace, set `SP` to the absolute checkout path. These checks
+execute generated Python clients. Use trusted templates and `uv`:
+
+```sh
+SP=/path/to/Smithplates
+cargo build --release --locked -p rusty-smithy-smithplates --example catalog
+cargo build --release --locked --manifest-path "$SP/rust/Cargo.toml" --bin smithplates
+uv sync --locked --project "$SP/language-test-harnesses/python"
+check_fixtures() {
+  "$SP/language-test-harnesses/python/.venv/bin/python" -B \
+    benchmark/smithplates_fixtures.py --host target/release/examples/catalog \
+    --smithplates "$SP/rust/target/release/smithplates" --checkout "$SP" \
+    --check-queries "$@"
+}
+check_fixtures
+check_fixtures --template-sources "$SP/rust/generator/templates"
+```
+
+The [fixture checker](benchmark/smithplates_fixtures.py) verifies both
+dependency pins and runs generators with an empty `PATH`. For both the
+native provider and stdin, expect **29 matching outputs, 25 validation
+failures without output and one path collision**. The checker verifies
+diagnostic targets and counts, including the two [HTTP 302 operations](docs/semantics.md#http-response-codes).
+Preassembled replay compares all 55 cases, including rejected IDLs.
+
+The second run compares runtime templates with bundled output and diagnostics.
+Python, TypeScript and Rust must each render a disposable page edit for a
+public client and reject it for an authenticated client without writing files.
+`--check-queries` runs [timestamp tests](https://github.com/Jacoby6000/Smithplates/blob/119be6587f55234e02433ea1d69fa3dafc8bcd3e/rust/generator/tests/query_timestamps.py)
+for sync and async HTTPX and HTTPX2 clients from both hosts. Mock requests
+check repeated timestamp order, member format precedence, target formats
+and defaults. To skip the transport tests, omit `--check-queries` and use
+Python 3.11+ in place of the virtual environment.
+
+### HTTP request payloads
+
+Run the [request](crates/integration-tests/tests/integration/http_method.rs)
+and [response](crates/integration-tests/tests/integration/http_response.rs)
+controls and the projection tests from the workspace root:
+
+```sh
+cargo test --locked -p integration-tests --test integration http_
+cargo test --locked -p rusty-smithy-build http
+```
+
+For the [WebSocket comparison](crates/integration-tests/fixtures/http-method/README.md#smithplates-websockets),
+use temporary copies of `smithy/smithy-files.smithy` from
+`templates/python/tests/http-fastapi-websocket-api` and
+`templates/typescript/tests/http-fetch-websocket-api` in `$SP`.
+Validate each file separately with `$SP/rust/traits/models` as an import.
+The original union targets trigger four errors per file before payload checks.
+
+In each copy, replace `input: ClientMessage` with
+`input := { @httpPayload message: ClientMessage }` and each
+`output: ServerMessage` with `output := { @httpPayload message: ServerMessage }`.
+Expect [payload diagnostics](docs/semantics.md#http-request-payloads) on
+`ChatStream` and `SendRoomMessage`. Suppress the exact event on those two
+operations and validate again. Both models should pass.
+
 ## Local code search
 
 From the workspace root:

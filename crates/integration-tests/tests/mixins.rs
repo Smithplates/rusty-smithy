@@ -858,7 +858,7 @@ fn rejected_operation_error_is_not_inherited(include_valid: bool) {
     assert!(report.model.is_none());
     let mut findings = report.diagnostics.iter();
     let original = findings.next().unwrap();
-    assert_eq!(original.kind, Kind::UnknownTarget("other#Hidden".into()));
+    assert_eq!(original.kind, Kind::PrivateTarget("other#Hidden".into()));
     assert_eq!(original.primary.source, "base");
     assert_eq!(&source[original.primary.span.clone()], "other#Hidden");
     if include_valid {
@@ -1139,16 +1139,15 @@ fn direct_targets_respect_effective_privacy(operation: bool, namespace: &str, lo
         let [diagnostic] = report.diagnostics.as_slice() else {
             panic!("expected one finding: {:?}", report.diagnostics);
         };
-        assert_eq!(diagnostic.kind, Kind::UnknownTarget("other#Hidden".into()));
+        assert_eq!(diagnostic.kind, Kind::PrivateTarget("other#Hidden".into()));
         assert_eq!(&source[diagnostic.primary.span.clone()], "Hidden");
         assert_eq!(
             &source[diagnostic.related.as_ref().unwrap().span.clone()],
             "other#Hidden"
         );
-        assert!(
-            from_json_ast(&json)
-                .unwrap_err()
-                .starts_with("unknown target other#Hidden")
+        assert_eq!(
+            from_json_ast(&json).unwrap_err(),
+            diagnostic.kind.to_string()
         );
     }
 }

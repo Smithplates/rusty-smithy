@@ -197,7 +197,7 @@ fn checks_private_inline_collection_leaf(target: &str) {
     };
     assert_eq!(
         finding.kind,
-        DiagnosticKind::UnknownTarget("data#Key".into())
+        DiagnosticKind::PrivateTarget("data#Key".into())
     );
     assert_eq!(finding.primary.source, "api");
     assert_eq!(&source[finding.primary.span.clone()], "data#Key");

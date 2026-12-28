@@ -172,14 +172,16 @@ pub(super) fn is_io(has_trait: impl Fn(&str) -> bool) -> bool {
     has_trait(INPUT) || has_trait(OUTPUT)
 }
 
-pub(super) fn validate_target(
+// Keep the public diagnostic and whether the target passed the critical
+// kind checks. Visibility and dedicated I/O usage are separate validators.
+fn validate_target(
     property: &'static str,
     target: &str,
     namespace: &str,
     is_mixin: bool,
     structure: Option<bool>,
     trait_value: impl Fn(&str) -> Option<TraitValue>,
-) -> Result<(), DiagnosticKind> {
+) -> Result<(), (DiagnosticKind, bool)> {
     let has_trait = |id: &str| trait_value(id).is_some();
     let invalid_target = || DiagnosticKind::InvalidOperationTarget {
         property,
@@ -187,10 +189,7 @@ pub(super) fn validate_target(
     };
     let private = trait_value(PRIVATE);
     if !is_optional_marker(private) {
-        return Err(invalid_target());
-    }
-    if private.is_some() && target.split_once('#').map(|(ns, _)| ns) != Some(namespace) {
-        return Err(DiagnosticKind::UnknownTarget(target.into()));
+        return Err((invalid_target(), false));
     }
     let Some(is_structure) = structure.or_else(|| {
         prelude::lookup(target).and_then(|s| {
@@ -198,7 +197,11 @@ pub(super) fn validate_target(
                 .map(|kind| s.kind == "structure" && matches!(kind, RootKind::Data))
         })
     }) else {
-        return Err(DiagnosticKind::UnknownTarget(target.into()));
+        let private_io = !is_mixin
+            && matches!(property, "input" | "output")
+            && prelude::member_target_from(target, "smithy.api")
+                .is_some_and(|s| s.kind == "structure");
+        return Err((DiagnosticKind::UnknownTarget(target.into()), private_io));
     };
     let error = trait_value(ERROR);
     if is_structure
@@ -206,18 +209,23 @@ pub(super) fn validate_target(
         && !has_trait(MIXIN)
         && (!is_mixin || property == "errors" || target == UNIT)
         && match property {
-            "input" => {
-                error.is_none() && !has_trait(OUTPUT) && is_optional_marker(trait_value(INPUT))
-            }
-            "output" => {
-                error.is_none() && !has_trait(INPUT) && is_optional_marker(trait_value(OUTPUT))
+            "input" | "output" => {
+                error.is_none()
+                    && is_optional_marker(trait_value(INPUT))
+                    && is_optional_marker(trait_value(OUTPUT))
             }
             _ => error == Some(TraitValue::ErrorClass) && !is_io(has_trait),
         }
     {
+        if property == "input" && has_trait(OUTPUT) || property == "output" && has_trait(INPUT) {
+            return Err((invalid_target(), true));
+        }
+        if private.is_some() && crate::mixins::namespace(target) != namespace {
+            return Err((DiagnosticKind::PrivateTarget(target.into()), true));
+        }
         Ok(())
     } else {
-        Err(invalid_target())
+        Err((invalid_target(), false))
     }
 }
 
@@ -238,7 +246,7 @@ impl Model {
         target: &str,
         is_mixin: bool,
         local_kind: Option<&str>,
-    ) -> Result<(), DiagnosticKind> {
+    ) -> Result<(), (DiagnosticKind, bool)> {
         validate_target(
             property,
             target,
@@ -257,6 +265,13 @@ impl Model {
     /// Rejects operation trait definitions, malformed mixin markers, non-Unit mixin I/O,
     /// missing or ineligible targets, duplicate errors, and shared dedicated I/O.
     pub fn validate_operation_targets(&self) -> Result<(), DiagnosticKind> {
+        self.check_operation_targets(&mut Err)
+    }
+
+    pub(super) fn check_operation_targets(
+        &self,
+        report: &mut impl FnMut(DiagnosticKind) -> Result<(), DiagnosticKind>,
+    ) -> Result<(), DiagnosticKind> {
         let mut used = BTreeSet::new();
         for (id, shape) in &self.shapes {
             let ResolvedShape::Operation(operation) = shape else {
@@ -274,7 +289,14 @@ impl Model {
             let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
             let mut errors = HashSet::new();
             for (property, target) in operation.relationships() {
-                self.check_operation_target(namespace, property, target, is_mixin, None)?;
+                if let Err((kind, noncritical)) =
+                    self.check_operation_target(namespace, property, target, is_mixin, None)
+                {
+                    if !noncritical {
+                        return Err(kind);
+                    }
+                    report(kind)?;
+                }
                 if property == "errors" && !errors.insert(target) {
                     return Err(DiagnosticKind::DuplicateOperationError {
                         operation: id.clone(),
@@ -283,7 +305,7 @@ impl Model {
                 }
                 let trait_value = self.operation_target_traits(target);
                 if is_io(|id| trait_value(id).is_some()) && !used.insert(target) {
-                    return Err(DiagnosticKind::ReusedOperationIo(target.into()));
+                    report(DiagnosticKind::ReusedOperationIo(target.into()))?;
                 }
             }
         }
@@ -396,7 +418,7 @@ pub(super) fn resolve<'d>(
             });
             let trait_value = |trait_id: &str| file.relationship_trait(&id, trait_id);
             let location = || SourceRange::new(file.source, &text.span);
-            if let Err(kind) = validate_target(
+            if let Err((kind, noncritical)) = validate_target(
                 role,
                 &id,
                 file.state.namespace,
@@ -421,7 +443,7 @@ pub(super) fn resolve<'d>(
                     let marker = if role == "input" { INPUT } else { OUTPUT };
                     let _ = used.rejected_inline.insert(id.clone(), marker);
                 }
-                diagnostics.push(Diagnostic {
+                let diagnostic = Diagnostic {
                     kind,
                     primary: location(),
                     related: import
@@ -431,7 +453,9 @@ pub(super) fn resolve<'d>(
                                 d.name_range_from(file.local_file.map(|index| (index, file.source)))
                             })
                         }),
-                });
+                };
+                // An inline rejection also covers the synthetic marker's trait conflict.
+                file.report_target(diagnostic, noncritical && inline.is_none(), diagnostics);
                 if role == "errors" {
                     let _ = rejected_errors.insert(id);
                     return None;

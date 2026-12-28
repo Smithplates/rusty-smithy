@@ -193,7 +193,9 @@ impl<'a, 'd> TargetKinds<'a, 'd> {
     ) -> Option<&'static str> {
         let model_kind = || model.member_target_kind(namespace, target);
         let (declarations, file, witness) = match self {
-            Self::Model => return model_kind(),
+            // Decoded models retain rejected edges. A privacy or dedicated
+            // I/O error must not mask a non-string key on the same target.
+            Self::Model => return model.default_target_kind(target),
             Self::Local(declarations, file, _) => (declarations, file, false),
             Self::Witness(declarations, file) => (declarations, file, true),
             Self::Skip => return None,
@@ -316,21 +318,30 @@ impl Model {
     /// Returns the first case-only user ID collision, invalid member set, target
     /// type, default target or recursive definition.
     pub fn validate_aggregates(&self) -> Result<(), DiagnosticKind> {
+        self.visit_aggregate_errors(Err)
+    }
+
+    /// Visit aggregate failures in validation order, including later target errors.
+    ///
+    /// # Errors
+    /// Stops at the first error returned by `report`.
+    pub fn visit_aggregate_errors<E>(
+        &self,
+        mut report: impl FnMut(DiagnosticKind) -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut folded_ids = HashMap::<_, &str>::with_capacity(self.shapes.len());
         for (id, shape) in &self.shapes {
             if let Some(previous) = root_case_collision(id, &mut folded_ids) {
-                return Err(DiagnosticKind::ShapeCaseCollision(id.clone(), previous));
+                report(DiagnosticKind::ShapeCaseCollision(id.clone(), previous))?;
             }
-            if let Some((_, kind)) = self
-                .aggregate_errors(id, shape, None, true, (TargetKinds::Model, None))
-                .into_iter()
-                .next()
+            for (_, kind) in
+                self.aggregate_errors(id, shape, None, true, (TargetKinds::Model, None))
             {
-                return Err(kind);
+                report(kind)?;
             }
         }
-        if let Some(id) = self.invalid_recursions(|_| false, |_| false).first() {
-            return Err(DiagnosticKind::InvalidRecursion((*id).to_owned()));
+        for id in self.invalid_recursions(|_| false, |_| false) {
+            report(DiagnosticKind::InvalidRecursion(id.to_owned()))?;
         }
         Ok(())
     }

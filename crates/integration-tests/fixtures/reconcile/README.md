@@ -28,7 +28,7 @@ on separate lines unless noted. `/` separates files.
 | `operation O { errors: [A B] }` / reversed errors | Merge, identical JSON in both orders | Merge, first error order |
 | `@mixin operation M { errors: [A B] }` / reversed errors beside `operation O with [M] {}` | `M` and `O` followed the last declaration in `getErrorsSet()`; IDL and JSON wrote `[A B]` in both orders | Both follow the first declaration. As in Java, `O` introduces no errors. |
 | Equivalent structure mixin `M` reverses its members beside a consumer | Structure `M` conflicts in both orders. | `M` and the consumer both keep the first effective order. |
-| `operation S with [b#M] {}` / same with `errors: [b#E]`, where `M` supplies private `b#E` | Equivalent duplicate note and `PrivateAccess` in both orders | `PrivateInheritedOperationError` and `UnknownTarget`, no conflict in either order |
+| `operation S with [b#M] {}` / same with `errors: [b#E]`, where `M` supplies private `b#E` | Equivalent duplicate note and `PrivateAccess` in both orders | `PrivateInheritedOperationError` and `PrivateTarget`, no conflict in either order |
 | Same pair with explicit private `b#Other` instead | `Model` conflict in both orders | Also `IncompatibleShape` in both orders |
 | Private `b#E` inherited from `b#M` through `a#Bridge` into `b#S`, repeated with explicit `errors: [E]` | Equivalent duplicate note and `PrivateAccess` on `Bridge` only | `PrivateInheritedOperationError` on `Bridge` only; compare accepted and rejected IDs together without restoring rejected edges |
 | `map M {key:String,value:String}` / same with `key:Integer` | Definition conflict | `InvalidMapKey` at `Integer` and `IncompatibleShape`, even past the graph budget |
@@ -148,7 +148,7 @@ always rejects the model. Further graph errors are supplementary.
   still shadow the prelude throughout the reduced graph.
 - With `@private @mixin structure Hide {}` beside one definition of `P`,
   `@input structure T with [Hide] {}` is private. Two cross-namespace inputs
-  targeting `T` give Rust two `UnknownTarget` errors and the conflict on `P`.
+  targeting `T` give Rust two `PrivateTarget` errors and the conflict on `P`.
   Java reports only the conflict. Neither order establishes reuse by omitting
   `Hide`.
   With `T {u: U}` and `U {x: String}` in an indexed service's input closure,
@@ -269,7 +269,7 @@ Additional 2.0 probes used `structure S for R {$id}` with an identifier `id`:
 - With private `b#Key` and `c#Key`, eliding `id` from `b#R` versus `c#R`
   gives Java `Model` and Rust `IncompatibleShape` plus two `PrivateTarget`
   errors. Restating `b#Key` explicitly instead gives Java `PrivateAccess`
-  and Rust `PrivateTarget` and `UnknownTarget` without a conflict. Both
+  and Rust two `PrivateTarget` errors without a conflict. Both
   results hold in either order.
 - With `b#M.id` targeting private `b#Key`, eliding and explicitly restating
   `id: b#Key` in two consumers with `[b#M]` agree in both orders. Java reports

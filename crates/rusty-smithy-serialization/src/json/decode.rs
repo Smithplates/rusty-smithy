@@ -20,6 +20,7 @@ pub(super) struct JsonModelReport {
     pub model: Model,
     /// Semantic validation failure, if any.
     pub error: Option<String>,
+    pub critical: bool,
 }
 
 pub(super) fn inspect(
@@ -31,13 +32,24 @@ pub(super) fn inspect(
     let model = model
         .into_expanded_mixins(&parents)
         .map_err(|e| e.to_string())?;
-    let error = crate::validate_model(
+    // Keep the first error for diagnostic plugins, but continue far enough to
+    // know whether effective targets, traits and defaults are safe to inspect.
+    let mut first = None;
+    let failure = crate::validate_model(
         crate::ValidationInput::Model(&model),
         &empty_applies,
         removed_traits,
+        |message| {
+            let _ = first.get_or_insert(message);
+            Ok(())
+        },
     )
     .err();
-    Ok(JsonModelReport { model, error })
+    Ok(JsonModelReport {
+        model,
+        critical: failure.is_some(),
+        error: first.or(failure),
+    })
 }
 
 /// Convert a Smithy 2.x JSON AST to IDL documents for joint assembly.
