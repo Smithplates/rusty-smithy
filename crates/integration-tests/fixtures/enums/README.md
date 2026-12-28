@@ -12,7 +12,7 @@ cmp model.json "$out/model.json"
 
 The fixture uses a string enum as a map key and an integer enum as its value.
 The offline test compares ordered JSON bytes, then round-trips the model
-through Rust IDL. Java emits a 2.1 header; Rust emits 2.0.
+through Rust IDL. Java emits a 2.1 header; `to_idl` uses the Rust default of 2.0.
 
 Additional probes with `$version: "2.0"` and `namespace example.weather`:
 
