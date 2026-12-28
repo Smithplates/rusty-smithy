@@ -19,7 +19,7 @@ clone of the [repository](https://git.jacoby6000.com/JayKobe6k/rusty-smithy):
 ```sh
 git clone https://git.jacoby6000.com/JayKobe6k/rusty-smithy.git
 cd rusty-smithy
-git checkout --detach 82b74c869eea69cc87e59e1af30f58b59a8041b1
+git checkout --detach 859f138e55609b7f4bb8b53d3e3f2b3d50a29723
 cargo install --locked --path crates/rusty-smithy-cli
 rusty-smithy --version
 ```
@@ -76,7 +76,9 @@ Rust applications can [browse GitHub registries](docs/reference.md#github-catalo
 [verify an exact release](crates/rusty-smithy-build-github/README.md#verify-a-release)
 and record pins in `rusty-smithy.lock`. The Linux
 [dependency cache](crates/rusty-smithy-dependency-cache) stores and rechecks
-local files for offline replay. The CLI rejects GitHub dependencies. It does
+local files for offline replay. A Rust host can
+[validate cached models without a host executable](docs/reference.md#validate-cached-models).
+The CLI rejects GitHub dependencies. It does
 not download release assets or prompt for permission to run them. See
 [what the caller must provide](docs/reference.md#github-release-verification-and-offline-replay).
 

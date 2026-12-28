@@ -31,7 +31,7 @@ pub struct ReleaseRequest<'a> {
     pub repository: &'a str,
     /// Exact tag.
     pub tag: &'a str,
-    /// Exact host target triple, including ABI.
+    /// Exact host target triple, including ABI. [`ReleasePin::required_models`] ignores it.
     pub host: &'a str,
     /// Other releases explicitly declared by the consumer.
     pub dependencies: &'a [Dependency],
@@ -74,6 +74,33 @@ impl ReleasePin {
         &self,
         request: ReleaseRequest<'_>,
     ) -> Result<Vec<&AssetEvidence>, String> {
+        self.select_assets(request, Some(request.host))
+    }
+
+    /// Select only model imports for offline validation, regardless of `request.host`.
+    /// Binary-only packages return an empty list. All plugin declarations are checked.
+    ///
+    /// This returns evidence without opening files. Even for an empty list, read the
+    /// original metadata from the verified cache using [`Metadata::content`] and call
+    /// [`Self::validate_metadata`]. For each model, materialize a non-executable copy
+    /// using its pinned size and SHA-256. Keep the copy alive through import.
+    /// Use [`Self::required_assets`] and [`Self::replay`] for executable builds.
+    ///
+    /// # Errors
+    /// Rejects invalid or withdrawn releases, mismatched review or coordinates,
+    /// incompatible CLI versions, undeclared prerequisites and oversized models.
+    pub fn required_models(
+        &self,
+        request: ReleaseRequest<'_>,
+    ) -> Result<Vec<&AssetEvidence>, String> {
+        self.select_assets(request, None)
+    }
+
+    fn select_assets(
+        &self,
+        request: ReleaseRequest<'_>,
+        executable_host: Option<&str>,
+    ) -> Result<Vec<&AssetEvidence>, String> {
         let reviewed = request.reviewed()?;
         if !self.repository.eq_ignore_ascii_case(request.repository)
             || self.tag != request.tag
@@ -82,7 +109,9 @@ impl ReleasePin {
             return Err("release evidence differs from request or review".into());
         }
         self.validate(&mut BTreeSet::new())?;
-        let selected = self.manifest.selected(request.host, request.dependencies)?;
+        let selected = self
+            .manifest
+            .selected(executable_host, request.dependencies)?;
         let mut remaining = MAX_TOTAL;
         let mut required = Vec::new();
         for file in &self.assets {

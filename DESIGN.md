@@ -1,6 +1,6 @@
 # Smithy IDL design
 
-At `82b74c86`, the parser and interpreter share an owned syntax tree.
+At `859f138e`, the parser and interpreter share an owned syntax tree.
 The parser can retain unresolved syntax from a single file while the interpreter
 resolves references across the whole input. See [current semantics and compatibility](docs/semantics.md)
 for version selection, diagnostics and interchange limits, and the

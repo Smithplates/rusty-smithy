@@ -4,7 +4,7 @@ Use `SmithyBuild` to validate a local model and write its JSON AST to
 `build/smithy/source/model/model.json`. This example uses only built-in Rust
 plugins.
 
-Use Rust 1.100.1 and [check out revision `82b74c86`](../README.md#install-from-source)
+Use Rust 1.100.1 and [check out revision `859f138e`](../README.md#install-from-source)
 in a directory named `rusty-smithy`. Start in its parent directory.
 
 ## Create the project and build configuration

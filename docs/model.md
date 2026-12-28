@@ -3,7 +3,7 @@
 Resolve the `city` member of `example.weather#Forecast` across two files, then
 round-trip the model through the Smithy JSON AST and print canonical IDL.
 
-Use Rust 1.100.1 and [check out revision `82b74c86`](../README.md#install-from-source)
+Use Rust 1.100.1 and [check out revision `859f138e`](../README.md#install-from-source)
 in a directory named `rusty-smithy`. Start in its parent directory.
 
 ## Create the project and inputs

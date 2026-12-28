@@ -1,6 +1,6 @@
 # Choose and run a build plugin
 
-Applies to `82b74c86`. Start with the [CLI installation](../README.md#install-from-source)
+Applies to `859f138e`. Start with the [CLI installation](../README.md#install-from-source)
 and [weather project](../README.md#build-your-first-model).
 
 | If you need… | Use |

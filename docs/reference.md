@@ -1,6 +1,6 @@
 # CLI and build configuration reference
 
-Applies to `82b74c86`. See [Install from source](../README.md#install-from-source),
+Applies to `859f138e`. See [Install from source](../README.md#install-from-source),
 [Build your first model](../README.md#build-your-first-model) and the
 [plugin guide](plugins.md).
 
@@ -200,12 +200,28 @@ or uses the dependency cache to satisfy GitHub dependencies.
    [dependency cache](../crates/rusty-smithy-dependency-cache/README.md)
    requires Linux, procfs, advisory locks and atomic rename. Keep credentials
    and execution consent out of the lock.
-4. Check the lock against project inputs. Give `ReleasePin::replay` the
+4. For executable builds, check the lock against project inputs. Use
+   `ReleasePin::required_assets` for the exact host target. Give `ReleasePin::replay` the
    request and the exact original files keyed by filename, including
    `rusty-smithy.json`. Replay rechecks the files and trust policy without
    contacting GitHub. It cannot detect later withdrawals. Obtain separate
    permission before executing any plugin. A Rust host can then
    [register a verified local executable](plugins.md#register-a-local-executable).
+
+### Validate cached models
+
+For offline validation in a Linux Rust host, follow the
+[model-only import example](../crates/rusty-smithy-build-github/README.md#validate-cached-models-without-executables).
+Check the project lock, trusted registry snapshot, latest known withdrawals
+and prerequisites first. `ReleasePin::required_models` selects model files
+without requiring an executable for the current host. It returns file
+metadata and does not open the cache.
+
+Verify the original manifest with `validate_metadata` even when the model
+list is empty. Materialize each verified model with execution disabled and
+keep the guards alive while loading their paths as imports. The stock
+`rusty-smithy validate` command still requires local inputs and rejects
+GitHub dependencies.
 
 ## Input discovery
 
