@@ -239,9 +239,19 @@ operation Read {{ input := {{ data: String }} }}
     assert!(!dir.path().join("out/source/model/model.json").exists());
 }
 
-#[test_case::test_case(false; "query removal exposes document alongside response warning")]
-#[test_case::test_case(true; "provider reports the same payload")]
-fn projected_http_bindings(provider: bool) {
+#[test_case::test_case("httpQuery", "HttpMethodSemantics.UnexpectedPayload", "example#Read",
+    None; "query removal exposes document alongside response warning")]
+#[test_case::test_case("httpQuery", "HttpMethodSemantics.UnexpectedPayload", "example#Read",
+    Some("DANGER"); "provider reports the same payload")]
+#[test_case::test_case("httpQuery", "HttpMethodSemantics.UnexpectedPayload", "example#Read",
+    Some("WARNING"); "provider warning preserves payload danger")]
+#[test_case::test_case("suppress", "HttpResponseCodeSemantics", "example#Redirect",
+    None; "suppression removal exposes redirect alongside response warning")]
+#[test_case::test_case("suppress", "HttpResponseCodeSemantics", "example#Redirect",
+    Some("DANGER"); "provider reports the same redirect")]
+#[test_case::test_case("suppress", "HttpResponseCodeSemantics", "example#Redirect",
+    Some("WARNING"); "provider warning preserves redirect danger")]
+fn projected_http_bindings(removed: &str, id: &str, target: &str, provider_severity: Option<&str>) {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("model.smithy");
     fs::write(
@@ -253,6 +263,9 @@ operation Read {
     input := { @httpQuery("q") q: String }
     output := { data: String }
 }
+@suppress(["HttpResponseCodeSemantics"])
+@http(method: "POST", uri: "/redirect", code: 302)
+operation Redirect {}
 "#,
     )
     .unwrap();
@@ -265,21 +278,26 @@ operation Read {
         .transforms
         .push(TransformConfig {
             name: "excludeTraits".into(),
-            args: json!({"traits":["httpQuery"]}),
+            args: json!({"traits":[removed]}),
         });
     let mut build = SmithyBuild::new(settings);
-    if provider {
-        build.register_projection_validator(|_, _| {
+    let expected_event = provider_severity.map(|severity| {
+        json!({
+            "id": id, "shapeId": target, "severity": severity, "message": "provider detail",
+            "sourceLocation": {"filename": "model.smithy", "line": 3, "column": 1}
+        })
+    });
+    if let Some(event) = expected_event.clone() {
+        build.register_projection_validator(move |_, _| {
             Ok(crate::ProjectionValidation {
-                events: vec![json!({"id":"HttpMethodSemantics.UnexpectedPayload",
-                "shapeId":"example#Read", "severity":"DANGER", "message":"provider detail"})],
+                events: vec![event.clone()],
                 error: None,
             })
         });
     }
     let error = build.build().unwrap_err();
     assert!(
-        error.contains("DANGER: HttpMethodSemantics.UnexpectedPayload on example#Read"),
+        error.contains(&format!("DANGER: {id} on {target}")),
         "{error}"
     );
     let root = dir.path().join("out/source");
@@ -287,19 +305,30 @@ operation Read {
     let info = fs::read(root.join("build-info/smithy-build-info.json")).unwrap();
     let report: Value = serde_json::from_slice(&info).unwrap();
     let events = report["validationEvents"].as_array().unwrap();
-    assert_eq!(events.len(), 2, "{events:?}");
+    if let Some(event) = expected_event {
+        assert!(events.contains(&event), "{events:?}");
+    }
+    assert!(
+        events.iter().any(|e| e["id"] == "HttpResponseCodeSemantics"
+            && e["shapeId"] == "example#Read"
+            && e["severity"] == "WARNING"),
+        "{events:?}"
+    );
     assert!(
         events
             .iter()
-            .any(|e| e["id"] == "HttpResponseCodeSemantics" && e["severity"] == "WARNING")
+            .any(|e| e["id"] == id && e["shapeId"] == target && e["severity"] == "DANGER"),
+        "{events:?}"
     );
-    let payload = events
-        .iter()
-        .find(|e| e["id"] == "HttpMethodSemantics.UnexpectedPayload")
-        .unwrap();
-    assert_eq!(payload["shapeId"], "example#Read");
-    assert_eq!(payload["severity"], "DANGER");
-    assert_eq!(payload["message"] == "provider detail", provider);
+    assert_eq!(
+        events.len(),
+        if provider_severity == Some("WARNING") {
+            3
+        } else {
+            2
+        },
+        "{events:?}"
+    );
 }
 
 #[test_case::test_case("smithy.api", true; "exact prelude namespace")]

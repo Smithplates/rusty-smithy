@@ -385,14 +385,21 @@ impl ProjectionValidation {
         let provided: BTreeSet<_> = self
             .events
             .iter()
-            .filter_map(|e| Some((e["id"].as_str()?, e["shapeId"].as_str()?)))
+            .filter_map(|e| {
+                Some((
+                    e["id"].as_str()?,
+                    e["shapeId"].as_str()?,
+                    e["severity"].as_str()?,
+                ))
+            })
             .collect();
         let mut native = Vec::new();
         let mut record = |id: &str, target: &str, severity: Severity, message: &str| {
-            if !provided.contains(&(id, target)) {
+            let severity = severity.to_string();
+            if !provided.contains(&(id, target, severity.as_str())) {
                 native.push(json!({
                     "id": id, "shapeId": target,
-                    "severity": severity.to_string(), "message": message
+                    "severity": severity, "message": message
                 }));
             }
         };
