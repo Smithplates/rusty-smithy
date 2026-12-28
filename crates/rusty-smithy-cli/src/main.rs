@@ -129,6 +129,19 @@ struct ConfigInput {
     access: consumer::GitHubAccess,
 }
 
+impl ConfigInput {
+    fn load(&self) -> Result<(BuildConfig, DependencyRequests), String> {
+        #[cfg(target_os = "linux")]
+        {
+            rusty_smithy_dependency_cache::with_config_read(&self.config, || {
+                BuildConfig::load_with_requests(&self.config)
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        BuildConfig::load_with_requests(&self.config)
+    }
+}
+
 #[derive(Args)]
 struct Inputs {
     #[command(flatten)]
@@ -139,9 +152,7 @@ struct Inputs {
 
 impl Inputs {
     fn load(&self) -> Result<(BuildConfig, DependencyRequests), String> {
-        let (mut config, requests) = BuildConfig::load_with_requests(&self.config.config)?;
-        #[cfg(target_os = "linux")]
-        consumer::require_no_pending_edit(&self.config)?;
+        let (mut config, requests) = self.config.load()?;
         config.sources.extend_from_slice(&self.sources);
         Ok((config, requests))
     }

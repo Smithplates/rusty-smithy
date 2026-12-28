@@ -7,7 +7,8 @@ use tempfile::tempdir;
 use test_case::test_case;
 
 use super::{EditSnapshot, NAME};
-use crate::Lock;
+use crate::storage::directory;
+use crate::{Lock, with_config_read};
 
 pub(super) fn lock(pin: u8) -> Lock<u8> {
     Lock {
@@ -29,7 +30,6 @@ fn publishes_to_a_later_directory_and_preserves_both_modes() {
     fs::set_permissions(&paths[1], Permissions::from_mode(0o640)).unwrap();
     fs::set_permissions(&lock_path, Permissions::from_mode(0o644)).unwrap();
     let snapshot = EditSnapshot::read(&paths).unwrap();
-    assert_eq!(snapshot.paths(), paths);
     assert_eq!(snapshot.configs(), [b"first".to_vec(), b"second".to_vec()]);
     assert_eq!(snapshot.config_modes().nth(1), Some(0o640));
     assert_eq!(snapshot.lock_mode(), Some(0o644));
@@ -46,6 +46,44 @@ fn publishes_to_a_later_directory_and_preserves_both_modes() {
     assert_eq!(fs::metadata(lock_path).unwrap().mode() & 0o7777, 0o644);
     assert_eq!(root.path().read_dir().unwrap().count(), 3);
     assert_eq!(later.read_dir().unwrap().count(), 1);
+}
+
+#[test]
+fn config_read_holds_shared_locks_on_link_and_target_directories() {
+    let root = tempdir().unwrap();
+    let target = tempdir().unwrap();
+    let config = target.path().join("config");
+    fs::write(&config, b"config").unwrap();
+    let alias = root.path().join("alias");
+    symlink(&config, &alias).unwrap();
+    let alias_dir = directory(root.path(), false).unwrap();
+    let target_dir = directory(target.path(), false).unwrap();
+    let paths = [alias.clone(), config];
+    with_config_read(&paths, || {
+        assert!(alias_dir.try_lock().is_err());
+        assert!(target_dir.try_lock().is_err());
+        alias_dir.try_lock_shared().unwrap();
+        alias_dir.unlock().unwrap();
+        assert_eq!(fs::read(&alias).unwrap(), b"config");
+        Ok(())
+    })
+    .unwrap();
+    alias_dir.try_lock().unwrap();
+    target_dir.try_lock().unwrap();
+}
+
+#[test]
+fn config_read_allows_a_search_only_parent() {
+    let root = tempdir().unwrap();
+    let paths = [root.path().join("config")];
+    fs::write(&paths[0], b"config").unwrap();
+    let original = root.path().metadata().unwrap().permissions();
+    fs::set_permissions(root.path(), Permissions::from_mode(0o100)).unwrap();
+    let result = with_config_read(&paths, || {
+        fs::read(&paths[0]).map_err(|error| error.to_string())
+    });
+    fs::set_permissions(root.path(), original).unwrap();
+    assert_eq!(result.unwrap(), b"config");
 }
 
 #[test_case(false; "missing lock")]

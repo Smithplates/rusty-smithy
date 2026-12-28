@@ -6,7 +6,6 @@ use rusty_smithy_build::BuildConfig;
 use rusty_smithy_build_config::{DependencyRequests, GitHubConfig, GitHubDependency};
 use rusty_smithy_build_github::Transport;
 use rusty_smithy_build_jvm::JavaLogging;
-use rusty_smithy_dependency_cache::EditSnapshot;
 
 use crate::release_imports::{self, ReleaseImports};
 use crate::release_lock::{ReleaseLock, ReleaseStore, ResolutionMode, empty_lock, load_lock};
@@ -60,16 +59,6 @@ fn project_directory(input: &ConfigInput) -> Result<PathBuf, String> {
         .parent()
         .map(Path::to_owned)
         .ok_or_else(|| "cannot locate the project lock directory".into())
-}
-
-pub(crate) fn require_no_pending_edit(input: &ConfigInput) -> Result<(), String> {
-    for path in &input.config {
-        let directory = path
-            .parent()
-            .ok_or("cannot locate the build configuration directory")?;
-        EditSnapshot::require_no_pending(directory).map_err(|error| error.to_string())?;
-    }
-    Ok(())
 }
 
 fn require_lock(project: &Path) -> Result<ReleaseLock, String> {
@@ -157,8 +146,7 @@ pub(crate) fn fetch(
     } else {
         load_lock(&project)?
     };
-    let (_, requests) = BuildConfig::load_with_requests(&input.config)?;
-    require_no_pending_edit(input)?;
+    let (_, requests) = input.load()?;
     let replay = if update { None } else { previous.as_ref() };
     let next = if requests.github.dependencies.is_empty() {
         empty_lock()

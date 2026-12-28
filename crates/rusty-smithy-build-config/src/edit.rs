@@ -100,7 +100,8 @@ pub fn edit_github_dependency(
                 if !replace {
                     return Err("Changing an exact GitHub release tag requires --replace".into());
                 }
-                updated.replace_range(
+                replace_entry(
+                    &mut updated,
                     entry.span.clone(),
                     &format!("\"{}:{}\"", entry.dependency.repository, dependency.tag),
                 );
@@ -212,28 +213,41 @@ impl Layout {
     }
 
     fn remove(&self, source: &mut String, index: usize) -> Result<(), String> {
-        let entry = &self.entries[index];
+        let mut span = self.entries[index].span.clone();
         let before = index.checked_sub(1).map(|i| &self.entries[i]);
         let after = self.entries.get(index + 1);
         let gap = before
-            .map(|previous| previous.span.end..entry.span.start)
-            .or_else(|| after.map(|next| entry.span.end..next.span.start));
-        let Some(gap) = gap else {
-            source.replace_range(entry.span.clone(), "");
-            return Ok(());
-        };
-        let comma = mask_comments(source)[gap.clone()]
-            .find(',')
-            .ok_or("Expected GitHub dependency separator")?
-            + gap.start;
-        if comma < entry.span.start {
-            source.replace_range(entry.span.clone(), "");
+            .map(|previous| previous.span.end..span.start)
+            .or_else(|| after.map(|next| span.end..next.span.start));
+        if let Some(gap) = gap {
+            let comma = mask_comments(source)[gap.clone()]
+                .find(',')
+                .ok_or("Expected GitHub dependency separator")?
+                + gap.start;
             source.replace_range(comma..=comma, "");
-        } else {
-            source.replace_range(comma..=comma, "");
-            source.replace_range(entry.span.clone(), "");
+            if comma < span.start {
+                span.start -= 1;
+                span.end -= 1;
+            }
         }
+        replace_entry(source, span, "");
         Ok(())
+    }
+}
+
+fn replace_entry(source: &mut String, span: Range<usize>, replacement: &str) {
+    // The parser checks for a raw `${` before masking comments. If this entry
+    // was the only trigger, keep it in a comment at the edit site.
+    if source[span.clone()].contains("${")
+        && !source[..span.start].contains("${")
+        && !source[span.end..].contains("${")
+    {
+        source.replace_range(
+            span,
+            &format!(" // Preserve environment interpolation: ${{\n{replacement}"),
+        );
+    } else {
+        source.replace_range(span, replacement);
     }
 }
 
@@ -440,6 +454,53 @@ mod tests {
                 .unwrap(),
             config(expected)
         );
+    }
+
+    #[test_case(r#""team/tool:${SMITHY_EDIT_TEST_TAG}","other/tool:v2""#, &remove("team/tool"), " // Preserve environment interpolation: ${\n\"other/tool:v2\""; "remove first")]
+    #[test_case(r#""other/tool:v2","team/tool:${SMITHY_EDIT_TEST_TAG}""#, &remove("team/tool"), "\"other/tool:v2\" // Preserve environment interpolation: ${\n"; "remove last")]
+    #[test_case(
+        r#""team/tool:${SMITHY_EDIT_TEST_TAG\u007d","other/tool:\u0024{SMITHY_EDIT_TEST_TAG}""#,
+        &add("team/tool:v3", true),
+        " // Preserve environment interpolation: ${\n\"team/tool:v3\",\"other/tool:\\u0024{SMITHY_EDIT_TEST_TAG}\"";
+        "replace"
+    )]
+    #[test_case(r#""team/tool:${SMITHY_EDIT_TEST_TAG}""#, &add("team/tool:v1", false), r#""team/tool:${SMITHY_EDIT_TEST_TAG}""#; "same tag")]
+    #[test_case("\"team/tool:\\u0024{SMITHY_EDIT_TEST_TAG}\" // existing trigger: ${\n", &remove("team/tool"), " // existing trigger: ${\n"; "existing trigger")]
+    fn preserves_environment_interpolation(
+        dependencies: &str,
+        edit: &DependencyEdit,
+        expected: &str,
+    ) {
+        use std::{env, process::Command, thread};
+
+        const TAG: &str = "SMITHY_EDIT_TEST_TAG";
+        if env::var(TAG).as_deref() != Ok("v1") {
+            let child = Command::new(env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(thread::current().name().unwrap())
+                .env(TAG, "v1")
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{child:?}");
+            return;
+        }
+
+        let path = Path::new("smithy-build.json");
+        let config = |entries| {
+            format!(
+                r#"{{"version":"1","plugins":{{"custom":{{"path":"\u0024{{SMITHY_ROOT_DIR}}"}}}},"github":{{"dependencies":[{entries}]}}}}"#
+            )
+        };
+        let source = config(dependencies);
+        let updated = edit_github_dependency(&[(path, &source)], 0, edit).unwrap();
+        let (before, _) = BuildConfig::load_with_request_sources(&[(path, &source)]).unwrap();
+        let (after, _) = BuildConfig::load_with_request_sources(&[(path, &updated)]).unwrap();
+        assert_eq!(
+            before.plugins["custom"]["path"],
+            env::current_dir().unwrap().to_str().unwrap()
+        );
+        assert_eq!(after.plugins, before.plugins);
+        assert_eq!(updated, config(expected));
     }
 
     #[test]

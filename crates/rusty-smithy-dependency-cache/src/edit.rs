@@ -6,7 +6,8 @@ use std::io::{self, Error, ErrorKind, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{AtFlags, statat};
+use rustix::fs::{AtFlags, Mode, OFlags, open, openat, statat};
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha256};
 
@@ -18,6 +19,92 @@ mod journal;
 
 use journal::Journal;
 pub(super) use journal::require_no_edit;
+
+/// Read configs while holding shared edit locks on their directories.
+///
+/// Both the input path's parent and a symlink target's parent are checked.
+/// Search-only directories can be checked for pending edits without locking.
+/// The callback must not reacquire edit locks.
+///
+/// # Errors
+/// Fails if a directory cannot be checked, an edit is pending, or the callback fails.
+pub fn with_config_read<T>(
+    paths: &[PathBuf],
+    read: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let storage_error = |error: Error| error.to_string();
+    let mut directories = BTreeMap::new();
+    for path in paths {
+        let mut add = |path: &Path| add_read_parent(path, &mut directories);
+        let result = add(path.as_path()).and_then(|()| match path.canonicalize() {
+            Ok(resolved) => add(&resolved),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        });
+        result.map_err(|error| format!("{}: {error}", path.display()))?;
+    }
+    let _locks = lock_directories(
+        directories
+            .values()
+            .filter_map(|(dir, readable)| readable.then_some(dir)),
+        false,
+    )
+    .map_err(storage_error)?;
+    for (dir, _) in directories.values() {
+        require_no_edit(dir).map_err(storage_error)?;
+    }
+    let result = read()?;
+    for (dir, readable) in directories.values() {
+        if !readable {
+            require_no_edit(dir).map_err(storage_error)?;
+        }
+    }
+    Ok(result)
+}
+
+fn add_read_parent(
+    path: &Path,
+    directories: &mut BTreeMap<Identity, (File, bool)>,
+) -> io::Result<()> {
+    let parent = path.parent().filter(|path| !path.as_os_str().is_empty());
+    let flags = OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let parent = match open(
+        parent.unwrap_or_else(|| Path::new(".")),
+        flags | OFlags::PATH,
+        Mode::empty(),
+    ) {
+        Ok(parent) => parent,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let parent = File::from(parent);
+    let identity = Identity::from(&parent.metadata()?);
+    if let std::collections::btree_map::Entry::Vacant(entry) = directories.entry(identity) {
+        let dir = match openat(&parent, ".", flags, Mode::empty()) {
+            Ok(dir) => (File::from(dir), true),
+            Err(Errno::ACCESS) => (parent, false),
+            Err(error) => return Err(error.into()),
+        };
+        let _ = entry.insert(dir);
+    }
+    Ok(())
+}
+
+fn lock_directories<'a>(
+    directories: impl Iterator<Item = &'a File>,
+    exclusive: bool,
+) -> io::Result<Vec<UnlockOnDrop<'a>>> {
+    let mut locks = Vec::with_capacity(directories.size_hint().0);
+    for dir in directories {
+        if exclusive {
+            dir.lock()?;
+        } else {
+            dir.lock_shared()?;
+        }
+        locks.push(UnlockOnDrop(dir));
+    }
+    Ok(locks)
+}
 
 /// Ordered config inputs and the prior lock from one read-only preview.
 pub struct EditSnapshot {
@@ -38,14 +125,6 @@ impl fmt::Debug for EditSnapshot {
 }
 
 impl EditSnapshot {
-    /// Refuse to use a project with an interrupted edit.
-    ///
-    /// # Errors
-    /// Fails if an edit journal is present or its path cannot be checked.
-    pub fn require_no_pending(project: &Path) -> io::Result<()> {
-        journal::require_no_edit_at_path(project)
-    }
-
     /// Read the configs in caller order, with the lock beside the first input.
     ///
     /// # Errors
@@ -258,16 +337,7 @@ impl Inputs {
     }
 
     fn lock(&self, exclusive: bool) -> io::Result<Vec<UnlockOnDrop<'_>>> {
-        let mut locks = Vec::with_capacity(self.directories.len());
-        for dir in self.directories.values() {
-            if exclusive {
-                dir.lock()?;
-            } else {
-                dir.lock_shared()?;
-            }
-            locks.push(UnlockOnDrop(dir));
-        }
-        Ok(locks)
+        lock_directories(self.directories.values(), exclusive)
     }
 
     fn require_no_edit(&self) -> io::Result<()> {

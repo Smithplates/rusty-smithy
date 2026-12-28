@@ -2,26 +2,26 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Error, ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
 
 use rustix::fs::{
-    AtFlags, CWD, Gid, Mode, RenameFlags, Stat, Uid, fchmod, fchown, renameat_with, statat,
-    unlinkat,
+    AtFlags, Gid, Mode, RenameFlags, Uid, fchmod, fchown, readlinkat, renameat_with, statat,
+    symlinkat, unlinkat,
 };
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use tempfile::{Builder, NamedTempFile};
 
 use super::{EditSnapshot, FileMetadata, Fingerprint, Inputs, Stamp, Target, read_file};
+use crate::EDIT_FILE_PREFIX;
 use crate::lock::{MAX_BYTES, NAME};
 use crate::storage::{anchored, regular_file};
 
-const JOURNAL: &str = ".rusty-smithy-edit.json";
-const STAGE_PREFIX: &str = ".rusty-smithy-edit-";
+const JOURNAL: &str = ".rusty-smithy-edit-journal";
+const MARKER: &str = ".rusty-smithy-edit-marker";
 const STAGE_SUFFIX_LEN: usize = 16;
 
 pub(super) fn is_reserved(name: &OsStr) -> bool {
-    name == NAME || name == JOURNAL || name.as_bytes().starts_with(STAGE_PREFIX.as_bytes())
+    name == NAME || name.as_bytes().starts_with(EDIT_FILE_PREFIX.as_bytes())
 }
 
 fn pending() -> Error {
@@ -32,23 +32,14 @@ fn pending() -> Error {
 }
 
 pub(crate) fn require_no_edit(dir: &File) -> io::Result<()> {
-    require_absent(statat(dir, JOURNAL, AtFlags::SYMLINK_NOFOLLOW))
-}
-
-pub(super) fn require_no_edit_at_path(project: &Path) -> io::Result<()> {
-    require_absent(statat(
-        CWD,
-        project.join(JOURNAL),
-        AtFlags::SYMLINK_NOFOLLOW,
-    ))
-}
-
-fn require_absent(metadata: Result<Stat, Errno>) -> io::Result<()> {
-    match metadata {
-        Err(Errno::NOENT) => Ok(()),
-        Err(error) => Err(error.into()),
-        Ok(_) => Err(pending()),
+    for name in [JOURNAL, MARKER] {
+        match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => return Err(pending()),
+        }
     }
+    Ok(())
 }
 
 fn interference() -> Error {
@@ -124,6 +115,11 @@ impl Journal {
         staged_config.disable_cleanup(true);
         staged_lock.disable_cleanup(true);
         inputs.first_dir().sync_all()?;
+        if let Some(dir) = journal.marker_dir(inputs) {
+            // An atomic, no-clobber marker uses the unique config stage as its token.
+            symlinkat(&journal.config.stage, dir, MARKER)?;
+            dir.sync_all()?;
+        }
         Ok(journal)
     }
 
@@ -152,6 +148,9 @@ impl Journal {
 
     fn apply(&mut self, inputs: &Inputs, snapshot: &EditSnapshot) -> io::Result<NamedTempFile> {
         self.check_record(inputs)?;
+        if self.marker_dir(inputs).is_some() && !self.has_marker(inputs)? {
+            return Err(interference());
+        }
         snapshot.recheck(inputs)?;
         let [config, lock] = self.files(inputs);
         config.apply()?;
@@ -176,9 +175,10 @@ impl Journal {
 
     pub(super) fn recover(inputs: &Inputs) -> io::Result<()> {
         if let Some(journal) = Self::read(inputs)? {
-            journal.finish(inputs)?;
+            journal.finish(inputs)
+        } else {
+            inputs.require_no_edit()
         }
-        Ok(())
     }
 
     fn rollback_after(&self, inputs: &Inputs, failure: &Error) -> Error {
@@ -193,17 +193,54 @@ impl Journal {
 
     fn finish(&self, inputs: &Inputs) -> io::Result<()> {
         self.check_record(inputs)?;
+        let has_marker = self.has_marker(inputs)?;
         let files = self.files(inputs);
         // Validate both pairs before any recovery mutation.
         for tracked in &files {
-            let _ = tracked.state(self.phase)?;
+            let state = tracked.state(self.phase)?;
+            // A missing marker can mean setup or cleanup was interrupted.
+            if !has_marker
+                && self.marker_dir(inputs).is_some()
+                && self.phase == Phase::Pending
+                && state == State::Published
+            {
+                return Err(interference());
+            }
         }
         for tracked in files.iter().rev() {
             tracked.finish(self.phase)?;
         }
         self.check_record(inputs)?;
+        if let Some(dir) = self.marker_dir(inputs) {
+            if has_marker {
+                if !self.has_marker(inputs)? {
+                    return Err(interference());
+                }
+                unlinkat(dir, MARKER, AtFlags::empty())?;
+            }
+            // Make removal (including a prior attempt's unlink) durable before
+            // deleting the primary journal.
+            dir.sync_all()?;
+        }
         unlinkat(inputs.first_dir(), JOURNAL, AtFlags::empty())?;
         inputs.first_dir().sync_all()
+    }
+
+    fn marker_dir<'a>(&self, inputs: &'a Inputs) -> Option<&'a File> {
+        let target = &inputs.configs[self.destination];
+        (target.directory != inputs.lock.directory).then(|| inputs.dir(target))
+    }
+
+    fn has_marker(&self, inputs: &Inputs) -> io::Result<bool> {
+        let Some(dir) = self.marker_dir(inputs) else {
+            return Ok(false);
+        };
+        match readlinkat(dir, MARKER, Vec::new()) {
+            Ok(token) if token.as_bytes() == self.config.stage.as_bytes() => Ok(true),
+            Err(Errno::NOENT) => Ok(false),
+            Ok(_) | Err(Errno::INVAL) => Err(interference()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn files<'a>(&'a self, inputs: &'a Inputs) -> [Tracked<'a>; 2] {
@@ -315,7 +352,7 @@ impl Pair {
     fn is_valid(&self) -> bool {
         self.stage
             .as_bytes()
-            .strip_prefix(STAGE_PREFIX.as_bytes())
+            .strip_prefix(EDIT_FILE_PREFIX.as_bytes())
             .is_some_and(|suffix| {
                 suffix.len() == STAGE_SUFFIX_LEN && suffix.iter().all(u8::is_ascii_alphanumeric)
             })
@@ -338,7 +375,7 @@ fn preserve_owner(file: &File, original: &FileMetadata) -> io::Result<()> {
 
 fn temp_file(dir: &File) -> io::Result<NamedTempFile> {
     Builder::new()
-        .prefix(STAGE_PREFIX)
+        .prefix(EDIT_FILE_PREFIX)
         .rand_bytes(STAGE_SUFFIX_LEN)
         .tempfile_in(anchored(dir))
 }
@@ -431,15 +468,16 @@ impl Tracked<'_> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::os::unix::fs::symlink;
     use std::path::PathBuf;
 
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
-    use super::{EditSnapshot, Inputs, JOURNAL, Journal, Phase, State, anchored};
-    use crate::Lock;
+    use super::{EditSnapshot, Inputs, JOURNAL, Journal, MARKER, Phase, State, anchored};
     use crate::edit::tests::lock;
     use crate::lock::NAME;
+    use crate::{Lock, with_config_read};
 
     struct Fixture {
         paths: [PathBuf; 2],
@@ -508,6 +546,16 @@ mod tests {
         assert!(lock(3).write(project, Some(&lock(2))).is_err());
         assert!(EditSnapshot::read(&fixture.paths).is_err());
         assert!(EditSnapshot::recover(&fixture.paths[..1]).is_err());
+        let secondary = &fixture.paths[1..];
+        assert!(EditSnapshot::read(secondary).is_err());
+        assert!(EditSnapshot::recover(secondary).is_err());
+        assert!(with_config_read::<()>(secondary, || panic!("pending destination read")).is_err());
+        let outside = tempdir().unwrap();
+        let alias = outside.path().join("alias");
+        symlink(&fixture.paths[1], &alias).unwrap();
+        assert!(
+            with_config_read::<()>(&[alias], || panic!("pending symlink target read")).is_err()
+        );
         assert_eq!(fs::read(&fixture.paths[1]).unwrap(), b"edited");
 
         EditSnapshot::recover(&fixture.paths).unwrap();
@@ -519,6 +567,47 @@ mod tests {
             assert!(!project.join(NAME).exists());
         }
         fixture.assert_no_artifacts(has_lock);
+    }
+
+    #[test_case(false; "interrupted before marker creation")]
+    #[test_case(true; "interrupted after rollback removed marker")]
+    fn recovers_primary_journal_without_destination_marker(after_rollback: bool) {
+        let fixture = Fixture::new(true);
+        {
+            let _locks = fixture.inputs.lock(true).unwrap();
+            let journal = fixture.begin();
+            if after_rollback {
+                let [config, lock] = journal.files(&fixture.inputs);
+                config.apply().unwrap();
+                lock.apply().unwrap();
+                lock.finish(Phase::Pending).unwrap();
+                config.finish(Phase::Pending).unwrap();
+            }
+            fs::remove_file(fixture.paths[1].with_file_name(MARKER)).unwrap();
+        }
+        EditSnapshot::recover(&fixture.paths).unwrap();
+        assert_eq!(fs::read(&fixture.paths[1]).unwrap(), b"second");
+        assert_eq!(Lock::load(fixture.root.path()).unwrap(), lock(1));
+        fixture.assert_no_artifacts(true);
+    }
+
+    #[test]
+    fn leaves_an_unrelated_destination_marker_in_place() {
+        let fixture = Fixture::new(false);
+        let marker = fixture.paths[1].with_file_name(MARKER);
+        fs::write(&marker, b"external").unwrap();
+        {
+            let _locks = fixture.inputs.lock(true).unwrap();
+            let next = lock(2).encode().unwrap();
+            assert!(
+                Journal::begin(&fixture.inputs, &fixture.snapshot, 1, b"edited", &next).is_err()
+            );
+        }
+        assert!(EditSnapshot::recover(&fixture.paths).is_err());
+        assert_eq!(fs::read(&marker).unwrap(), b"external");
+        fs::remove_file(marker).unwrap();
+        EditSnapshot::recover(&fixture.paths).unwrap();
+        fixture.assert_no_artifacts(false);
     }
 
     #[test]

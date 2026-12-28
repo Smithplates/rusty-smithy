@@ -20,9 +20,12 @@ mod storage;
 #[cfg(target_os = "linux")]
 pub use cache::{Cache, Materialized};
 #[cfg(target_os = "linux")]
-pub use edit::EditSnapshot;
+pub use edit::{EditSnapshot, with_config_read};
 #[cfg(target_os = "linux")]
 pub use lock::Lock;
+
+/// Prefix reserved for edit transaction files.
+pub const EDIT_FILE_PREFIX: &str = ".rusty-smithy-edit-";
 
 /// SHA-256 of the original asset bytes, encoded as 64 lowercase hex digits.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

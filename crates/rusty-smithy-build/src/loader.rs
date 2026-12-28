@@ -17,6 +17,8 @@ const JAR_MANIFEST: &str = "META-INF/smithy/manifest";
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_MODEL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_JAR_MODEL_BYTES: u64 = 128 * 1024 * 1024;
+// Matches rusty_smithy_dependency_cache::EDIT_FILE_PREFIX.
+const EDIT_STAGING_PREFIX: &str = ".rusty-smithy-edit-";
 
 pub(crate) struct Loaded {
     pub snapshot: Snapshot,
@@ -235,11 +237,13 @@ impl Inputs<'_> {
                         let mut children = Vec::new();
                         for entry in entries {
                             let entry = entry?;
-                            let child = entry.path();
-                            if child.file_name().is_some_and(|name| {
-                                name.as_encoded_bytes()
-                                    .starts_with(RELEASE_STAGING_PREFIX.as_bytes())
-                            }) {
+                            let name = entry.file_name();
+                            let name = name.as_encoded_bytes();
+                            if name.starts_with(EDIT_STAGING_PREFIX.as_bytes()) {
+                                // An edit may remove this entry before the next metadata read.
+                                continue;
+                            }
+                            if name.starts_with(RELEASE_STAGING_PREFIX.as_bytes()) {
                                 // Skip staging before it can be queued and removed by its owner.
                                 match entry.file_type() {
                                     Ok(kind) if kind.is_dir() => continue,
@@ -248,7 +252,7 @@ impl Inputs<'_> {
                                     Err(error) => return Err(error),
                                 }
                             }
-                            children.push(child);
+                            children.push(entry.path());
                         }
                         Ok(children)
                     })
@@ -552,7 +556,10 @@ mod tests {
     use test_case::test_case;
     use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-    use super::{Inputs, JAR_MANIFEST, RELEASE_STAGING_PREFIX, check_resource, read_entry};
+    use super::{
+        EDIT_STAGING_PREFIX, Inputs, JAR_MANIFEST, RELEASE_STAGING_PREFIX, check_resource,
+        read_entry,
+    };
 
     fn archive(entries: &[(&str, &str)]) -> Cursor<Vec<u8>> {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -612,6 +619,25 @@ mod tests {
 
         inputs.discover(&staging, None, false).unwrap();
         assert_eq!(inputs.documents.len(), 3);
+    }
+
+    #[test]
+    fn skips_edit_staging_names_only_during_directory_discovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let staged = temp
+            .path()
+            .join(format!("{EDIT_STAGING_PREFIX}example.smithy"));
+        fs::write(
+            &staged,
+            "$version: \"2\"\nnamespace example\nstring Value\n",
+        )
+        .unwrap();
+
+        let mut inputs = Inputs::default();
+        inputs.discover(temp.path(), None, true).unwrap();
+        assert_eq!(inputs.documents, []);
+        inputs.discover(&staged, None, true).unwrap();
+        assert_eq!(inputs.documents.len(), 1);
     }
 
     #[test]

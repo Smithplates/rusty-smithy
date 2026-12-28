@@ -326,8 +326,9 @@ files. Restore that receipt from a trusted cache if it is missing. Pins
 remaining after the edit are still checked for known withdrawals.
 
 If verification or staging fails, correct the error and preview again. If
-publication was interrupted, keep the staged recovery files and run
-`rusty-smithy plugin -c FILE recover-edit` with the original `-c` inputs in
+publication was interrupted, builds, validation, fetches and further edits
+using the affected files stop until recovery. Keep the staged recovery files.
+Run `rusty-smithy plugin -c FILE recover-edit` with the original `-c` inputs in
 the same order. Recovery rolls back an uncommitted edit or finishes cleanup
 for a committed edit. It needs no trust flags or network access. Then preview
 again before approving any further change.

@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
@@ -307,4 +307,28 @@ fn replacement_requires_opt_in_and_can_keep_aliases_of_a_withdrawn_provider() {
         serde_json::from_slice(&fs::read(project.root.join(CONFIG)).unwrap()).unwrap();
     assert_eq!(changed["projections"], project.config["projections"]);
     project.idle();
+}
+
+#[test_case(true; "symlinked config")]
+#[test_case(false; "symlinked config directory")]
+fn native_validation_can_read_through_a_config_symlink(link_file: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let real = root.path().join("real");
+    let alias = root.path().join("alias");
+    fs::create_dir(&real).unwrap();
+    let name = "build.conf";
+    fs::write(real.join(name), r#"{"version":"1.0"}"#).unwrap();
+    let config = if link_file {
+        symlink(real.join(name), &alias).unwrap();
+        alias
+    } else {
+        symlink(real, &alias).unwrap();
+        alias.join(name)
+    };
+    let output = Command::new(env!("CARGO_BIN_EXE_rusty-smithy"))
+        .args(["validate", "-c"])
+        .arg(config)
+        .output()
+        .unwrap();
+    success(&output);
 }
