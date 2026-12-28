@@ -33,7 +33,10 @@ def anchors(lines):
     names = set()
     for line in lines:
         if heading := re.match(r"^#{1,6}\s+(.+)", line):
-            title = re.sub(r"\[([^]]+)\]\([^)]+\)", r"\1", heading[1])
+            # Treat link syntax inside code spans as visible text.
+            title = INLINE_CODE.sub(lambda m: re.sub(r"[\[\]]", "", m[0]), heading[1])
+            title = re.sub(r"\[([^]]+)\]\([^)]+\)", r"\1", title)
+            title = REFERENCE.sub("]", title)
             slug = re.sub(r"[^\w -]", "", title.strip().lower()).replace(" ", "-")
             name = slug
             index = 0
