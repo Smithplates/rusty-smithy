@@ -13,7 +13,7 @@ use crate::{
     },
     enums::LocalWires,
     metadata, mixins, prelude, schema,
-    shape_id::set_member_id,
+    shape_id::{ShapeId, set_member_id},
     traits,
 };
 use mixins::{DefaultGroup, DefaultSelection};
@@ -384,6 +384,21 @@ pub(super) fn check_number(id: &str, value: &Value) -> Option<Kind> {
     None
 }
 
+fn discarded_defaults(
+    sources: &ValidationSources,
+) -> HashMap<&str, Vec<(&str, &traits::TraitEvidence)>> {
+    let mut discarded = HashMap::new();
+    for (id, key, evidence) in &sources.evidence {
+        if key == ID && !sources.defaults.was_checked(id, &evidence.origin) {
+            discarded
+                .entry(ShapeId::split(id).root)
+                .or_insert_with(Vec::new)
+                .push((id.as_str(), evidence));
+        }
+    }
+    discarded
+}
+
 impl Model {
     /// Check enum wire values, defaults and inheritance after [`Self::validate_aggregates`].
     ///
@@ -393,7 +408,7 @@ impl Model {
         self.validate_enum_values()?.validate_defaults()
     }
 
-    // Return whether a rejected target hid a critical default error.
+    // Return whether a rejected target or value hid a critical default error.
     pub(super) fn check_defaults<E>(
         &self,
         ordered: &[(&str, Aggregate<'_>)],
@@ -405,16 +420,7 @@ impl Model {
         let defaults = &sources.defaults;
         let default_value = self.default_lookup();
         let mut cache = schema::ValidationCache::for_assembly(sources);
-        let mut discarded = HashMap::new();
-        for (id, key, evidence) in &sources.evidence {
-            if key == ID {
-                let root = id.split_once('$').map_or(id.as_str(), |(root, _)| root);
-                discarded
-                    .entry(root)
-                    .or_insert_with(Vec::new)
-                    .push((id, evidence));
-            }
-        }
+        let mut discarded = discarded_defaults(sources);
         for (source, aggregate) in ordered {
             let Some((root, Origin::Named(origin))) = &aggregate.definition else {
                 continue;
@@ -428,10 +434,7 @@ impl Model {
                     .collect();
                 values.sort_unstable_by_key(|(_, evidence)| evidence.origin.order);
                 for (id, evidence) in values {
-                    if defaults.was_checked(id, &evidence.origin) {
-                        continue;
-                    }
-                    let member = if let Some((_, name)) = id.split_once('$') {
+                    let member = if let Some(name) = ShapeId::split(id).member {
                         let Some(&target) = members.get(name) else {
                             continue;
                         };
@@ -441,21 +444,31 @@ impl Model {
                     };
                     let finding =
                         if self.forbids_aggregate_default(shape, mixins::namespace(root), member) {
-                            Some(DefaultFinding::Error(Kind::InvalidDefaultTarget(
-                                id.clone(),
-                            )))
+                            Some(DefaultFinding::Error(Kind::InvalidDefaultTarget(id.into())))
                         } else {
-                            let target = member.unwrap_or(root);
+                            let target = match member {
+                                Some("") => sources.restricted_member_target(id).unwrap_or(""),
+                                _ => member.unwrap_or(root),
+                            };
                             let wires = defaults.wires_at(target, evidence.origin.order.0);
                             self.default_finding(
                                 id,
                                 target,
-                                evidence.node.known_root(),
+                                &evidence.node.value,
                                 (enum_values, wires),
                                 &mut cache,
                             )
                         };
                     if let Some(finding) = finding {
+                        // A forbidden default target is invalid regardless of the value.
+                        if !matches!(
+                            finding,
+                            DefaultFinding::Error(Kind::InvalidDefaultTarget(_))
+                        ) && (member == Some("") || evidence.node.known_root().is_none())
+                        {
+                            invalid_default |= matches!(finding, DefaultFinding::Error(_));
+                            continue;
+                        }
                         emit(Diagnostic {
                             kind: finding.into_kind(id),
                             primary: evidence.origin.first.to_range(),
@@ -526,7 +539,7 @@ impl Model {
             && let Some(kind) = self.default_finding(
                 root,
                 root,
-                Some(value),
+                value,
                 (enum_values, sources.application_wires(root, root, origins)),
                 cache,
             )
@@ -566,7 +579,7 @@ impl Model {
                     self.default_finding(
                         &id,
                         target,
-                        Some(value),
+                        value,
                         (enum_values, sources.application_wires(&id, target, origins)),
                         cache,
                     )
@@ -619,7 +632,7 @@ impl Model {
         &'a self,
         id: &str,
         target: &str,
-        value: Option<&'a Value>,
+        value: &'a Value,
         (enum_values, local_wires): (&BTreeMap<&str, EnumValues<T>>, Option<&EnumValues<usize>>),
         cache: &mut schema::ValidationCache<'a>,
     ) -> Option<DefaultFinding<'a>> {
@@ -633,7 +646,6 @@ impl Model {
                 id.to_owned(),
             )));
         }
-        let value = value?;
         if let Some(kind) = check_number(id, value) {
             return Some(DefaultFinding::Error(kind));
         }

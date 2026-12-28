@@ -15,7 +15,7 @@ mod equality;
 
 use crate::{
     Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues, MetadataValue as Value,
-    Model, ResolvedMember, Traits, ValidationSources, defaults,
+    Model, ResolvedMember, Traits, ValidationSources, defaults, http,
     metadata::{self, GapStep, NodeStep, NumberParts},
     prelude,
     shape_id::ShapeId,
@@ -485,12 +485,13 @@ impl Model {
         Ok(())
     }
 
+    // Return whether an unresolved ID hides a critical schema failure.
     pub(super) fn check_trait_values<E>(
         &self,
         sources: &ValidationSources,
         enums: BTreeMap<&str, EnumValues<usize>>,
         emit: &mut Emit<'_, E>,
-    ) -> Result<(), E> {
+    ) -> Result<bool, E> {
         let applications: usize = sources
             .origins
             .values()
@@ -530,7 +531,15 @@ impl Model {
             enums,
             ..ValidationCache::for_assembly(sources)
         };
+        let mut invalid_recovered = false;
         for (target, id, origin, value, gaps) in ordered {
+            if matches!(gaps, [path] if path.is_empty()) {
+                // Resolution already reported the ID. Only gate HTTP checks.
+                invalid_recovered |= self
+                    .visit_trait_value(target, id, value, &[], &mut cache, reject_invalid_trait)
+                    .is_err();
+                continue;
+            }
             self.visit_trait_value(target, id, value, gaps, &mut cache, |index, kind| {
                 emit(Diagnostic {
                     kind,
@@ -539,7 +548,7 @@ impl Model {
                 })
             })?;
         }
-        Ok(())
+        Ok(invalid_recovered)
     }
 
     fn visit_trait_value<'a, E>(
@@ -580,6 +589,14 @@ impl Model {
                 let reason = format!("$: {reason}");
                 visitor.invalid(reason)?;
             }
+        }
+        if id == http::HTTP
+            && let Value::Object(fields) = value
+            && let Some(Value::String(uri)) = fields.get("uri")
+            && !uri.is_empty()
+            && let Some(reason) = http::uri_pattern_error(uri)
+        {
+            visitor.invalid(format!("$.uri: {reason}"))?;
         }
         if id == PATTERN
             && let Value::String(pattern) = value

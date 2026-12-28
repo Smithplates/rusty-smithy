@@ -1198,8 +1198,8 @@ fn assemble_pass<'d, E>(
     );
     let mut record = |d| track(d, Some(&model), false);
     expansion.diagnostics.drain(..).try_for_each(&mut record)?;
-    let ((case_conflicts, service, invalid_default), selectors_passed) = model
-        .with_selector_probe(findings, selected.is_none() && !blocked, || {
+    let ((case_conflicts, service, invalid_value), selectors_passed) =
+        model.with_selector_probe(findings, selected.is_none() && !blocked, || {
             let (case_conflicts, invalid_default) = validate_expansion(
                 &model,
                 &ordered,
@@ -1209,7 +1209,7 @@ fn assemble_pass<'d, E>(
                 &mut record,
             )?;
             comparisons.into_iter().try_for_each(&mut record)?;
-            let service = validate_relationships(
+            let (service, invalid_trait) = validate_relationships(
                 &model,
                 &declarations,
                 (&entities, &parents, graph.as_mut()),
@@ -1218,11 +1218,11 @@ fn assemble_pass<'d, E>(
                 (&expansion, &rejected),
                 &mut record,
             )?;
-            Ok::<_, E>((case_conflicts, service, invalid_default))
+            Ok::<_, E>((case_conflicts, service, invalid_default || invalid_trait))
         })?;
     // Reconciliation delays graph diagnostics until after file-local findings.
     let blocks = |d: &Diagnostic| d.blocks_http_checks(Some(&model));
-    critical |= invalid_default || graph.is_some_and(|checks| checks.entities.iter().any(blocks));
+    critical |= invalid_value || graph.is_some_and(|checks| checks.entities.iter().any(blocks));
     let repair = service.as_deref().filter(|_| !blocked && errors == 1);
     finish_assembly(
         model,
@@ -1518,7 +1518,7 @@ fn validate_relationships<'a, E>(
     enums: BTreeMap<&str, EnumValues<usize>>,
     (expansion, rejected): (&mixins::Expansion<'a>, &HashSet<String>),
     emit: &mut Emit<'_, E>,
-) -> Result<Option<String>, E> {
+) -> Result<(Option<String>, bool), E> {
     let use_local = graph
         .as_ref()
         .is_some_and(|checks| checks.selected.is_none());
@@ -1557,7 +1557,7 @@ fn validate_relationships<'a, E>(
     )?;
     let location = |id: &str| expansion.target_range(id, declarations, rejected);
     model.check_indexes(location, sources, case_conflicts, incomplete, emit)?;
-    model.check_trait_values(sources, enums, emit)?;
+    let invalid_trait = model.check_trait_values(sources, enums, emit)?;
     entities.check(
         declarations,
         |_| None,
@@ -1570,11 +1570,12 @@ fn validate_relationships<'a, E>(
         &mut |d| collect(d, emit),
     )?;
     model.check_conflicts(location, sources, emit)?;
-    Ok(service.filter(|owner| {
+    let service = service.filter(|owner| {
         findings.is_none_or(|events| events.is_empty())
             // Replacing a mixin binding would also change its expanded consumers.
             && !parents.values().flatten().any(|parent| parent.id == owner.as_str())
-    }))
+    });
+    Ok((service, invalid_trait))
 }
 
 fn check_expanded_enums<'a, E>(

@@ -88,15 +88,28 @@ operation Read {{ {io} }}
 #[test_case("structure Request { q: String }\napply Request$q @httpQuery(example#Missing)"; "applied query")]
 #[test_case("@mixin structure Params { @httpQuery(example#Missing) q: String }\nstructure Request with [Params] {}"; "inherited query")]
 fn unresolved_query_preserves_binding(request: &str) {
-    let document = parse_document(&format!(
-        r#"$version: "2"
-namespace example
-{request}
+    check_only_missing_reference(&format!(
+        r#"{request}
 @readonly @http(method: "GET", uri: "/")
 operation Read {{ input: Request }}
 "#
-    ))
-    .unwrap();
+    ));
+}
+
+#[test_case("@readonly(Missing)", "data: Integer"; "operation annotation")]
+#[test_case("@readonly", "@required(Missing) data: Integer"; "input annotation")]
+#[test_case("@readonly", "data: Integer = Missing"; "integer default")]
+fn invalid_value_blocks_redirect_and_payload(annotation: &str, member: &str) {
+    check_only_missing_reference(&format!(
+        r#"{annotation} @http(method: "GET", uri: "/", code: 302)
+operation Read {{ input := {{ {member}
+}} }}
+"#
+    ));
+}
+
+fn check_only_missing_reference(body: &str) {
+    let document = parse_document(&format!("$version: \"2\"\nnamespace example\n{body}")).unwrap();
     let report = assemble_with_diagnostics(&[("model", &document)]);
     assert!(report.model.is_none());
     let [missing] = report.diagnostics.as_slice() else {

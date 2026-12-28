@@ -49,6 +49,47 @@ fn operation(code: &str, invalid: bool) {
     );
 }
 
+#[test_case("foo"; "relative path")]
+#[test_case("/x#frag"; "fragment")]
+#[test_case("/x//y"; "empty path segment")]
+#[test_case("/x/{bad-name}"; "invalid label")]
+#[test_case("/{id}/{ID+}"; "repeated label")]
+#[test_case("/x?"; "trailing question mark")]
+#[test_case("/x?k={id}"; "query label")]
+#[test_case("/x?k&k=v"; "repeated query key")]
+fn malformed_http_uri(uri: &str) {
+    let report = assemble(&format!(
+        r#"$version: "2"
+namespace example
+@readonly @http(method: "GET", uri: "{uri}", code: 302)
+operation Read {{ input := {{ data: Integer }} }}
+"#
+    ));
+    assert!(report.model.is_none());
+    let [invalid] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(invalid.severity(), Severity::Error);
+    assert!(
+        matches!(&invalid.kind, DiagnosticKind::InvalidTraitValue { trait_id, reason, .. }
+        if trait_id == "smithy.api#http" && reason.contains("$.uri")),
+        "{invalid:?}"
+    );
+}
+
+#[test]
+fn labeled_path_and_query_literals_keep_redirect() {
+    check(
+        r#"$version: "2"
+namespace example
+@http(method: "POST", uri: "/x/{id}/{key+}/?a&b=x/y", code: 302)
+operation Read { input := { @required @httpLabel id: String, @required @httpLabel key: String } }
+"#,
+        Some(Severity::Danger),
+        "302",
+    );
+}
+
 #[test_case("metadata test = example#Missing", "", &DiagnosticKind::UnknownMetadataTarget("example#Missing".into()); "unresolved metadata")]
 #[test_case("", "structure Bad { @required next: Bad }", &DiagnosticKind::InvalidRecursion("example#Bad".into()); "required cycle")]
 #[test_case("", "union Bad {}", &DiagnosticKind::EmptyUnion("example#Bad".into()); "empty union")]
@@ -377,6 +418,8 @@ fn unresolved_trait_reference(body: &str, redirect: bool) {
 
 #[test_case(r#"@http(method: "POST", uri: "/", code: example#Missing) operation Bad {}
 @http(method: "POST", uri: "/", code: 302) operation Read {}"#, "example#Bad", "smithy.api#http"; "unresolved http code blocks other redirect")]
+#[test_case(r#"@readonly @http(method: "GET", uri: Missing, code: 302)
+operation Read { input := { data: Integer } }"#, "example#Read", "smithy.api#http"; "unresolved uri blocks both HTTP events")]
 #[test_case(r#"@http(method: "POST", uri: "/", code: 204)
 operation Read { output := { @httpPayload(Missing) data: Blob } }"#, "example#ReadOutput$data", "smithy.api#httpPayload"; "malformed payload blocks body warning")]
 #[test_case(r#"@error(Missing) structure Bad {}
@@ -400,6 +443,63 @@ fn unresolved_trait_schema_error(body: &str, expected_target: &str, expected_tra
         matches!(&invalid.kind, DiagnosticKind::InvalidTraitValue { target, trait_id, .. }
         if target == expected_target && trait_id == expected_trait),
         "{report:?}"
+    );
+}
+
+#[test_case("", "@required(Missing) data: String", false; "required annotation")]
+#[test_case("", "@sensitive(Missing) data: String", false; "sensitive annotation")]
+#[test_case("@readonly(Missing)", "data: String", false; "readonly annotation")]
+#[test_case("", "@documentation(Missing) data: String", true; "documentation string")]
+#[test_case("", "data: Integer = Missing", false; "integer assignment")]
+#[test_case("", "@default(Missing) data: Integer", false; "explicit integer default")]
+#[test_case("", "@httpResponseCode status: Integer = Missing\ndata: String", false; "status default")]
+#[test_case("", "data: String = Missing", true; "string assignment")]
+fn unresolved_response_value(operation: &str, members: &str, warn: bool) {
+    let report = assemble(&format!(
+        r#"$version: "2"
+namespace example
+{operation} @http(method: "POST", uri: "/", code: 204)
+operation Read {{ output := {{ {members}
+}} }}
+"#
+    ));
+    assert!(report.model.is_none());
+    let [missing, rest @ ..] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        missing.kind,
+        DiagnosticKind::UnknownTraitValueTarget("example#Missing".into())
+    );
+    assert_eq!(rest.len(), usize::from(warn), "{rest:?}");
+    if let [warning] = rest {
+        assert_eq!(warning.severity(), Severity::Warning);
+        assert!(
+            matches!(&warning.kind, DiagnosticKind::HttpResponseCodeSemantics(event)
+            if event.target == "example#Read" && event.message.contains("204"))
+        );
+    }
+}
+
+#[test]
+fn unresolved_default_keeps_forbidden_target_error() {
+    let report = assemble(
+        r#"$version: "2"
+namespace example
+@default(Missing) @http(method: "POST", uri: "/", code: 302) operation Read {}
+"#,
+    );
+    assert!(report.model.is_none());
+    let [missing, invalid] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        missing.kind,
+        DiagnosticKind::UnknownTraitValueTarget("example#Missing".into())
+    );
+    assert_eq!(
+        invalid.kind,
+        DiagnosticKind::InvalidDefaultTarget("example#Read".into())
     );
 }
 

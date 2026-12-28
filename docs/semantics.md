@@ -1,7 +1,7 @@
 # Smithy semantics and compatibility
 
 This reference describes Rust checkout `c21ad01f` with the
-[HTTP response checks](#http-response-codes) from `22e66b6e` and
+[HTTP response checks](#http-response-codes) from `fbdeb613` and
 [request payload checks](#http-request-payloads) from `7a017b46`.
 The [IDL specification](https://smithy.io/2.0/spec/idl.html)
 and [model rules](https://smithy.io/2.0/spec/model.html) are normative.
@@ -302,6 +302,7 @@ on effective traits, including applied and inherited bindings.
 
 | Condition | Diagnostic |
 | --- | --- |
+| Malformed `@http` URI pattern | Trait-value `ERROR` before request and response checks |
 | `@http` code outside 100–999 | Trait-value `ERROR` |
 | `@http` code in 100–999 but outside 200–299 | `DANGER` (an omitted code defaults to 200) |
 | `@httpError` outside 400–499 for a client error or 500–599 for a server error | `DANGER` |
@@ -315,7 +316,13 @@ events and response findings in the exact `smithy.api` namespace.
 Warnings alone allow generation. A `DANGER` exposed by a transform blocks
 generators. Native `build-info` can include independent response events
 alongside the first projected validation error when critical checks and
-event rules pass. Java can report additional errors. See the
+event rules pass.
+
+For a bare unresolved ID, assembly reports the reference and checks its
+absolute spelling against the trait or default schema. For example,
+`data: Integer = Missing` blocks both HTTP checks; `data: String = Missing`
+leaves a 204 body warning visible. Java 1.75.1 also reports a separate
+default error for the integer. Both models fail assembly. See the
 [response cases](../crates/integration-tests/tests/integration/http_response.rs)
 and [Smithy Java 1.75.1 validator](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/validation/validators/HttpResponseCodeSemanticsValidator.java).
 
