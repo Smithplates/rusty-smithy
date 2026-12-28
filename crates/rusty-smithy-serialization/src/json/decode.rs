@@ -40,7 +40,7 @@ pub(super) fn inspect(
         &empty_applies,
         removed_traits,
         |kind| {
-            if !kind.is_noncritical_validation_error() {
+            if !kind.is_noncritical_validation_error(Some(&model)) {
                 return Err(kind);
             }
             let _ = first.get_or_insert_with(|| kind.to_string());

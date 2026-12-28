@@ -1,7 +1,7 @@
 use std::fmt;
 use std::ops::Range;
 
-use crate::{AssemblyError, HttpResponseCodeEvent, Model};
+use crate::{AssemblyError, HttpResponseCodeEvent, Model, ResolvedShape, aggregate};
 
 /// Outcome of validating all input documents.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -318,12 +318,27 @@ impl DiagnosticKind {
     /// 1.75.1 (`ValidationUtils.CRITICAL_VALIDATORS`). Treat loader errors and
     /// unknown failures as blocking: effective traits or targets may be missing.
     #[must_use]
-    pub fn is_noncritical_validation_error(&self) -> bool {
+    pub fn is_noncritical_validation_error(&self, model: Option<&Model>) -> bool {
+        // The same public diagnostics cover both target and semantic checks.
+        if let Self::UnitTarget(member) = self {
+            return member.split_once('$').is_some_and(|(owner, name)| {
+                model
+                    .and_then(|m| m.shapes.get(owner))
+                    .is_some_and(|shape| !aggregate::is_map_key(shape.keyword(), name))
+            });
+        }
+        if let Self::InvalidRelationship { property, target } = self {
+            return (matches!(*property, "operations" | "collectionOperations")
+                || rusty_smithy_ast::Lifecycle::from_keyword(property).is_some())
+                && matches!(
+                    model.and_then(|m| m.shapes.get(target)),
+                    Some(ResolvedShape::Operation(_))
+                );
+        }
         matches!(
             self,
             Self::InvalidRecursion(_)
                 | Self::EmptyUnion(_)
-                | Self::UnitTarget(_)
                 | Self::ReusedOperationIo(_)
                 | Self::InvalidResourceField(_)
                 | Self::InvalidRename(_)
@@ -340,8 +355,8 @@ impl DiagnosticKind {
 }
 
 impl Diagnostic {
-    pub(super) fn blocks_response_checks(&self) -> bool {
-        self.severity() == Severity::Error && !self.kind.is_noncritical_validation_error()
+    pub(super) fn blocks_response_checks(&self, model: Option<&Model>) -> bool {
+        self.severity() == Severity::Error && !self.kind.is_noncritical_validation_error(model)
     }
 
     /// Return the severity associated with the category.

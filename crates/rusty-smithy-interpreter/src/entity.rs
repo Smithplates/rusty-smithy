@@ -558,14 +558,14 @@ impl Model {
             return Err(DiagnosticKind::UnknownTarget(target.into()));
         }
         let namespace = crate::mixins::namespace(owner);
-        if self.is_target_private_from(target, namespace) {
-            return Err(DiagnosticKind::PrivateTarget(target.into()));
-        }
         let valid = match property {
             "resources" => kind == Some("resource"),
-            "errors" => self
-                .check_operation_target(namespace, property, target, false, local_kind)
-                .is_ok(),
+            "errors" => {
+                match self.check_operation_target(namespace, property, target, false, local_kind) {
+                    Err(kind @ DiagnosticKind::PrivateTarget(_)) => return Err(kind),
+                    result => result.is_ok(),
+                }
+            }
             "identifiers" => local_kind.map_or_else(
                 || self.is_string_target(namespace, target),
                 |kind| {
@@ -579,13 +579,15 @@ impl Model {
             }
             _ => kind == Some("operation"),
         };
-        if valid && !self.is_trait(target) {
-            Ok(())
-        } else {
+        if !valid || self.is_trait(target) {
             Err(DiagnosticKind::InvalidRelationship {
                 property,
                 target: target.into(),
             })
+        } else if self.is_target_private_from(target, namespace) {
+            Err(DiagnosticKind::PrivateTarget(target.into()))
+        } else {
+            Ok(())
         }
     }
 }

@@ -254,6 +254,29 @@ operation Read {{}}
     m["shapes"]["other#Hidden"] = json!({"type":"structure","traits":{"smithy.api#private":{}}});
     m["shapes"]["example#Read"]["output"]["target"] = json!("other#Hidden");
 }, "private shape other#Hidden", true; "private output leaves redirect visible")]
+#[test_case::test_case(|m| m["shapes"]["example#Bad"] = json!({
+    "type":"resource", "read":{"target":"example#Read"}
+}), "invalid read target", true; "missing lifecycle trait")]
+#[test_case::test_case(|m| m["shapes"]["example#Bad"] = json!({
+    "type":"resource", "identifiers":{"id":{"target":"smithy.api#String"}}, "operations":[{"target":"example#Read"}]
+}), "invalid operations target", true; "missing identifier binding")]
+#[test_case::test_case(|m| m["shapes"]["example#Bad"] = json!({
+    "type":"resource", "read":{"target":"smithy.api#String"}
+}), "invalid read target", false; "invalid lifecycle target")]
+#[test_case::test_case(|m| m["shapes"]["example#Bad"] = json!({
+    "type":"map", "key":{"target":"smithy.api#Unit"}, "value":{"target":"smithy.api#String"}
+}), "only union members", false; "unit map key")]
+#[test_case::test_case(|m| m["shapes"]["example#Bad"] = json!({
+    "type":"structure", "members":{"key":{"target":"smithy.api#Unit"}}
+}), "only union members", true; "unit structure member named key")]
+#[test_case::test_case(|m| {
+    m["shapes"]["other#Hidden"] = json!({"type":"integer","traits":{"smithy.api#private":{}}});
+    m["shapes"]["example#Bad"] = json!({"type":"map","key":{"target":"other#Hidden"},"value":{"target":"smithy.api#String"}});
+}, "private shape other#Hidden", false; "private integer key")]
+#[test_case::test_case(|m| {
+    m["shapes"]["other#Hidden"] = json!({"type":"integer","traits":{"smithy.api#private":{}}});
+    m["shapes"]["example#Bad"] = json!({"type":"service","operations":[{"target":"other#Hidden"}]});
+}, "invalid operations target", false; "private nonoperation")]
 fn projected_http_response_after_error(extra: fn(&mut Value), expected: &str, redirect: bool) {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("model.smithy");

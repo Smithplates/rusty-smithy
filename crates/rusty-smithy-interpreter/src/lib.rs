@@ -1121,11 +1121,14 @@ fn assemble_pass<'d, E>(
     output: &mut Emit<'_, E>,
 ) -> Result<AssembledModel, E> {
     let (mut errors, mut critical) = (0, blocked);
-    let emit: &mut Emit<'_, E> = &mut |d| {
+    let mut invalid = selector::Rejected::default();
+    let mut track = |d: Diagnostic, model: Option<&Model>| {
+        invalid.record(&d.kind);
         errors += usize::from(d.severity() >= Severity::Danger);
-        critical |= d.blocks_response_checks();
+        critical |= d.blocks_response_checks(model);
         output(d)
     };
+    let emit: &mut Emit<'_, E> = &mut |d| track(d, None);
     let mut raw_mixins = BTreeMap::new();
     let file_state = collect_file_state(files, &declarations, omitted, &mut raw_mixins, emit)?;
     let mut parents = mixins::unique_parents(&raw_mixins);
@@ -1149,18 +1152,13 @@ fn assemble_pass<'d, E>(
         rejected,
         roots,
     } = pass.resolve(&mut declarations, folded_ids, &mut parents);
-    let mut invalid = selector::Rejected::default();
-    let mut record = |diagnostic: Diagnostic| {
-        invalid.record(&diagnostic.kind);
-        emit(diagnostic)
-    };
     let (exclusions, mut sources) = pass.merge_traits(
         roots,
         &mut model,
         &declarations,
         &parents,
         (&expansion, &rejected),
-        &mut record,
+        emit,
     )?;
     // Defaults and trait values can traverse mixin edges through @idRef.
     model.mixins = mixins::direct_parents(&parents);
@@ -1170,7 +1168,7 @@ fn assemble_pass<'d, E>(
         &mut expansion,
         &mut sources,
         (&declarations, &rejected, selected),
-        &mut record,
+        emit,
     )?;
     let private_bindings = std::mem::take(&mut expansion.private_bindings);
     let local_mixins = std::mem::take(&mut expansion.local_mixins);
@@ -1189,6 +1187,7 @@ fn assemble_pass<'d, E>(
         },
         ((&sources.defaults, &checked), selected),
     );
+    let mut record = |d| track(d, Some(&model));
     expansion.diagnostics.drain(..).try_for_each(&mut record)?;
     let ((case_conflicts, service), selectors_passed) =
         model.with_selector_probe(findings, selected.is_none() && !blocked, || {
@@ -1204,7 +1203,7 @@ fn assemble_pass<'d, E>(
             let service = validate_relationships(
                 &model,
                 &declarations,
-                (&entities, &parents, graph),
+                (&entities, &parents, graph.as_mut()),
                 (&sources, &case_conflicts),
                 checked,
                 (&expansion, &rejected),
@@ -1212,6 +1211,9 @@ fn assemble_pass<'d, E>(
             )?;
             Ok::<_, E>((case_conflicts, service))
         })?;
+    // Reconciliation delays graph diagnostics until after file-local findings.
+    let blocks = |d: &Diagnostic| d.blocks_response_checks(Some(&model));
+    critical |= graph.is_some_and(|checks| checks.entities.iter().any(blocks));
     let repair = service.as_deref().filter(|_| !blocked && errors == 1);
     finish_assembly(
         model,
@@ -1234,7 +1236,7 @@ fn finish_assembly<E>(
     output: &mut Emit<'_, E>,
 ) -> Result<AssembledModel, E> {
     let emit: &mut Emit<'_, E> = &mut |d| {
-        critical |= d.blocks_response_checks();
+        critical |= d.blocks_response_checks(None);
         output(d)
     };
     let selectors_checked = if let Some(owner) = repair {
@@ -1483,7 +1485,7 @@ fn validate_relationships<'a, E>(
     (entities, parents, graph): (
         &entity::Locations,
         &mixins::Parents<'_>,
-        Option<reconcile::GraphChecks<'_>>,
+        Option<&mut reconcile::GraphChecks<'_>>,
     ),
     (sources, case_conflicts): (&ValidationSources, &aggregate::MemberCaseConflicts<'_>),
     enums: BTreeMap<&str, EnumValues<usize>>,
@@ -1510,7 +1512,7 @@ fn validate_relationships<'a, E>(
         emit,
     )?;
     let (incomplete, mut findings) = graph
-        .map(|checks| (checks.incomplete, checks.entities))
+        .map(|checks| (&*checks.incomplete, &mut *checks.entities))
         .unzip();
     let mut collect = |d, emit: &mut Emit<'_, E>| {
         if let Some(findings) = &mut findings {
@@ -1523,24 +1525,18 @@ fn validate_relationships<'a, E>(
     entities.check(
         declarations,
         |_| None,
-        |report| model.check_entity_graph(incomplete.as_deref(), report),
+        |report| model.check_entity_graph(incomplete, report),
         &mut |d| collect(d, emit),
     )?;
     let location = |id: &str| expansion.target_range(id, declarations, rejected);
-    model.check_indexes(
-        location,
-        sources,
-        case_conflicts,
-        incomplete.as_deref(),
-        emit,
-    )?;
+    model.check_indexes(location, sources, case_conflicts, incomplete, emit)?;
     model.check_trait_values(sources, enums, emit)?;
     entities.check(
         declarations,
         |_| None,
         |report| {
             model.check_resource_bindings(
-                incomplete.as_deref(),
+                incomplete,
                 entity::ResourceBindingReport::Diagnostics(report),
             )
         },
@@ -1778,8 +1774,8 @@ impl<'d> FileResolver<'_, 'd> {
     fn resolve_member_target(
         &self,
         text: &'d SpannedText,
-        is_absolute: bool,
-        is_inline_leaf: bool,
+        (is_absolute, is_inline_leaf): (bool, bool),
+        is_map_key: bool,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<String, target::MemberTargetFailure> {
         let spelling = (text.value.as_str(), is_absolute, is_inline_leaf);
@@ -1826,7 +1822,16 @@ impl<'d> FileResolver<'_, 'd> {
                 if mixins::namespace(&target) != namespace
                     && self.has_trait(&target, operation::PRIVATE) =>
             {
-                rejected(DiagnosticKind::PrivateTarget(target))
+                // Rejected targets lose their edges before aggregate validation.
+                if is_map_key
+                    && self.declarations.get(&target).is_some_and(|decl| {
+                        !aggregate::is_string_kind(decl.shape_for(self.local_file).kind.keyword())
+                    })
+                {
+                    rejected(DiagnosticKind::InvalidMapKey(target))
+                } else {
+                    rejected(DiagnosticKind::PrivateTarget(target))
+                }
             }
             Some(_) => {
                 drop(

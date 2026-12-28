@@ -284,7 +284,7 @@ impl Model {
                 if let Err(kind) =
                     self.check_operation_target(namespace, property, target, is_mixin, None)
                 {
-                    if !kind.is_noncritical_validation_error() {
+                    if !kind.is_noncritical_validation_error(Some(self)) {
                         return Err(kind);
                     }
                     report(kind)?;
