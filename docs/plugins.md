@@ -1,6 +1,6 @@
 # Choose and run a build plugin
 
-Applies to `859f138e`. Start with the [CLI installation](../README.md#install-from-source)
+Applies to `c21ad01f`. Start with the [CLI installation](../README.md#install-from-source)
 and [weather project](../README.md#build-your-first-model).
 
 | If you need… | Use |
@@ -128,8 +128,10 @@ to run a local `smithy-run-v1` provider. The stock CLI does not register
 these providers. Its `run::` plugin still executes the configured command
 directly in the artifact directory.
 
-1. Resolve the manifest, select the host executable, verify its bytes and
-   obtain permission to run it. Keep the file and its path stable for the
+1. Resolve the manifest, select the host executable and verify its bytes.
+   For GitHub releases, [check the full release set](reference.md#check-the-release-set)
+   across registries with `validate_release_set`. Obtain permission to run
+   the executable. Keep the file and its path stable for the
    build. If you [materialize a cached executable](../crates/rusty-smithy-dependency-cache/README.md#user-cache),
    retain the guard until the build finishes.
 2. Construct `ExecutablePlugin` from `ExecutableInput` and call

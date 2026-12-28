@@ -19,7 +19,7 @@ clone of the [repository](https://git.jacoby6000.com/JayKobe6k/rusty-smithy):
 ```sh
 git clone https://git.jacoby6000.com/JayKobe6k/rusty-smithy.git
 cd rusty-smithy
-git checkout --detach 859f138e55609b7f4bb8b53d3e3f2b3d50a29723
+git checkout --detach c21ad01f0bdf1eb3e8479971028d5953db49d021
 cargo install --locked --path crates/rusty-smithy-cli
 rusty-smithy --version
 ```

@@ -1,7 +1,7 @@
 # Smithy IDL 2.1 delivery plan (historical)
 
 This archive preserves the original baseline, completed stages and proposed
-verification gates. For behavior at `859f138e`, see the [semantics reference](docs/semantics.md)
+verification gates. For behavior at `c21ad01f`, see the [semantics reference](docs/semantics.md)
 and [version probes](crates/integration-tests/fixtures/compatibility/README.md#file-version-selection).
 
 ## Historical baseline

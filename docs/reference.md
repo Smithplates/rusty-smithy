@@ -1,6 +1,6 @@
 # CLI and build configuration reference
 
-Applies to `859f138e`. See [Install from source](../README.md#install-from-source),
+Applies to `c21ad01f`. See [Install from source](../README.md#install-from-source),
 [Build your first model](../README.md#build-your-first-model) and the
 [plugin guide](plugins.md).
 
@@ -192,9 +192,9 @@ or uses the dependency cache to satisfy GitHub dependencies.
    explicit consent to trust the publisher for that coordinate. Never fall
    back to it on a registry error.
 2. `resolve` verifies one release and returns a pin and the original
-   manifest, models and host executables. The caller checks the dependency
-   graph and verifies each prerequisite separately. The resolver does not
-   install or execute files.
+   manifest, models and host executables. Resolve every declared prerequisite
+   separately, then [check the release set](#check-the-release-set).
+   The resolver does not install or execute files.
 3. To support offline use, store validated pins in the project lock and
    verified bytes in a private user cache outside the checkout. The
    [dependency cache](../crates/rusty-smithy-dependency-cache/README.md)
@@ -204,16 +204,32 @@ or uses the dependency cache to satisfy GitHub dependencies.
    `ReleasePin::required_assets` for the exact host target. Give `ReleasePin::replay` the
    request and the exact original files keyed by filename, including
    `rusty-smithy.json`. Replay rechecks the files and trust policy without
-   contacting GitHub. It cannot detect later withdrawals. Obtain separate
-   permission before executing any plugin. A Rust host can then
+   contacting GitHub. It cannot detect later withdrawals. Check the full
+   set again after replay. Obtain separate permission before executing
+   any plugin. A Rust host can then
    [register a verified local executable](plugins.md#register-a-local-executable).
+
+### Check the release set
+
+After independently verifying every declared release, a Rust host must call
+[`validate_release_set`](../crates/rusty-smithy-build-github/src/release_set.rs)
+once with all pins across all registries. For a collection of `VerifiedRelease`
+values, use `validate_release_set(releases.iter().map(|r| &r.pin))?;`.
+Stop on error before using the releases.
+
+The check rejects duplicate repository names (ignoring ASCII case), repeated
+repository, release or asset IDs, missing prerequisites, mismatched tags and
+dependency cycles. It preserves declaration order. The host remains responsible
+for fetching prerequisites, checking [trust and withdrawals](../crates/rusty-smithy-build-github/README.md#trust)
+and obtaining execution consent.
 
 ### Validate cached models
 
 For offline validation in a Linux Rust host, follow the
 [model-only import example](../crates/rusty-smithy-build-github/README.md#validate-cached-models-without-executables).
 Check the project lock, trusted registry snapshot, latest known withdrawals
-and prerequisites first. `ReleasePin::required_models` selects model files
+and [complete set of pins](#check-the-release-set), including packages with
+no models. `ReleasePin::required_models` selects model files
 without requiring an executable for the current host. It returns file
 metadata and does not open the cache.
 
