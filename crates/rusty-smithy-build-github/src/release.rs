@@ -275,7 +275,7 @@ fn has_only_back_links(mut value: &str) -> bool {
 }
 
 fn inventory(
-    transport: &impl Transport,
+    transport: &dyn Transport,
     repo: &str,
     release_url: &str,
 ) -> Result<BTreeMap<String, Upload>, String> {
@@ -326,7 +326,7 @@ struct Snapshot {
 }
 
 fn snapshot(
-    transport: &impl Transport,
+    transport: &dyn Transport,
     request: ReleaseRequest<'_>,
     reviewed: Option<&ReleasePin>,
 ) -> Result<Snapshot, String> {
@@ -383,7 +383,7 @@ fn snapshot(
 impl Snapshot {
     fn metadata(
         &self,
-        transport: &impl Transport,
+        transport: &dyn Transport,
         reviewed: Option<&ReleasePin>,
     ) -> Result<(Metadata, Vec<u8>), String> {
         let expected = reviewed.map(|p| &p.metadata);
@@ -432,7 +432,7 @@ impl Snapshot {
     }
 }
 
-fn download(transport: &impl Transport, url: &str, size: u64) -> Result<Vec<u8>, String> {
+fn download(transport: &dyn Transport, url: &str, size: u64) -> Result<Vec<u8>, String> {
     fetch(transport, url, "application/octet-stream", size)
 }
 
@@ -442,7 +442,7 @@ fn download(transport: &impl Transport, url: &str, size: u64) -> Result<Vec<u8>,
 /// Fails closed on transport errors, invalid or changed evidence, unsupported hosts,
 /// undeclared dependencies and any disagreement with the requested review.
 pub fn resolve(
-    transport: &impl Transport,
+    transport: &dyn Transport,
     request: ReleaseRequest<'_>,
 ) -> Result<VerifiedRelease, String> {
     let reviewed = request.reviewed()?;

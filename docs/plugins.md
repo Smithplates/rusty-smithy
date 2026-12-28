@@ -1,10 +1,12 @@
 # Choose and run a build plugin
 
-Applies to `c21ad01f`. Start with the [CLI installation](../README.md#install-from-source)
+The built-in and native walkthroughs apply to `c21ad01f`. Start with the [CLI installation](../README.md#install-from-source)
 and [weather project](../README.md#build-your-first-model).
 
 | If you need… | Use |
 | --- | --- |
+| Plugin publishers, capabilities, targets or release history | [Browse GitHub plugins](#browse-github-plugins) |
+| A verified release plugin in the stock Linux CLI | [Run a reviewed GitHub plugin](#run-a-reviewed-github-plugin) |
 | A JSON model, original sources, build diagnostics or member nullability | [Built-in artifacts](#use-built-in-artifacts) |
 | A command configured with `run::name` in the stock CLI | [A subprocess](#run-a-subprocess) |
 | A verified local `smithy-run-v1` executable in a Rust host | [The executable adapter](#register-a-local-executable) |
@@ -16,6 +18,80 @@ providers run with your privileges, without a sandbox. Java discovery
 executes constructors even before plugin selection. Maven can download
 executable code. Use `validate` to check local base inputs without running
 plugins. Native builds need no JVM.
+
+## Browse GitHub plugins
+
+Use `rusty-smithy plugin search TERM` to find packages by repository,
+plugin name, author or description. Then use `rusty-smithy plugin info OWNER/REPO`
+to inspect targets, hashes and release advisories. Browsing reads metadata;
+it does not require build consent, download payloads or run providers.
+See the [discovery reference](reference.md#browse-github-plugins).
+
+## Run a reviewed GitHub plugin
+
+From the checkout containing this guide, run
+`cargo build --locked -p rusty-smithy-cli`. Use that checkout's
+`target/debug/rusty-smithy` for the commands below, from your Smithy project.
+
+Save the adapted example as `smithy-build.json`. Select a reviewed release
+that supports your Linux target and declare every prerequisite under
+`github.dependencies`. Replace the illustrative settings and shape IDs with
+ones for your model. Use the provider ID from the manifest, which can
+differ from the repository name. If you wrapped the provider in `run::`,
+replace the wrapper with the manifest ID and your artifact alias.
+
+```json
+{
+  "version": "1.0",
+  "sources": ["model"],
+  "github": { "dependencies": ["team/generator:rust-v0.1.0"] },
+  "plugins": {
+    "report::client": { "service": "example#Api" },
+    "report::admin": { "service": "example#Admin" }
+  }
+}
+```
+
+Trust the implicit catalog with `--trust-registry default`. For an explicit
+registry use `--trust-registry team=team/catalog@db`, using the ID, repository
+and ref from a source you trust. Repeat for each configured registry.
+The checkout's registry settings and lockfile cannot grant trust.
+
+```console
+$ rusty-smithy fetch --trust-registry default
+$ rusty-smithy validate --trust-registry default
+$ rusty-smithy plan --trust-registry default
+$ rusty-smithy build --trust-registry default --locked --offline --approve-plan "$APPROVED_PLAN"
+```
+
+1. `fetch` verifies the manifest, models and host executables and caches them
+   outside the checkout. It creates `rusty-smithy.lock` beside the first
+   config and runs no providers. Review and commit the lock. Repeat `fetch`
+   to check it, or use `fetch --update` to replace it after reviewing changes.
+2. `validate` uses the locked manifest and cached models without network or
+   executables. Model JARs use `META-INF/smithy/manifest` and stay off the JVM
+   classpath. Imports contribute to assembly without appearing in `sources`.
+3. `plan` verifies the locked cache offline and lists release provenance
+   and host executable hashes on stderr. Review the effective config and
+   provider settings separately. Set `APPROVED_PLAN` to the reviewed
+   64-character digest printed on stdout. Pass matching config paths,
+   sources, projection and artifact filters, output and JVM options to
+   `plan` and `build`.
+4. `build` checks the digest, locked evidence, and known withdrawals before
+   starting providers. An online build refreshes registry policy and can
+   fill missing pinned files. An offline build needs no Rust toolchain or
+   JVM for GitHub-only providers. `--offline` does not sandbox providers.
+
+Run a trusted CLI from a protected CI step. Pass `--locked` and
+`--approve-plan "$APPROVED_PLAN"` on every build, even when the checkout
+declares no GitHub dependencies. Supply the digest and registry trust flags
+from protected configuration; never derive approval from the checkout being
+built. Use the same CLI version, target and checkout-relative invocation as
+the reviewed plan. Opaque settings are hashed as expanded strings. The plan
+does not pin model or template edits, local commands, or JVM library contents.
+
+See the [dependency reference](reference.md#github-release-consumer) for cache
+location, publisher-only development tags, and recovering an older lock.
 
 ## Use built-in artifacts
 
@@ -268,10 +344,12 @@ The following commands and provider names are illustrative.
 3. Run `rusty-smithy build --classpath "$smithy_cli_cp" --resolve-maven`.
    A separate JVM resolves dependencies first. The CLI adds resolved JARs
    to shared imports and the classpath before discovery. This flag only
-   authorizes Maven. [GitHub requests](reference.md#dependency-requests)
-   with dependencies fail before resolution. Rust applications can
-   [verify GitHub releases separately](reference.md#github-release-verification-and-offline-replay).
-   Verification grants no permission to execute a plugin.
+   authorizes Maven. Mixed builds also require the separate
+   [GitHub trust and approval](#run-a-reviewed-github-plugin). The GitHub
+   lock does not pin Maven contents. For `validate` or `build --offline`,
+   remove Maven requests and add the needed model JARs as local `imports`.
+   For builds, pass a trusted local `--classpath` if you still need Java
+   providers.
 
 `SMITHY_MAVEN_CACHE` selects the cache. `SMITHY_MAVEN_REPOS` supplies
 pipe-separated repository URLs before configured repositories. Maven

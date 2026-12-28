@@ -27,6 +27,10 @@ pub use registry::{PluginContext, PluginOrder, SmithyBuildPlugin};
 pub use rusty_smithy_build_config::{BuildConfig, MavenConfig, ProjectionConfig, TransformConfig};
 pub use rusty_smithy_serialization::parse_json_value;
 
+/// Reserved directory name prefix for stock CLI release staging.
+/// Recursive model discovery skips matching directories below explicit input roots.
+pub const RELEASE_STAGING_PREFIX: &str = ".rusty-smithy-release-staging-";
+
 /// Paths written through plugin manifests, grouped by projection and artifact.
 #[derive(Debug, Default)]
 pub struct BuildResult {
@@ -185,6 +189,11 @@ impl SmithyBuild {
             projection: None,
             plugin: None,
         }
+    }
+
+    /// Append dependency models to the shared imports before assembly.
+    pub fn add_imports(&mut self, imports: impl IntoIterator<Item = PathBuf>) {
+        self.config.imports.extend(imports);
     }
 
     /// Register one provider by its base name. `source` identifies it in diagnostics.

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufReader, ErrorKind, Read, Seek};
 use std::path::{Component, Path, PathBuf};
 
 use rusty_smithy_ast::{
@@ -13,7 +13,7 @@ use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::json_ast_to_idl;
 use zip::ZipArchive;
 
-use crate::Snapshot;
+use crate::{RELEASE_STAGING_PREFIX, Snapshot};
 
 const JAR_MANIFEST: &str = "META-INF/smithy/manifest";
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -152,7 +152,7 @@ impl Inputs<'_> {
     ) -> Result<usize, String> {
         let output = match output.canonicalize() {
             Ok(path) => Some(path),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(format!("{}: {error}", output.display())),
         };
         for root in sources {
@@ -241,9 +241,25 @@ impl Inputs<'_> {
             if metadata.is_dir() {
                 let mut children = fs::read_dir(&path)
                     .and_then(|entries| {
-                        entries
-                            .map(|entry| entry.map(|e| e.path()))
-                            .collect::<Result<Vec<_>, _>>()
+                        let mut children = Vec::new();
+                        for entry in entries {
+                            let entry = entry?;
+                            let child = entry.path();
+                            if child.file_name().is_some_and(|name| {
+                                name.as_encoded_bytes()
+                                    .starts_with(RELEASE_STAGING_PREFIX.as_bytes())
+                            }) {
+                                // Skip staging before it can be queued and removed by its owner.
+                                match entry.file_type() {
+                                    Ok(kind) if kind.is_dir() => continue,
+                                    Ok(_) => {}
+                                    Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                            children.push(child);
+                        }
+                        Ok(children)
                     })
                     .map_err(|error| format!("{}: {error}", path.display()))?;
                 // Siblings have the same prefix and a single normal filename.
@@ -538,13 +554,14 @@ fn record_shape(namespace: &str, shape: &Shape, model: &Model, ids: &mut BTreeSe
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::io::{Cursor, Write};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use test_case::test_case;
     use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-    use super::{Inputs, JAR_MANIFEST, check_resource, read_entry};
+    use super::{Inputs, JAR_MANIFEST, RELEASE_STAGING_PREFIX, check_resource, read_entry};
 
     fn archive(entries: &[(&str, &str)]) -> Cursor<Vec<u8>> {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -573,6 +590,37 @@ mod tests {
             inputs.sources[Path::new("example/dir/a.smithy")],
             model.as_bytes()
         );
+    }
+
+    #[test]
+    fn skips_only_recursive_release_staging_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let hidden = temp.path().join(".models");
+        let staging = hidden.join(format!("{RELEASE_STAGING_PREFIX}fixture"));
+        fs::create_dir_all(&staging).unwrap();
+        let model = "$version: \"2\"\nnamespace example\nstring Value\n";
+        let prefixed_file = format!("{RELEASE_STAGING_PREFIX}source.smithy");
+        fs::write(temp.path().join(&prefixed_file), model).unwrap();
+        fs::write(hidden.join(".source.smithy"), model).unwrap();
+        fs::write(staging.join("traits.smithy"), model).unwrap();
+
+        let mut inputs = Inputs::default();
+        inputs.discover(temp.path(), None, true).unwrap();
+        assert_eq!(
+            inputs
+                .sources
+                .keys()
+                .map(PathBuf::as_path)
+                .collect::<Vec<_>>(),
+            [
+                Path::new(".models/.source.smithy"),
+                Path::new(&prefixed_file)
+            ]
+        );
+        assert_eq!(inputs.documents.len(), 2);
+
+        inputs.discover(&staging, None, false).unwrap();
+        assert_eq!(inputs.documents.len(), 3);
     }
 
     #[test]

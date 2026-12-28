@@ -1,6 +1,8 @@
 # CLI and build configuration reference
 
-Applies to `c21ad01f`. See [Install from source](../README.md#install-from-source),
+The pinned quickstart applies to `c21ad01f`. GitHub discovery and release
+commands require a CLI built from a checkout containing them.
+See [Install from source](../README.md#install-from-source),
 [Build your first model](../README.md#build-your-first-model) and the
 [plugin guide](plugins.md).
 
@@ -14,6 +16,9 @@ It requires a C compiler and can trade higher peak memory for shorter builds.
 | --- | --- |
 | `rusty-smithy validate [OPTIONS] [SOURCES]...` | Load and check the configuration, then assemble and validate sources and shared imports. Skips projection imports, transforms and plugins. |
 | `rusty-smithy build [OPTIONS] [SOURCES]...` | Validate the base model, then build the selected concrete projections serially. |
+| `rusty-smithy fetch [OPTIONS]` | On Linux, verify GitHub releases and record exact pins without running any providers. |
+| `rusty-smithy plan [OPTIONS] [SOURCES]...` | On Linux, verify cached GitHub evidence and print the execution digest without starting providers. |
+| `rusty-smithy plugin [OPTIONS] <COMMAND>` | [Browse GitHub metadata](#browse-github-plugins) without building a project. |
 
 **Build only trusted projects.** Commands and providers execute with your
 privileges. Java discovery can run code before plugin selection.
@@ -21,21 +26,32 @@ privileges. Java discovery can run code before plugin selection.
 Use `-h` or `--help` at the top level or after a command. Use
 `rusty-smithy --version` (`-V`) for the installed version.
 
-| Both commands | Meaning |
+| `validate`, `build`, `fetch` and `plan` | Meaning |
 | --- | --- |
 | `-c, --config FILE` | Repeat to merge files in order. With no flag, load `smithy-build.json` in the invocation directory. Explicit files replace that default list. |
-| `[SOURCES]...` | Append files or directories to configured sources. A config file is still required. |
+| `[SOURCES]...` | Append files or directories to configured sources. Available with `validate`, `build` and `plan`. A config file is still required. |
 | `--quiet` | Hide CLI warnings on success and set Java provider logging to `SEVERE`. |
 | `--logging LEVEL` | Set the Java Util Logging (JUL) threshold. Native diagnostics are unchanged. |
 
-| `build` only | Meaning |
+| `build` and `plan` | Meaning |
 | --- | --- |
-| `--projection NAME` | Select one concrete projection. Defaults to all concrete projections. |
-| `--plugin ARTIFACT` | Run only plugins with this output name across the selected projections. For `run::client`, use `--plugin client`. |
+| `--projection NAME` | Select one concrete projection. Defaults to all concrete projections. `plan` records the filter without building. |
+| `--plugin ARTIFACT` | Select plugins with this output name across the selected projections. For `run::client`, use `--plugin client`. `plan` records the filter without running plugins. |
 | `-o, --output DIR` | Override `outputDirectory`. Defaults to `build/smithy` if neither is set. |
-| `--classpath PATHS` | Discover Java SPI providers and enable Java projection validation. |
+| `--classpath PATHS` | Discover Java SPI providers and enable Java projection validation in `build`. `plan` records the classpath without starting Java. |
 | `--bridge-classes DIR` | Load a precompiled `SmithyBridge.class` from a trusted directory. Requires `--classpath`. |
-| `--resolve-maven` | Resolve configured Maven dependencies as imports and add them to the provider classpath. Requires `--classpath`. The CLI cannot resolve GitHub releases. |
+| `--resolve-maven` | Allow Maven resolution for `build`. Requires `--classpath`. Pass the same option to `plan` for a mixed build; planning does not start Java or resolve Maven. |
+
+| GitHub release options (Linux) | Meaning |
+| --- | --- |
+| `--trust-registry REGISTRY` | Explicitly trust `default` for the implicit catalog, or `ID=OWNER/REPO@REF` for an explicit catalog. Repeat for each configured registry. |
+| `--allow-unregistered OWNER/REPO:TAG` | Explicitly permit an unlisted publisher-only release. Repeat for each permitted coordinate. |
+| `--locked` | Require a matching GitHub lock for `fetch` or `build`, even for an empty dependency set. Also requires `--approve-plan` on `build`. |
+| `--update` | Let `fetch` replace pins after successful verification. Incompatible with `--locked`. |
+| `--offline` | Use only the cache for `fetch` and `build`. `validate` and `plan` are always offline. Maven resolution is unavailable offline. |
+| `--approve-plan SHA256` | Require the exact execution digest on `build`. Required for GitHub dependencies and all locked builds. Use protected approval in CI. |
+
+Global `--cache-dir DIR` selects the [user cache](#browse-github-plugins).
 
 ### Diagnostics
 
@@ -68,7 +84,7 @@ the examples) is independent of the Smithy IDL version.
 | `projections` | Replace the entire definition by projection name. Add `source` if absent. |
 | `plugins` | Replace the entire settings object by full plugin ID. See [precedence](#plugin-precedence-and-selection). |
 | `maven.dependencies`, `maven.repositories` | Append coordinate strings and repository objects respectively. Resolution requires explicit opt-in. |
-| `github.dependencies`, `github.repositories` | Exact release coordinates and catalog selection. [The CLI rejects nonempty dependency lists](#dependency-requests). |
+| `github.dependencies`, `github.repositories` | Exact release coordinates and [catalog selection](#github-catalogs). |
 
 Relative `sources` and `imports`, including projection imports, start at
 the directory of the file declaring them. Relative `--config` paths,
@@ -91,8 +107,7 @@ expression stays literal.
 
 Group dependencies and repositories under their provider in `smithy-build.json`.
 `maven` follows Java Smithy. `github` is a Rust extension for declaring exact
-release tags and selecting trusted catalogs. This example is for configuration
-inspection with `BuildConfig::load_with_requests`:
+release tags and selecting trusted catalogs:
 
 ```json
 {
@@ -108,19 +123,21 @@ inspection with `BuildConfig::load_with_requests`:
 The [loader](../crates/rusty-smithy-build-config/src/lib.rs) returns the
 merged configuration and both requests without contacting either provider.
 Embedders must handle every dependency and obtain authorization before
-downloading or running code. `BuildConfig::load`, `load_many`,
-`load_with_resolver` and the CLI commands `validate` and `build` reject
-GitHub dependencies before Maven resolution or JVM startup.
+downloading or running code. The core loaders `BuildConfig::load`, `load_many`
+and `load_with_resolver` do not resolve GitHub dependencies. The stock Linux
+CLI has a separate [release consumer](#github-release-consumer).
 
 ### Maven
 
-For `validate` or an offline native build, use local `imports`. With nonempty
-`maven.dependencies`, remove any GitHub dependencies and run
+For `validate` or `build --offline`, remove Maven requests and add the needed
+model JARs as local `imports`. For builds, pass a trusted local `--classpath`
+if you still need Java providers. With nonempty `maven.dependencies`, run
 `rusty-smithy build --classpath "$smithy_cli_cp" --resolve-maven` with the
 [required Java dependencies](plugins.md#resolve-maven-dependencies-explicitly).
 Resolution runs once after merging. The returned JARs become shared imports
 and can load executable providers. `--classpath` alone enables discovery
-without Maven resolution.
+without Maven resolution. Mixed builds also require approval for the
+GitHub dependencies. The GitHub lock does not pin Maven contents.
 
 ### GitHub
 
@@ -158,19 +175,79 @@ parse `owner/repo:tag` with `str::parse::<GitHubDependency>()`. Use
 
 ### GitHub catalogs
 
-In Rust, pass the merged `requests.github` to
-[`Catalog::online`](../crates/rusty-smithy-build-github/README.md#browse-a-registry)
-with a GitHub transport. The stock CLI has no catalog command. The default
-registry is `default` (`Jacoby6000/rusty-smithy-plugin-registry`, branch `db`).
+The default registry is `default` (`Jacoby6000/rusty-smithy-plugin-registry`,
+branch `db`).
 Bare names select branches. Use `refs/heads/...`, `refs/tags/...` or a full
 40-digit commit SHA for an explicit selection.
 
 Each registry's indexes and package records come from one immutable commit.
-`snapshots()` lists releases, including withdrawals. Use `package()` to read
-the full history. If registries claim the same repository name or numeric ID,
-select one by its case-sensitive registry ID. Check the configured registry
-and commit before trusting a record. Browsing fetches metadata only and
-grants no permission to run code.
+If registries claim the same repository name or numeric ID, select one by
+its case-sensitive registry ID when browsing. Release resolution rejects
+ambiguity. Browsing fetches metadata only.
+
+#### Browse GitHub plugins
+
+The examples with `--config` use the `team` registry configured above.
+Replace `owner/repo` with a repository from that registry's listing. The
+offline command requires Linux.
+
+```console
+$ rusty-smithy plugin list
+$ rusty-smithy plugin search reports --language python --platform x86_64-unknown-linux-gnu
+$ rusty-smithy plugin list --keyword codegen --json
+$ rusty-smithy plugin --config smithy-build.json list --registry team
+$ rusty-smithy plugin --config smithy-build.json info owner/repo --registry team
+$ rusty-smithy plugin --config smithy-build.json versions owner/repo --registry team --offline
+```
+
+Use `--config FILE` before the verb to read registry settings from a valid
+Smithy build configuration. Repeat it to merge files in order. With no flag,
+browsing uses the default registry and can run from any directory. Discovery
+does not require build trust, resolve project dependencies, download release
+assets, invoke plugins, start Java or change the project lockfile.
+
+- `list` and `search` show indexed release rows, including withdrawals.
+  Search and `--keyword` match substrings of the repository, package or plugin
+  name, authors, description and keywords. `--language` matches a declared
+  language. Comparisons use Unicode case folding. All filters must match
+  the same release.
+- `--platform` takes an exact target triple. A list or search row matches if
+  any plugin advertises the target or the release has no executables. The
+  report checks whether all executables advertise the target and whether the
+  CLI meets the declared minimum. Without a target, platform compatibility
+  is unchecked. These checks do not resolve prerequisites.
+- `info` and `versions` look up `owner/repo` regardless of case and show full
+  history, newest publication first, with exact tags, compatibility and
+  advisories. `info` also shows publisher details, targets and recorded hashes.
+  Use `--registry ID` to disambiguate. Configure only the catalogs you want to
+  read: discovery loads all configured registries before selecting results.
+- `--json` writes one document to stdout including registry IDs and commits,
+  CLI version, requested platform (or `null`) and `offline`. Errors go to stderr.
+
+On Linux, online browsing refreshes the configured refs and caches metadata
+under `github/catalog` in the user cache. `--cache-dir DIR` overrides
+`$XDG_CACHE_HOME/rusty-smithy`. If `XDG_CACHE_HOME` is unset, empty or relative,
+the default is `$HOME/.cache/rusty-smithy`. Set `GH_TOKEN` or `GITHUB_TOKEN`
+(in that order) to authenticate to the fixed GitHub API. Online errors fail
+without falling back to cached data. Other platforms browse online without
+caching.
+
+Use `--offline` on Linux to replay cached snapshots, which may be stale.
+Run `list` or `search` online to cache indexes and `info` or `versions`
+online to cache a package's history at the selected commit. If a later
+refresh advances the ref, discovery needs the history for the new commit.
+
+Exit status: `0` for success, including empty lists; `1` for missing or
+ambiguous packages, unknown registries, and configuration, network or cache
+errors; `2` for invalid command-line usage.
+
+#### Browse from Rust
+
+Pass `requests.github` to
+[`Catalog::online`](../crates/rusty-smithy-build-github/README.md#browse-a-registry)
+with a GitHub transport. `snapshots()` lists releases, including withdrawals.
+Use `package()` for complete history. Check the configured registry and commit
+before trusting a record. Browsing grants no execution permission.
 
 On Linux, [CatalogCache](../crates/rusty-smithy-build-github/README.md#offline-replay-on-linux)
 can refresh the indexes, replay the latest cached snapshots with `offline`
@@ -179,10 +256,40 @@ are cached. Keep private receipts outside the project. A project lock alone
 cannot establish provenance. Check the latest known withdrawals before using
 an older pin; offline data may be stale.
 
+### GitHub release consumer
+
+Use the [stock CLI walkthrough](plugins.md#run-a-reviewed-github-plugin) on
+Linux. The project lock records the declared order, registry provenance and
+record digests, exact release evidence and asset pins. Only `fetch` writes it.
+The cache holds manifest, model and selected executable files under
+`github/releases`, separate from `github/catalog`. Keep the cache outside
+the checkout. Verified release copies and provider scratch use a private
+directory under `TMPDIR` when it is writable and outside the checkout,
+configuration directories, model roots and build output. Otherwise the CLI
+tries `/tmp` and `/var/tmp`. Directory names starting with
+`.rusty-smithy-release-staging-` are reserved: recursive model discovery skips
+them, including staging owned by another build. Explicit model paths can still
+be loaded. An offline cache miss stops the operation.
+
+Before offline CI, restore the trusted cache outside the checkout or run
+`fetch --locked` online with the same trust flags and cache location. An
+online fetch can hydrate a reviewed receipt while the ref points to the
+locked commit. If it moved, restore the original private cache or review a
+`fetch --update` and approve a new plan. Offline replay checks the latest
+known withdrawals; refresh the catalog to learn of new ones.
+
+For an unlisted development release, fetch online first and pass
+`--allow-unregistered OWNER/REPO:TAG` on every invocation that consumes it.
+The private receipt under `github/unregistered` does not grant execution
+approval. If it is missing, restore it or review a new online `fetch --update`.
+Registry errors, withdrawals and publishers listed without a review of
+the exact tag cannot use this opt-in. To use no catalog, explicitly set
+`github.repositories` to `[]`.
+
 ### GitHub release verification and offline replay
 
-These are separate Rust APIs. Neither CLI command reads `rusty-smithy.lock`
-or uses the dependency cache to satisfy GitHub dependencies.
+These are separate Rust APIs for embedding the same verification and cache
+workflow in an application.
 
 1. Read the full package record from a trusted registry commit and select
    the exact reviewed tag. Keep the registry source and commit with the pin.
@@ -235,9 +342,8 @@ metadata and does not open the cache.
 
 Verify the original manifest with `validate_metadata` even when the model
 list is empty. Materialize each verified model with execution disabled and
-keep the guards alive while loading their paths as imports. The stock
-`rusty-smithy validate` command still requires local inputs and rejects
-GitHub dependencies.
+keep the guards alive while loading their paths as imports. Stock Linux
+`rusty-smithy validate` follows this model-only path for locked GitHub requests.
 
 ## Input discovery
 
