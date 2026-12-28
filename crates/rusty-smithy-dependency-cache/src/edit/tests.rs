@@ -6,9 +6,10 @@ use std::thread;
 use tempfile::tempdir;
 use test_case::test_case;
 
+use super::read_config_sources;
 use super::{ConfigSources, EditSnapshot, NAME};
+use crate::Lock;
 use crate::storage::directory;
-use crate::{Lock, read_config_sources};
 
 pub(super) fn lock(pin: u8) -> Lock<u8> {
     Lock {
@@ -73,14 +74,16 @@ fn config_read_holds_shared_locks_on_link_and_target_directories() {
     let alias_dir = directory(root.path(), false).unwrap();
     let target_dir = directory(target.path(), false).unwrap();
     let paths = [alias];
-    let sources = ConfigSources::resolve(&paths).unwrap();
-    {
-        let _locks = sources.lock().unwrap();
-        assert!(alias_dir.try_lock().is_err());
-        assert!(target_dir.try_lock().is_err());
-        alias_dir.try_lock_shared().unwrap();
-        alias_dir.unlock().unwrap();
-    }
+    ConfigSources::resolve(&paths)
+        .with_sources(|sources| {
+            assert!(alias_dir.try_lock().is_err());
+            assert!(target_dir.try_lock().is_err());
+            alias_dir.try_lock_shared().unwrap();
+            alias_dir.unlock().unwrap();
+            assert_eq!(sources.next().unwrap().1.unwrap(), "config");
+            Ok(())
+        })
+        .unwrap();
     alias_dir.try_lock().unwrap();
     target_dir.try_lock().unwrap();
 }
@@ -97,12 +100,17 @@ fn config_read_keeps_the_resolved_target_when_a_symlink_changes() {
     fs::write(pending.path().join(".rusty-smithy-edit-marker"), "").unwrap();
     let paths = [root.path().join("alias")];
     symlink(&clean_config, &paths[0]).unwrap();
-    let sources = ConfigSources::resolve(&paths).unwrap();
+    let sources = ConfigSources::resolve(&paths);
 
     fs::remove_file(&paths[0]).unwrap();
     symlink(&pending_config, &paths[0]).unwrap();
 
-    assert_eq!(sources.read().unwrap(), ["committed"]);
+    sources
+        .with_sources(|sources| {
+            assert_eq!(sources.next().unwrap().1.unwrap(), "committed");
+            Ok(())
+        })
+        .unwrap();
     let error = read_config_sources(&paths).unwrap_err();
     assert!(error.contains("plugin recover-edit"));
 }
@@ -191,15 +199,12 @@ fn config_read_locks_a_symlinked_parent_below_a_search_only_ancestor() {
     let paths = [alias.join("config")];
     let original = root.path().metadata().unwrap().permissions();
     fs::set_permissions(root.path(), Permissions::from_mode(0o100)).unwrap();
-    let result = ConfigSources::resolve(&paths);
-    let sources = result.unwrap();
-    {
-        let _locks = sources.lock().unwrap();
+    let result = ConfigSources::resolve(&paths).with_sources(|sources| {
         assert!(dir.try_lock().is_err());
-    }
-    let result = sources.read();
+        Ok(sources.next().unwrap().1)
+    });
     fs::set_permissions(root.path(), original).unwrap();
-    assert_eq!(result.unwrap(), ["config"]);
+    assert_eq!(result.unwrap().unwrap(), "config");
 }
 
 #[test_case(false; "missing lock")]

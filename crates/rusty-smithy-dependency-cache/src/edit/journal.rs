@@ -528,9 +528,10 @@ mod tests {
         ACCESS_ACL, EditSnapshot, Inputs, JOURNAL, Journal, MARKER, Phase, State, anchored,
         temp_file,
     };
+    use crate::Lock;
+    use crate::edit::read_config_sources;
     use crate::edit::tests::lock;
     use crate::lock::NAME;
-    use crate::{Lock, read_config_sources};
 
     #[test_case(NAME; "lock")]
     #[test_case(JOURNAL; "journal")]

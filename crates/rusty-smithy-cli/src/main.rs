@@ -138,13 +138,9 @@ impl ConfigInput {
 fn load_config(paths: &[PathBuf]) -> Result<(BuildConfig, DependencyRequests), String> {
     #[cfg(target_os = "linux")]
     {
-        let texts = rusty_smithy_dependency_cache::read_config_sources(paths)?;
-        let sources: Vec<_> = paths
-            .iter()
-            .zip(&texts)
-            .map(|(path, text)| (path.as_path(), text.as_str()))
-            .collect();
-        BuildConfig::load_with_request_sources(&sources)
+        rusty_smithy_dependency_cache::with_config_sources(paths, |sources| {
+            BuildConfig::merge_request_sources(sources)
+        })
     }
     #[cfg(not(target_os = "linux"))]
     BuildConfig::load_with_requests(paths)
@@ -369,5 +365,44 @@ fn main() -> ExitCode {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::fs;
+    use std::io::pipe;
+    use std::os::fd::AsRawFd;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    use super::load_config;
+
+    #[test]
+    fn reports_malformed_config_before_reading_a_later_pipe() {
+        let root = tempfile::tempdir().unwrap();
+        let malformed = root.path().join("malformed.json");
+        fs::write(&malformed, b"{").unwrap();
+        let (reader, writer) = pipe().unwrap();
+        let (send, receive) = mpsc::channel();
+        let load = thread::spawn(move || {
+            let paths = [
+                malformed,
+                PathBuf::from(format!("/proc/self/fd/{}", reader.as_raw_fd())),
+            ];
+            let error = load_config(&paths).err().unwrap();
+            send.send(error).unwrap();
+        });
+
+        let result = receive.recv_timeout(Duration::from_secs(5));
+        drop(writer);
+        load.join().unwrap();
+        let error = result.expect("loading a malformed config waited for the later pipe");
+        assert!(
+            error.contains("malformed.json: EOF while parsing an object"),
+            "{error}"
+        );
     }
 }

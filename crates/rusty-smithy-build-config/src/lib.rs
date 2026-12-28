@@ -242,7 +242,13 @@ impl BuildConfig {
         Self::merge_request_sources(inputs.iter().map(|&(path, text)| (path, Ok(text))))
     }
 
-    fn merge_request_sources<'a>(
+    /// Merge config text in order, using each path as its file origin.
+    /// Requests each source only after the previous source has merged.
+    ///
+    /// # Errors
+    /// Requires at least one readable source, valid and compatible dependency
+    /// declarations, and a valid combined projection graph.
+    pub fn merge_request_sources<'a>(
         inputs: impl IntoIterator<Item = (&'a Path, std::io::Result<impl AsRef<str>>)>,
     ) -> Result<(Self, DependencyRequests), String> {
         let mut result = Self::default();

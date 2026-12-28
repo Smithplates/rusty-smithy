@@ -1,9 +1,10 @@
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Error, ErrorKind};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{Mode, OFlags, fchmod, mkdirat, open, openat};
+use rustix::fs::{CWD, Mode, OFlags, fchmod, mkdirat, open, openat};
 use rustix::io::Errno;
 use tempfile::NamedTempFile;
 
@@ -49,8 +50,19 @@ pub(super) fn anchored(dir: &File) -> PathBuf {
 }
 
 pub(super) fn regular_file(path: &Path) -> io::Result<File> {
+    open_regular_file(CWD, path)
+}
+
+pub(super) fn regular_file_at(dir: &File, name: &OsStr) -> io::Result<File> {
+    open_regular_file(dir, name)
+}
+
+fn open_regular_file(
+    dir: impl std::os::fd::AsFd,
+    path: impl rustix::path::Arg,
+) -> io::Result<File> {
     let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
-    let file = File::from(open(path, flags, Mode::empty())?);
+    let file = File::from(openat(dir, path, flags, Mode::empty())?);
     if !file.metadata()?.is_file() {
         return Err(Error::new(
             ErrorKind::InvalidData,
