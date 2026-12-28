@@ -19,7 +19,10 @@ use rusty_smithy_interpreter::{MetadataValue, Model};
 use rusty_smithy_serialization::ModelSnapshot;
 use serde_json::Value;
 
-pub use manifest::{FileManifest, is_portable_output_name, output_name_key};
+pub use manifest::{
+    FileManifest, check_output_directory_path, check_output_name_collisions, is_output_directory,
+    is_portable_output_name, output_name_key,
+};
 pub use registry::{PluginContext, PluginOrder, SmithyBuildPlugin};
 pub use rusty_smithy_build_config::{BuildConfig, MavenConfig, ProjectionConfig, TransformConfig};
 pub use rusty_smithy_serialization::parse_json_value;
@@ -282,7 +285,7 @@ impl SmithyBuild {
         let names = plans
             .iter()
             .map(|(name, (_, plugins))| (name.as_str(), plugins.as_slice()));
-        registry::check_output_names(names)?;
+        registry::check_output_names(output, names)?;
         let mut failures = Vec::new();
         let no_removed_traits = BTreeSet::new();
         for (name, (projection, plugins)) in plans {

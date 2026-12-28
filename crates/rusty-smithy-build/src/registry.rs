@@ -8,7 +8,8 @@ use serde_json::Value;
 
 use crate::{
     FileManifest, ProjectionConfig, ProjectionValidation, ProjectionValidator, Snapshot,
-    is_portable_output_name, loader::Loaded, manifest::check_name, output_name_key,
+    check_output_directory_path, check_output_name_collisions, is_portable_output_name,
+    loader::Loaded, manifest::check_name, output_name_key,
 };
 
 const SHARED_ARTIFACT: &str = "shared";
@@ -41,8 +42,8 @@ pub trait SmithyBuildPlugin {
     }
     /// Require portable artifact and projection directory names before execution.
     ///
-    /// Reject conflicts with selected siblings after ignoring case and trailing dots
-    /// and spaces.
+    /// Reject conflicts with selected siblings and existing projection directories
+    /// after ignoring case and trailing dots and spaces.
     /// This also reserves `shared` (in any ASCII case) for the shared manifest.
     fn requires_portable_output_names(&self) -> bool {
         false
@@ -266,6 +267,7 @@ fn ordered<'a>(
 }
 
 pub(super) fn check_output_names<'a>(
+    output: &Path,
     plans: impl IntoIterator<Item = (&'a str, &'a [Invocation<'a>])>,
 ) -> Result<(), String> {
     let mut projections = BTreeMap::new();
@@ -290,6 +292,14 @@ pub(super) fn check_output_names<'a>(
             portable_projection,
             "projection",
         )?;
+    }
+    projections.retain(|_, (_, portable)| *portable);
+    if !projections.is_empty() {
+        let directory = check_output_directory_path(output).map_err(|e| e.to_string())?;
+        check_output_name_collisions(&directory, |key| {
+            projections.get(key).map(|&(name, _)| name)
+        })
+        .map_err(|e| e.to_string())?;
     }
     Ok(())
 }

@@ -3,7 +3,10 @@ use std::fs::{self, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use rusty_smithy_build::{FileManifest, is_portable_output_name, output_name_key};
+use rusty_smithy_build::{
+    FileManifest, check_output_directory_path, check_output_name_collisions, is_output_directory,
+    is_portable_output_name, output_name_key,
+};
 
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ENTRIES: usize = 16_384;
@@ -47,17 +50,6 @@ fn check_file(path: &Path, metadata: &Metadata) -> io::Result<()> {
     )))
 }
 
-fn is_directory(metadata: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return false; // Reparse point, including directory junctions.
-        }
-    }
-    metadata.is_dir()
-}
-
 fn check_destination(path: &Path, directory: bool) -> io::Result<()> {
     let metadata = match path.symlink_metadata() {
         Ok(metadata) => metadata,
@@ -66,7 +58,7 @@ fn check_destination(path: &Path, directory: bool) -> io::Result<()> {
     };
     if !directory {
         check_file(path, &metadata)
-    } else if is_directory(&metadata) {
+    } else if is_output_directory(&metadata) {
         Ok(())
     } else {
         Err(io::Error::other(format!(
@@ -76,44 +68,19 @@ fn check_destination(path: &Path, directory: bool) -> io::Result<()> {
     }
 }
 
-fn check_destination_names(path: &Path, staged: &BTreeMap<String, String>) -> io::Result<()> {
-    let entries = match fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    for entry in entries {
-        let existing = entry?.file_name();
-        if let Some(existing) = existing.to_str()
-            && let Some(name) = staged.get(&output_name_key(existing))
-            && name != existing
-        {
-            return Err(io::Error::other(format!(
-                "output collision: {} conflicts with existing `{existing}`",
-                path.join(name).display()
-            )));
-        }
-    }
-    Ok(())
-}
-
 fn collect(stage: &Path, base: &Path) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
     // Recheck roots after the provider has exited, before descending into either tree.
-    for prefix in base.ancestors() {
-        check_destination(prefix, true)?;
-    }
+    let base = check_output_directory_path(base)?;
     // Check the artifact and projection names as well as the staged paths below them.
     for directory in base.ancestors().take(2) {
         if let Some(parent) = directory.parent()
             && let Some(name) = directory.file_name().and_then(|name| name.to_str())
         {
-            check_destination_names(
-                parent,
-                &BTreeMap::from([(output_name_key(name), name.into())]),
-            )?;
+            let key = output_name_key(name);
+            check_output_name_collisions(parent, |existing| (existing == key).then_some(name))?;
         }
     }
-    if !is_directory(&stage.symlink_metadata()?) {
+    if !is_output_directory(&stage.symlink_metadata()?) {
         return Err(io::Error::other("invalid staging directory or link"));
     }
     let mut remaining = MAX_BYTES;
@@ -141,7 +108,7 @@ fn collect(stage: &Path, base: &Path) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> 
             }
             let metadata = entry.metadata()?;
             let destination = base.join(&relative);
-            if is_directory(&metadata) {
+            if is_output_directory(&metadata) {
                 check_destination(&destination, true)?;
                 pending.push(relative);
             } else {
@@ -159,7 +126,9 @@ fn collect(stage: &Path, base: &Path) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> 
             }
         }
         if !names.is_empty() {
-            check_destination_names(&base.join(directory), &names)?;
+            check_output_name_collisions(&base.join(directory), |key| {
+                names.get(key).map(String::as_str)
+            })?;
         }
     }
     Ok(files)

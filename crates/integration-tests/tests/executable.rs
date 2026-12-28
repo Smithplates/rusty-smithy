@@ -218,11 +218,8 @@ fn rejects_colliding_destination(staged: &str, existing: &str) {
 }
 
 #[test_case("projected/Check"; "case variant of artifact directory")]
-#[test_case("Projected/check"; "case variant of projection directory")]
 #[test_case("projected/Check."; "dotted artifact directory")]
-#[test_case("projected./check"; "dotted projection directory")]
-#[test_case("projected /check"; "projection directory with trailing space")]
-fn rejects_colliding_existing_output_roots(existing: &str) {
+fn rejects_colliding_existing_artifact_directories(existing: &str) {
     let root = fixture_root();
     let directory = root.path().join("out").join(existing);
     fs::create_dir_all(&directory).unwrap();
@@ -230,6 +227,38 @@ fn rejects_colliding_existing_output_roots(existing: &str) {
     fs::write(&file, "original").unwrap();
     assert_rejected_output(root.path(), &["named", "new.txt"], "output collision");
     assert_eq!(fs::read_to_string(file).unwrap(), "original");
+}
+
+#[test_case("projected.", "out"; "dotted projection directory")]
+#[test_case("projected ", "out"; "projection directory with trailing space")]
+#[test_case("Projected", "missing/../out"; "output path through missing directory")]
+fn rejects_existing_projection_collision_before_other_projections(existing: &str, output: &str) {
+    let root = fixture_root();
+    let directory = root.path().join("out").join(existing);
+    fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("original.txt");
+    fs::write(&file, "original").unwrap();
+    let mut config = build_config(root.path());
+    config.output_directory = Some(root.path().join(output));
+    drop(
+        config
+            .projections
+            .insert("earlier".into(), projection_with("model")),
+    );
+    drop(
+        config
+            .projections
+            .insert("projected".into(), projection_with("adapter")),
+    );
+    let mut build = SmithyBuild::new(config);
+    build.register_plugin(ExecutablePlugin::new(fixture("adapter", &["implicit"])).unwrap());
+
+    let error = build.build().unwrap_err();
+    assert!(error.contains("output collision"), "{error}");
+    assert_eq!(fs::read_to_string(file).unwrap(), "original");
+    assert_eq!(fs::read_dir(root.path().join("out")).unwrap().count(), 1);
+    assert!(!root.path().join("out/earlier").exists());
+    assert!(!root.path().join("missing").exists());
 }
 
 #[test_case("adapter::Model", "model", true, "output name collision"; "builtin runs later")]
@@ -307,6 +336,45 @@ fn projection_with(plugin: &str) -> ProjectionConfig {
         plugins: [(plugin.into(), json!({}))].into(),
         ..ProjectionConfig::default()
     }
+}
+
+#[test]
+fn rejected_projection_collision_does_not_block_exact_rebuild() {
+    let root = fixture_root();
+    let trace = root.path().join("trace.json");
+    let mut config = build_config(root.path());
+    drop(
+        config
+            .projections
+            .insert("Projected".into(), ProjectionConfig::default()),
+    );
+    drop(config.plugins.insert("adapter".into(), json!({})));
+    let mut build = SmithyBuild::new(config);
+    build.register_plugin(
+        ExecutablePlugin::new(fixture(
+            "adapter",
+            &["named", "result.txt", trace.to_str().unwrap(), "{settings}"],
+        ))
+        .unwrap(),
+    );
+    build.projection = Some("Projected".into());
+    let path = root.path().join("out/Projected/adapter/result.txt");
+    assert!(build.build().unwrap().artifacts["Projected"]["adapter"].contains(&path));
+    let original = fs::read(&path).unwrap();
+    let first_trace = fs::read(&trace).unwrap();
+
+    build.projection = Some("projected".into());
+    let error = build.build().unwrap_err();
+    assert!(error.contains("output collision"), "{error}");
+    let rejected_trace = fs::read(&trace).unwrap();
+
+    build.projection = Some("Projected".into());
+    assert!(build.build().unwrap().artifacts["Projected"]["adapter"].contains(&path));
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(rejected_trace, first_trace);
+    let mut entries = fs::read_dir(root.path().join("out")).unwrap();
+    assert_eq!(entries.next().unwrap().unwrap().file_name(), "Projected");
+    assert!(entries.next().is_none());
 }
 
 #[test]
