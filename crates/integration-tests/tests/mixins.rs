@@ -5,6 +5,7 @@ use std::convert::Infallible;
 
 use rusty_smithy_ast::{SimpleType, StatementKind};
 use rusty_smithy_build as _;
+use rusty_smithy_build_executable as _;
 use rusty_smithy_interpreter::{
     DiagnosticKind as Kind, IntroducedBindings, MetadataValue as Value, Model, ModelVisitor,
     OperationRef, ResolvedOperation, ResolvedService, ResolvedShape, UNIT, assemble,

@@ -10,8 +10,11 @@ use serde_json::{Value, json};
 
 use crate::{
     FileManifest, ProjectionConfig, ProjectionValidation, ProjectionValidator, Snapshot,
-    loader::Loaded, manifest::check_name,
+    check_output_directory_path, check_output_name_collisions, is_portable_output_name,
+    loader::Loaded, manifest::check_name, output_name_key,
 };
+
+const SHARED_ARTIFACT: &str = "shared";
 
 /// Optional execution constraints, using full plugin IDs including aliases.
 #[derive(Debug, Default)]
@@ -38,6 +41,14 @@ pub trait SmithyBuildPlugin {
     /// Untransformed projections may then omit loading the catalog.
     fn requires_prelude(&self, _settings: &Value) -> bool {
         true
+    }
+    /// Require portable artifact and projection directory names before execution.
+    ///
+    /// Reject conflicts with selected siblings and existing projection directories
+    /// after ignoring case and trailing dots and spaces.
+    /// This also reserves `shared` (in any ASCII case) for the shared manifest.
+    fn requires_portable_output_names(&self) -> bool {
+        false
     }
     /// Process one validated projection.
     ///
@@ -145,8 +156,13 @@ impl<'a> PluginContext<'a> {
     }
 }
 
+struct Registration {
+    source: String,
+    plugin: Box<dyn SmithyBuildPlugin>,
+}
+
 #[derive(Default)]
-pub(super) struct Registry(BTreeMap<String, Box<dyn SmithyBuildPlugin>>);
+pub(super) struct Registry(BTreeMap<String, Registration>);
 
 impl std::fmt::Debug for Registry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -168,8 +184,40 @@ impl Invocation<'_> {
 }
 
 impl Registry {
-    pub(super) fn register(&mut self, plugin: impl SmithyBuildPlugin + 'static) {
-        drop(self.0.insert(plugin.name().to_owned(), Box::new(plugin)));
+    pub(super) fn replace(&mut self, source: &str, plugin: impl SmithyBuildPlugin + 'static) {
+        let name = plugin.name().to_owned();
+        let entry = Registration {
+            source: source.to_owned(),
+            plugin: Box::new(plugin),
+        };
+        drop(self.0.insert(name, entry));
+    }
+
+    pub(super) fn try_register<S: Into<String>, P: SmithyBuildPlugin + 'static>(
+        &mut self,
+        plugins: impl IntoIterator<Item = (S, P)>,
+    ) -> Result<(), String> {
+        let mut pending = BTreeMap::new();
+        for (source, plugin) in plugins {
+            let source = source.into();
+            let name = plugin.name();
+            check_name(name).map_err(|e| format!("plugin from `{source}`: {e}"))?;
+            if let Some(previous) = self.0.get(name).or_else(|| pending.get(name)) {
+                return Err(format!(
+                    "duplicate plugin `{name}`: provided by `{}` and `{source}`",
+                    previous.source
+                ));
+            }
+            drop(pending.insert(
+                name.to_owned(),
+                Registration {
+                    source,
+                    plugin: Box::new(plugin),
+                },
+            ));
+        }
+        self.0.append(&mut pending);
+        Ok(())
     }
 
     pub(super) fn resolve(
@@ -188,7 +236,7 @@ impl Registry {
             if !artifacts.insert(artifact.to_owned()) {
                 return Err(format!("multiple plugins use artifact `{artifact}`"));
             }
-            let Some(plugin) = self.0.get(name) else {
+            let Some(Registration { plugin, .. }) = self.0.get(name) else {
                 let message = format!("unknown plugin `{id}`");
                 if ignore_missing {
                     warnings.push(message);
@@ -256,6 +304,64 @@ fn ordered<'a>(
         }
     }
     Ok(result)
+}
+
+pub(super) fn check_output_names<'a>(
+    output: &Path,
+    plans: impl IntoIterator<Item = (&'a str, &'a [Invocation<'a>])>,
+) -> Result<(), String> {
+    let mut projections = BTreeMap::new();
+    for (projection, plugins) in plans {
+        let mut artifacts = BTreeMap::new();
+        let mut portable_projection = false;
+        for invocation in plugins {
+            let artifact = invocation.artifact.as_str();
+            let portable = invocation.plugin.requires_portable_output_names();
+            portable_projection |= portable;
+            if portable && artifact.eq_ignore_ascii_case(SHARED_ARTIFACT) {
+                return Err(format!(
+                    "projection {projection}: artifact `{artifact}` conflicts with reserved shared output"
+                ));
+            }
+            check_output_name(&mut artifacts, artifact, portable, "artifact")
+                .map_err(|error| format!("projection {projection}: {error}"))?;
+        }
+        check_output_name(
+            &mut projections,
+            projection,
+            portable_projection,
+            "projection",
+        )?;
+    }
+    projections.retain(|_, (_, portable)| *portable);
+    if !projections.is_empty() {
+        let directory = check_output_directory_path(output).map_err(|e| e.to_string())?;
+        check_output_name_collisions(&directory, |key| {
+            projections.get(key).map(|&(name, _)| name)
+        })
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn check_output_name<'a>(
+    names: &mut BTreeMap<String, (&'a str, bool)>,
+    name: &'a str,
+    portable: bool,
+    kind: &str,
+) -> Result<(), String> {
+    if portable && !is_portable_output_name(name) {
+        return Err(format!("invalid {kind} name `{name}`"));
+    }
+    if let Some((previous, previous_portable)) =
+        names.insert(output_name_key(name), (name, portable))
+        && (portable || previous_portable)
+    {
+        return Err(format!(
+            "{kind} output name collision: `{name}` and `{previous}`"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -362,7 +468,7 @@ pub(super) fn execute(
     {
         validation.check_http_bindings(projection, plugin_warnings);
     }
-    let mut shared = FileManifest::new(output, name, "shared")?;
+    let mut shared = FileManifest::new(output, name, SHARED_ARTIFACT)?;
     let mut outputs = BTreeMap::new();
     let mut failures = Vec::new();
     // Keep the tree only for this execution, even in a long-lived session.
@@ -418,5 +524,158 @@ pub(super) fn execute(
         Ok(outputs)
     } else {
         Err(failures.join("\n"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BuildConfig, SmithyBuild};
+    use serde_json::json;
+    use test_case::test_case;
+
+    struct Probe(&'static str);
+
+    impl SmithyBuildPlugin for Probe {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+
+        fn order(&self) -> PluginOrder<'_> {
+            if self.0 == "middle" {
+                PluginOrder {
+                    after: vec!["probe::z"],
+                    before: vec!["probe::a"],
+                }
+            } else {
+                PluginOrder::default()
+            }
+        }
+
+        fn execute(&self, context: &mut PluginContext<'_>) -> Result<(), String> {
+            let message = context.settings["message"].as_str().unwrap();
+            context.warn(message);
+            context.manifest.write("result", message)
+        }
+    }
+
+    #[test_case("embedded", "executable"; "embedded first")]
+    #[test_case("executable", "embedded"; "executable first")]
+    fn conflict_preserves_original_and_discards_batch(first: &str, second: &str) {
+        let mut build = SmithyBuild::new(BuildConfig::default());
+        build.try_register_plugin(first, Probe("probe")).unwrap();
+        let error = build
+            .try_register_plugins([(second, Probe("other")), (second, Probe("probe"))])
+            .unwrap_err();
+        assert_eq!(
+            error,
+            format!("duplicate plugin `probe`: provided by `{first}` and `{second}`")
+        );
+        build.try_register_plugin(first, Probe("other")).unwrap();
+        assert_eq!(
+            build
+                .try_register_plugin(second, Probe("probe"))
+                .unwrap_err(),
+            error
+        );
+    }
+
+    #[test_case("probe", "duplicate plugin `probe`"; "same batch")]
+    #[test_case("probe::alias", "invalid build name `probe::alias`"; "artifact suffix")]
+    #[test_case("../out", "invalid build name `../out`"; "path")]
+    #[test_case("", "invalid build name ``"; "empty")]
+    fn invalid_batch_leaves_no_registrations(name: &'static str, expected: &str) {
+        let mut build = SmithyBuild::new(BuildConfig::default());
+        let error = build
+            .try_register_plugins([("one", Probe("probe")), ("two", Probe(name))])
+            .unwrap_err();
+        assert!(
+            error.contains(expected) && error.contains("`two`"),
+            "{error}"
+        );
+        build.try_register_plugin("retry", Probe("probe")).unwrap();
+    }
+
+    #[test_case("model"; "model")]
+    #[test_case("sources"; "sources")]
+    #[test_case("build-info"; "build info")]
+    #[test_case("nullabilityReport"; "nullability report")]
+    #[test_case("run"; "run")]
+    fn protects_standard_plugins(name: &'static str) {
+        let mut build = SmithyBuild::new(BuildConfig::default());
+        let error = build.try_register_plugin("host", Probe(name)).unwrap_err();
+        assert_eq!(
+            error,
+            format!("duplicate plugin `{name}`: provided by `built-in` and `host`")
+        );
+    }
+
+    fn configured(root: &Path, plugins: &[(&str, &str)]) -> SmithyBuild {
+        SmithyBuild::new(BuildConfig {
+            output_directory: Some(root.join("out")),
+            projections: [("source".into(), ProjectionConfig::default())].into(),
+            plugins: plugins
+                .iter()
+                .map(|&(id, message)| (id.to_owned(), json!({"message": message})))
+                .collect(),
+            ..BuildConfig::default()
+        })
+    }
+
+    #[test]
+    fn legacy_registration_can_replace_a_builtin() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut build = configured(dir.path(), &[("model", "replacement")]);
+        build.register_plugin(Probe("model"));
+        let error = build
+            .try_register_plugin("host", Probe("model"))
+            .unwrap_err();
+        assert!(error.contains(std::any::type_name::<Probe>()), "{error}");
+        assert_eq!(
+            build.build().unwrap().warnings,
+            ["projection source: plugin model: replacement"]
+        );
+    }
+
+    #[test]
+    fn aliases_keep_settings_order_and_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut build = configured(
+            dir.path(),
+            &[
+                ("probe::a", "last"),
+                ("middle", "between"),
+                ("probe::z", "first"),
+            ],
+        );
+        build
+            .try_register_plugins([("host", Probe("probe")), ("host", Probe("middle"))])
+            .unwrap();
+        let result = build.build().unwrap();
+        assert_eq!(
+            result.warnings,
+            [
+                "projection source: plugin probe::z: first",
+                "projection source: plugin middle: between",
+                "projection source: plugin probe::a: last",
+            ]
+        );
+        let outputs = &result.artifacts["source"];
+        let root = dir.path().join("out/source");
+        assert_eq!(outputs["a"], [root.join("a/result")].into());
+        assert_eq!(outputs["z"], [root.join("z/result")].into());
+    }
+
+    #[test]
+    fn duplicate_output_alias_fails_before_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut build = configured(dir.path(), &[("probe::out", "one"), ("model::out", "two")]);
+        build.try_register_plugin("host", Probe("probe")).unwrap();
+        let error = build.build().unwrap_err();
+        assert_eq!(
+            error,
+            "projection source: multiple plugins use artifact `out`"
+        );
+        assert!(!dir.path().join("out").exists());
     }
 }

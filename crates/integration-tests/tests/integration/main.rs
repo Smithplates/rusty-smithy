@@ -1,7 +1,10 @@
 //! Cross-crate tests for Smithy parsing and assembly.
 
+use rusty_smithy_build_executable as _;
+
 mod assembly;
 mod bindings;
+mod build_config;
 mod controls;
 mod diagnostics;
 mod entities;

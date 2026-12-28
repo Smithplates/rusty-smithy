@@ -189,6 +189,36 @@ operation Read { input := { data: String } }
     ));
 }
 
+#[test_case("smithy.api", true; "exact prelude namespace")]
+#[test_case("smithy.api.something", false; "nested namespace")]
+fn http_event_namespace(namespace: &str, filtered: bool) {
+    let document = parse_document(&format!(
+        r#"$version: "2"
+namespace {namespace}
+@readonly @http(method: "GET", uri: "/", code: 302)
+operation Read {{ input := {{ data: String }} }}
+"#
+    ))
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("model", &document)]);
+    assert_eq!(report.model.is_some(), filtered, "{report:?}");
+    if filtered {
+        assert!(report.diagnostics.is_empty(), "{report:?}");
+    } else {
+        let [response, request] = report.diagnostics.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert!(matches!(
+            response.kind,
+            DiagnosticKind::HttpResponseCodeSemantics(_)
+        ));
+        assert!(matches!(
+            request.kind,
+            DiagnosticKind::UnexpectedHttpPayload(_)
+        ));
+    }
+}
+
 #[test]
 fn empty_union_preserves_both_http_findings() {
     let document = parse_document(

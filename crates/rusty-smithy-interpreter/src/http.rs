@@ -2,7 +2,7 @@ use std::fmt;
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue as Value, Model, ResolvedShape,
-    Severity, Traits, ValidationSources,
+    Severity, Traits, ValidationSources, prelude,
 };
 
 const HTTP: &str = "smithy.api#http";
@@ -66,10 +66,16 @@ pub(super) fn write_event(
 }
 
 impl Model {
+    fn http_event_targets(&self) -> impl Iterator<Item = (&String, &Traits)> {
+        self.traits
+            .iter()
+            .filter(|(target, _)| !target.starts_with("smithy.api#"))
+    }
+
     /// Check effective HTTP bindings after trait validation and [`Self::validate_event_rules`].
-    /// Suppressed events are omitted.
+    /// Suppressed events and findings in the exact `smithy.api` namespace are omitted.
     pub fn http_response_code_events(&self) -> impl Iterator<Item = HttpResponseCodeEvent> {
-        self.traits.iter().filter_map(|(target, traits)| {
+        self.http_event_targets().filter_map(|(target, traits)| {
             let (trait_id, message) = if let Some(Value::Object(http)) = traits.get(HTTP) {
                 // An omitted code defaults to 200.
                 let code = status_code(http.get("code")?)?;
@@ -126,9 +132,10 @@ impl Model {
     }
 
     /// Return unsuppressed `DANGER` findings for effective request bindings.
+    /// Findings in the exact `smithy.api` namespace are omitted.
     /// Run after trait validation and [`Self::validate_event_rules`].
     pub fn unexpected_payload_events(&self) -> impl Iterator<Item = UnexpectedPayloadEvent> {
-        self.traits.iter().filter_map(|(target, traits)| {
+        self.http_event_targets().filter_map(|(target, traits)| {
             let Value::Object(http) = traits.get(HTTP)? else {
                 return None;
             };
@@ -156,7 +163,7 @@ impl Model {
         let Some(shape @ ResolvedShape::Structure(_)) = self.shapes.get(input) else {
             // Private prelude inputs still participate in HTTP validation.
             // The pinned prelude has no HTTP bindings on its data members.
-            let shape = crate::prelude::member_target_from(input, "smithy.api")
+            let shape = prelude::member_target_from(input, "smithy.api")
                 .filter(|shape| shape.kind == "structure")?;
             return document_payload_message(
                 method,
@@ -230,12 +237,21 @@ impl Model {
     }
 
     fn has_response_body(&self, output: &str) -> bool {
-        let Some(shape @ ResolvedShape::Structure(_)) = self.shapes.get(output) else {
-            return false;
-        };
-        self.members_with_traits(output, shape).any(|(_, traits)| {
-            traits.is_none_or(|traits| !NON_BODY_BINDINGS.iter().any(|id| traits.contains_key(*id)))
-        })
+        let is_body =
+            |traits: &Traits| !NON_BODY_BINDINGS.iter().any(|id| traits.contains_key(*id));
+        match self.shapes.get(output) {
+            Some(shape @ ResolvedShape::Structure(_)) => self
+                .members_with_traits(output, shape)
+                .any(|(_, traits)| traits.is_none_or(is_body)),
+            Some(_) => false,
+            // Privacy is checked separately. The prelude still defines the output members.
+            None => prelude::member_target_from(output, "smithy.api").is_some_and(|shape| {
+                shape.kind == "structure"
+                    && shape.members.iter().any(|member| {
+                        is_body(self.schema_traits(&format!("{output}${}", member.name)))
+                    })
+            }),
+        }
     }
 
     pub(super) fn check_http_bindings<E>(

@@ -159,6 +159,8 @@ fn check_redirect_events(rest: &[rusty_smithy_interpreter::Diagnostic], redirect
 }
 
 #[test_case("structure Bad { item: other#Hidden }", "structure Hidden {}", &DiagnosticKind::PrivateTarget("other#Hidden".into()), true; "private member")]
+#[test_case(r#"structure Bad { @httpHeader("X") item: other#Hidden }"#, "string Hidden",
+    &DiagnosticKind::PrivateTarget("other#Hidden".into()), true; "private header string")]
 #[test_case("operation Bad { output: other#Hidden }", "structure Hidden {}", &DiagnosticKind::PrivateTarget("other#Hidden".into()), true; "private output")]
 #[test_case("structure Bad { item: other#Missing }", "structure Hidden {}", &DiagnosticKind::UnknownTarget("other#Missing".into()), false; "missing member")]
 #[test_case("operation Bad { errors: [other#Hidden] }", "structure Hidden {}", &DiagnosticKind::InvalidOperationTarget {
@@ -195,12 +197,39 @@ namespace example
     check_redirect(&report, expected, redirect);
 }
 
+#[test_case("namespace example\n@input structure In {}", "In", &DiagnosticKind::InvalidMemberTarget("example#In".into()); "dedicated input")]
+#[test_case("namespace other\n@private structure Hidden {}", "other#Hidden", &DiagnosticKind::PrivateTarget("other#Hidden".into()); "private structure")]
+#[test_case("", "smithy.api#TraitDiffRule", &DiagnosticKind::UnknownTarget("smithy.api#TraitDiffRule".into()); "private prelude structure")]
+fn rejected_header_target(declaration: &str, target: &str, expected: &DiagnosticKind) {
+    let api = parse_document(&format!(
+        r#"$version: "2"
+namespace example
+@http(method: "POST", uri: "/", code: 302) operation Read {{}}
+structure Bad {{ @httpHeader("X") item: {target} }}
+"#
+    ))
+    .unwrap();
+    let other = parse_document(declaration).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &api), ("other", &other)]);
+    assert!(report.model.is_none());
+    let [rejection, selector] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(&rejection.kind, expected);
+    assert!(
+        matches!(&selector.kind, DiagnosticKind::InvalidTraitTarget { target, trait_id, .. }
+        if target == "example#Bad$item" && trait_id == "smithy.api#httpHeader"),
+        "{report:?}"
+    );
+}
+
 #[test_case(99, ""; "below trait range")]
 #[test_case(1000, ""; "above trait range")]
 #[test_case(302, "operation Bad { input: String }"; "critical target failure")]
 #[test_case(302, "map M { key: Unit, value: String }"; "unit map key")]
 #[test_case(302, "resource R { read: String }"; "invalid lifecycle target")]
 #[test_case(302, "@input structure In {}\nmap M { key: In, value: String }"; "dedicated map key")]
+#[test_case(302, "@output structure Out {}\nstructure Bad { @default(null) item: Out }"; "rejected default blocks redirect without cascading")]
 #[test_case(302, "@input structure In {}\noperation Bad { errors: [In] }"; "input without error trait")]
 #[test_case(302, "resource R { identifiers: { id: Unit } }"; "unit identifier")]
 #[test_case(302, "operation Bad { input: smithy.api#Identifier }"; "private prelude string input")]
@@ -270,6 +299,32 @@ operation Read {{ {output} }}
         ),
         warn.then_some(Severity::Warning),
         &format!("HTTP {code} status code does not allow a response body"),
+    );
+}
+
+#[test_case(204, "", Severity::Warning; "private prelude output")]
+#[test_case(205, r#"metadata severityOverrides = [{id:"HttpResponseCodeSemantics", namespace:"example", severity:"DANGER"}]"#, Severity::Danger; "escalated private prelude output")]
+fn prelude_response_body(code: u16, metadata: &str, severity: Severity) {
+    let report = assemble(&format!(
+        r#"$version: "2"
+{metadata}
+namespace example
+@http(method: "POST", uri: "/", code: {code})
+operation Read {{ output: smithy.api#TraitDiffRule }}
+"#
+    ));
+    assert!(report.model.is_none());
+    let [private, response] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        private.kind,
+        DiagnosticKind::UnknownTarget("smithy.api#TraitDiffRule".into())
+    );
+    assert_eq!(response.severity(), severity);
+    assert!(
+        matches!(&response.kind, DiagnosticKind::HttpResponseCodeSemantics(event)
+        if event.target == "example#Read" && event.message.contains(&format!("HTTP {code}")))
     );
 }
 

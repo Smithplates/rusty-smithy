@@ -1,0 +1,158 @@
+use std::collections::BTreeMap;
+use std::fs::{self, Metadata};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+use rusty_smithy_build::{
+    FileManifest, check_output_directory_path, check_output_name_collisions, is_output_directory,
+    is_portable_output_name, output_name_key,
+};
+
+const MAX_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_ENTRIES: usize = 16_384;
+
+fn check_file(path: &Path, metadata: &Metadata) -> io::Result<()> {
+    let invalid = || {
+        io::Error::other(format!(
+            "output collision, link or special file: {}",
+            path.display()
+        ))
+    };
+    if !metadata.is_file() {
+        return Err(invalid());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(invalid());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(invalid());
+        }
+        let file = fs::File::open(path)?;
+        if winapi_util::file::information(&file)?.number_of_links() != 1 {
+            return Err(invalid());
+        }
+    }
+    #[cfg(any(unix, windows))]
+    {
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    Err(io::Error::other(format!(
+        "cannot check links: {}",
+        path.display()
+    )))
+}
+
+fn check_destination(path: &Path, directory: bool) -> io::Result<()> {
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !directory {
+        check_file(path, &metadata)
+    } else if is_output_directory(&metadata) {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "output collision or link: {}",
+            path.display()
+        )))
+    }
+}
+
+fn collect(stage: &Path, base: &Path) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
+    // Recheck roots after the provider has exited, before descending into either tree.
+    let base = check_output_directory_path(base)?;
+    // Check the artifact and projection names as well as the staged paths below them.
+    for directory in base.ancestors().take(2) {
+        if let Some(parent) = directory.parent()
+            && let Some(name) = directory.file_name().and_then(|name| name.to_str())
+        {
+            let key = output_name_key(name);
+            check_output_name_collisions(parent, |existing| (existing == key).then_some(name))?;
+        }
+    }
+    if !is_output_directory(&stage.symlink_metadata()?) {
+        return Err(io::Error::other("invalid staging directory or link"));
+    }
+    let mut remaining = MAX_BYTES;
+    let mut count = 0;
+    let mut files = BTreeMap::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(directory) = pending.pop() {
+        let mut names = BTreeMap::new();
+        for entry in fs::read_dir(stage.join(&directory))? {
+            let entry = entry?;
+            count += 1;
+            if count > MAX_ENTRIES {
+                return Err(io::Error::other("too many staged entries"));
+            }
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| io::Error::other("non-UTF-8 output path"))?;
+            if !is_portable_output_name(&name) {
+                return Err(io::Error::other(format!("invalid output path: {name}")));
+            }
+            let relative = directory.join(&name);
+            if let Some(previous) = names.insert(output_name_key(&name), name) {
+                return Err(io::Error::other(format!("output collision: {previous}")));
+            }
+            let metadata = entry.metadata()?;
+            let destination = base.join(&relative);
+            if is_output_directory(&metadata) {
+                check_destination(&destination, true)?;
+                pending.push(relative);
+            } else {
+                let path = entry.path();
+                check_file(&path, &metadata)?;
+                check_destination(&destination, false)?;
+                let mut bytes = Vec::new();
+                let _ = fs::File::open(path)?
+                    .take(remaining + 1)
+                    .read_to_end(&mut bytes)?;
+                remaining = remaining
+                    .checked_sub(bytes.len() as u64)
+                    .ok_or_else(|| io::Error::other("staged output exceeds 128 MiB"))?;
+                drop(files.insert(relative, bytes));
+            }
+        }
+        if !names.is_empty() {
+            check_output_name_collisions(&base.join(directory), |key| {
+                names.get(key).map(String::as_str)
+            })?;
+        }
+    }
+    Ok(files)
+}
+
+pub(super) fn publish(
+    stage: &Path,
+    settings: Option<&Path>,
+    manifest: &mut FileManifest,
+) -> Result<(), String> {
+    let private = stage.parent().ok_or("missing staging parent")?;
+    check_destination(private, true).map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(private).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path != stage && Some(path.as_path()) != settings {
+            return Err(format!(
+                "output outside staging directory: {}",
+                path.display()
+            ));
+        }
+    }
+    let files = collect(stage, manifest.base_dir()).map_err(|e| e.to_string())?;
+    for (relative, bytes) in files {
+        manifest.write(relative, bytes)?;
+    }
+    Ok(())
+}

@@ -184,6 +184,20 @@ operation Read { output := { data: String } }
     assert_eq!(events[0]["message"] == "provider detail", provider);
 }
 
+fn build_without_suppressions(root: &Path, source: PathBuf) -> SmithyBuild {
+    let mut settings = config(root, source);
+    settings
+        .projections
+        .get_mut("source")
+        .unwrap()
+        .transforms
+        .push(TransformConfig {
+            name: "excludeTraits".into(),
+            args: json!({"traits":["suppress"]}),
+        });
+    SmithyBuild::new(settings)
+}
+
 #[test_case::test_case(true, "HttpResponseCodeSemantics", "POST", 302; "source rejects redirect")]
 #[test_case::test_case(false, "HttpResponseCodeSemantics", "POST", 302; "projection exposes redirect")]
 #[test_case::test_case(true, "HttpMethodSemantics.UnexpectedPayload", "GET", 200; "source rejects payload")]
@@ -208,17 +222,7 @@ operation Read {{ input := {{ data: String }} }}
         ),
     )
     .unwrap();
-    let mut settings = config(dir.path(), source);
-    settings
-        .projections
-        .get_mut("source")
-        .unwrap()
-        .transforms
-        .push(TransformConfig {
-            name: "excludeTraits".into(),
-            args: json!({"traits":["suppress"]}),
-        });
-    let mut build = SmithyBuild::new(settings);
+    let mut build = build_without_suppressions(dir.path(), source);
     build.register_projection_validator(|ast, _| {
         assert!(ast.contains("example#Read"));
         Ok(crate::ProjectionValidation::default())
@@ -298,6 +302,43 @@ operation Read {
     assert_eq!(payload["message"] == "provider detail", provider);
 }
 
+#[test_case::test_case("smithy.api", true; "exact prelude namespace")]
+#[test_case::test_case("smithy.api.something", false; "nested namespace")]
+fn http_response_namespace(namespace: &str, filtered: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("model.smithy");
+    fs::write(
+        &source,
+        format!(
+            r#"$version: "2"
+namespace {namespace}
+@http(method: "POST", uri: "/", code: 302) operation Read {{}}
+@suppress(["HttpResponseCodeSemantics"])
+@error("client") @httpError(500) structure Bad {{}}
+"#
+        ),
+    )
+    .unwrap();
+    let build = build_without_suppressions(dir.path(), source);
+    if filtered {
+        let (_, warnings) = build.validate().unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let result = build.build().unwrap();
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        let model = built_model(&result);
+        let traits = &model["shapes"]["smithy.api#Bad"]["traits"];
+        assert_eq!(traits["smithy.api#httpError"], 500);
+        assert!(traits.get("smithy.api#suppress").is_none());
+    } else {
+        assert!(
+            build
+                .validate()
+                .unwrap_err()
+                .contains("HttpResponseCodeSemantics on smithy.api.something#Read")
+        );
+    }
+}
+
 #[test_case::test_case(|_| {}, "union example#Bad", true; "empty union leaves redirect and payload visible")]
 #[test_case::test_case(|m| m["shapes"]["example#Z"] = json!({
     "type":"map", "key":{"target":"smithy.api#Integer"}, "value":{"target":"smithy.api#String"}
@@ -352,6 +393,12 @@ operation Read {
 }, "invalid member target", true; "output as member")]
 #[test_case::test_case(|m| {
     m["shapes"]["example#In"] = json!({"type":"structure","traits":{"smithy.api#input":{}}});
+    m["shapes"]["example#Bad"] = json!({"type":"structure","members":{"item":{
+        "target":"example#In","traits":{"smithy.api#httpHeader":"X"}
+    }}});
+}, "invalid member target", false; "dedicated input fails header selector")]
+#[test_case::test_case(|m| {
+    m["shapes"]["example#In"] = json!({"type":"structure","traits":{"smithy.api#input":{}}});
     m["shapes"]["example#Bad"] = json!({"type":"map","key":{"target":"example#In"},"value":{"target":"example#In"}});
 }, "invalid member target", false; "dedicated map key")]
 #[test_case::test_case(|m| m["shapes"]["example#Bad"] = json!({
@@ -373,6 +420,12 @@ operation Read {
 }, "unknown target smithy.api#TraitDiffRule", false; "private prelude key after ordinary member")]
 #[test_case::test_case(|m| m["shapes"]["example#Read"]["input"]["target"] = json!("smithy.api#TraitDiffRule"),
     "unknown target smithy.api#TraitDiffRule", true; "private prelude input")]
+#[test_case::test_case(|m| {
+    let op = &mut m["shapes"]["example#Read"];
+    op["output"]["target"] = json!("smithy.api#TraitDiffRule");
+    op["traits"]["smithy.api#http"]["code"] = json!(205);
+    m["metadata"]["severityOverrides"] = json!([{"id":"HttpResponseCodeSemantics","namespace":"example","severity":"DANGER"}]);
+}, "unknown target smithy.api#TraitDiffRule", true; "escalated private prelude body")]
 #[test_case::test_case(|m| m["shapes"]["example#Read"]["input"]["target"] = json!("smithy.api#Identifier"),
     "unknown target smithy.api#Identifier", false; "private prelude string input")]
 #[test_case::test_case(|m| m["shapes"]["example#Bad"] = json!({
