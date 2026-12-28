@@ -43,16 +43,23 @@ def anchors(lines):
     >>> anchors(['## [Build Guide](<guide (v2).md> "Read (this) first")'])
     {'build-guide'}
     >>> anchors(["## [Build Guide][ref] and `[a](b)`"])
-    {'build-guide-and-ab'}
+    {'build-guide-and-a-b'}
+    >>> anchors(["### Smithy 2.1 syntax"])
+    {'smithy-2-1-syntax'}
+    >>> sorted(anchors(["## Build Guide", "## ...Build -- Guide!"]))
+    ['build-guide', 'build-guide-1']
+    >>> anchors(["## !!!"])
+    {'heading'}
     """
     names = set()
     for line in lines:
         if heading := re.match(r"^ {0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$", line):
             # Treat link syntax inside code spans as visible text.
-            title = INLINE_CODE.sub(lambda m: re.sub(r"[\[\]]", "", m[0]), heading[1])
+            title = INLINE_CODE.sub(lambda m: re.sub(r"[\[\]]", " ", m[0]), heading[1])
             title = HEADING_LINK.sub(r"\1", title)
             title = REFERENCE.sub("]", title)
-            slug = re.sub(r"[^\w -]", "", title.strip().lower()).replace(" ", "-")
+            # Forgejo's CleanValue collapses runs of punctuation and whitespace.
+            slug = "-".join(re.findall(r"\w+", title)).lower() or "heading"
             name = slug
             index = 0
             while name in names:
