@@ -348,6 +348,61 @@ For Maven-only builds, `build --resolve-maven --classpath ...` opts into
 [Maven resolution and executable providers](crates/rusty-smithy-build-jvm).
 This permission covers Maven only.
 
+### Browse GitHub plugins
+
+```sh
+rusty-smithy plugin list
+rusty-smithy plugin search reports --language python --platform x86_64-unknown-linux-gnu
+rusty-smithy plugin list --keyword codegen --json
+rusty-smithy plugin --config smithy-build.json info owner/repo --registry team
+rusty-smithy plugin --config smithy-build.json versions owner/repo --registry team --offline
+```
+
+Use `--config FILE` before the verb to read registry settings from a valid Smithy
+build configuration. Repeat it to merge files in order. With no flag, browsing uses the default
+registry and can run from any directory. Browsing reads registry metadata
+without asking for build trust, downloading release assets, invoking plugins,
+starting Java or changing the project lockfile.
+
+- `list` and `search` show release rows, including withdrawn releases. Search
+  and `--keyword` match substrings of the repository, package or plugin name,
+  authors, description and keywords. `--language` matches a declared language.
+  These comparisons ignore case; filters must match the same release.
+- `--platform` is an exact target triple. For `list` and `search`, a release
+  matches if any plugin advertises that target, or if it has no executables.
+  Compatibility reports whether **all** executables advertise the target and
+  whether the current CLI meets the declared minimum. Without `--platform`,
+  platform compatibility is unchecked. Availability and prerequisites are
+  separate from these checks.
+- `info` and `versions` keep the full reviewed history in publication order,
+  with exact tags, compatibility and advisories. `info` also displays targets,
+  publisher details and recorded hashes. Use `owner/repo`, regardless of case.
+  If multiple registries list the same package identity, choose an exact
+  `--registry ID`. All configured registries are read before selecting results;
+  configure only the catalogs you want to read.
+- `--json` writes a single document to stdout, with the registry IDs and commit
+  SHAs, CLI version, requested platform (or `null`) and an `offline` flag.
+  Browse rows carry indexed metadata; history rows carry reviewed release
+  evidence and advisory state. Errors are written to stderr.
+
+Linux refreshes the configured refs online and caches the resulting metadata
+under `github/catalog` in the user cache. Set `--cache-dir DIR` to override
+`${XDG_CACHE_HOME}/rusty-smithy` or, if unset, empty or relative,
+`$HOME/.cache/rusty-smithy`. Online requests use the fixed GitHub API; optionally
+set `GH_TOKEN` or `GITHUB_TOKEN` (in that order) for authenticated requests.
+Online errors fail without falling back to cached data. On other platforms
+browsing runs online without caching.
+
+Use `--offline` on Linux to replay the cached registry commits without
+network access. The results may be stale. Run `list` or `search` online to
+cache the indexes, and `info` or `versions` online to cache a package's
+history at that commit. If a later refresh advances a registry, fetch the
+package history again for the newly selected commit before going offline.
+
+Exit status: `0` for success (including empty list/search results), `1` for
+missing packages, ambiguous or unknown registries, and configuration,
+network or cache errors, and `2` for invalid command-line usage.
+
 ### Embedding and compatibility
 
 | Crate | Responsibility |
