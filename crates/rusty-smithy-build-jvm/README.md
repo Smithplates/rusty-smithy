@@ -77,7 +77,9 @@ An explicit `--logging` or `--quiet` adjusts the root logger and its handlers'
 thresholds while keeping their configured destinations and formatters.
 `--logging` accepts named JUL levels (`OFF`, `SEVERE`, `WARNING`, `INFO`,
 `CONFIG`, `FINE`, `FINER`, `FINEST`, `ALL`) or an integer JUL threshold. A
-`--logging` after `--quiet` overrides `SEVERE` while CLI warnings stay hidden.
+`--logging` after `--quiet` overrides `SEVERE` while successful commands
+still hide CLI warnings. Failed assembly can include warnings in the
+[error message](../../docs/reference.md#diagnostics).
 
 The policy applies to discovery, transforms, and plugins in both launch modes.
 It does not filter direct stdout or stderr, separate logging frameworks, or

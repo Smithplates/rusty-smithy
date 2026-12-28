@@ -1,19 +1,33 @@
-# Smithy IDL 2.1 delivery plan
+# Smithy IDL 2.1 delivery plan (historical)
 
-Baseline: Rust `5e73537`, [IDL grammar](https://smithy.io/2.0/spec/idl.html),
+This archive preserves the original baseline, completed stages and proposed
+verification gates. For behavior at `c21ad01f`, see the [semantics reference](docs/semantics.md)
+and [version probes](crates/integration-tests/fixtures/compatibility/README.md#file-version-selection).
+
+## Historical baseline
+
+The plan started from Rust `5e73537`, the [IDL grammar](https://smithy.io/2.0/spec/idl.html),
 [model rules](https://smithy.io/2.0/spec/model.html) and
 [Java `4a9450b`](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader).
-The spec is normative. Record Java differences with the version, input,
-observed output and chosen behavior. Recheck the pin before claiming parity.
+The specification was normative. The plan called for recording the version,
+input, observed output and chosen behavior for each Java difference and
+rechecking the pin before claiming parity.
 
-**Goal:** parse a file into owned, ordered syntax, then assemble one or
+At `5e73537`, `parse_document` handled optional version, namespace, imports,
+13 simple types and explicit structure members. `assemble` indexed declarations
+and resolved root targets through file imports, namespace and a limited prelude.
+The original two-file Java fixture verified only that subset. At this baseline
+Rust rejected `"2.1"` and treated `"2"` as 2.0. The plan paired enabling
+explicit 2.1 with changing bare `"2"` after the same compatibility review.
+
+**Original goal:** parse a file into owned, ordered syntax, then assemble one or
 more files into a validated model equivalent to the Java loader's observable
-IDL output. Compare normalized models and diagnostics, not Java APIs.
+IDL output. The comparison covered normalized models and diagnostics.
 Code generation, build plugins, protocol implementations and source-preserving
-formatting are separate projects. The [Smithy JSON AST](https://smithy.io/2.0/spec/json-ast.html)
-is the shared model interchange format.
+formatting were outside this plan. The [Smithy JSON AST](https://smithy.io/2.0/spec/json-ast.html)
+served as the shared model interchange format.
 
-## Ordered interchange (#18)
+## Completed stage: ordered interchange (#18)
 
 1. **Define the comparison boundary.** The syntax tree preserves source order,
    documentation and spans. Java's assembled model cannot reconstruct those or the
@@ -41,16 +55,7 @@ is the shared model interchange format.
    checks fail. Commit Java fixtures for offline tests and provide a live
    cross-language command. Extend fixtures with each new shape or trait.
 
-## Starting point
-
-`parse_document` handles optional version, namespace, imports, 13 simple
-types and explicit structure members. `assemble` indexes declarations and
-resolves root targets through file imports, namespace and a limited prelude.
-The original two-file Java fixture verified only that subset. At baseline,
-`"2.1"` was rejected and `"2"` selected 2.0. See the current
-[version probes](crates/integration-tests/fixtures/compatibility).
-
-## First increment: nodes and metadata (#5)
+## Completed stage: nodes and metadata (#5)
 
 1. **Establish the oracle.** Run explicit 2.0 metadata-only and mixed files
    with the pinned assembler. Check array order in both file orders, literal
@@ -79,10 +84,11 @@ The original two-file Java fixture verified only that subset. At baseline,
    coverage and limitations. Keep traits, defaults, general controls and
    tagged literals out of this increment.
 
-## Subsequent increments
+## Completed 2.1 stages
 
-Each row is a delivery boundary, not permission to enable incomplete syntax.
-Build tests with each feature. Independent rows can proceed in parallel.
+These were the planned dependencies and exit checks. The
+[grammar coverage matrix](crates/integration-tests/fixtures/compatibility/grammar.md)
+links the resulting examples, near misses and limits.
 
 | Stage | Prerequisites | Deliverable and exit check |
 | --- | --- | --- |
@@ -100,7 +106,9 @@ Build tests with each feature. Independent rows can proceed in parallel.
 | Tagged literals (2.1) | Nodes | Decode raw quoted and block forms for `re`, `b`, `hex` and `timestamp`. Check malformed inputs, unknown tags and 2.0 rejection. |
 | Compatibility gate | All rows | Exercise the complete grammar and model corpus under explicit 2.0, explicit 2.1 and bare 2. Enable 2.1 and change bare 2 together only after review. |
 
-## Verification and release gates
+## Historical verification and release gates
+
+The original verification plan used these checks:
 
 First generalize the Java fixture to capture properties, traits, metadata
 and diagnostics with the file order and language version. Add stable
@@ -108,8 +116,8 @@ diagnostic categories, severities and related locations before expanding
 validation. Replace the prelude whitelist with a versioned catalog. Keep
 ordinary recursive references distinct from acyclic mixin dependencies.
 Pin the operation suffix controls before testing generated I/O collisions.
-Do not assume omitted version means bare `2`: Java starts at 1.0, while
-Rust currently uses the supported 2.0 subset.
+Test omitted versions separately from bare `2`: at the baseline, Java
+started at 1.0 while Rust used the supported 2.0 subset.
 
 - Track each missing production against a positive example, a near miss,
   its AST location and an assembled projection or diagnostic. Include

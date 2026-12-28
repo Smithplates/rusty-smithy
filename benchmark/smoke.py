@@ -25,6 +25,37 @@ from workloads import (
     verify,
 )
 
+ISOLATION = [
+    "/usr/bin/bwrap",
+    "--unshare-all",
+    "--unshare-user",
+    "--unshare-cgroup",
+    "--disable-userns",
+    "--ro-bind",
+    "/",
+    "/",
+    "--dev",
+    "/dev",
+    "--proc",
+    "/proc",
+    "--tmpfs",
+    "/run",
+    "--tmpfs",
+    "/sys",
+    "--tmpfs",
+    "/tmp",
+    "--bind",
+    ".",
+    "/mnt",
+    "--chdir",
+    "/mnt",
+    "--setenv",
+    "TMPDIR",
+    "/tmp",
+    "--new-session",
+    "--die-with-parent",
+]
+
 
 def validate_jvm(jvm, *, graal):
     vendor = jvm.get("vendor")
@@ -141,6 +172,7 @@ def invoke(
     *,
     native_plugin=False,
     accounting=None,
+    verify_output=False,
 ):
     with tempfile.TemporaryDirectory(dir=WORK) as tmp:
         cwd = Path(tmp)
@@ -148,7 +180,9 @@ def invoke(
         for name, data in inputs.items():
             (cwd / "model" / name).write_bytes(data)
         if native_plugin:
-            settings = native_settings(cwd, settings, case, reference is None)
+            settings = native_settings(
+                cwd, settings, case, verify_output or reference is None
+            )
         (cwd / "smithy-build.json").write_text(json.dumps(settings))
         # --quiet configures the official CLI, but not the JVM started by Rust.
         # Give every Java launcher the same log level and startup diagnostic.
@@ -164,14 +198,28 @@ def invoke(
             env["PATH"] = str(cwd / "empty-path")
             env.pop("JAVA_HOME", None)
         options = {} if accounting is None else {"accounting": accounting}
+        isolated = command[: len(ISOLATION)] == ISOLATION
+        if isolated:
+            options.update(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         wall_ns, peak = measure(command, cwd, parent, env=env, **options)
+        directory = cwd / "out/source" / case
         files = artifacts(cwd / "out", case, stdin_digest)
         if accounting is not None:
             accounting.update(output_identity(files))
-        if reference is None:
-            verify(case, files, cwd / "out/source" / case, len(inputs))
-        else:
+        if reference is not None:
             compare(reference, files)
+        if reference is None or verify_output:
+            if isolated:
+                # Compilers must see only checked bytes, without adjacent target files.
+                with tempfile.TemporaryDirectory(dir=WORK) as checked:
+                    clean = Path(checked) / "out/source" / case
+                    for name, data in files.items():
+                        path = clean / name
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(data)
+                    verify(case, files, clean, len(inputs))
+            else:
+                verify(case, files, directory, len(inputs))
         return files, {"wall_ns": wall_ns, "peak_bytes": peak}
 
 
@@ -218,19 +266,22 @@ def preflight(
             native_plugin = host == NATIVE_PLUGIN_HOST
             if native_plugin and model_digest is None:
                 raise ValueError("Run the model control before native Smithplates")
+            isolated = cmd[: len(ISOLATION)] == ISOLATION
             files, _ = invoke(
                 cmd,
                 settings,
                 inputs,
                 case,
                 parent,
+                reference if isolated else None,
                 stdin_digest=model_digest if native_plugin else stdin_digest,
                 native_plugin=native_plugin,
                 accounting=accounting,
+                verify_output=isolated,
             )
             if reference is None:
                 reference = files
-            else:
+            elif not isolated:
                 compare(reference, files)
         except Exception as error:
             if failure_record is not None:
@@ -330,6 +381,34 @@ def arguments(parser):
     parser.add_argument(
         "--suite", choices=("standard", "smithplates"), default="standard"
     )
+    parser.add_argument(
+        "--isolate",
+        action="store_true",
+        help="Use bubblewrap inside the credential-free guest; exposes guest files and environment",
+    )
+
+
+def cli_version(cli, *, isolate):
+    if isolate:
+        with (
+            tempfile.TemporaryDirectory(dir=WORK) as cwd,
+            tempfile.TemporaryFile() as output,
+        ):
+            subprocess.run(
+                [*ISOLATION, "--", cli, "--version"],
+                cwd=cwd,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.DEVNULL,
+                check=True,
+                timeout=30,
+            )
+            output.seek(0)
+            version = output.read(129)
+            if len(version) > 128:
+                raise ValueError("Oversized CLI version")
+            return version.decode("ascii").strip()
+    return subprocess.check_output([cli, "--version"], text=True, timeout=30).strip()
 
 
 def prepare(args):
@@ -359,9 +438,7 @@ def prepare(args):
         "java_logging": "SEVERE",
         "native_image": identity(image),
         "bridge": bridge,
-        "rust_cli": subprocess.check_output(
-            [rust_cli, "--version"], text=True, timeout=30
-        ).strip(),
+        "rust_cli": cli_version(rust_cli, isolate=args.isolate),
         "jvms": identities,
         "smithy": paths["smithy-cli"].name,
         "digests": {p.name: checksum(p) for p in pins},
@@ -390,6 +467,8 @@ def prepare(args):
                 bridge_classes,
                 native_plugin=args.smithplates_run,
             )
+            if args.isolate:
+                hosts = {host: [*ISOLATION, "--", *cmd] for host, cmd in hosts.items()}
             builds.append((size, case, inputs, hosts, expected[size][case]))
     return report, paths, builds
 

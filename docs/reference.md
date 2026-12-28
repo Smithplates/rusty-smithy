@@ -1,0 +1,390 @@
+# CLI and build configuration reference
+
+Applies to `c21ad01f`. See [Install from source](../README.md#install-from-source),
+[Build your first model](../README.md#build-your-first-model) and the
+[plugin guide](plugins.md).
+
+The CLI uses the system allocator by default. For large projects, append
+`--features mimalloc` to the installation command to try mimalloc v2.
+It requires a C compiler and can trade higher peak memory for shorter builds.
+
+## Commands
+
+| Usage | Behavior |
+| --- | --- |
+| `rusty-smithy validate [OPTIONS] [SOURCES]...` | Load and check the configuration, then assemble and validate sources and shared imports. Skips projection imports, transforms and plugins. |
+| `rusty-smithy build [OPTIONS] [SOURCES]...` | Validate the base model, then build the selected concrete projections serially. |
+
+**Build only trusted projects.** Commands and providers execute with your
+privileges. Java discovery can run code before plugin selection.
+
+Use `-h` or `--help` at the top level or after a command. Use
+`rusty-smithy --version` (`-V`) for the installed version.
+
+| Both commands | Meaning |
+| --- | --- |
+| `-c, --config FILE` | Repeat to merge files in order. With no flag, load `smithy-build.json` in the invocation directory. Explicit files replace that default list. |
+| `[SOURCES]...` | Append files or directories to configured sources. A config file is still required. |
+| `--quiet` | Hide CLI warnings on success and set Java provider logging to `SEVERE`. |
+| `--logging LEVEL` | Set the Java Util Logging (JUL) threshold. Native diagnostics are unchanged. |
+
+| `build` only | Meaning |
+| --- | --- |
+| `--projection NAME` | Select one concrete projection. Defaults to all concrete projections. |
+| `--plugin ARTIFACT` | Run only plugins with this output name across the selected projections. For `run::client`, use `--plugin client`. |
+| `-o, --output DIR` | Override `outputDirectory`. Defaults to `build/smithy` if neither is set. |
+| `--classpath PATHS` | Discover Java SPI providers and enable Java projection validation. |
+| `--bridge-classes DIR` | Load a precompiled `SmithyBridge.class` from a trusted directory. Requires `--classpath`. |
+| `--resolve-maven` | Resolve configured Maven dependencies as imports and add them to the provider classpath. Requires `--classpath`. The CLI cannot resolve GitHub releases. |
+
+### Diagnostics
+
+`--quiet` and `--logging` can precede or follow the command. The last of
+these flags sets the Java threshold. On success, the CLI prints warnings
+to stderr by default. `--quiet` suppresses them even if `--logging FINE`
+follows it. On failure, the CLI prints errors to stderr and exits nonzero.
+Failed validation can include warnings alongside errors even with `--quiet`.
+
+The CLI defaults to `WARNING` unless the JVM has an explicit JUL config
+file, config class or log manager. Levels are `OFF`, `SEVERE`, `WARNING`,
+`INFO`, `CONFIG`, `FINE`, `FINER`, `FINEST`, `ALL` or a signed 32-bit
+integer. `OFF` disables root JUL output. These controls affect the root
+logger and its handlers; direct output and other logging frameworks can
+still emit messages. Java provider stdout goes to stderr. See
+[JVM logging](../crates/rusty-smithy-build-jvm/README.md#logging).
+
+## Configuration and paths
+
+Each [smithy-build.json](https://smithy.io/2.0/guides/smithy-build-json.html)
+file requires a string `version`. The build format version (`"1.0"` in
+the examples) is independent of the Smithy IDL version.
+
+| Key | Default and merge rule |
+| --- | --- |
+| `version` | Required in each file. Last value wins. |
+| `sources`, `imports` | Empty lists. Append paths in file order. |
+| `outputDirectory` | Last supplied directory wins. An empty string is invalid. |
+| `ignoreMissingPlugins` | `false`. Last supplied boolean wins. |
+| `projections` | Replace the entire definition by projection name. Add `source` if absent. |
+| `plugins` | Replace the entire settings object by full plugin ID. See [precedence](#plugin-precedence-and-selection). |
+| `maven.dependencies`, `maven.repositories` | Append coordinate strings and repository objects respectively. Resolution requires explicit opt-in. |
+| `github.dependencies`, `github.repositories` | Exact release coordinates and catalog selection. [The CLI rejects nonempty dependency lists](#dependency-requests). |
+
+Relative `sources` and `imports`, including projection imports, start at
+the directory of the file declaring them. Relative `--config` paths,
+positional sources, `outputDirectory` and `--output` start at the directory
+where you invoke the CLI.
+
+**Illustrative merge:** `rusty-smithy build -c a/base.json -c b/public.json extra`
+with `"sources":["model"]` in both files reads `a/model`, `b/model`, then
+`extra`. If `b/public.json` sets `"outputDirectory":"out"`, output goes
+to `out/` alongside `a/` and `b/`.
+
+The [config reader](../crates/rusty-smithy-build-config/src/json.rs)
+accepts `//` line comments. It expands `${NAME}` in keys and string values
+from the environment. Missing variables fail loading. `${SMITHY_ROOT_DIR}`
+means the invocation directory. Write `"\\${NAME}"` in JSON for a literal
+`${NAME}`. Separate adjacent substitutions: in `${A}${B}` the second
+expression stays literal.
+
+## Dependency requests
+
+Group dependencies and repositories under their provider in `smithy-build.json`.
+`maven` follows Java Smithy. `github` is a Rust extension for declaring exact
+release tags and selecting trusted catalogs. This example is for configuration
+inspection with `BuildConfig::load_with_requests`:
+
+```json
+{
+  "version": "1.0",
+  "maven": { "dependencies": ["example:model:1.0"] },
+  "github": {
+    "dependencies": ["owner/repo:v1.2.3", "team/generator:rust-v0.1.0"],
+    "repositories": [{ "id": "team", "repository": "team/catalog", "ref": "db" }]
+  }
+}
+```
+
+The [loader](../crates/rusty-smithy-build-config/src/lib.rs) returns the
+merged configuration and both requests without contacting either provider.
+Embedders must handle every dependency and obtain authorization before
+downloading or running code. `BuildConfig::load`, `load_many`,
+`load_with_resolver` and the CLI commands `validate` and `build` reject
+GitHub dependencies before Maven resolution or JVM startup.
+
+### Maven
+
+For `validate` or an offline native build, use local `imports`. With nonempty
+`maven.dependencies`, remove any GitHub dependencies and run
+`rusty-smithy build --classpath "$smithy_cli_cp" --resolve-maven` with the
+[required Java dependencies](plugins.md#resolve-maven-dependencies-explicitly).
+Resolution runs once after merging. The returned JARs become shared imports
+and can load executable providers. `--classpath` alone enables discovery
+without Maven resolution.
+
+### GitHub
+
+- `github.dependencies` appends in file order. Omitted and empty lists add
+  nothing. Repository names are case-insensitive. Repeating a coordinate keeps
+  its first spelling and position. Different tags for one repository conflict,
+  including case-only differences.
+- Use `owner/repo:tag`. Owners accept up to 39 ASCII letters and digits
+  separated by single hyphens. Repository names allow up to 100 ASCII letters,
+  digits, dots, underscores and hyphens. Omit the `.git` clone suffix.
+  Neither the owner nor the repository name before its first dot can be
+  `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9` or `LPT1`–`LPT9`, in any case.
+  This also applies to registry repositories.
+- Tags must match `[A-Za-z0-9][A-Za-z0-9._+-]*` within 255 bytes. URLs,
+  `latest`, ranges, `..`, trailing dots and `.lock` suffixes are rejected.
+  For example, `1.3+` and `rust-vX` are ranges; `1.2.3+build.x` and
+  `x-v1.2.3` are exact tags. Unknown GitHub and registry fields are errors.
+  Each file may contain only one `github` key. Keys inside it must also be
+  unique, including after environment expansion.
+- Omitting `github.repositories` everywhere selects the [default catalog](#github-catalogs).
+  Explicit lists replace that default and append in file order. `[]`
+  contributes no registries; by itself it disables registry queries.
+  Loading the configuration alone makes no network requests.
+- Each registry needs an `id` and `repository`. IDs start with an ASCII
+  letter or digit and may also contain `.`, `_` and `-`. The case-sensitive
+  `ref` defaults to `db`. Refs allow slash-separated components using the
+  same character and Git naming rules as tags, up to 255 bytes total.
+  Identical entries coalesce. Reusing an ID with different casing,
+  repository or ref fails.
+
+In [rusty_smithy_build_config](../crates/rusty-smithy-build-config/src/github.rs),
+parse `owner/repo:tag` with `str::parse::<GitHubDependency>()`. Use
+`validate_github_coordinate(repository, tag)` for separate fields and
+`is_github_repository(repository)` for a catalog.
+
+### GitHub catalogs
+
+In Rust, pass the merged `requests.github` to
+[`Catalog::online`](../crates/rusty-smithy-build-github/README.md#browse-a-registry)
+with a GitHub transport. The stock CLI has no catalog command. The default
+registry is `default` (`Jacoby6000/rusty-smithy-plugin-registry`, branch `db`).
+Bare names select branches. Use `refs/heads/...`, `refs/tags/...` or a full
+40-digit commit SHA for an explicit selection.
+
+Each registry's indexes and package records come from one immutable commit.
+`snapshots()` lists releases, including withdrawals. Use `package()` to read
+the full history. If registries claim the same repository name or numeric ID,
+select one by its case-sensitive registry ID. Check the configured registry
+and commit before trusting a record. Browsing fetches metadata only and
+grants no permission to run code.
+
+On Linux, [CatalogCache](../crates/rusty-smithy-build-github/README.md#offline-replay-on-linux)
+can refresh the indexes, replay the latest cached snapshots with `offline`
+or reopen a specific source with `pinned`. Only requested package histories
+are cached. Keep private receipts outside the project. A project lock alone
+cannot establish provenance. Check the latest known withdrawals before using
+an older pin; offline data may be stale.
+
+### GitHub release verification and offline replay
+
+These are separate Rust APIs. Neither CLI command reads `rusty-smithy.lock`
+or uses the dependency cache to satisfy GitHub dependencies.
+
+1. Read the full package record from a trusted registry commit and select
+   the exact reviewed tag. Keep the registry source and commit with the pin.
+   [rusty-smithy-build-github](../crates/rusty-smithy-build-github/README.md#verify-a-release)
+   accepts a release request with the host target triple, declared
+   prerequisites and trust decision. Use `ReleaseTrust::UnregisteredExplicit` only with
+   explicit consent to trust the publisher for that coordinate. Never fall
+   back to it on a registry error.
+2. `resolve` verifies one release and returns a pin and the original
+   manifest, models and host executables. Resolve every declared prerequisite
+   separately, then [check the release set](#check-the-release-set).
+   The resolver does not install or execute files.
+3. To support offline use, store validated pins in the project lock and
+   verified bytes in a private user cache outside the checkout. The
+   [dependency cache](../crates/rusty-smithy-dependency-cache/README.md)
+   requires Linux, procfs, advisory locks and atomic rename. Keep credentials
+   and execution consent out of the lock.
+4. For executable builds, check the lock against project inputs. Use
+   `ReleasePin::required_assets` for the exact host target. Give `ReleasePin::replay` the
+   request and the exact original files keyed by filename, including
+   `rusty-smithy.json`. Replay rechecks the files and trust policy without
+   contacting GitHub. It cannot detect later withdrawals. Check the full
+   set again after replay. Obtain separate permission before executing
+   any plugin. A Rust host can then
+   [register a verified local executable](plugins.md#register-a-local-executable).
+
+### Check the release set
+
+After independently verifying every declared release, a Rust host must call
+[`validate_release_set`](../crates/rusty-smithy-build-github/src/release_set.rs)
+once with all pins across all registries. For a collection of `VerifiedRelease`
+values, use `validate_release_set(releases.iter().map(|r| &r.pin))?;`.
+Stop on error before using the releases.
+
+The check rejects duplicate repository names (ignoring ASCII case), repeated
+repository, release or asset IDs, missing prerequisites, mismatched tags and
+dependency cycles. It preserves declaration order. The host remains responsible
+for fetching prerequisites, checking [trust and withdrawals](../crates/rusty-smithy-build-github/README.md#trust)
+and obtaining execution consent.
+
+### Validate cached models
+
+For offline validation in a Linux Rust host, follow the
+[model-only import example](../crates/rusty-smithy-build-github/README.md#validate-cached-models-without-executables).
+Check the project lock, trusted registry snapshot, latest known withdrawals
+and [complete set of pins](#check-the-release-set), including packages with
+no models. `ReleasePin::required_models` selects model files
+without requiring an executable for the current host. It returns file
+metadata and does not open the cache.
+
+Verify the original manifest with `validate_metadata` even when the model
+list is empty. Materialize each verified model with execution disabled and
+keep the guards alive while loading their paths as imports. The stock
+`rusty-smithy validate` command still requires local inputs and rejects
+GitHub dependencies.
+
+## Input discovery
+
+- The [loader](../crates/rusty-smithy-build/src/loader.rs) visits sources
+  before imports. It resolves explicit roots, walks directories recursively
+  in sorted depth-first order and skips symlinks within them. Repeated
+  paths count once. Conflicting relative source output paths fail assembly.
+- Recognized extensions are `.smithy` (IDL), `.json` (Smithy JSON AST)
+  and `.jar`. An unsupported explicit file produces a warning. Other files
+  encountered during traversal are skipped. Keep unrelated JSON, including
+  the build config, outside model directories.
+- The loader skips the existing output tree during traversal. An explicit
+  input root at or beneath that output directory is an error.
+- JARs contribute only `.smithy` and `.json` resources listed relative to
+  `META-INF/smithy/` in `META-INF/smithy/manifest`. A source JAR needs the
+  manifest; imports without one are skipped. Limits: 1 MiB per manifest,
+  64 MiB per model and 128 MiB of models per archive. Nested JARs and
+  empty JSON member `apply` entries are unsupported.
+
+## Projections and transforms
+
+`source` keeps the untransformed model and rejects transforms. Each
+concrete projection starts from the base inputs plus its own `imports`.
+The builder runs `transforms` in array order on the JSON AST, validates
+the result and invokes plugins. Source locations and original literal
+syntax do not survive the AST round trip.
+
+An `abstract: true` projection supplies reusable transforms. It cannot
+declare nonempty imports or plugins, emit artifacts or be selected alone.
+`apply` expands another projection's transforms in place, without its
+imports or plugins. Targets can be abstract or concrete. Order and
+repetitions matter. The [planner](../crates/rusty-smithy-build-config/src/plan.rs)
+checks references and cycles after merging. Expansion is limited to
+100,000 traversal steps.
+
+**Illustrative config:** `public` removes shapes marked `@internal` and
+writes the result to `build/smithy/public/client/model.json`. Select it
+with `rusty-smithy build --projection public --plugin client`.
+
+```json
+{
+  "version": "1.0",
+  "sources": ["model"],
+  "projections": {
+    "strip": {
+      "abstract": true,
+      "transforms": [
+        {"name": "excludeShapesByTrait", "args": {"traits": ["internal"]}}
+      ]
+    },
+    "public": {
+      "transforms": [{"name": "apply", "args": {"projections": ["strip"]}}],
+      "plugins": {"model::client": {}}
+    }
+  }
+}
+```
+
+Each transform requires a `name`. `args` defaults to `{}`. The loader
+wraps legacy arrays as `{"__args":[...]}`; `apply` also accepts this form.
+The [native transforms](../crates/rusty-smithy-build-transforms/src/lib.rs)
+include:
+
+| Purpose | Names |
+| --- | --- |
+| Select shapes | `includeNamespaces`, `includeServices`, `includeClosures`, `includeShapesBySelector`, `excludeShapesBySelector`, `includeShapesByTag`, `excludeShapesByTag`, `excludeShapesByTrait` |
+| Filter traits and tags | `includeTraits`, `excludeTraits`, `includeTraitsByTag`, `excludeTraitsByTag`, `includeTags`, `excludeTags`, `removeTraitDefinitions` |
+| Filter metadata and diagnostics | `includeMetadata`, `excludeMetadata`, `filterSuppressions` |
+| Prune shapes | `removeUnusedShapes`, `removeDeprecatedShapes` |
+| Rewrite the model | `renameShapes`, `flattenNamespaces`, `flattenClosureNamespaces`, `flattenAndRemoveMixins`, `changeTypes`, `changeStringEnumsToEnumShapes`, `makeIdempotencyTokensClientOptional` |
+
+Closure metadata (`shapeClosures`) supports `includeNamespaces`,
+`includeBySelector` and `rename`. `filterSuppressions` with `removeUnused`
+set to `true` needs original Java validation events via `--classpath`.
+
+## Plugin precedence and selection
+
+Projection, transform, plugin and artifact names match
+`[A-Za-z0-9][A-Za-z0-9_.-]*`. Plugin IDs take the form `name` or
+`name::artifact`. Settings must be objects. The artifact defaults to the
+provider name. `run` requires an explicit alias.
+
+1. After merging files, the loader sets global `model`, `build-info` and
+   `sources` to `{}`, replacing even explicit settings for those exact IDs.
+2. Each concrete projection inherits global plugins. Local settings
+   replace whole objects by full ID. To include prelude shapes, set
+   `model` locally or add a separate global `model::full` alias with
+   `{"includePreludeShapes":true}`.
+3. The [registry](../crates/rusty-smithy-build/src/registry.rs) checks
+   artifact uniqueness within each projection. `model::sources` collides
+   with the default `sources`. Unknown plugins fail unless
+   `ignoreMissingPlugins` is `true`, which skips them with a warning.
+4. Provider `before` and `after` constraints refer to full IDs. The
+   builder resolves ordering and checks for cycles before filtering by
+   artifact. `--plugin` leaves projection imports and transforms active.
+   No matching concrete projection or no matching artifact across the
+   selected projections is an error.
+
+The [local executable adapter](../crates/rusty-smithy-build-executable/README.md#publication-and-trust)
+also requires portable projection and artifact names. Executable artifacts
+cannot use `shared` in any ASCII case. Selected sibling names that differ
+only in ASCII case or trailing dots conflict if either side uses the adapter.
+The stock CLI's built-in `run` plugin keeps its existing naming rules.
+
+## Output layout
+
+Paths below are relative to `<output>/<projection>/` and assume unaliased
+defaults. An alias replaces the artifact directory name.
+
+| Plugin ID | Files and contents |
+| --- | --- |
+| `model` | `model/model.json`: projected AST including imports. `includePreludeShapes` defaults to `false`. |
+| `build-info` | `build-info/smithy-build-info.json`: projection settings, metadata, shape and trait IDs, validation events. |
+| `sources` | `sources/manifest` plus original source files on `source`; on other projections, the manifest and `sources/model.json` with source and newly created shapes and metadata. Import files are never copied. |
+| `nullabilityReport` (opt in) | `nullabilityReport/nullability-report.json`: member nullability for source shapes. |
+| `run::client` (opt in) | `client/`: working directory for the command. The command writes its own files. |
+
+## Failure and compatibility notes
+
+- A base model error stops the build. Parsing or composition errors during
+  projection stop that projection. A decoded projection with a semantic
+  error skips valid-only plugins but can still produce `build-info`. Rust
+  reports the first projected validation error. A failed build can leave
+  artifacts on disk. See [model semantics](semantics.md).
+- Shape filters check inherited traits before pruning mixins. Removing a
+  required list or map target also removes the dependent collection. The
+  [Java reference at `4a9450b`](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-build)
+  can leave a dangling target.
+- Rust's `flattenAndRemoveMixins` requires a valid intermediate model.
+  Java `4a9450b` can flatten between removing a union's sole member target
+  and removing the union. In Rust, flatten before or after both exclusions.
+- The [live comparison](../crates/rusty-smithy-cli/tests/build.rs) covers
+  all five standard plugins. With a compatible JDK, set `SMITHY_BUILD_JAVA_CP`
+  to the absolute classpath including Smithy Build and model resources.
+  Illustrative workspace command:
+  `cargo test -p rusty-smithy-cli compare_all_builtin -- --ignored`.
+
+## Build crates
+
+| Crate | Responsibility |
+| --- | --- |
+| [rusty-smithy-cli](../crates/rusty-smithy-cli/src/main.rs) | Commands, flags and diagnostics |
+| [rusty-smithy-build-config](../crates/rusty-smithy-build-config/src/lib.rs) | Config parsing, path resolution and projection planning |
+| [rusty-smithy-build-transforms](../crates/rusty-smithy-build-transforms/src/lib.rs) | Native transforms |
+| [rusty-smithy-build](../crates/rusty-smithy-build/src/lib.rs) | Discovery, `SmithyBuild`, plugin contexts, manifests and standard plugins |
+| [rusty-smithy-build-executable](../crates/rusty-smithy-build-executable/README.md) | Opt-in local `smithy-run-v1` providers |
+| [rusty-smithy-build-github](../crates/rusty-smithy-build-github/README.md) | Registry snapshots, exact release verification and offline replay |
+| [rusty-smithy-dependency-cache](../crates/rusty-smithy-dependency-cache/README.md) | Project locks and verified file storage on Linux |
+| [rusty-smithy-smithplates](../crates/rusty-smithy-smithplates/README.md) | Opt-in native Smithplates generator |
+| [rusty-smithy-build-jvm](../crates/rusty-smithy-build-jvm/README.md) | Opt-in Java SPI providers and Maven resolution |
