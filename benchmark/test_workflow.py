@@ -124,7 +124,9 @@ class WorkflowTests(unittest.TestCase):
             redirect_stdout(output),
         ):
             workflow.measure(10, 1, "push", self.run.ref, self.run.target_sha, "", "")
-            outputs = dict(line.split("=", 1) for line in output.getvalue().splitlines())
+            outputs = dict(
+                line.split("=", 1) for line in output.getvalue().splitlines()
+            )
             template = (HERE / "benchmark.yml").read_text()
             measure, _, publish = template.partition("\n  publish:\n")
             for name in ("attempt", "digest"):
