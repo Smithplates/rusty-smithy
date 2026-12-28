@@ -510,6 +510,11 @@ fn repeated_config_flags_merge_registries_in_file_order() {
 
 #[test_case(&["info", "missing/source"], "missing/source"; "missing package")]
 #[test_case(&["list", "--registry", "Default"], "registry"; "registry IDs are case-sensitive")]
+#[test_case(
+    &["info", "example/tools", "--registry", "Default"],
+    "unknown registry ID";
+    "unknown history registry"
+)]
 fn invalid_discovery_exits_one(args: &[&str], diagnostic: &str) {
     let fixture = Fixture::new();
     fixture.warm(&[DEFAULT], &[]);

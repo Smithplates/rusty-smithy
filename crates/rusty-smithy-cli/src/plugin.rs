@@ -2,7 +2,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
-use rusty_smithy_build_github::catalog::{Catalog, PackageRecord, SearchRelease, Snapshot, Source};
+use rusty_smithy_build_github::catalog::{Catalog, PackageRecord, SearchRelease, Source};
 use rusty_smithy_build_github::{Metadata, ReleasePin, ReviewedRelease, Status, Transport};
 use serde::Serialize;
 use unicase::UniCase;
@@ -103,54 +103,57 @@ impl Discovery {
     }
 
     fn write(&self, catalog: &Catalog<'_>, out: &mut impl Write) -> Result<(), String> {
-        let registry = self.registry.as_deref();
-        let snapshots: Vec<_> = catalog
-            .snapshots()
-            .iter()
-            .filter(|snapshot| registry.is_none_or(|id| id == snapshot.source.id))
-            .collect();
-        let header = Header {
-            offline: catalog.is_offline(),
-            cli_version: CLI_VERSION,
-            platform: self.platform.as_deref(),
-            registries: snapshots.iter().map(|snapshot| &snapshot.source).collect(),
-        };
-        if registry.is_some() && header.registries.is_empty() {
-            return Err("unknown registry ID".into());
-        }
         match &self.command {
-            Command::List(filters) => self.write_index(&snapshots, header, None, filters, out),
+            Command::List(filters) => self.write_index(catalog, None, filters, out),
             Command::Search { query, filters } => {
-                self.write_index(&snapshots, header, Some(query), filters, out)
+                self.write_index(catalog, Some(query), filters, out)
             }
             Command::Info { repository } | Command::Versions { repository } => {
                 let record = catalog
-                    .package(repository, registry)?
+                    .package(repository, self.registry.as_deref())?
                     .ok_or_else(|| format!("package {repository} not found"))?;
-                let header = Header {
-                    registries: vec![&record.source],
-                    ..header
-                };
+                let header = self.header(catalog, vec![&record.source]);
                 let report = History::new(header, &record);
                 if self.json {
                     write_json(out, &report)
                 } else {
                     report.write_text(out, matches!(self.command, Command::Info { .. }))
                 }
+                .map_err(|e| e.to_string())
             }
+        }?;
+        out.flush().map_err(|e| e.to_string())
+    }
+
+    fn header<'a>(&'a self, catalog: &Catalog<'_>, registries: Vec<&'a Source>) -> Header<'a> {
+        Header {
+            offline: catalog.is_offline(),
+            cli_version: CLI_VERSION,
+            platform: self.platform.as_deref(),
+            registries,
         }
-        .and_then(|()| out.flush())
-        .map_err(|e| e.to_string())
     }
 
     fn write_index(
         &self,
-        snapshots: &[&Snapshot],
-        header: Header<'_>,
+        catalog: &Catalog<'_>,
         query: Option<&str>,
         filters: &Filters,
         out: &mut impl Write,
-    ) -> io::Result<()> {
+    ) -> Result<(), String> {
+        let registry = self.registry.as_deref();
+        let snapshots: Vec<_> = catalog
+            .snapshots()
+            .iter()
+            .filter(|snapshot| registry.is_none_or(|id| id == snapshot.source.id))
+            .collect();
+        if registry.is_some() && snapshots.is_empty() {
+            return Err("unknown registry ID".into());
+        }
+        let header = self.header(
+            catalog,
+            snapshots.iter().map(|snapshot| &snapshot.source).collect(),
+        );
         let terms: Vec<_> = query
             .into_iter()
             .chain(filters.keyword.as_deref())
@@ -196,6 +199,7 @@ impl Discovery {
         } else {
             report.write_text(out)
         }
+        .map_err(|e| e.to_string())
     }
 }
 
