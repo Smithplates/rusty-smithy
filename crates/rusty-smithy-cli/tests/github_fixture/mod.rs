@@ -135,13 +135,18 @@ fn search_index(rows: &[Value]) -> Vec<u8> {
     serde_json::to_vec(&json!({"schemaVersion":1,"releases":rows})).unwrap()
 }
 
-fn seed_catalog(cache: &Path, metadata: &[u8], library: Option<&[u8]>) -> Digest {
+fn seed_catalog(
+    cache: &Path,
+    metadata: &[u8],
+    library: Option<&[u8]>,
+    executable: (&str, &[u8]),
+) -> Digest {
     let tools = package(
         PUBLISHER,
         100,
         metadata,
         &[
-            asset(PUBLISHER, "report-linux", 301, EXECUTABLE),
+            asset(PUBLISHER, executable.0, 301, executable.1),
             asset(PUBLISHER, "traits.smithy", 302, RELEASE_MODEL),
         ],
     );
@@ -200,6 +205,18 @@ impl Project {
     }
 
     pub(super) fn with_publishers(provider_names: &[&str], include_library: bool) -> Self {
+        Self::with_executable(
+            provider_names,
+            include_library,
+            ("report-linux", EXECUTABLE),
+        )
+    }
+
+    pub(super) fn with_executable(
+        provider_names: &[&str],
+        include_library: bool,
+        executable: (&str, &[u8]),
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("project");
         let cache = directory.path().join("private");
@@ -229,7 +246,7 @@ impl Project {
             .map(|name| {
                 json!({
                     "name":name,"protocol":"smithy-run-v1","args":["{settings}","{output}"],
-                    "targets":{HOST:{"asset":"report-linux","sha256":blob(EXECUTABLE).sha256.to_string()}}
+                    "targets":{HOST:{"asset":executable.0,"sha256":blob(executable.1).sha256.to_string()}}
                 })
             })
             .collect();
@@ -248,7 +265,7 @@ impl Project {
             }))
             .unwrap()
         });
-        let reviewed_record = seed_catalog(&cache, &metadata, library.as_deref());
+        let reviewed_record = seed_catalog(&cache, &metadata, library.as_deref(), executable);
         let project = Self {
             directory,
             root,
@@ -258,7 +275,7 @@ impl Project {
             reviewed_record,
         };
         project.save();
-        for raw in [project.metadata.as_slice(), EXECUTABLE, RELEASE_MODEL] {
+        for raw in [project.metadata.as_slice(), executable.1, RELEASE_MODEL] {
             project.seed_blob(raw);
         }
         if let Some(library) = library {

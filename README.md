@@ -400,7 +400,8 @@ rusty-smithy build --trust-registry default --locked --offline --approve-plan "$
    release pins. It grants consent for the invocation, without pinning edits
    to model files, templates, local commands or JVM libraries.
 4. `build` requires the matching digest and locked evidence for GitHub
-   dependencies. It verifies every selected release before starting providers.
+   dependencies. `build --locked` requires approval even for an empty lock.
+   The CLI verifies every selected release before starting providers.
    Online builds refresh registry policy and can fill missing pinned payloads.
    Offline builds see only withdrawals known to the local cache. A cold cache
    can hydrate a lock from the current catalog commit; if that ref moved,

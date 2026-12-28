@@ -82,13 +82,22 @@ struct Inputs<'a> {
     warnings: Vec<String>,
 }
 
+pub(super) fn canonical_output(output: &Path) -> Result<Option<PathBuf>, String> {
+    match output.canonicalize() {
+        Ok(path) => Ok(Some(path)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", output.display())),
+    }
+}
+
 pub(crate) fn load(
     sources: &[PathBuf],
     imports: &[PathBuf],
     output: &Path,
+    excluded: &BTreeSet<PathBuf>,
 ) -> Result<Loaded, String> {
     let mut inputs = Inputs::default();
-    let source_count = inputs.collect(sources, imports, output)?;
+    let source_count = inputs.collect(sources, imports, output, excluded)?;
     inputs.assemble(source_count)
 }
 
@@ -97,6 +106,7 @@ pub(super) fn refresh<'a>(
     sources: &[PathBuf],
     imports: &[PathBuf],
     output: &Path,
+    excluded: &BTreeSet<PathBuf>,
 ) -> Result<&'a Loaded, String> {
     let unchanged = |previous: &Cached| {
         let mut probe = Inputs {
@@ -107,7 +117,7 @@ pub(super) fn refresh<'a>(
             },
             ..Inputs::default()
         };
-        probe.collect(sources, imports, output).is_ok()
+        probe.collect(sources, imports, output, excluded).is_ok()
             && matches!(probe.mode, Mode::Probe { next, .. } if next == previous.files.len())
             && probe.warnings == previous.loaded.warnings[..previous.discovery_warnings]
     };
@@ -118,7 +128,7 @@ pub(super) fn refresh<'a>(
             mode: Mode::Record,
             ..Inputs::default()
         };
-        let source_count = inputs.collect(sources, imports, output)?;
+        let source_count = inputs.collect(sources, imports, output, excluded)?;
         let mut cached = Cached {
             files: std::mem::take(&mut inputs.files),
             discovery_warnings: inputs.warnings.len(),
@@ -145,18 +155,15 @@ impl Inputs<'_> {
         sources: &[PathBuf],
         imports: &[PathBuf],
         output: &Path,
+        excluded: &BTreeSet<PathBuf>,
     ) -> Result<usize, String> {
-        let output = match output.canonicalize() {
-            Ok(path) => Some(path),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(format!("{}: {error}", output.display())),
-        };
+        let output = canonical_output(output)?;
         for root in sources {
-            self.discover(root, output.as_deref(), true)?;
+            self.discover(root, output.as_deref(), excluded, true)?;
         }
         let source_count = self.documents.len();
         for root in imports {
-            self.discover(root, output.as_deref(), false)?;
+            self.discover(root, output.as_deref(), excluded, false)?;
         }
         Ok(source_count)
     }
@@ -209,6 +216,7 @@ impl Inputs<'_> {
         &mut self,
         root: &Path,
         output: Option<&Path>,
+        excluded: &BTreeSet<PathBuf>,
         is_source: bool,
     ) -> Result<(), String> {
         // Resolve explicit roots, but never follow symlinks inside a directory.
@@ -223,7 +231,7 @@ impl Inputs<'_> {
         }
         let mut pending = vec![base.clone()];
         while let Some(path) = pending.pop() {
-            if output.is_some_and(|out| path.starts_with(out)) {
+            if output.is_some_and(|out| path.starts_with(out)) || excluded.contains(&path) {
                 continue;
             }
             let metadata = path

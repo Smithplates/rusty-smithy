@@ -89,10 +89,22 @@ impl Cache {
     /// # Errors
     /// Rejects symlinks, foreign ownership, modes other than 0700 and I/O errors.
     pub fn new(root: impl AsRef<Path>) -> io::Result<Self> {
+        Self::from_root(root.as_ref(), true)
+    }
+
+    /// Open an existing dedicated cache root without creating directories.
+    ///
+    /// # Errors
+    /// Rejects missing or insecure paths and I/O errors.
+    pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
+        Self::from_root(root.as_ref(), false)
+    }
+
+    fn from_root(root: &Path, create: bool) -> io::Result<Self> {
         let cache = Self {
             root: std::path::absolute(root)?,
         };
-        drop(cache.open_root(true)?);
+        drop(cache.open_root(create)?);
         Ok(cache)
     }
 
@@ -126,12 +138,20 @@ impl Cache {
         publish(&dir, staged, &path)
     }
 
-    fn copy_object(&self, blob: Blob, output: &mut File) -> io::Result<()> {
+    fn copy_object(&self, blob: Blob, output: impl Write) -> io::Result<()> {
         let dir = self.open_root(false)?;
         dir.lock_shared()?;
         let _lock = UnlockOnDrop(&dir);
         let file = object(&anchored(&dir).join(blob.sha256.to_string()))?;
         copy_verified(blob, file, output)
+    }
+
+    /// Check the object's pinned size and digest without retaining a copy.
+    ///
+    /// # Errors
+    /// Fails locally for missing, unsafe, corrupt or unreadable objects.
+    pub fn check_verified(&self, blob: Blob) -> io::Result<()> {
+        self.copy_object(blob, io::sink())
     }
 
     /// Return a rewound, anonymous snapshot independent of the mutable cache.

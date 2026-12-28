@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 
-use rusty_smithy_build::{BuildConfig, SmithyBuild};
+use rusty_smithy_build::SmithyBuild;
 use rusty_smithy_build_executable::{ExecutableInput, ExecutablePlugin};
 use rusty_smithy_build_github::ReleasePin;
 use rusty_smithy_dependency_cache::{Cache, Materialized};
@@ -18,9 +18,22 @@ pub(crate) struct ReleaseImports {
 }
 
 impl ReleaseImports {
-    /// Consume the pending providers in one checked batch, retaining the files.
+    /// Register explicit model imports and consume the pending providers, retaining the files.
     pub(crate) fn register(&mut self, build: &mut SmithyBuild) -> Result<(), String> {
-        build.try_register_plugins(std::mem::take(&mut self.plugins))
+        let staging = self
+            .models
+            .iter()
+            .chain(&self.executables)
+            .map(|copy| {
+                copy.path()
+                    .parent()
+                    .ok_or("missing release staging directory")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        build.exclude_model_directories(staging)?;
+        build.try_register_plugins(std::mem::take(&mut self.plugins))?;
+        build.add_imports(self.models.iter().map(|model| model.path().to_owned()));
+        Ok(())
     }
 
     fn prepare_plugins(&mut self, cache: &Cache, pin: &ReleasePin) -> Result<(), String> {
@@ -56,7 +69,6 @@ impl ReleaseImports {
 /// Materialize a verified lock's model imports. Only call with `models_only`
 /// set to false after approving execution.
 pub(crate) fn imports(
-    config: &mut BuildConfig,
     cache: &Cache,
     lock: &ReleaseLock,
     models_only: bool,
@@ -76,9 +88,6 @@ pub(crate) fn imports(
             imports.prepare_plugins(cache, pin)?;
         }
     }
-    config
-        .imports
-        .extend(imports.models.iter().map(|model| model.path().to_owned()));
     Ok(imports)
 }
 
@@ -105,16 +114,15 @@ fn materialize(
 mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
+    use rusty_smithy_build::BuildConfig;
     use rusty_smithy_build_github::{AssetEvidence, Metadata};
     use rusty_smithy_dependency_cache::Digest;
     use serde_json::json;
     use sha2::{Digest as _, Sha256};
 
-    use super::{
-        BuildConfig, Cache, HOST, ReleaseImports, ReleasePin, SmithyBuild, imports, materialize,
-    };
+    use super::{Cache, HOST, ReleaseImports, ReleasePin, SmithyBuild, imports, materialize};
     use crate::release_lock::{Entry, asset_blob, empty_lock};
 
     const MODEL: &[u8] = b"$version: \"2\"\nnamespace example.models\nstring Label\n";
@@ -197,26 +205,22 @@ mod tests {
                     .is_none()
             );
         }
-        let mut config = BuildConfig {
-            sources: vec![PathBuf::from("main.smithy")],
-            imports: vec![PathBuf::from("local.smithy")],
-            ..BuildConfig::default()
-        };
-
-        let materialized = imports(&mut config, &cache, &lock, true).unwrap();
-        assert_eq!(config.sources, [Path::new("main.smithy")]);
-        assert_eq!(config.imports[0], Path::new("local.smithy"));
+        let materialized = imports(&cache, &lock, true).unwrap();
+        let paths: Vec<_> = materialized
+            .models
+            .iter()
+            .map(|copy| copy.path().to_owned())
+            .collect();
         assert_eq!(
-            config
-                .imports
+            paths
                 .iter()
-                .map(|path| path.file_name().unwrap())
+                .filter_map(|path| Path::file_name(path))
                 .collect::<Vec<_>>(),
-            ["local.smithy", "z.smithy", "a.smithy"],
+            ["z.smithy", "a.smithy"],
         );
         assert!(materialized.executables.is_empty());
         assert!(materialized.plugins.is_empty());
-        for path in &config.imports[1..] {
+        for path in &paths {
             assert_eq!(fs::read(path).unwrap(), MODEL);
             assert_eq!(
                 fs::metadata(path).unwrap().permissions().mode() & 0o777,
@@ -224,7 +228,7 @@ mod tests {
             );
         }
         drop(materialized);
-        assert!(config.imports[1..].iter().all(|path| !path.exists()));
+        assert!(paths.iter().all(|path| !path.exists()));
     }
 
     #[test]
@@ -249,6 +253,16 @@ mod tests {
         assert_eq!(imports.executables.len(), 1);
         assert_eq!(imports.plugins.len(), 2);
         let path = imports.executables[0].path().to_owned();
+        let mut inside_output = SmithyBuild::new(BuildConfig {
+            output_directory: Some(path.parent().unwrap().to_owned()),
+            ..BuildConfig::default()
+        });
+        assert!(
+            imports
+                .register(&mut inside_output)
+                .unwrap_err()
+                .contains("inside the build output directory")
+        );
         let mut build = SmithyBuild::new(BuildConfig::default());
         imports.register(&mut build).unwrap();
         assert_eq!(fs::read(&path).unwrap(), EXE);

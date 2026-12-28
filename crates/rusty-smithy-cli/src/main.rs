@@ -102,7 +102,7 @@ enum Action {
 
 #[derive(Args)]
 struct BuildPolicy {
-    /// Require the existing GitHub lock to match, including an empty set.
+    /// Require a matching GitHub lock, including an empty set, and --approve-plan.
     #[cfg(target_os = "linux")]
     #[arg(long)]
     locked: bool,
@@ -248,34 +248,32 @@ fn run(
                     "validation cannot resolve Maven dependencies; use local model imports".into(),
                 );
             }
-            #[cfg(target_os = "linux")]
-            let mut config = config;
-            #[cfg(target_os = "linux")]
-            let _imports = consumer::validation_imports(
-                &inputs.config,
-                cache_dir,
-                &requests.github,
-                &mut config,
-            )?;
             #[cfg(not(target_os = "linux"))]
             if !requests.github.dependencies.is_empty() {
                 return Err("GitHub release dependencies require Linux".into());
             }
-            SmithyBuild::new(config)
-                .validate()
-                .map(|(_, warnings)| warnings)
+            let build = SmithyBuild::new(config);
+            #[cfg(target_os = "linux")]
+            let (build, _imports) = {
+                let mut build = build;
+                let mut imports =
+                    consumer::validation_imports(&inputs.config, cache_dir, &requests.github)?;
+                if let Some(imports) = imports.as_mut() {
+                    imports.register(&mut build)?;
+                }
+                (build, imports)
+            };
+            build.validate().map(|(_, warnings)| warnings)
         }
         Action::Build { input, policy } => {
             let (config, requests) = input.load(policy.offline)?;
-            #[cfg(target_os = "linux")]
-            let mut config = config;
             #[cfg(target_os = "linux")]
             let releases =
                 consumer::build_releases(&input, &config, &requests, logging, cache_dir, &policy)?;
             #[cfg(target_os = "linux")]
             let mut imports = releases
                 .as_ref()
-                .map(|releases| releases.imports(&mut config, false))
+                .map(|releases| releases.imports(false))
                 .transpose()?
                 .flatten();
             #[cfg(not(target_os = "linux"))]

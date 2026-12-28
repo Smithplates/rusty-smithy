@@ -5,7 +5,7 @@ mod github_fixture;
 mod github_maven;
 
 use std::fs;
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use rusty_smithy_dependency_cache::Lock;
 use serde_json::{Value, json};
@@ -199,6 +199,143 @@ fn approved_build_replays_two_aliases_in_a_fresh_checkout() {
     assert_eq!(invocations, ["client", "server"]);
     assert!(!first_checkout.join("started").exists());
     assert_eq!(fs::read(project.root.join(LOCK)).unwrap(), lock);
+}
+
+#[test]
+fn reviewed_replay_does_not_create_unregistered_receipts() {
+    let project = Project::new(&["report"]);
+    let receipts = project.cache.join("github/unregistered");
+    assert!(!receipts.exists());
+    let lock = project.fetch();
+    assert!(!receipts.exists());
+    success(&project.run("fetch", &["--locked"]));
+    success(&project.run("validate", &[]));
+    let digest = project.plan(&[]);
+    success(&project.run("build", &["--locked", "--approve-plan", &digest]));
+    assert!(!receipts.exists());
+    assert_eq!(fs::read(project.root.join(LOCK)).unwrap(), lock);
+}
+
+#[test]
+fn plan_verifies_payload_larger_than_the_file_size_limit() {
+    let payload = vec![b'x'; 32 * 1024];
+    let project = Project::with_executable(&["report"], false, ("report-linux", &payload));
+    drop(project.fetch());
+    // Allow a manifest snapshot but disallow a snapshot of the selected executable.
+    assert!(project.metadata.len() < 4 * 1024);
+    let plan = Command::new("/bin/sh")
+        .current_dir(&project.root)
+        .env_clear()
+        .args([
+            "-ec",
+            "ulimit -c 0; ulimit -f 8; exec \"$@\"",
+            "plan",
+            env!("CARGO_BIN_EXE_rusty-smithy"),
+            "--cache-dir",
+        ])
+        .arg(&project.cache)
+        .args(["plan", "--trust-registry", TRUST])
+        .output()
+        .unwrap();
+    success(&plan);
+    assert_eq!(plan.stdout.len(), 65);
+    project.idle();
+}
+
+#[test_case("source", "report-linux"; "model remains an import under source root")]
+#[test_case("source", "report.json"; "executable is ignored under source root")]
+#[test_case("projection", "report.smithy"; "IDL named executable is ignored under projection import root")]
+#[test_case("projection", "report.jar"; "executable is ignored under projection import root")]
+fn release_staging_is_excluded_from_model_discovery(root: &str, executable: &str) {
+    let mut project = Project::with_executable(&["report"], false, (executable, EXECUTABLE));
+    let models = project.root.join("models");
+    let scratch = models.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    if root == "source" {
+        fs::rename(
+            project.root.join("model.smithy"),
+            models.join("model.smithy"),
+        )
+        .unwrap();
+        project.config["sources"] = json!(["models"]);
+    } else {
+        fs::write(
+            models.join("projected.smithy"),
+            "$version: \"2.0\"\nnamespace projected\nstring Imported\n",
+        )
+        .unwrap();
+        project.config["projections"]["public"]["imports"] = json!(["models"]);
+    }
+    project.save();
+    drop(project.fetch());
+    let digest = project.plan(&[]);
+    let run = |action, args: &[&str]| {
+        project
+            .command(action)
+            .args(["--trust-registry", TRUST])
+            .args(args)
+            .env("TMPDIR", &scratch)
+            .output()
+            .unwrap()
+    };
+
+    success(&run("validate", &[]));
+    success(&run("build", &["--locked", "--approve-plan", &digest]));
+    let inputs = project.root.join("out/public/inputs");
+    let sources: Value =
+        serde_json::from_slice(&fs::read(inputs.join("model.json")).unwrap()).unwrap();
+    assert!(sources["shapes"]["release#Payload"].is_null(), "{sources}");
+    let model: Value = serde_json::from_slice(
+        &fs::read(project.root.join("out/public/client/model.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(model["shapes"]["release#Payload"].is_object(), "{model}");
+    assert!(model["shapes"]["local#Imported"].is_object(), "{model}");
+    if root == "projection" {
+        assert!(model["shapes"]["projected#Imported"].is_object(), "{model}");
+    }
+    assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
+}
+
+#[test]
+fn existing_output_directory_cannot_supply_staging_or_project_imports() {
+    let mut project = Project::new(&["report"]);
+    drop(project.fetch());
+    let digest = project.plan(&[]);
+    let scratch = project.root.join("out/scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    for (action, args) in [
+        ("validate", &[][..]),
+        (
+            "build",
+            &["--locked", "--approve-plan", digest.as_str()][..],
+        ),
+    ] {
+        let result = project
+            .command(action)
+            .args(["--trust-registry", TRUST])
+            .args(args)
+            .env("TMPDIR", &scratch)
+            .output()
+            .unwrap();
+        failure(&result, "is inside the build output directory");
+        failure(&result, "model staging directory");
+    }
+    assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
+    assert!(!project.root.join("started").exists());
+    assert!(!project.root.join("out/public").exists());
+
+    fs::rename(
+        project.root.join("local.jar"),
+        project.root.join("out/local.jar"),
+    )
+    .unwrap();
+    project.config["imports"] = json!(["out/local.jar"]);
+    project.save();
+    failure(
+        &project.run("validate", &[]),
+        "local.jar is inside the build output directory",
+    );
 }
 
 #[test]
@@ -425,4 +562,24 @@ fn explicit_plan_approval_is_enforced_after_all_github_dependencies_are_removed(
         .unwrap();
     failure(&output, "approval");
     project.idle();
+
+    success(&project.command("fetch").output().unwrap());
+    let lock = fs::read(project.root.join(LOCK)).unwrap();
+    let build = |args: &[&str]| project.command("build").args(args).output().unwrap();
+    failure(&build(&["--locked"]), "--approve-plan");
+    project.idle();
+
+    let plan = project.command("plan").output().unwrap();
+    success(&plan);
+    let approval = std::str::from_utf8(&plan.stdout).unwrap().trim();
+    success(&build(&["--locked", "--approve-plan", approval]));
+    let marker = project.root.join("started");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "ran");
+    assert_eq!(fs::read(project.root.join(LOCK)).unwrap(), lock);
+
+    fs::remove_file(&marker).unwrap();
+    fs::remove_file(project.root.join(LOCK)).unwrap();
+    success(&project.online_command("build").output().unwrap());
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "ran");
+    assert!(!project.root.join(LOCK).exists());
 }

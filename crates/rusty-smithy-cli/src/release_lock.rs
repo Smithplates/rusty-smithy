@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     io::{ErrorKind, Read},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use rusty_smithy_build_config::{GitHubConfig, GitHubDependency};
@@ -36,7 +36,7 @@ pub(crate) struct Review {
 
 pub(crate) struct ReleaseStore {
     catalog: CatalogCache,
-    unregistered: Cache,
+    unregistered: PathBuf,
     pub(crate) cache: Cache,
 }
 
@@ -176,8 +176,7 @@ impl ReleaseStore {
     pub(crate) fn new(root: &Path) -> Result<Self, String> {
         Ok(Self {
             catalog: github::catalog_cache(root)?,
-            unregistered: Cache::new(root.join("github/unregistered"))
-                .map_err(|error| format!("unregistered release receipts: {error}"))?,
+            unregistered: root.join("github/unregistered"),
             cache: Cache::new(root.join("github/releases"))
                 .map_err(|error| format!("release cache: {error}"))?,
         })
@@ -307,11 +306,13 @@ impl ReleaseStore {
         require_unregistered(allow_unregistered)?;
         if let Some(entry) = previous {
             let (_, receipt) = publisher_receipt(&entry.pin)?;
-            drop(self.unregistered.open_verified(receipt).map_err(|error| {
-                format!(
-                    "cannot verify private publisher receipt ({error}); fetch the exact release online without replaying the lock to create it"
-                )
-            })?);
+            Cache::open(&self.unregistered)
+                .and_then(|cache| cache.check_verified(receipt))
+                .map_err(|error| {
+                    format!(
+                        "cannot verify private publisher receipt ({error}); fetch the exact release online without replaying the lock to create it"
+                    )
+                })?;
             self.ensure_payloads(resolution, request, &entry.pin)?;
             return Ok((entry.pin.clone(), None));
         }
@@ -328,8 +329,8 @@ impl ReleaseStore {
         let missing = self.missing_payloads(request, &verified.pin, false)?;
         self.install_payloads(&verified, missing)?;
         let (raw, receipt) = publisher_receipt(&verified.pin)?;
-        self.unregistered
-            .put_verified(receipt, raw.as_slice())
+        Cache::new(&self.unregistered)
+            .and_then(|cache| cache.put_verified(receipt, raw.as_slice()))
             .map_err(|error| format!("publisher receipt: {error}"))?;
         Ok((verified.pin, None))
     }
@@ -423,16 +424,20 @@ impl ReleaseStore {
         let mut missing = BTreeMap::new();
         for file in files {
             let (name, blob) = file?;
-            match self.cache.open_verified(blob) {
-                Ok(mut cached) => {
-                    if name == METADATA {
-                        let mut raw = Vec::new();
-                        let _ = cached
-                            .read_to_end(&mut raw)
-                            .map_err(|error| format!("cached {name}: {error}"))?;
-                        pin.validate_metadata(&raw)?;
-                    }
+            let checked = if name == METADATA {
+                self.cache.open_verified(blob).map(Some)
+            } else {
+                self.cache.check_verified(blob).map(|()| None)
+            };
+            match checked {
+                Ok(Some(mut cached)) => {
+                    let mut raw = Vec::new();
+                    let _ = cached
+                        .read_to_end(&mut raw)
+                        .map_err(|error| format!("cached {name}: {error}"))?;
+                    pin.validate_metadata(&raw)?;
                 }
+                Ok(None) => {}
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     let _ = missing.insert(name, blob);
                 }
@@ -611,9 +616,10 @@ mod tests {
                 .unwrap_err()
                 .contains("receipt")
         );
+        assert!(!store.unregistered.exists());
         let (raw, receipt) = publisher_receipt(pin).unwrap();
-        store
-            .unregistered
+        Cache::new(&store.unregistered)
+            .unwrap()
             .put_verified(receipt, raw.as_slice())
             .unwrap();
         let wrong_tag = ["Owner/Tools:release-v1".parse().unwrap()];
@@ -650,8 +656,8 @@ mod tests {
         let (lock, _) = fixture();
         let pin = &lock.packages[KEY].pin;
         let (receipt, receipt_blob) = publisher_receipt(pin).unwrap();
-        store
-            .unregistered
+        Cache::new(&store.unregistered)
+            .unwrap()
             .put_verified(receipt_blob, receipt.as_slice())
             .unwrap();
         let model_blob = asset_blob(&pin.assets[1]).unwrap();

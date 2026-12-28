@@ -176,14 +176,10 @@ impl Releases {
         Ok(())
     }
 
-    pub(crate) fn imports(
-        &self,
-        config: &mut BuildConfig,
-        models_only: bool,
-    ) -> Result<Option<ReleaseImports>, String> {
+    pub(crate) fn imports(&self, models_only: bool) -> Result<Option<ReleaseImports>, String> {
         self.store
             .as_ref()
-            .map(|store| release_imports::imports(config, &store.cache, &self.lock, models_only))
+            .map(|store| release_imports::imports(&store.cache, &self.lock, models_only))
             .transpose()
     }
 }
@@ -192,7 +188,6 @@ pub(crate) fn validation_imports(
     input: &ConfigInput,
     cache_dir: Option<&Path>,
     requests: &GitHubConfig,
-    config: &mut BuildConfig,
 ) -> Result<Option<ReleaseImports>, String> {
     if requests.dependencies.is_empty() {
         return Ok(None);
@@ -213,7 +208,7 @@ pub(crate) fn validation_imports(
         lock,
         store: Some(store),
     };
-    let imports = releases.imports(config, true)?;
+    let imports = releases.imports(true)?;
     releases.recheck(requests, &input.access)?;
     Ok(imports)
 }
@@ -292,14 +287,11 @@ pub(crate) fn build_releases(
     if github.dependencies.is_empty() && policy.approve_plan.is_none() && !policy.locked {
         return Ok(None);
     }
-    let approve =
-        if github.dependencies.is_empty() {
-            policy.approve_plan
-        } else {
-            Some(policy.approve_plan.ok_or(
-                "GitHub dependencies require --approve-plan SHA256; run rusty-smithy plan",
-            )?)
-        };
+    let expected = policy.approve_plan.ok_or(if policy.locked {
+        "--locked requires --approve-plan SHA256; run rusty-smithy plan"
+    } else {
+        "GitHub dependencies require --approve-plan SHA256; run rusty-smithy plan"
+    })?;
     let config_input = &input.inputs.config;
     let project = project_directory(config_input)?;
     let previous = if policy.locked || !github.dependencies.is_empty() {
@@ -315,9 +307,7 @@ pub(crate) fn build_releases(
     } else {
         previous.as_ref().ok_or("missing GitHub lock")?
     };
-    if let Some(expected) = approve
-        && expected != approval::digest(input, config, requests, candidate, logging)?
-    {
+    if expected != approval::digest(input, config, requests, candidate, logging)? {
         return Err("execution plan changed; new approval required (rusty-smithy plan)".into());
     }
     if github.dependencies.is_empty() {
