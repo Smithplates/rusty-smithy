@@ -38,12 +38,21 @@ pub(crate) fn blob(raw: &[u8]) -> Blob {
 }
 
 pub(super) fn asset(repository: &str, name: &str, id: u64, raw: &[u8]) -> AssetEvidence {
+    asset_from_blob(repository, name, id, blob(raw))
+}
+
+pub(super) fn asset_from_blob(
+    repository: &str,
+    name: &str,
+    id: u64,
+    content: Blob,
+) -> AssetEvidence {
     AssetEvidence {
         asset: name.into(),
         asset_id: id,
         url: format!("https://api.github.com/repos/{repository}/releases/assets/{id}"),
-        sha256: blob(raw).sha256.to_string(),
-        size: raw.len() as u64,
+        sha256: content.sha256.to_string(),
+        size: content.size,
     }
 }
 

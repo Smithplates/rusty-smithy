@@ -10,6 +10,8 @@ staged-release-fixture --cache-dir "$cache" offline
 ```
 
 Use an empty disposable cache outside the consumer checkout for a cold run.
+`--cache-dir` may be absolute or relative to the working directory. Like the
+stock CLI, the fixture rejects paths with `..` components.
 Repeat the first command against the same cache and inputs for a warm run.
 The second command reads only the verified cache, so it needs no staged paths.
 Use separate caches for different staged bytes or `--structs` variants.

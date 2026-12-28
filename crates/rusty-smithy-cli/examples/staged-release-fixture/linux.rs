@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Cursor, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -12,13 +12,14 @@ use rusty_smithy_build_github::catalog::SearchRelease;
 use rusty_smithy_build_github::{
     AssetEvidence, HeaderMap, METADATA, Manifest, Response, Transport,
 };
+use rusty_smithy_dependency_cache::Blob;
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::catalog::{
     COMMIT, COORDINATE, LIBRARY, LIBRARY_COORDINATE, LIBRARY_MODEL, PUBLISHED, PUBLISHER, REGISTRY,
-    REGISTRY_ID, REGISTRY_REF, TAG, TRUST, asset, blob, catalog_responses, package,
-    registry_config, search_row,
+    REGISTRY_ID, REGISTRY_REF, TAG, TRUST, asset, asset_from_blob, blob, catalog_responses,
+    package, registry_config, search_row,
 };
 use super::release_lock::{ReleaseLock, ReleaseStore, ResolutionMode};
 
@@ -152,7 +153,26 @@ struct Publisher {
     id: u64,
     metadata: Vec<u8>,
     manifest: Manifest,
-    payloads: Vec<(String, Category, Vec<u8>)>,
+    payloads: Vec<Payload>,
+}
+
+struct Payload {
+    name: String,
+    category: Category,
+    bytes: Vec<u8>,
+    content: Blob,
+}
+
+impl Payload {
+    fn new(name: String, category: Category, bytes: Vec<u8>) -> Self {
+        let content = blob(&bytes);
+        Self {
+            name,
+            category,
+            bytes,
+            content,
+        }
+    }
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
@@ -187,10 +207,11 @@ fn smithplates(dist: &Path) -> Result<Publisher, String> {
                 return Err(format!("expected a flat staged filename: {}", file.asset));
             }
             let bytes = read(&dist.join(&file.asset))?;
-            if blob(&bytes).sha256.to_string() != file.sha256 {
+            let payload = Payload::new(file.asset.clone(), category, bytes);
+            if payload.content.sha256.to_string() != file.sha256 {
                 return Err(format!("staged asset SHA-256 mismatch: {}", file.asset));
             }
-            Ok((file.asset.clone(), category, bytes))
+            Ok(payload)
         })
         .collect::<Result<_, String>>()?;
     Ok(Publisher {
@@ -208,21 +229,24 @@ fn checks(structs: Option<&Path>) -> Result<Publisher, String> {
         "description":"Independent local fixture for registered release resolution.", "version":"1.0.0"
     });
     let payload = if let Some(path) = structs {
-        let bytes = read(path)?;
-        let name = "smithy-benchmark-types";
+        let payload = Payload::new(
+            "smithy-benchmark-types".into(),
+            Category::Executable,
+            read(path)?,
+        );
         manifest["plugins"] = json!([{
             "name":"structs", "protocol":"smithy-run-v1", "args":["rust","--capture"],
-            "targets":{(super::HOST):{"asset":name,"sha256":blob(&bytes).sha256.to_string()}}
+            "targets":{(super::HOST):{"asset":payload.name,"sha256":payload.content.sha256}}
         }]);
-        (name.into(), Category::Executable, bytes)
+        payload
     } else {
-        manifest["models"] =
-            json!([{"asset":"library.smithy","sha256":blob(LIBRARY_MODEL).sha256.to_string()}]);
-        (
+        let payload = Payload::new(
             "library.smithy".into(),
             Category::Model,
             LIBRARY_MODEL.to_vec(),
-        )
+        );
+        manifest["models"] = json!([{"asset":payload.name,"sha256":payload.content.sha256}]);
+        payload
     };
     let metadata = serde_json::to_vec(&manifest).unwrap();
     let manifest = serde_json::from_value(manifest).unwrap();
@@ -247,13 +271,18 @@ impl Publisher {
         let base = format!("https://api.github.com/repos/{repository}");
         let release_id = id + 100;
         let release_url = format!("{base}/releases/{release_id}");
-        self.payloads.sort_by(|a, b| a.0.cmp(&b.0));
+        self.payloads.sort_by(|a, b| a.name.cmp(&b.name));
         let assets: Vec<_> = self
             .payloads
             .iter()
             .enumerate()
-            .map(|(index, (name, _, bytes))| {
-                asset(repository, name, id + 201 + index as u64, bytes)
+            .map(|(index, payload)| {
+                asset_from_blob(
+                    repository,
+                    &payload.name,
+                    id + 201 + index as u64,
+                    payload.content,
+                )
             })
             .collect();
         let row = search_row(repository, id, &self.manifest);
@@ -298,12 +327,12 @@ impl Publisher {
                 body: self.metadata.into(),
             },
         ));
-        for (file, (_, category, bytes)) in assets.into_iter().zip(self.payloads) {
+        for (file, payload) in assets.into_iter().zip(self.payloads) {
             drop(replies.insert(
                 file.url,
                 Reply {
-                    category,
-                    body: bytes.into(),
+                    category: payload.category,
+                    body: payload.bytes.into(),
                 },
             ));
         }
@@ -350,6 +379,14 @@ fn cache_hits(lock: &ReleaseLock, prior: &BTreeSet<std::ffi::OsString>, metrics:
 }
 
 fn prepare(cache_dir: &Path, source: &Source) -> Result<Value, String> {
+    let cache_dir = std::path::absolute(cache_dir).map_err(|error| error.to_string())?;
+    if cache_dir
+        .components()
+        .any(|part| part == Component::ParentDir)
+    {
+        return Err("cache directory must not contain `..`".into());
+    }
+
     let metrics = Rc::new(RefCell::new(empty_metrics()));
     let transport = match source {
         Source::Online { dist, structs } => {
@@ -357,7 +394,7 @@ fn prepare(cache_dir: &Path, source: &Source) -> Result<Value, String> {
         }
         Source::Offline => None,
     };
-    let store = ReleaseStore::new(cache_dir)?;
+    let store = ReleaseStore::new(&cache_dir)?;
     let prior = fs::read_dir(cache_dir.join("github/releases"))
         .and_then(|entries| {
             entries
@@ -487,11 +524,34 @@ mod tests {
         assert!(!root.path().join("rusty-smithy.lock").exists());
     }
 
-    #[test]
-    fn rejects_changed_staged_bytes() {
+    #[test_case(true; "online before reading staged files")]
+    #[test_case(false; "offline before opening the cache")]
+    fn rejects_cache_with_parent_component(online: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        let cache = nested.join("../private");
+        let source = if online {
+            Source::Online {
+                dist: root.path().join("missing-dist"),
+                structs: None,
+            }
+        } else {
+            Source::Offline
+        };
+        assert_eq!(
+            prepare(&cache, &source).unwrap_err(),
+            "cache directory must not contain `..`"
+        );
+        assert!(!cache.exists());
+    }
+
+    #[test_case("model-0.smithy"; "model")]
+    #[test_case("smithplates"; "executable")]
+    fn rejects_changed_staged_bytes(name: &str) {
         let root = tempfile::tempdir().unwrap();
         drop(stage(root.path()));
-        fs::write(root.path().join("model-0.smithy"), b"changed").unwrap();
+        fs::write(root.path().join(name), b"changed").unwrap();
         let cache = root.path().join("private");
         let online = Source::Online {
             dist: root.path().into(),
@@ -499,7 +559,7 @@ mod tests {
         };
         assert_eq!(
             prepare(&cache, &online).unwrap_err(),
-            "staged asset SHA-256 mismatch: model-0.smithy"
+            format!("staged asset SHA-256 mismatch: {name}")
         );
         assert!(!cache.exists());
     }
