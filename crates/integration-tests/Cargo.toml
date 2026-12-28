@@ -8,6 +8,7 @@ publish = false
 test-case.workspace = true
 rusty-smithy-ast = { path = "../rusty-smithy-ast" }
 rusty-smithy-build = { path = "../rusty-smithy-build" }
+rusty-smithy-build-executable = { path = "../rusty-smithy-build-executable" }
 rusty-smithy-interpreter = { path = "../rusty-smithy-interpreter" }
 rusty-smithy-parser = { path = "../rusty-smithy-parser" }
 rusty-smithy-serialization = { path = "../rusty-smithy-serialization" }

@@ -9,7 +9,10 @@ generation for Python, Rust and TypeScript.
 ## Checks
 
 Use current stable Rust with rustfmt and Clippy, a C compiler, Git,
-Python 3.11+ and a POSIX shell on Linux. From the workspace root:
+Python 3.11+ and a POSIX shell on Linux. The Unix
+[executable provider tests](crates/integration-tests/tests/executable.rs)
+require `/usr/bin/python3` for their [fixture](crates/integration-tests/fixtures/executable/example-tools.py).
+From the workspace root:
 
 ```sh
 cargo fmt --all

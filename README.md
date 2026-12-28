@@ -19,7 +19,7 @@ clone of the [repository](https://git.jacoby6000.com/JayKobe6k/rusty-smithy):
 ```sh
 git clone https://git.jacoby6000.com/JayKobe6k/rusty-smithy.git
 cd rusty-smithy
-git checkout --detach 2cdc22aa0328282c48a4fb04bbeb995ad05d7fa3
+git checkout --detach 507000512333f86bbb334bea8903df237abc0921
 cargo install --locked --path crates/rusty-smithy-cli
 rusty-smithy --version
 ```
@@ -86,6 +86,9 @@ not download release assets or prompt for permission to run them. See
 - [Look up CLI flags and build settings](docs/reference.md), check
   [GitHub and Maven dependency support](docs/reference.md#dependency-requests) or
   [choose and run a plugin](docs/plugins.md).
+- In a Rust host, [register a verified local executable](docs/plugins.md#register-a-local-executable)
+  with the [`smithy-run-v1` adapter](crates/rusty-smithy-build-executable).
+  The stock CLI supports [explicit `run::` commands](docs/plugins.md#run-a-subprocess).
 - Check [current Smithy support and Java differences](docs/semantics.md),
   [architecture](DESIGN.md) and the [historical delivery plan](PLAN.md).
 - [Contribute](CONTRIBUTING.md), including [local checks](CONTRIBUTING.md#checks),

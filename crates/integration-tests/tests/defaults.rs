@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 
 use rusty_smithy_ast::{Node, NodeKind, ShapeKind, StatementKind};
 use rusty_smithy_build as _;
+use rusty_smithy_build_executable as _;
 use rusty_smithy_interpreter::{
     DiagnosticKind as Kind, ENUM_VALUE, MetadataValue, Model, Severity, assemble,
     assemble_with_diagnostics,

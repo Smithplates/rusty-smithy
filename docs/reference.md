@@ -1,6 +1,6 @@
 # CLI and build configuration reference
 
-Applies to `2cdc22aa`. See [Install from source](../README.md#install-from-source),
+Applies to `50700051`. See [Install from source](../README.md#install-from-source),
 [Build your first model](../README.md#build-your-first-model) and the
 [plugin guide](plugins.md).
 
@@ -182,7 +182,8 @@ or uses the dependency cache to satisfy GitHub dependencies.
    request and the exact original files keyed by filename, including
    `rusty-smithy.json`. Replay rechecks the files and trust policy without
    contacting GitHub. It cannot detect later withdrawals. Obtain separate
-   permission before executing any plugin.
+   permission before executing any plugin. A Rust host can then
+   [register a verified local executable](plugins.md#register-a-local-executable).
 
 ## Input discovery
 
@@ -281,6 +282,12 @@ provider name. `run` requires an explicit alias.
    No matching concrete projection or no matching artifact across the
    selected projections is an error.
 
+The [local executable adapter](../crates/rusty-smithy-build-executable/README.md#publication-and-trust)
+also requires portable projection and artifact names. Executable artifacts
+cannot use `shared` in any ASCII case. Selected sibling names that differ
+only in ASCII case or trailing dots conflict if either side uses the adapter.
+The stock CLI's built-in `run` plugin keeps its existing naming rules.
+
 ## Output layout
 
 Paths below are relative to `<output>/<projection>/` and assume unaliased
@@ -322,5 +329,8 @@ defaults. An alias replaces the artifact directory name.
 | [rusty-smithy-build-config](../crates/rusty-smithy-build-config/src/lib.rs) | Config parsing, path resolution and projection planning |
 | [rusty-smithy-build-transforms](../crates/rusty-smithy-build-transforms/src/lib.rs) | Native transforms |
 | [rusty-smithy-build](../crates/rusty-smithy-build/src/lib.rs) | Discovery, `SmithyBuild`, plugin contexts, manifests and standard plugins |
+| [rusty-smithy-build-executable](../crates/rusty-smithy-build-executable/README.md) | Opt-in local `smithy-run-v1` providers |
+| [rusty-smithy-build-github](../crates/rusty-smithy-build-github/README.md) | Exact release verification and offline replay |
+| [rusty-smithy-dependency-cache](../crates/rusty-smithy-dependency-cache/README.md) | Project locks and verified file storage on Linux |
 | [rusty-smithy-smithplates](../crates/rusty-smithy-smithplates/README.md) | Opt-in native Smithplates generator |
 | [rusty-smithy-build-jvm](../crates/rusty-smithy-build-jvm/README.md) | Opt-in Java SPI providers and Maven resolution |
