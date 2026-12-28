@@ -5,15 +5,14 @@ import unittest
 from pathlib import Path
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock
 
 from registered import COORDINATE, HOST, Registered
 
 
 class RegisteredTests(unittest.TestCase):
     def setUp(self):
-        self.cwd = Path(self.enterContext(TemporaryDirectory()))
-        self.project = self.cwd / "project"
+        self.project = Path(self.enterContext(TemporaryDirectory())) / "project"
         self.project.mkdir()
         self.build = self.project / "smithy-build.json"
         self.fixture = Registered(
@@ -47,19 +46,21 @@ class RegisteredTests(unittest.TestCase):
         notices = self.fixture.check_lock(self.lock)
         digest = "d" * 64
         (self.project / "rusty-smithy.lock").write_text(json.dumps(self.lock))
-        with patch("registered.subprocess.run") as run:
-            run.side_effect = [
+        run = Mock(
+            side_effect=[
                 CompletedProcess([], 0, b"", b""),
                 CompletedProcess([], 0, (digest + "\n").encode(), notices),
             ]
-            command, expected = self.fixture.prepare(self.build, {}, "report", self.cwd)
+        )
+        command, expected = self.fixture.prepare(self.build, {}, "report", runner=run)
         fetch, plan = run.call_args_list
-        self.assertEqual(fetch.args[0][3], "fetch")
-        self.assertIn("--offline", fetch.args[0])
-        self.assertEqual(plan.kwargs["cwd"], self.cwd)
-        self.assertEqual(plan.args[0][3], "plan")
+        fetch_action, fetch_command = fetch.args
+        plan_action, plan_command = plan.args
+        self.assertEqual((fetch_action, fetch_command[3]), ("fetch", "fetch"))
+        self.assertIn("--offline", fetch_command)
+        self.assertEqual((plan_action, plan_command[3]), ("plan", "plan"))
         self.assertEqual(command[3], "build")
-        self.assertEqual(command[4:-4], plan.args[0][4:])
+        self.assertEqual(command[4:-4], plan_command[4:])
         self.assertEqual(
             command[-8:],
             [

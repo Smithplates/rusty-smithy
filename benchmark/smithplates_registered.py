@@ -153,9 +153,7 @@ def generate(root, parent, mode, args, registered, inputs, sources):
                     diagnostics(result)
                 return result
 
-            command, notices = registered.prepare(
-                build, config, "client", cwd, runner=run
-            )
+            command, notices = registered.prepare(build, config, "client", runner=run)
         else:
             build.write_text(json.dumps(config))
             command = [str(args.linked), str(build)]

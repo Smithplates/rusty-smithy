@@ -2,7 +2,6 @@
 
 import json
 import re
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -62,8 +61,12 @@ class Registered:
             f"  smithplates ({HOST}): {target['asset']} sha256 {self.executable}\n"
         ).encode()
 
-    def prepare(self, build, config, alias, cwd, *, runner=None):
-        """Approve only the matching local test release, before timing generation."""
+    def prepare(self, build, config, alias, *, runner):
+        """Return approved build argv and expected notices for the fixture.
+
+        Call runner(action, argv) for fetch and plan. It raises on command
+        failure and returns a result with byte-valued stdout and stderr.
+        """
         github = {"dependencies": [COORDINATE], "repositories": [REGISTRY]}
         build.write_text(json.dumps(dict(config, github=github)))
         cli = [str(self.cli), "--cache-dir", str(self.cache)]
@@ -72,19 +75,7 @@ class Registered:
         select = ["--projection", "public", "--plugin", alias]
 
         def run(action, *flags):
-            command = [*cli, action, *policy, *flags]
-            if runner is not None:
-                return runner(action, command)
-            result = subprocess.run(
-                command,
-                env={"PATH": ""},
-                cwd=cwd,
-                capture_output=True,
-                check=False,
-            )
-            if result.returncode:
-                raise ValueError(f"Fixture {action} failed: {result.stderr!r}")
-            return result
+            return runner(action, [*cli, action, *policy, *flags])
 
         run("fetch", "--offline")
         notices = self.check_lock(
