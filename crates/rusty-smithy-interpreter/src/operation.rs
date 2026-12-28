@@ -454,7 +454,8 @@ pub(super) fn resolve<'d>(
                             })
                         }),
                 };
-                file.report_target(diagnostic, noncritical, diagnostics);
+                // An inline rejection also covers the synthetic marker's trait conflict.
+                file.report_target(diagnostic, noncritical && inline.is_none(), diagnostics);
                 if role == "errors" {
                     let _ = rejected_errors.insert(id);
                     return None;

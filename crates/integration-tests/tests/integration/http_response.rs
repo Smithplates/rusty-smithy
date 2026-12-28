@@ -267,6 +267,8 @@ structure Bad {{ @httpHeader("X") item: {target} }}
 #[test_case(99, ""; "below trait range")]
 #[test_case(1000, ""; "above trait range")]
 #[test_case(302, "operation Bad { input: String }"; "critical target failure")]
+#[test_case(302, "operation Bad { output := @input {} }"; "conflicting inline output marker")]
+#[test_case(302, "operation Bad { input := @output {} }"; "conflicting inline input marker")]
 #[test_case(302, "map M { key: Unit, value: String }"; "unit map key")]
 #[test_case(302, "resource R { read: String }"; "invalid lifecycle target")]
 #[test_case(302, "@input structure In {}\nmap M { key: In, value: String }"; "dedicated map key")]
