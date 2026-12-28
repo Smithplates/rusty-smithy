@@ -7,7 +7,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use super::JavaLogging;
+use super::{JavaLogging, NATIVE_PLUGINS};
 
 pub(super) struct Session {
     child: Child,
@@ -24,7 +24,12 @@ impl Session {
         logging: JavaLogging,
     ) -> Result<(Self, Vec<u8>), String> {
         let mut command = Command::new("java");
-        let _ = command.arg("--class-path");
+        let _ = command
+            .arg(format!(
+                "-Drusty.smithy.nativePlugins={}",
+                NATIVE_PLUGINS.join(",")
+            ))
+            .arg("--class-path");
         let source = if let Some(classes) = classes {
             if !classes.join("SmithyBridge.class").is_file() {
                 return Err(format!(

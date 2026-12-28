@@ -7,6 +7,7 @@ fn parse(text: &str) -> Result<BuildConfig, String> {
         Path::new("pkg/smithy-build.json"),
         text,
         &mut MavenConfig::default(),
+        &mut github::GitHubMerge::default(),
     )?;
     config.finish()?;
     Ok(config)
@@ -110,10 +111,12 @@ fn merges_by_full_plugin_id() {
 #[test]
 fn merges_files_before_expanding_apply() {
     let mut config = BuildConfig::default();
+    let mut maven = MavenConfig::default();
+    let mut github = github::GitHubMerge::default();
     config.add_file(Path::new("a/config.json"),r#"{"version":"1.0","sources":["src"],"imports":["lib"],"ignoreMissingPlugins":true,
-        "outputDirectory":"out","projections":{"p":{"transforms":[{"name":"first"},{"name":"apply","args":{"projections":["q","r"]}},{"name":"last"}]}}}"#,&mut MavenConfig::default()).unwrap();
+        "outputDirectory":"out","projections":{"p":{"transforms":[{"name":"first"},{"name":"apply","args":{"projections":["q","r"]}},{"name":"last"}]}}}"#,&mut maven,&mut github).unwrap();
     config.add_file(Path::new("b/config.json"),r#"{"version":"2.0","sources":["src"],"imports":["/abs"],"ignoreMissingPlugins":false,
-        "projections":{"q":{"abstract":true,"transforms":[{"name":"middle","args":["tag"]}]},"r":{"imports":["extra"],"transforms":[{"name":"apply","args":["q"]}]}}}"#,&mut MavenConfig::default()).unwrap();
+        "projections":{"q":{"abstract":true,"transforms":[{"name":"middle","args":["tag"]}]},"r":{"imports":["extra"],"transforms":[{"name":"apply","args":["q"]}]}}}"#,&mut maven,&mut github).unwrap();
     config.finish().unwrap();
     assert_eq!(config.sources, [Path::new("a/src"), Path::new("b/src")]);
     assert_eq!(config.imports, [Path::new("a/lib"), Path::new("/abs")]);

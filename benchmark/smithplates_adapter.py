@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory, TemporaryFile
 from dependencies import HERE
 from measure import measure
 from native_image import checksum
-from smoke import compare, memory_parent
+from smoke import compare, memory_parent, output_identity
 from workloads import catalog_files, digest, tree, verify_smithplates
 
 CATALOG = HERE.parent / "crates/rusty-smithy-smithplates/examples/catalog"
@@ -446,9 +446,7 @@ def main():
         "host_sha256": checksum(host),
         "smithplates_sha256": checksum(smithplates),
         "input_sha256": digest(inputs),
-        "output_sha256": digest(reference),
-        "artifacts": len(reference),
-        "output_bytes": sum(map(len, reference.values())),
+        **output_identity(reference),
         "samples": samples,
         "medians": {
             mode: {key: median(row[key] for row in rows) for key in rows[0]}
