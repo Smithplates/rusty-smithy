@@ -3,7 +3,7 @@ use rusty_smithy_interpreter::{
     DiagnosticKind as Kind, Severity, assemble, assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
-use rusty_smithy_serialization::from_json_ast;
+use rusty_smithy_serialization::{Version, from_json_ast, to_idl_with_version};
 use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace ns\n";
@@ -679,6 +679,9 @@ fn json_resource_can_reference_explicit_synthetic_collection() {
         model.shapes["ns#GetOutput"].members()[0].target,
         format!("ns#{SYNTHETIC_LIST}")
     );
+    let files = to_idl_with_version(&model, Version::V2_1).unwrap();
+    let document = parse_document(&files["ns.smithy"]).unwrap();
+    assert_eq!(assemble(&[("ns", &document)]).unwrap(), model);
 }
 
 #[test_case("string R", Severity::Error; "wrong kind")]

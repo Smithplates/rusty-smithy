@@ -589,12 +589,13 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 target: id,
             });
         }
+        let value = members.get(1).map(|member| member.target.as_str());
+        let id = inline_collection_id(file.state.namespace, &members[0].target, value);
         let shape = if second.is_some() {
             ResolvedShape::Map(members)
         } else {
             ResolvedShape::List(members)
         };
-        let id = synthetic_id(file.state.namespace, &shape);
         if complete {
             if self.origins.contains_key(&id) {
                 if second.is_some() {
@@ -670,13 +671,16 @@ fn member_target_contribution<'s, 'p: 's>(
     }
 }
 
-// Escape punctuation and the escape character itself. `_t` only starts a
-// target, so ordered tuples of absolute IDs have an unambiguous encoding.
-fn synthetic_id(namespace: &str, shape: &ResolvedShape) -> String {
-    let mut id = format!("{namespace}#_Synthetic{}", shape.keyword());
-    for member in shape.members() {
+/// Predict the ID assembly reserves for `[first]` or `{first: value}` given
+/// absolute targets. The generated spelling can change between releases.
+#[must_use]
+pub fn inline_collection_id(namespace: &str, first: &str, value: Option<&str>) -> String {
+    let kind = if value.is_some() { "map" } else { "list" };
+    let mut id = format!("{namespace}#_Synthetic{kind}");
+    // Escape punctuation and the escape character so `_t` only starts a target.
+    for target in std::iter::once(first).chain(value) {
         id.push_str("_t");
-        for ch in member.target.chars() {
+        for ch in target.chars() {
             match ch {
                 '_' => id.push_str("__"),
                 '.' => id.push_str("_d"),

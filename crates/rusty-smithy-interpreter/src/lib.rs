@@ -34,9 +34,11 @@ use shape_id::{Scope, is_member_id, resolve_relative_root, root_case_collision};
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
 pub use entity::{EntityRef, ResolvedResource, ResolvedService};
 pub use enums::{CheckedEnums, ENUM_VALUE, EnumValues, UNIT};
+pub use indexes::IDX;
 pub use metadata::MetadataValue;
 pub use operation::ResolvedOperation;
 pub use schema::normalize_trait_value;
+pub use target::inline_collection_id;
 
 /// Effective applications keyed by absolute trait ID.
 pub type Traits = BTreeMap<String, MetadataValue>;
