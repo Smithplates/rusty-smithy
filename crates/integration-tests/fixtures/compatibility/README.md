@@ -36,10 +36,20 @@ checks both [Java's naming rules](https://github.com/smithy-lang/smithy/blob/4a9
 and Rust's before removing a declaration. Unknown names stay explicit.
 For each loader that would change IDs, the writer validates the predicted
 model and checks that a second write would inline the same collections.
-Java service closures follow mixin edges. The writer reserves mixin names
-and service aliases across namespaces, ignoring case, for generated Java IDs.
-Failed validation or an unstable rewrite also keeps all collections explicit
-so nested and shared targets stay together.
+A collision, failed validation or unstable rewrite keeps all collections
+explicit so nested and shared targets stay together.
+
+When the model contains a service, the writer checks each new Rust or Java
+name against all declarations, service aliases and other generated names
+across namespaces, ignoring case. This can keep unrelated collections
+explicit. Without services, the check uses full shape IDs.
+
+Java service closures follow mixin edges and can reject lists Rust considers
+compatible. In `live_service_list_names`, Java `4a9450b` gives both lists
+of `Label` the name `_SyntheticListOf_Label`. Renaming `b#Label` disambiguates
+the elements only. Rust compares their `@range` minima `0.0` and `-0.0` as
+equal. Java reports two `Service` errors for the inline lists and accepts
+the explicit declarations.
 
 Java `4a9450b` runs additional checks that can observe a new name. The 2.1
 writer keeps **all** collections explicit when the model contains:

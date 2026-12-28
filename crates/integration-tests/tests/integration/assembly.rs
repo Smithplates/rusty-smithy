@@ -721,27 +721,25 @@ fn retains_java_list_name_used_by_selector() {
     assert!(output.contains("labels: example.internal#_SyntheticListOf_Label"));
 }
 
+fn collection_files(a: &str, b: &str) -> Files {
+    vec![
+        ("a.smithy".into(), format!("{JAVA_HEADER}namespace a\n{a}")),
+        ("b.smithy".into(), format!("{JAVA_HEADER}namespace b\n{b}")),
+    ]
+}
+
 #[test_case("structure Other { values: {String: a#Label} }", true; "Rust name collision from Java JSON")]
 #[test_case("string Label\nstructure Other { values: {String: Label} }", false; "Java name collision from Rust IDL")]
 #[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
 fn live_service_map_names(other: &str, from_java: bool) {
     let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap());
-    let files = [
-        (
-            "a.smithy".into(),
-            format!(
-                "{JAVA_HEADER}namespace a
-service S {{ version: \"1\", operations: [Read] }}
-operation Read {{ output: Result }}
-structure Result {{ one: {{String: Label}}, two: b#Other }}
-string Label"
-            ),
-        ),
-        (
-            "b.smithy".into(),
-            format!("{JAVA_HEADER}namespace b\n{other}"),
-        ),
-    ];
+    let files = collection_files(
+        r#"service S { version: "1", operations: [Read] }
+operation Read { output: Result }
+structure Result { one: {String: Label}, two: b#Other }
+string Label"#,
+        other,
+    );
     let model = if from_java {
         from_json_ast(&Output::read(&java(&work.join("maps"), &files)).json).unwrap()
     } else {
@@ -824,26 +822,34 @@ fn live_validation_list_names(case: &str, source: &str) {
     check_collection_names(&work.join(case), &model);
 }
 
-#[test]
-#[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
-fn live_service_mixin_name_collision() {
-    let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap());
-    let files = [
-        (
-            "a.smithy".into(),
-            format!(
-                r#"{JAVA_HEADER}namespace a
-service S {{ version: "1", operations: [Read] }}
+#[test_case("", "structure Other { z: [String] }", "x: [smithy.api#String]"; "separate namespaces without a service")]
+#[test_case("service S { operations: [Read] }", "structure Other { z: [String] }", "list _Syntheticlist_"; "two regenerated service list names")]
+#[test_case("service S { operations: [Read] }", "@synthetic list _syntheticlistof__string { member: String }\nstructure Other { z: _syntheticlistof__string }", "list _Syntheticlist_"; "declared compatible list ignoring case")]
+fn reserves_service_list_names(service: &str, other: &str, expected: &str) {
+    let source = format!(
+        "{service}
 operation Read {{ output: Result }}
-structure Result with [b#_syntheticListOf__String] {{ items: [String] }}"#
-            ),
-        ),
-        (
-            "b.smithy".into(),
-            format!("{JAVA_HEADER}namespace b\n@mixin structure _syntheticListOf__String {{}}"),
-        ),
-    ];
-    check_collection_names(&work.join("mixin-name"), &load_idl(&files, Origin::Input));
+structure Result {{ x: [String], y: b#Other }}"
+    );
+    let files = collection_files(&source, other);
+    let output = check_native_idl(&load_idl(&files, Origin::Input), "a.smithy");
+    assert!(output.contains(expected), "{output}");
+}
+
+#[test_case("mixin-name", r#"service S { version: "1", operations: [Read] }
+operation Read { output: Result }
+structure Result with [b#_syntheticListOf__String] { items: [String] }"#,
+"@mixin structure _syntheticListOf__String {}"; "mixin name ignoring case")]
+#[test_case("signed-zero", r#"service S { version: "1", operations: [Read], rename: {"b#Label": "OtherLabel"} }
+operation Read { output: Result }
+structure Result { x: [Label], y: b#Other }
+@range(min: 0.0) double Label"#,
+"structure Other { z: [Label] }\n@range(min: -0.0) double Label"; "Java distinguishes signed zero in list element ranges")]
+#[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
+fn live_service_list_names(case: &str, service: &str, other: &str) {
+    let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap());
+    let files = collection_files(service, other);
+    check_collection_names(&work.join(case), &load_idl(&files, Origin::Input));
 }
 
 fn check_collection_names(directory: &Path, model: &Model) {

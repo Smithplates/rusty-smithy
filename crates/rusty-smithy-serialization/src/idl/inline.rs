@@ -107,15 +107,9 @@ fn plan_collections(model: &Model) -> BTreeMap<&str, Collection> {
         return BTreeMap::new();
     }
     let mut used = HashSet::new();
-    // Java service closures follow MIXIN edges. Rust checks effective shapes
-    // only, so reserve mixin names and contextual aliases across namespaces.
-    let mut java_names = HashSet::new();
+    let mut reserved = HashSet::new();
+    let mut has_service = false;
     for (owner, shape) in &model.shapes {
-        if model.is_mixin(owner)
-            && let Some((_, name)) = owner.split_once('#')
-        {
-            let _ = java_names.insert(name.to_ascii_lowercase());
-        }
         match shape {
             ResolvedShape::Resource(resource) => {
                 for target in resource
@@ -127,9 +121,10 @@ fn plan_collections(model: &Model) -> BTreeMap<&str, Collection> {
                 }
             }
             ResolvedShape::Service(service) => {
+                has_service = true;
                 for (target, name) in &service.rename {
                     let _ = candidates.remove(target.as_str());
-                    let _ = java_names.insert(name.to_ascii_lowercase());
+                    let _ = reserved.insert(name.to_ascii_lowercase());
                 }
             }
             _ => {
@@ -155,15 +150,20 @@ fn plan_collections(model: &Model) -> BTreeMap<&str, Collection> {
         preserve_references(node, &mut candidates);
     }
 
+    // Java follows mixin edges and can reject lists Rust considers compatible.
+    // In service models, reserve simple names across all namespaces.
+    let name_key = |id: &str| {
+        if has_service && let Some((_, name)) = id.split_once('#') {
+            name.to_ascii_lowercase()
+        } else {
+            id.to_ascii_lowercase()
+        }
+    };
+    reserved.extend(model.shapes.keys().map(|id| name_key(id)));
+
     // Both loaders embed nested target names in the parent's longer ID.
-    // Plan shorter IDs first and break ties deterministically for collisions.
     let mut ids: Vec<_> = candidates.intersection(&used).copied().collect();
     ids.sort_unstable_by_key(|&id| (id.len(), id));
-    let mut reserved: HashSet<_> = model
-        .shapes
-        .keys()
-        .map(|id| id.to_ascii_lowercase())
-        .collect();
     let mut plan = BTreeMap::new();
     for id in ids {
         let Some(collection) = render(model, id, &plan) else {
@@ -178,13 +178,14 @@ fn plan_collections(model: &Model) -> BTreeMap<&str, Collection> {
         } else {
             continue;
         };
-        if collection.depth <= MAX_INLINE_DEPTH
-            && let Some((_, name)) = collection.java.split_once('#')
-            && !java_names.contains(&name.to_ascii_lowercase())
-            && reserved.insert(other.to_ascii_lowercase())
-        {
-            drop(plan.insert(id, collection));
+        if collection.depth > MAX_INLINE_DEPTH {
+            continue;
         }
+        if !reserved.insert(name_key(other)) {
+            // An earlier entry may already use the same generated name.
+            return BTreeMap::new();
+        }
+        drop(plan.insert(id, collection));
     }
     plan
 }
