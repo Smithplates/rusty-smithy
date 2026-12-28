@@ -354,6 +354,12 @@ namespace {namespace}
 }, "unknown target smithy.api#TraitDiffRule", false; "private prelude key after ordinary member")]
 #[test_case::test_case(|m| m["shapes"]["example#Read"]["input"]["target"] = json!("smithy.api#TraitDiffRule"),
     "unknown target smithy.api#TraitDiffRule", true; "private prelude input")]
+#[test_case::test_case(|m| {
+    let op = &mut m["shapes"]["example#Read"];
+    op["output"]["target"] = json!("smithy.api#TraitDiffRule");
+    op["traits"]["smithy.api#http"]["code"] = json!(205);
+    m["metadata"]["severityOverrides"] = json!([{"id":"HttpResponseCodeSemantics","namespace":"example","severity":"DANGER"}]);
+}, "unknown target smithy.api#TraitDiffRule", true; "escalated private prelude body")]
 #[test_case::test_case(|m| m["shapes"]["example#Read"]["input"]["target"] = json!("smithy.api#Identifier"),
     "unknown target smithy.api#Identifier", false; "private prelude string input")]
 #[test_case::test_case(|m| m["shapes"]["example#Bad"] = json!({
@@ -362,7 +368,7 @@ namespace {namespace}
 #[test_case::test_case(|m| m["shapes"]["example#Bad"] = json!({
     "type":"resource","properties":{"value":{"target":"smithy.api#TraitDiffRule"}}
 }), "unknown target smithy.api#TraitDiffRule", true; "private prelude property")]
-fn projected_http_response_after_error(extra: fn(&mut Value), expected: &str, redirect: bool) {
+fn projected_http_response_after_error(extra: fn(&mut Value), expected: &str, danger: bool) {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("model.smithy");
     fs::write(
@@ -399,8 +405,8 @@ namespace example
     let report: Value = serde_json::from_slice(&info).unwrap();
     let events = report["validationEvents"].as_array().unwrap();
     assert_eq!(events[0]["severity"], "ERROR");
-    assert_eq!(events.len(), 1 + usize::from(redirect), "{events:?}");
-    if redirect {
+    assert_eq!(events.len(), 1 + usize::from(danger), "{events:?}");
+    if danger {
         assert_eq!(events[1]["id"], "HttpResponseCodeSemantics");
         assert_eq!(events[1]["severity"], "DANGER");
         assert_eq!(events[1]["shapeId"], "example#Read");

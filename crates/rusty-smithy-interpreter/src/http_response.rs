@@ -2,7 +2,7 @@ use std::fmt;
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue as Value, Model, ResolvedShape,
-    Severity, Traits, ValidationSources,
+    Severity, Traits, ValidationSources, prelude,
 };
 
 const HTTP: &str = "smithy.api#http";
@@ -132,12 +132,21 @@ impl Model {
     }
 
     fn has_response_body(&self, output: &str) -> bool {
-        let Some(shape @ ResolvedShape::Structure(_)) = self.shapes.get(output) else {
-            return false;
-        };
-        self.members_with_traits(output, shape).any(|(_, traits)| {
-            traits.is_none_or(|traits| !NON_BODY_BINDINGS.iter().any(|id| traits.contains_key(*id)))
-        })
+        let is_body =
+            |traits: &Traits| !NON_BODY_BINDINGS.iter().any(|id| traits.contains_key(*id));
+        match self.shapes.get(output) {
+            Some(shape @ ResolvedShape::Structure(_)) => self
+                .members_with_traits(output, shape)
+                .any(|(_, traits)| traits.is_none_or(is_body)),
+            Some(_) => false,
+            // Privacy is checked separately. The prelude still defines the output members.
+            None => prelude::member_target_from(output, "smithy.api").is_some_and(|shape| {
+                shape.kind == "structure"
+                    && shape.members.iter().any(|member| {
+                        is_body(self.schema_traits(&format!("{output}${}", member.name)))
+                    })
+            }),
+        }
     }
 
     pub(super) fn check_http_response_codes<E>(

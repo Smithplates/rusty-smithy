@@ -301,6 +301,32 @@ operation Read {{ {output} }}
     );
 }
 
+#[test_case(204, "", Severity::Warning; "private prelude output")]
+#[test_case(205, r#"metadata severityOverrides = [{id:"HttpResponseCodeSemantics", namespace:"example", severity:"DANGER"}]"#, Severity::Danger; "escalated private prelude output")]
+fn prelude_response_body(code: u16, metadata: &str, severity: Severity) {
+    let report = assemble(&format!(
+        r#"$version: "2"
+{metadata}
+namespace example
+@http(method: "POST", uri: "/", code: {code})
+operation Read {{ output: smithy.api#TraitDiffRule }}
+"#
+    ));
+    assert!(report.model.is_none());
+    let [private, response] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        private.kind,
+        DiagnosticKind::UnknownTarget("smithy.api#TraitDiffRule".into())
+    );
+    assert_eq!(response.severity(), severity);
+    assert!(
+        matches!(&response.kind, DiagnosticKind::HttpResponseCodeSemantics(event)
+        if event.target == "example#Read" && event.message.contains(&format!("HTTP {code}")))
+    );
+}
+
 #[test_case("@suppress([\"HttpResponseCodeSemantics\"])", false; "local")]
 #[test_case("@suppress([\"HttpResponseCodeSemantics.Other\"])", true; "other event")]
 #[test_case("", true; "unsuppressed")]
