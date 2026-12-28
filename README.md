@@ -72,15 +72,14 @@ with your permissions. For untrusted models, limit validation time:
 
 ## Dependency storage
 
-Rust applications can [browse GitHub registries](docs/reference.md#github-catalogs),
-[verify an exact release](crates/rusty-smithy-build-github/README.md#verify-a-release)
-and record pins in `rusty-smithy.lock`. The Linux
-[dependency cache](crates/rusty-smithy-dependency-cache) stores and rechecks
-local files for offline replay. A Rust host can
-[validate cached models without a host executable](docs/reference.md#validate-cached-models).
-The CLI rejects GitHub dependencies. It does
-not download release assets or prompt for permission to run them. See
-[what the caller must provide](docs/reference.md#github-release-verification-and-offline-replay).
+Use [CLI discovery](docs/reference.md#browse-github-plugins) to browse reviewed
+GitHub releases. On Linux, [fetch and run a reviewed plugin](docs/plugins.md#run-a-reviewed-github-plugin)
+with trusted catalog metadata, a project lock and a separate execution approval.
+These commands require a checkout containing GitHub plugin support; the pinned
+quickstart above predates them.
+
+Rust hosts can [verify and cache releases](docs/reference.md#github-release-verification-and-offline-replay)
+and [validate cached models without a host executable](docs/reference.md#validate-cached-models).
 
 ## Next steps
 

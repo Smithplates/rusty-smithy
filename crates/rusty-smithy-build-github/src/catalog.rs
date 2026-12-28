@@ -273,6 +273,33 @@ impl<'a> Catalog<'a> {
             .map(|(_, rows)| rows[0].repository.as_str()))
     }
 
+    fn select_by_name(
+        &self,
+        repository: &str,
+        registry: Option<&str>,
+    ) -> Result<Option<(&Snapshot, &[SearchRelease])>, String> {
+        if !is_github_repository(repository) {
+            return Err("invalid package repository".into());
+        }
+        self.select(registry, |row| {
+            row.repository.eq_ignore_ascii_case(repository)
+        })
+    }
+
+    /// Select a package's indexed releases without reading its package file.
+    ///
+    /// # Errors
+    /// Rejects invalid names, unknown registries and ambiguous names or numeric IDs.
+    pub fn package_index(
+        &self,
+        repository: &str,
+        registry: Option<&str>,
+    ) -> Result<Option<(&Source, &[SearchRelease])>, String> {
+        Ok(self
+            .select_by_name(repository, registry)?
+            .map(|(snapshot, rows)| (&snapshot.source, rows)))
+    }
+
     /// Read one complete package by name, or return `None` for an unlisted name.
     ///
     /// # Errors
@@ -283,13 +310,7 @@ impl<'a> Catalog<'a> {
         repository: &str,
         registry: Option<&str>,
     ) -> Result<Option<PackageRecord>, String> {
-        if !is_github_repository(repository) {
-            return Err("invalid package repository".into());
-        }
-        let Some((snapshot, rows)) = self.select(registry, |row| {
-            row.repository.eq_ignore_ascii_case(repository)
-        })?
-        else {
+        let Some((snapshot, rows)) = self.select_by_name(repository, registry)? else {
             return Ok(None);
         };
         let key = repository.to_ascii_lowercase();

@@ -623,9 +623,9 @@ fn executable_receives_only_selected_transformed_model() {
 #[test_case(r#""${PROVIDER}":{"${FIELD}":["a/b:v1"],"dependencies":[]}"#, "Duplicate github key"; "expanded field")]
 #[test_case(r#""${PROVIDER}":{"dependencies":["a/b:v1"]},"${PROVIDER}":{}"#, "Duplicate github key"; "repeated variable provider")]
 #[test_case(r#""${PROVIDER}":{"dependencies":["a/b:v1"],"dependencies":[]}"#, "Duplicate github key"; "raw duplicate under variable provider")]
-#[test_case(r#""maven":{"dependencies":["a:b:1"]},"\u0024{M}":{}"#, "--resolve-maven"; "escaped dollar does not activate expansion")]
+#[test_case(r#""maven":{"dependencies":["a:b:1"]},"\u0024{M}":{}"#, "validation cannot resolve Maven"; "escaped dollar does not activate expansion")]
 #[test_case(r#""${M}":{"dependencies":["${MISSING_CHILD}"]},"maven":{}"#, "MISSING_CHILD"; "visit overwritten Maven child")]
-#[test_case(r#""${M}":{},"maven":{"dependencies":["a:b:1"]},"${M}":{}"#, "--resolve-maven"; "coalesce raw keys before expansion")]
+#[test_case(r#""${M}":{},"maven":{"dependencies":["a:b:1"]},"${M}":{}"#, "validation cannot resolve Maven"; "coalesce raw keys before expansion")]
 #[test_case(r#""${MISSING_KEY}":{"setting":"${MISSING_CHILD}"}"#, "MISSING_CHILD"; "expand opaque child before key")]
 fn validates_expanded_config_keys(fields: &str, expected: &str) {
     let dir = tempfile::tempdir().unwrap();
@@ -648,11 +648,12 @@ fn validates_expanded_config_keys(fields: &str, expected: &str) {
     assert!(message.contains(expected), "{message}");
 }
 
-#[test_case(&["validate"]; "validation")]
-#[test_case(&["build"]; "native build")]
-#[test_case(&["build", "--classpath", "missing"]; "before JVM discovery")]
-#[test_case(&["build", "--resolve-maven", "--classpath", "missing"]; "before Maven resolution")]
-fn refuses_unresolved_github_dependencies(args: &[&str]) {
+#[test_case(&["validate"], "validation cannot resolve Maven"; "validation")]
+#[test_case(&["build"], "--resolve-maven"; "native build")]
+#[test_case(&["build", "--classpath", "missing"], "--resolve-maven"; "before JVM discovery")]
+#[cfg_attr(target_os = "linux", test_case(&["build", "--resolve-maven", "--classpath", "missing"], "--approve-plan"; "before Maven resolution"))]
+#[cfg_attr(not(target_os = "linux"), test_case(&["build", "--resolve-maven", "--classpath", "missing"], "require Linux"; "unsupported host before Maven resolution"))]
+fn checks_mixed_dependencies_before_resolution(args: &[&str], reason: &str) {
     let dir = project(json!({
         "github":{"dependencies":["owner/repo:v1.2.3"]},
         "maven":{"dependencies":["example:model:1"], "repositories":[{"httpCredentials":"secret"}]}
@@ -660,15 +661,13 @@ fn refuses_unresolved_github_dependencies(args: &[&str]) {
     let output = cli(&dir).args(args).env("PATH", "").output().unwrap();
     assert!(!output.status.success());
     let message = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        message.contains("GitHub dependencies are unresolved"),
-        "{message}"
-    );
+    assert!(message.contains(reason), "{message}");
     assert!(!message.contains("secret"));
     assert!(!dir.path().join("build").exists());
 }
 
-#[test_case(json!({"github":{"dependencies":["owner/repo:v1.2.3"]}}),"GitHub dependencies are unresolved";"github only")]
+#[cfg_attr(target_os = "linux", test_case(json!({"github":{"dependencies":["owner/repo:v1.2.3"]}}),"--approve-plan";"github only"))]
+#[cfg_attr(not(target_os = "linux"), test_case(json!({"github":{"dependencies":["owner/repo:v1.2.3"]}}),"require Linux";"github only unsupported host"))]
 #[test_case(json!({"outputDirectory":"."}),"inside the build output";"overlap must not discard inputs")]
 #[test_case(json!({"maven":{"dependencies":["example:untrusted:1"]}}),"--resolve-maven";"maven requires explicit authorization")]
 #[test_case(json!({"plugins":{"absent":{}}}),"unknown plugin";"missing plugin")]

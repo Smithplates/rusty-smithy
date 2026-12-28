@@ -1,4 +1,5 @@
 use std::io::{self, Read, Seek, Write};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -60,9 +61,14 @@ fn terminate(child: &mut Child) {
     drop(child.wait());
 }
 
-pub(super) fn run(mut command: Command, model: &str, timeout: Duration) -> Result<String, String> {
+pub(super) fn run(
+    mut command: Command,
+    model: &str,
+    staging: &Path,
+    timeout: Duration,
+) -> Result<String, String> {
     // An anonymous file keeps a provider that ignores stdin from blocking the deadline.
-    let mut input = tempfile::tempfile().map_err(|e| e.to_string())?;
+    let mut input = tempfile::tempfile_in(staging).map_err(|e| e.to_string())?;
     input
         .write_all(model.as_bytes())
         .map_err(|e| e.to_string())?;
@@ -102,7 +108,14 @@ mod tests {
     fn times_out_even_when_stdin_is_ignored() {
         let mut command = Command::new("/bin/sleep");
         let _ = command.arg("30");
-        let error = run(command, &"x".repeat(1_000_000), Duration::from_millis(100)).unwrap_err();
+        let staging = tempfile::tempdir().unwrap();
+        let error = run(
+            command,
+            &"x".repeat(1_000_000),
+            staging.path(),
+            Duration::from_millis(100),
+        )
+        .unwrap_err();
         assert!(error.contains("timed out"), "{error}");
     }
 
@@ -110,7 +123,14 @@ mod tests {
     fn drains_verbose_stderr_without_retaining_it_all() {
         let mut command = Command::new("/bin/sh");
         let _ = command.args(["-c", "cat >&2"]);
-        let warning = run(command, &"x".repeat(1_000_000), Duration::from_secs(10)).unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let warning = run(
+            command,
+            &"x".repeat(1_000_000),
+            staging.path(),
+            Duration::from_secs(10),
+        )
+        .unwrap();
         assert_eq!(
             warning,
             format!("{} [stderr truncated]", "x".repeat(65_536))
