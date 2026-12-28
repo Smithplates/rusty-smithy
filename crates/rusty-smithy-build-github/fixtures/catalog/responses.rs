@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
+use std::io::Cursor;
 
 use serde_json::{Value, json};
 use sha1::{Digest as _, Sha1};
+
+use super::{HeaderMap, Response, Transport};
 
 pub(super) const NAMES: &[u8] = include_bytes!("plugin_list_index.txt");
 pub(super) const ROWS: &str = include_str!("search-index.json");
@@ -85,7 +88,7 @@ impl CatalogResponses {
         ]);
     }
 
-    pub(super) fn body(&self, url: &str, accept: &str) -> Vec<u8> {
+    fn body(&self, url: &str, accept: &str) -> Vec<u8> {
         if let Some(value) = self.json.get(url) {
             assert_eq!(accept, "application/vnd.github+json");
             serde_json::to_vec(value).unwrap()
@@ -95,5 +98,15 @@ impl CatalogResponses {
         } else {
             panic!("unexpected request: {url}");
         }
+    }
+}
+
+impl Transport for CatalogResponses {
+    fn get(&self, url: &str, accept: &str) -> Result<Response, String> {
+        Ok(Response {
+            status: 200,
+            headers: HeaderMap::new(),
+            body: Box::new(Cursor::new(self.body(url, accept))),
+        })
     }
 }

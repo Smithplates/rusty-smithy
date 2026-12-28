@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Cursor, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -59,19 +59,6 @@ test "$2" != "$SMITHY_ROOT_DIR/out/public/$SMITHY_ARTIFACT_NAME"
 /bin/cat > model.json
 /bin/cat "$1" > settings.json
 "#;
-
-#[derive(Default)]
-struct Git(CatalogResponses);
-
-impl Transport for Git {
-    fn get(&self, url: &str, accept: &str) -> Result<Response, String> {
-        Ok(Response {
-            status: 200,
-            headers: HeaderMap::new(),
-            body: Box::new(Cursor::new(self.0.body(url, accept))),
-        })
-    }
-}
 
 pub(super) fn blob(raw: &[u8]) -> Blob {
     Blob {
@@ -168,8 +155,8 @@ fn seed_catalog(cache: &Path, metadata: &[u8], library: Option<&[u8]>) -> Digest
             &[asset(LIBRARY, "library.smithy", 701, LIBRARY_MODEL)],
         )
     });
-    let mut git = Git::default();
-    git.0.add_catalog(
+    let mut git = CatalogResponses::default();
+    git.add_catalog(
         REGISTRY,
         42,
         COMMIT,
@@ -379,8 +366,8 @@ impl Project {
     pub(super) fn withdraw_from_index(&self) {
         let mut row = search_row(PUBLISHER, 100, &self.metadata);
         row["status"] = json!("withdrawn");
-        let mut git = Git::default();
-        git.0.add_catalog(
+        let mut git = CatalogResponses::default();
+        git.add_catalog(
             REGISTRY,
             42,
             responses::SECOND,
@@ -392,7 +379,7 @@ impl Project {
             },
         );
         // Serve the two indexes but no package record from the new commit.
-        git.0.blobs.retain(|_, raw| !raw.is_empty());
+        git.blobs.retain(|_, raw| !raw.is_empty());
         let cache = CatalogCache::new(self.cache.join("github/catalog")).unwrap();
         let config = registry_config();
         drop(cache.refresh(&config, &git).unwrap());

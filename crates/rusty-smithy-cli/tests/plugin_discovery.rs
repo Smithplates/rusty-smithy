@@ -3,7 +3,6 @@
 #![cfg(target_os = "linux")]
 
 use std::fs;
-use std::io::Cursor;
 use std::os::unix::fs::PermissionsExt as _;
 use std::process::{Command, Output};
 
@@ -53,68 +52,52 @@ const TEAM: Registry = Registry {
     layout: Layout::Original,
 };
 
-#[derive(Default)]
-struct FixtureTransport(CatalogResponses);
+fn add_registry(transport: &mut CatalogResponses, registry: Registry) {
+    let mut names = std::str::from_utf8(NAMES).unwrap().to_owned();
+    let mut rows = ROWS.to_owned();
+    let mut tools: Value = serde_json::from_str(TOOLS).unwrap();
+    let mut checks: Value = serde_json::from_slice(CHECKS).unwrap();
+    tools["releases"][0]["releaseNotes"] = json!(NOTES);
 
-impl FixtureTransport {
-    fn add_registry(&mut self, registry: Registry) {
-        let mut names = std::str::from_utf8(NAMES).unwrap().to_owned();
-        let mut rows = ROWS.to_owned();
-        let mut tools: Value = serde_json::from_str(TOOLS).unwrap();
-        let mut checks: Value = serde_json::from_slice(CHECKS).unwrap();
-        tools["releases"][0]["releaseNotes"] = json!(NOTES);
-
-        match registry.layout {
-            Layout::Original => {}
-            Layout::Renamed => {
-                names = names.replace("example/tools", "example/new");
-                rows = rows.replace("Example/Tools", "Example/New");
-                tools = serde_json::from_str(
-                    &tools.to_string().replace("Example/Tools", "Example/New"),
-                )
-                .unwrap();
-            }
-            Layout::ModelOnly => {
-                let mut index: Value = serde_json::from_str(&rows).unwrap();
-                index["releases"][2]["plugins"] = json!({});
-                index["releases"][2]["minimumCliVersion"] = json!("999.0.0");
-                rows = index.to_string();
-
-                let release = &mut checks["releases"][0];
-                let manifest = release["manifest"].as_object_mut().unwrap();
-                assert!(manifest.remove("plugins").is_some());
-                assert!(
-                    manifest
-                        .insert("minimumCliVersion".into(), json!("999.0.0"))
-                        .is_some()
-                );
-                let assets = release["assets"].as_array_mut().unwrap();
-                assets.retain(|asset| asset["asset"] == "traits.smithy");
-            }
+    match registry.layout {
+        Layout::Original => {}
+        Layout::Renamed => {
+            names = names.replace("example/tools", "example/new");
+            rows = rows.replace("Example/Tools", "Example/New");
+            tools =
+                serde_json::from_str(&tools.to_string().replace("Example/Tools", "Example/New"))
+                    .unwrap();
         }
+        Layout::ModelOnly => {
+            let mut index: Value = serde_json::from_str(&rows).unwrap();
+            index["releases"][2]["plugins"] = json!({});
+            index["releases"][2]["minimumCliVersion"] = json!("999.0.0");
+            rows = index.to_string();
 
-        self.0.add_catalog(
-            registry.repository,
-            registry.repository_id,
-            registry.commit,
-            &CatalogFiles {
-                names: names.as_bytes(),
-                rows: rows.as_bytes(),
-                tools: tools.to_string().as_bytes(),
-                checks: checks.to_string().as_bytes(),
-            },
-        );
+            let release = &mut checks["releases"][0];
+            let manifest = release["manifest"].as_object_mut().unwrap();
+            assert!(manifest.remove("plugins").is_some());
+            assert!(
+                manifest
+                    .insert("minimumCliVersion".into(), json!("999.0.0"))
+                    .is_some()
+            );
+            let assets = release["assets"].as_array_mut().unwrap();
+            assets.retain(|asset| asset["asset"] == "traits.smithy");
+        }
     }
-}
 
-impl Transport for FixtureTransport {
-    fn get(&self, url: &str, accept: &str) -> Result<Response, String> {
-        Ok(Response {
-            status: 200,
-            headers: HeaderMap::new(),
-            body: Box::new(Cursor::new(self.0.body(url, accept))),
-        })
-    }
+    transport.add_catalog(
+        registry.repository,
+        registry.repository_id,
+        registry.commit,
+        &CatalogFiles {
+            names: names.as_bytes(),
+            rows: rows.as_bytes(),
+            tools: tools.to_string().as_bytes(),
+            checks: checks.to_string().as_bytes(),
+        },
+    );
 }
 
 struct Fixture {
@@ -131,11 +114,11 @@ impl Fixture {
     }
 
     fn warm(&self, registries: &[Registry], packages: &[(&str, &str)]) {
-        let mut transport = FixtureTransport::default();
+        let mut transport = CatalogResponses::default();
         let repositories = registries
             .iter()
             .map(|&registry| {
-                transport.add_registry(registry);
+                add_registry(&mut transport, registry);
                 GitHubRegistry {
                     id: registry.id.into(),
                     repository: registry.repository.into(),

@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::io::{self, Cursor};
+use std::io;
 
 use serde_json::{Value, json};
 use test_case::test_case;
@@ -52,11 +52,7 @@ impl Git {
 impl Transport for Git {
     fn get(&self, url: &str, accept: &str) -> Result<Response, String> {
         self.calls.borrow_mut().push(url.to_owned());
-        Ok(Response {
-            status: 200,
-            headers: HeaderMap::new(),
-            body: Box::new(Cursor::new(self.responses.body(url, accept))),
-        })
+        self.responses.get(url, accept)
     }
 }
 
