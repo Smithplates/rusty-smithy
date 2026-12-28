@@ -6,9 +6,9 @@ use std::thread;
 use tempfile::tempdir;
 use test_case::test_case;
 
-use super::{EditSnapshot, NAME};
+use super::{ConfigSources, EditSnapshot, NAME};
 use crate::storage::directory;
-use crate::{Lock, with_config_read};
+use crate::{Lock, read_config_sources};
 
 pub(super) fn lock(pin: u8) -> Lock<u8> {
     Lock {
@@ -72,18 +72,39 @@ fn config_read_holds_shared_locks_on_link_and_target_directories() {
     symlink(&config, &alias).unwrap();
     let alias_dir = directory(root.path(), false).unwrap();
     let target_dir = directory(target.path(), false).unwrap();
-    let paths = [alias.clone()];
-    with_config_read(&paths, || {
+    let paths = [alias];
+    let sources = ConfigSources::resolve(&paths).unwrap();
+    {
+        let _locks = sources.lock().unwrap();
         assert!(alias_dir.try_lock().is_err());
         assert!(target_dir.try_lock().is_err());
         alias_dir.try_lock_shared().unwrap();
         alias_dir.unlock().unwrap();
-        assert_eq!(fs::read(&alias).unwrap(), b"config");
-        Ok(())
-    })
-    .unwrap();
+    }
     alias_dir.try_lock().unwrap();
     target_dir.try_lock().unwrap();
+}
+
+#[test]
+fn config_read_keeps_the_resolved_target_when_a_symlink_changes() {
+    let root = tempdir().unwrap();
+    let clean = tempdir().unwrap();
+    let pending = tempdir().unwrap();
+    let clean_config = clean.path().join("config");
+    let pending_config = pending.path().join("config");
+    fs::write(&clean_config, "committed").unwrap();
+    fs::write(&pending_config, "tentative").unwrap();
+    fs::write(pending.path().join(".rusty-smithy-edit-marker"), "").unwrap();
+    let paths = [root.path().join("alias")];
+    symlink(&clean_config, &paths[0]).unwrap();
+    let sources = ConfigSources::resolve(&paths).unwrap();
+
+    fs::remove_file(&paths[0]).unwrap();
+    symlink(&pending_config, &paths[0]).unwrap();
+
+    assert_eq!(sources.read().unwrap(), ["committed"]);
+    let error = read_config_sources(&paths).unwrap_err();
+    assert!(error.contains("plugin recover-edit"));
 }
 
 #[test]
@@ -100,11 +121,7 @@ fn config_read_accepts_an_anonymous_pipe() {
         reader.as_raw_fd()
     ))];
 
-    let config = with_config_read(&paths, || {
-        fs::read_to_string(&paths[0]).map_err(|error| error.to_string())
-    })
-    .unwrap();
-    assert_eq!(config, "config");
+    assert_eq!(read_config_sources(&paths).unwrap(), ["config"]);
 }
 
 #[test_case(false; "unlinked regular file")]
@@ -126,14 +143,11 @@ fn config_read_requires_a_canonical_target_if_links_remain(keep_link: bool) {
         reader.as_raw_fd()
     ))];
 
-    let result = with_config_read(&paths, || {
-        assert!(!keep_link, "read a linked file without locking its target");
-        fs::read(&paths[0]).map_err(|error| error.to_string())
-    });
+    let result = read_config_sources(&paths);
     if keep_link {
         assert!(result.unwrap_err().contains("No such file or directory"));
     } else {
-        assert_eq!(result.unwrap(), b"config");
+        assert_eq!(result.unwrap(), ["config"]);
     }
 }
 
@@ -144,7 +158,7 @@ fn config_read_rejects_a_missing_named_file() {
     fs::write(&paths[0], b"config").unwrap();
     fs::remove_file(&paths[0]).unwrap();
 
-    let error = with_config_read::<()>(&paths, || panic!("missing config read")).unwrap_err();
+    let error = read_config_sources(&paths).unwrap_err();
     assert!(error.contains("No such file or directory"));
 }
 
@@ -158,15 +172,10 @@ fn config_read_rejects_a_search_only_parent() {
     fs::write(&paths[0], b"config").unwrap();
     let original = root.path().metadata().unwrap().permissions();
     fs::set_permissions(root.path(), Permissions::from_mode(0o100)).unwrap();
-    let mut read = false;
-    let result = with_config_read(&paths, || {
-        read = true;
-        Ok(())
-    });
+    let result = read_config_sources(&paths);
     let bytes = fs::read(&paths[0]);
     fs::set_permissions(root.path(), original).unwrap();
     assert_eq!(bytes.unwrap(), b"config");
-    assert!(!read);
     assert!(result.unwrap_err().contains("Permission denied"));
 }
 
@@ -182,12 +191,15 @@ fn config_read_locks_a_symlinked_parent_below_a_search_only_ancestor() {
     let paths = [alias.join("config")];
     let original = root.path().metadata().unwrap().permissions();
     fs::set_permissions(root.path(), Permissions::from_mode(0o100)).unwrap();
-    let result = with_config_read(&paths, || {
+    let result = ConfigSources::resolve(&paths);
+    let sources = result.unwrap();
+    {
+        let _locks = sources.lock().unwrap();
         assert!(dir.try_lock().is_err());
-        fs::read(&paths[0]).map_err(|error| error.to_string())
-    });
+    }
+    let result = sources.read();
     fs::set_permissions(root.path(), original).unwrap();
-    assert_eq!(result.unwrap(), b"config");
+    assert_eq!(result.unwrap(), ["config"]);
 }
 
 #[test_case(false; "missing lock")]

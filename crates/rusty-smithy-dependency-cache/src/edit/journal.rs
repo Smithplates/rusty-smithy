@@ -530,7 +530,7 @@ mod tests {
     };
     use crate::edit::tests::lock;
     use crate::lock::NAME;
-    use crate::{Lock, with_config_read};
+    use crate::{Lock, read_config_sources};
 
     #[test_case(NAME; "lock")]
     #[test_case(JOURNAL; "journal")]
@@ -690,13 +690,11 @@ mod tests {
         let secondary = &fixture.paths[1..];
         assert!(EditSnapshot::read(secondary).is_err());
         assert!(EditSnapshot::recover(secondary).is_err());
-        assert!(with_config_read::<()>(secondary, || panic!("pending destination read")).is_err());
+        assert!(read_config_sources(secondary).is_err());
         let outside = tempdir().unwrap();
         let alias = outside.path().join("alias");
         symlink(&fixture.paths[1], &alias).unwrap();
-        assert!(
-            with_config_read::<()>(&[alias], || panic!("pending symlink target read")).is_err()
-        );
+        assert!(read_config_sources(&[alias]).is_err());
         assert_eq!(fs::read(&fixture.paths[1]).unwrap(), b"edited");
 
         EditSnapshot::recover(&fixture.paths).unwrap();

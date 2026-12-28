@@ -131,15 +131,23 @@ struct ConfigInput {
 
 impl ConfigInput {
     fn load(&self) -> Result<(BuildConfig, DependencyRequests), String> {
-        #[cfg(target_os = "linux")]
-        {
-            rusty_smithy_dependency_cache::with_config_read(&self.config, || {
-                BuildConfig::load_with_requests(&self.config)
-            })
-        }
-        #[cfg(not(target_os = "linux"))]
-        BuildConfig::load_with_requests(&self.config)
+        load_config(&self.config)
     }
+}
+
+fn load_config(paths: &[PathBuf]) -> Result<(BuildConfig, DependencyRequests), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let texts = rusty_smithy_dependency_cache::read_config_sources(paths)?;
+        let sources: Vec<_> = paths
+            .iter()
+            .zip(&texts)
+            .map(|(path, text)| (path.as_path(), text.as_str()))
+            .collect();
+        BuildConfig::load_with_request_sources(&sources)
+    }
+    #[cfg(not(target_os = "linux"))]
+    BuildConfig::load_with_requests(paths)
 }
 
 #[derive(Args)]

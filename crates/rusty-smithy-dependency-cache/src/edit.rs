@@ -19,57 +19,127 @@ mod journal;
 pub(super) use journal::require_no_edit;
 use journal::{Journal, read_access_acl};
 
-/// Read configs while holding shared edit locks on their directories.
+/// Read config text in caller order under shared edit locks.
 ///
 /// For regular files, the input path's parent and any named symlink target's
 /// parent are locked. They need read and search permission; their ancestors
 /// need only search permission.
-/// The callback must not reacquire edit locks.
 ///
 /// # Errors
 /// Fails if an input cannot be statted, a required directory cannot be opened,
-/// locked or checked, an edit is pending, or the callback fails.
-pub fn with_config_read<T>(
-    paths: &[PathBuf],
-    read: impl FnOnce() -> Result<T, String>,
-) -> Result<T, String> {
-    let storage_error = |error: Error| error.to_string();
-    let mut directories = BTreeMap::new();
-    for path in paths {
-        let path_error = |error: Error| format!("{}: {error}", path.display());
-        let metadata = path.metadata().map_err(path_error)?;
-        if !metadata.is_file() {
-            continue;
-        }
-        add_read_parent(path, &mut directories).map_err(path_error)?;
-        match path.canonicalize() {
-            Ok(target) => add_read_parent(&target, &mut directories).map_err(path_error)?,
-            Err(error)
-                if error.kind() == ErrorKind::NotFound && is_open_unlinked(path, &metadata) => {}
-            Err(error) => return Err(path_error(error)),
-        }
-    }
-    let _locks = lock_directories(directories.values(), false).map_err(storage_error)?;
-    for dir in directories.values() {
-        require_no_edit(dir).map_err(storage_error)?;
-    }
-    read()
+/// locked or checked, an edit is pending, or the input cannot be read as UTF-8.
+pub fn read_config_sources(paths: &[PathBuf]) -> Result<Vec<String>, String> {
+    ConfigSources::resolve(paths)?.read()
 }
 
-fn is_open_unlinked(path: &Path, expected: &Metadata) -> bool {
-    if expected.nlink() != 0 {
-        return false;
-    }
-    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
-    let Ok(file) = open(path, flags, Mode::empty()) else {
-        return false;
-    };
-    File::from(file).metadata().is_ok_and(|metadata| {
-        metadata.nlink() == 0 && Identity::from(&metadata) == Identity::from(expected)
-    })
+struct ConfigSources<'a> {
+    sources: Vec<(&'a Path, ConfigSource)>,
+    directories: BTreeMap<Identity, File>,
 }
 
-fn add_read_parent(path: &Path, directories: &mut BTreeMap<Identity, File>) -> io::Result<()> {
+enum ConfigSource {
+    Named(Target),
+    Descriptor(File),
+}
+
+impl<'a> ConfigSources<'a> {
+    fn resolve(paths: &'a [PathBuf]) -> Result<Self, String> {
+        let mut directories = BTreeMap::new();
+        let sources = paths
+            .iter()
+            .map(|path| {
+                let source = resolve_config_source(path, &mut directories)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                Ok((path.as_path(), source))
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(Self {
+            sources,
+            directories,
+        })
+    }
+
+    fn lock(&self) -> io::Result<Vec<UnlockOnDrop<'_>>> {
+        let locks = lock_directories(self.directories.values(), false)?;
+        for dir in self.directories.values() {
+            require_no_edit(dir)?;
+        }
+        Ok(locks)
+    }
+
+    fn read(&self) -> Result<Vec<String>, String> {
+        let _locks = self.lock().map_err(|error| error.to_string())?;
+        self.sources
+            .iter()
+            .map(|(path, source)| {
+                self.read_source(source)
+                    .map_err(|error| format!("{}: {error}", path.display()))
+            })
+            .collect()
+    }
+
+    fn read_source(&self, source: &ConfigSource) -> io::Result<String> {
+        let mut file = match source {
+            ConfigSource::Named(target) => {
+                regular_file(&anchored(&self.directories[&target.directory]).join(&target.name))?
+            }
+            ConfigSource::Descriptor(descriptor) => {
+                // Reopen the pinned stream in blocking mode without resolving its input path again.
+                let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOCTTY;
+                let file = File::from(open(anchored(descriptor), flags, Mode::empty())?);
+                let metadata = file.metadata()?;
+                if metadata.is_file() && metadata.nlink() != 0 {
+                    return Err(stale());
+                }
+                file
+            }
+        };
+        let mut text = String::new();
+        let _ = file.read_to_string(&mut text)?;
+        Ok(text)
+    }
+}
+
+fn resolve_config_source(
+    path: &Path,
+    directories: &mut BTreeMap<Identity, File>,
+) -> io::Result<ConfigSource> {
+    let metadata = path.metadata()?;
+    let flags = OFlags::PATH | OFlags::CLOEXEC;
+    if !metadata.is_file() {
+        let descriptor = File::from(open(path, flags, Mode::empty())?);
+        if descriptor.metadata()?.is_file() {
+            return Err(stale());
+        }
+        return Ok(ConfigSource::Descriptor(descriptor));
+    }
+    let input = add_read_parent(path, directories)?;
+    let dir = &directories[&input.directory];
+    let entry = statat(dir, &input.name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if rustix::fs::FileType::from_raw_mode(entry.st_mode) != rustix::fs::FileType::Symlink {
+        return Ok(ConfigSource::Named(input));
+    }
+    // Resolve the link from its pinned parent; open the target name only after locking.
+    let path = anchored(dir).join(&input.name);
+    match path.canonicalize() {
+        Ok(target) => Ok(ConfigSource::Named(add_read_parent(&target, directories)?)),
+        Err(error) if error.kind() == ErrorKind::NotFound && metadata.nlink() == 0 => {
+            let descriptor = File::from(open(path, flags, Mode::empty())?);
+            let actual = descriptor.metadata()?;
+            if actual.nlink() == 0 && Identity::from(&actual) == Identity::from(&metadata) {
+                Ok(ConfigSource::Descriptor(descriptor))
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn add_read_parent(path: &Path, directories: &mut BTreeMap<Identity, File>) -> io::Result<Target> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "expected a config filename"))?;
     let parent = path.parent().filter(|path| !path.as_os_str().is_empty());
     let flags = OFlags::DIRECTORY | OFlags::CLOEXEC;
     let parent = File::from(open(
@@ -77,10 +147,12 @@ fn add_read_parent(path: &Path, directories: &mut BTreeMap<Identity, File>) -> i
         flags,
         Mode::empty(),
     )?);
-    let _ = directories
-        .entry(Identity::from(&parent.metadata()?))
-        .or_insert(parent);
-    Ok(())
+    let directory = Identity::from(&parent.metadata()?);
+    let _ = directories.entry(directory).or_insert(parent);
+    Ok(Target {
+        directory,
+        name: name.into(),
+    })
 }
 
 fn lock_directories<'a>(

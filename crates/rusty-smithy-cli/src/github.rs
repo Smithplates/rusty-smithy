@@ -3,7 +3,7 @@ use std::env;
 use std::path::Path;
 use std::path::PathBuf;
 
-use rusty_smithy_build_config::{BuildConfig, GitHubConfig};
+use rusty_smithy_build_config::GitHubConfig;
 use rusty_smithy_build_github::GitHub;
 #[cfg(target_os = "linux")]
 use rusty_smithy_build_github::{
@@ -15,13 +15,7 @@ pub(crate) fn load_catalog_config(paths: &[PathBuf]) -> Result<GitHubConfig, Str
     if paths.is_empty() {
         return Ok(GitHubConfig::default());
     }
-    let load = || BuildConfig::load_with_requests(paths).map(|(_, requests)| requests.github);
-    #[cfg(target_os = "linux")]
-    {
-        rusty_smithy_dependency_cache::with_config_read(paths, load)
-    }
-    #[cfg(not(target_os = "linux"))]
-    load()
+    crate::load_config(paths).map(|(_, requests)| requests.github)
 }
 
 #[cfg(target_os = "linux")]

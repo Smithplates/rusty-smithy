@@ -20,7 +20,7 @@ mod storage;
 #[cfg(target_os = "linux")]
 pub use cache::{Cache, Materialized};
 #[cfg(target_os = "linux")]
-pub use edit::{EditSnapshot, with_config_read};
+pub use edit::{EditSnapshot, read_config_sources};
 #[cfg(target_os = "linux")]
 pub use lock::Lock;
 
