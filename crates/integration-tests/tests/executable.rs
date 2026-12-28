@@ -277,35 +277,27 @@ fn rejects_existing_projection_collision_before_other_projections(existing: &str
     assert!(!root.path().join("missing").exists());
 }
 
-#[test_case("adapter::Model", "model", true, "output name collision"; "builtin runs later")]
-#[test_case("adapter::Model", "model", false, "output name collision"; "builtin runs first")]
-#[test_case("adapter::Model", "model::model.", true, "output name collision"; "dotted builtin runs later")]
-#[test_case("adapter::model", "model::Model..", false, "output name collision"; "dotted builtin runs first")]
-#[test_case("adapter::model.", "model", true, "invalid artifact name `model.`"; "dotted executable alias")]
-#[test_case("adapter::Nul.txt", "model", true, "invalid artifact name `Nul.txt`"; "device name alias")]
-#[test_case("adapter::shared", "model", true, "reserved shared output"; "exact shared")]
-#[test_case("adapter::Shared", "model", true, "reserved shared output"; "case variant of shared")]
-#[test_case("adapter::model", "model", true, "multiple plugins use artifact `model`"; "exact duplicate")]
-fn rejects_colliding_artifact_plan(
-    adapter: &str,
-    builtin: &str,
-    before_builtin: bool,
-    diagnostic: &str,
-) {
+// Unconstrained IDs sort by name: adapter, model, provider. A dotted built-in
+// alias is valid in build config but cannot appear in a v1 ordering constraint.
+#[test_case("adapter::Model", "model", "output name collision"; "builtin runs later")]
+#[test_case("provider::Model", "model", "output name collision"; "builtin runs first")]
+#[test_case("adapter::Model", "model::model.", "output name collision"; "dotted builtin runs later")]
+#[test_case("provider::model", "model::Model..", "output name collision"; "dotted builtin runs first")]
+#[test_case("adapter::model.", "model", "invalid artifact name `model.`"; "dotted executable alias")]
+#[test_case("adapter::Nul.txt", "model", "invalid artifact name `Nul.txt`"; "device name alias")]
+#[test_case("adapter::shared", "model", "reserved shared output"; "exact shared")]
+#[test_case("adapter::Shared", "model", "reserved shared output"; "case variant of shared")]
+#[test_case("adapter::model", "model", "multiple plugins use artifact `model`"; "exact duplicate")]
+fn rejects_colliding_artifact_plan(adapter: &str, builtin: &str, diagnostic: &str) {
     let root = fixture_root();
     let trace = root.path().join("trace.json");
     let mut config = build_config(root.path());
     config.plugins = [(adapter.into(), json!({})), (builtin.into(), json!({}))].into();
     let mut build = SmithyBuild::new(config);
-    let mut provider = fixture(
-        "adapter",
+    let provider = fixture(
+        adapter.split_once("::").unwrap().0,
         &["named", "model.json", trace.to_str().unwrap(), "{settings}"],
     );
-    if before_builtin {
-        provider.before.push(builtin.into());
-    } else {
-        provider.after.push(builtin.into());
-    }
     build.register_plugin(ExecutablePlugin::new(provider).unwrap());
 
     let error = build.build().unwrap_err();
