@@ -669,6 +669,13 @@ fn check_native_idl(model: &Model, namespace_file: &str) -> String {
         .1
 }
 
+const BOX_SELECTOR: &str = r#"@trait(selector: "member:not(> list [id|name *= 'ListOf'] > member > [trait|box])")
+structure field {}
+structure S { @field items: [Integer] }"#;
+const QUALIFIED_BOX_SELECTOR: &str = r#"@trait(selector: "member:not(> list [id|name *= 'ListOf'] > member > [trait|smithy.api#box])")
+structure field {}
+structure S { @field items: [Integer] }"#;
+
 #[test_case("@length(min: 1) list Names { member: String }\nstructure S { x: Names }", "list Names"; "named constrained list")]
 #[test_case("@synthetic list _SyntheticCustom { member: String }\nstructure S { x: _SyntheticCustom }", "list _SyntheticCustom"; "custom identity")]
 #[test_case("@synthetic list _SyntheticListOf__String { member: String }", "list _SyntheticListOf__String"; "no incoming edges")]
@@ -684,7 +691,15 @@ structure field {}
 structure S { @field x: {String: [String]}, y: [String] }"#, "map _Syntheticmap_"; "selector rejects Java map name")]
 #[test_case(r#"@trait(selector: "member:not(> [id|name *= 'internal'])")
 structure field {}
-structure S { @field x: [String] }"#, "x: [smithy.api#String]"; "selector survives either name")]
+structure S { @field x: [String] }"#, "list _Syntheticlist_"; "name filter survives either spelling")]
+#[test_case(r#"@trait(selector: "member:not(> [id = 'ns#Hidden'])")
+structure field {}
+structure S { @field x: [String] }"#, "list _Syntheticlist_"; "direct ID filter")]
+#[test_case(BOX_SELECTOR, "list _Syntheticlist_"; "name filter with Java box")]
+#[test_case(QUALIFIED_BOX_SELECTOR, "list _Syntheticlist_"; "name filter with qualified Java box")]
+#[test_case(r#"@trait(selector: "member:test(> list [trait|synthetic])")
+structure field {}
+structure S { @field x: [String] }"#, "x: [smithy.api#String]"; "trait presence survives either name")]
 #[test_case(r#"@trait(selector: "member:test(> list $target(*))")
 structure field {}
 structure S { @field x: [String] }"#, "list _Syntheticlist_"; "capture inside a selector predicate")]
@@ -694,9 +709,10 @@ structure S { @field x: [String] }"#, "list _Syntheticlist_"; "trait key project
 #[test_case(r#"@trait(selector: "member:not(> [trait|weight = '1.0'])")
 structure field {}
 structure S { @field x: [String] }"#, "list _Syntheticlist_"; "trait value comparison")]
-#[test_case(r#"@trait(selector: "member:not(> [id|name *= '$target'])")
-structure field {}
-structure S { @field x: [String] }"#, "x: [smithy.api#String]"; "dollar in a literal is not a capture")]
+#[test_case(r#"@trait(selector: "service[service|version = '$target']")
+structure checked {}
+@checked service Api { version: "$target" }
+structure S { x: [String] }"#, "x: [smithy.api#String]"; "dollar in a literal is not a capture")]
 #[test_case("structure S { x: [[[String]]] }", "x: [[[smithy.api#String]]]"; "maximum depth")]
 fn preserves_collection_declarations(body: &str, expected: &str) {
     let source = format!("{JAVA_HEADER}namespace ns\n{body}");
@@ -769,6 +785,8 @@ structure Record {{ labels: [Label] }}"
     check_collection_names(&work.join(case), &model);
 }
 
+#[test_case("box", &format!("namespace ns\n{BOX_SELECTOR}"); "Java box on Integer")]
+#[test_case("qualified-box", &format!("namespace ns\n{QUALIFIED_BOX_SELECTOR}"); "qualified Java box on Integer")]
 #[test_case("empty-projection", r#"namespace example.internal
 string Label
 @trait(selector: "member $private(> [trait|private]) $internal(> [id|name *= 'internal']) :not([@: @{var|private|(first)} {=} @{var|internal}])")

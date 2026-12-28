@@ -18,10 +18,10 @@ pub(super) fn collections(model: &Model) -> BTreeMap<&str, Collection> {
         return BTreeMap::new();
     }
     let plan = plan_collections(model);
-    // A rename can empty a capture. Java stops at an empty projection
-    // before (first), so Rust validation alone cannot predict that match.
+    // Java's selector graph includes traits Rust omits (e.g. @box on Integer).
+    // Even a direct name filter can change a match only Java sees.
     if !plan.is_empty()
-        && model.has_only_simple_trait_selectors()
+        && model.has_only_name_independent_trait_selectors()
         && can_reload(model, &plan, |c| &c.rust)
         && can_reload(model, &plan, |c| &c.java)
     {
@@ -45,7 +45,7 @@ fn has_java_validation_rules(model: &Model) -> bool {
     })
 }
 
-// A new ID can collide in a service closure or change a selector match.
+// A new ID can collide in a service closure or become a literal reference.
 // Check the complete set of substitutions together, including shared targets.
 fn can_reload(
     model: &Model,

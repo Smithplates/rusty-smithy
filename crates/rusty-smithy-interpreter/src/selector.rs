@@ -3766,25 +3766,22 @@ impl Model {
     }
 
     /// Whether the model's own `@trait` selectors use no variables and read
-    /// only IDs, service IDs and versions, or trait presence. Excludes scoped assertions,
-    /// projections and malformed selectors. Does not validate applications.
+    /// only trait presence or service versions. This conservative check excludes
+    /// all ID reads, scoped assertions, projections and malformed selectors.
     #[must_use]
-    pub fn has_only_simple_trait_selectors(&self) -> bool {
+    pub fn has_only_name_independent_trait_selectors(&self) -> bool {
         use attribute::Segment::Key;
 
-        let is_complex = |attr: &Attribute<'_>| match attr {
+        let may_read_name = |attr: &Attribute<'_>| match attr {
             Attribute::Plain(path, comparison) => !matches!(
                 (path.as_slice(), comparison),
-                ([Key("id")] | [Key("id" | "service"), Key(_)], _) | ([Key("trait"), Key(_)], None)
+                ([Key("service"), Key("version")], _) | ([Key("trait"), Key(_)], None)
             ),
             Attribute::Scoped(..) => true,
         };
         self.traits.values().filter_map(constraint).all(|text| {
             parser::parse(text).is_ok_and(|selector| {
-                selector
-                    .steps
-                    .iter()
-                    .all(|step| !step.uses_variables() && !step.reads_attribute(is_complex))
+                selector.stream_len == 0 && !selector.reads_attribute(may_read_name)
             })
         })
     }

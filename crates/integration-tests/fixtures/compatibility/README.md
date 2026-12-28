@@ -62,19 +62,27 @@ writer keeps **all** collections explicit when the model contains:
   unrelated shapes. Java can follow a reference to a structure and select
   a list through its members. Rust checks ordinary trait values and defaults
   but skips typed metadata, operation examples and custom trait validators.
-- Custom `@trait` selectors with variables, scoped assertions, projections,
-  trait value comparisons or other attribute paths beyond direct ID fields,
-  service ID/version and trait presence. The loaders can disagree on
+- Custom `@trait` selectors with variables, scoped assertions or attribute
+  reads other than trait presence and service version. This includes direct
+  `[id]` and `[id|name]` filters, even when Rust accepts both spellings.
+  The loaders can disagree on synthetic traits,
   [empty projections](../selectors#variables) and numeric trait text.
   In `live_validation_list_names`, Java renames the list of `Label` to
   `_SyntheticListOf_Label`. Its name loses `internal`, leaving both captures
   empty. Java stops before `(first)` and reports `TraitTarget` on `S$x`;
   Rust consumes the empty projection and accepts the application.
 
+For example, [Java's prelude](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/Prelude.java#L80-L86)
+adds `@box` to `Integer`. Rust's selector graph omits it. In
+`live_validation_list_names`, `member:not(> list [id|name *= 'ListOf'] >
+member > [trait|box])` accepts the explicit Rust list in both loaders.
+Inlining generates `_SyntheticListOf__Integer` in Java, which then rejects
+`ns#S$items` with `TraitTarget`. The qualified trait ID has the same effect.
+
 This fallback preserves IDs without running Java or external validators.
-Plain metadata, the protocol index selectors and direct name filters such
-as `member:not(> [id|name *= 'internal'])` still allow inlining when both
-predicted models pass validation.
+Plain metadata and the protocol index selectors still allow inlining:
+`:is(structure, union) :not([trait|mixin]) > member` depends on shape kinds,
+trait presence and relationships, all unchanged by a collection rename.
 
 `many_mixed_version_consumers_share_nested_collections` extends the pinned
 service with 1,024 bare-`2` structures in descending order. Both file orders
