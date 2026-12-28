@@ -49,6 +49,20 @@ fn publishes_to_a_later_directory_and_preserves_both_modes() {
 }
 
 #[test]
+fn publishes_a_config_with_a_non_stage_edit_prefix() {
+    let root = tempdir().unwrap();
+    let paths = [root.path().join(".rusty-smithy-edit-config.toml")];
+    fs::write(&paths[0], b"config").unwrap();
+
+    EditSnapshot::read(&paths)
+        .unwrap()
+        .publish(0, b"edited", &lock(1), || Ok(()))
+        .unwrap();
+    assert_eq!(fs::read(&paths[0]).unwrap(), b"edited");
+    assert_eq!(Lock::load(root.path()).unwrap(), lock(1));
+}
+
+#[test]
 fn config_read_holds_shared_locks_on_link_and_target_directories() {
     let root = tempdir().unwrap();
     let target = tempdir().unwrap();

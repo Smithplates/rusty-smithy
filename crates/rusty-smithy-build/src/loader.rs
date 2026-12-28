@@ -233,39 +233,8 @@ impl Inputs<'_> {
                 .symlink_metadata()
                 .map_err(|error| format!("{}: {error}", path.display()))?;
             if metadata.is_dir() {
-                let mut children = fs::read_dir(&path)
-                    .and_then(|entries| {
-                        let mut children = Vec::new();
-                        for entry in entries {
-                            let entry = entry?;
-                            let name = entry.file_name();
-                            let name = name.as_encoded_bytes();
-                            let is_edit_artifact = name
-                                .strip_prefix(EDIT_STAGING_PREFIX.as_bytes())
-                                .is_some_and(|suffix| {
-                                    matches!(suffix, b"journal" | b"marker")
-                                        || (suffix.len() == EDIT_STAGE_SUFFIX_LEN
-                                            && suffix.iter().all(u8::is_ascii_alphanumeric))
-                                });
-                            let is_release_staging =
-                                name.starts_with(RELEASE_STAGING_PREFIX.as_bytes());
-                            if is_edit_artifact || is_release_staging {
-                                // Skip artifacts before queueing paths their owner may remove.
-                                match entry.file_type() {
-                                    Ok(kind) if is_edit_artifact && !kind.is_dir() => continue,
-                                    Ok(kind) if is_release_staging && kind.is_dir() => continue,
-                                    Ok(_) => {}
-                                    Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                                    Err(error) => return Err(error),
-                                }
-                            }
-                            children.push(entry.path());
-                        }
-                        Ok(children)
-                    })
+                let children = discover_children(&path)
                     .map_err(|error| format!("{}: {error}", path.display()))?;
-                // Siblings have the same prefix and a single normal filename.
-                children.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
                 pending.extend(children.into_iter().rev());
             } else if metadata.is_file() {
                 let relative = if path == base {
@@ -432,6 +401,37 @@ impl Inputs<'_> {
     }
 }
 
+fn discover_children(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut children = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.as_encoded_bytes();
+        let is_edit_artifact = name
+            .strip_prefix(EDIT_STAGING_PREFIX.as_bytes())
+            .is_some_and(|suffix| {
+                matches!(suffix, b"journal" | b"marker")
+                    || (suffix.len() == EDIT_STAGE_SUFFIX_LEN
+                        && suffix.iter().all(u8::is_ascii_alphanumeric))
+            });
+        let is_release_staging = name.starts_with(RELEASE_STAGING_PREFIX.as_bytes());
+        if is_edit_artifact || is_release_staging {
+            // Skip artifacts before queueing paths their owner may remove.
+            match entry.file_type() {
+                Ok(kind) if is_edit_artifact && !kind.is_dir() => continue,
+                Ok(kind) if is_release_staging && kind.is_dir() => continue,
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        children.push(entry.path());
+    }
+    // Siblings have the same prefix and a single normal filename.
+    children.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+    Ok(children)
+}
+
 fn check_resource(line: &str) -> Result<(), String> {
     if line.len() > 4096
         || line.split('/').any(|part| matches!(part, "" | "." | ".."))
@@ -563,7 +563,9 @@ mod tests {
     use test_case::test_case;
     use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-    use super::{Inputs, JAR_MANIFEST, RELEASE_STAGING_PREFIX, check_resource, read_entry};
+    use super::{
+        Inputs, JAR_MANIFEST, RELEASE_STAGING_PREFIX, check_resource, discover_children, read_entry,
+    };
 
     fn archive(entries: &[(&str, &str)]) -> Cursor<Vec<u8>> {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -632,10 +634,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let staged = temp.path().join(name);
         fs::write(&staged, "").unwrap();
+        let model = temp.path().join("model.smithy");
+        fs::write(&model, "$version: \"2\"\nnamespace example\nstring Value\n").unwrap();
+        assert_eq!(discover_children(temp.path()).unwrap(), [model]);
 
         let mut inputs = Inputs::default();
-        inputs.discover(temp.path(), None, true).unwrap();
-        assert_eq!(inputs.warnings, Vec::<String>::new());
         inputs.discover(&staged, None, true).unwrap();
         assert_eq!(
             inputs.warnings,

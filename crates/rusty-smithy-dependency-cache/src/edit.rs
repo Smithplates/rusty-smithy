@@ -16,8 +16,8 @@ use crate::{Digest, Lock};
 
 mod journal;
 
-use journal::Journal;
 pub(super) use journal::require_no_edit;
+use journal::{Journal, read_access_acl};
 
 /// Read configs while holding shared edit locks on their directories.
 ///
@@ -363,6 +363,7 @@ struct FileMetadata {
 struct Stamp {
     metadata: FileMetadata,
     changed: (i64, i64),
+    access_acl: Option<Vec<u8>>,
 }
 
 impl Stamp {
@@ -381,6 +382,7 @@ impl Stamp {
                 modified: (metadata.mtime(), metadata.mtime_nsec()),
             },
             changed: (metadata.ctime(), metadata.ctime_nsec()),
+            access_acl: read_access_acl(file)?,
         })
     }
 }
@@ -418,6 +420,7 @@ fn read_file(dir: &File, name: &OsStr, limit: Option<usize>) -> io::Result<Optio
 struct Fingerprint {
     metadata: FileMetadata,
     digest: Digest,
+    access_acl: Option<Digest>,
 }
 
 impl Fingerprint {
@@ -425,6 +428,10 @@ impl Fingerprint {
         Self {
             metadata: stamp.metadata.clone(),
             digest: Digest(Sha256::digest(bytes).into()),
+            access_acl: stamp
+                .access_acl
+                .as_deref()
+                .map(|acl| Digest(Sha256::digest(acl).into())),
         }
     }
 
