@@ -23,6 +23,9 @@ Keep credentials and execution consent out of the lock.
 - `next.write(project, previous)` locks the project directory, compares the
   previous lock (`None` requires absence), then syncs and atomically replaces
   the file. On conflict, reload and reconsider the update.
+- `next.write_or_require_locked(project, previous)` also accepts a concurrent
+  writer's result if a fresh read matches the exact expected canonical bytes.
+  A different result fails and stays in place.
 
 ## User cache
 

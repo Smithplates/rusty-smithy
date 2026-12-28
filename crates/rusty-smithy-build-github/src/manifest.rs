@@ -290,7 +290,7 @@ impl Manifest {
 
     pub(crate) fn selected(
         &self,
-        host: &str,
+        executable_host: Option<&str>,
         declared: &[Dependency],
     ) -> Result<BTreeSet<&str>, String> {
         let parts = |s: &str| {
@@ -321,6 +321,9 @@ impl Manifest {
             .flatten()
             .map(|m| m.asset.as_str())
             .collect();
+        let Some(host) = executable_host else {
+            return Ok(names);
+        };
         for plugin in self.plugins.iter().flatten() {
             let target = plugin
                 .targets
