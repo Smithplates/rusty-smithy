@@ -2,11 +2,12 @@ use std::fmt;
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue as Value, Model, ResolvedShape,
-    Severity, Traits, ValidationSources, prelude,
+    Severity, Traits, ValidationSources, operation::ERROR, prelude,
 };
 
 const HTTP: &str = "smithy.api#http";
 const HTTP_ERROR: &str = "smithy.api#httpError";
+const HTTP_PAYLOAD: &str = "smithy.api#httpPayload";
 const SUPPRESS: &str = "smithy.api#suppress";
 const NON_BODY_BINDINGS: [&str; 4] = [
     "smithy.api#httpHeader",
@@ -16,7 +17,8 @@ const NON_BODY_BINDINGS: [&str; 4] = [
 ];
 
 pub(super) fn is_response_trait(id: &str) -> bool {
-    matches!(id, HTTP | HTTP_ERROR | SUPPRESS) || NON_BODY_BINDINGS.contains(&id)
+    matches!(id, HTTP | HTTP_ERROR | ERROR | HTTP_PAYLOAD | SUPPRESS)
+        || NON_BODY_BINDINGS.contains(&id)
 }
 
 /// A request payload on an HTTP method that disallows it.
@@ -186,7 +188,7 @@ impl Model {
                     continue;
                 }
                 // With an explicit payload, unbound members are not document bindings.
-                if traits.contains_key("smithy.api#httpPayload") {
+                if traits.contains_key(HTTP_PAYLOAD) {
                     return Some(format!(
                         "This operation uses the `{method}` method in the `http` trait, but the `{name}` member \
                          is sent as the payload of the request because it is marked with the `httpPayload` trait. \
@@ -310,7 +312,7 @@ fn status_code(value: &Value) -> Option<i32> {
 }
 
 fn error_message(traits: &Traits, code: i32) -> Option<String> {
-    let Value::String(error) = traits.get("smithy.api#error")? else {
+    let Value::String(error) = traits.get(ERROR)? else {
         return None;
     };
     let range = match error.as_str() {
