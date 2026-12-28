@@ -623,9 +623,9 @@ fn executable_receives_only_selected_transformed_model() {
 #[test_case(r#""${PROVIDER}":{"${FIELD}":["a/b:v1"],"dependencies":[]}"#, "Duplicate github key"; "expanded field")]
 #[test_case(r#""${PROVIDER}":{"dependencies":["a/b:v1"]},"${PROVIDER}":{}"#, "Duplicate github key"; "repeated variable provider")]
 #[test_case(r#""${PROVIDER}":{"dependencies":["a/b:v1"],"dependencies":[]}"#, "Duplicate github key"; "raw duplicate under variable provider")]
-#[test_case(r#""maven":{"dependencies":["a:b:1"]},"\u0024{M}":{}"#, "--resolve-maven"; "escaped dollar does not activate expansion")]
+#[test_case(r#""maven":{"dependencies":["a:b:1"]},"\u0024{M}":{}"#, "validation cannot resolve Maven"; "escaped dollar does not activate expansion")]
 #[test_case(r#""${M}":{"dependencies":["${MISSING_CHILD}"]},"maven":{}"#, "MISSING_CHILD"; "visit overwritten Maven child")]
-#[test_case(r#""${M}":{},"maven":{"dependencies":["a:b:1"]},"${M}":{}"#, "--resolve-maven"; "coalesce raw keys before expansion")]
+#[test_case(r#""${M}":{},"maven":{"dependencies":["a:b:1"]},"${M}":{}"#, "validation cannot resolve Maven"; "coalesce raw keys before expansion")]
 #[test_case(r#""${MISSING_KEY}":{"setting":"${MISSING_CHILD}"}"#, "MISSING_CHILD"; "expand opaque child before key")]
 fn validates_expanded_config_keys(fields: &str, expected: &str) {
     let dir = tempfile::tempdir().unwrap();
