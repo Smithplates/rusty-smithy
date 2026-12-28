@@ -30,25 +30,28 @@ checkout="$artifacts/Smithplates"
 revision=$(git rev-parse HEAD)
 package=rusty-smithy-$(python3 scripts/release-tag.py)-x86_64-unknown-linux-gnu
 mkdir -p target/tmp
+export CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 TMPDIR="$PWD/target/tmp"
+cargo build --release --locked -p rusty-smithy-smithplates --example catalog
+cargo build --release --locked -p rusty-smithy-cli --example staged-release-fixture
+cargo build --release --locked -p rusty-smithy-benchmark --bin smithy-benchmark-types
 systemd-run --user --wait --pipe --collect --working-directory="$PWD" \
   -p 'Delegate=cpu memory' -p DelegateSubgroup=runner \
   --setenv=TMPDIR="$PWD/target/tmp" /usr/bin/python3 -B \
   benchmark/smithplates_registered.py --scratch /var/tmp --rounds 24 \
-  --linked target/debug/examples/catalog --linked-revision "$revision" \
+  --linked target/release/examples/catalog --linked-revision "$revision" \
   --cli "$artifacts/$package/rusty-smithy" --cli-revision "$revision" \
-  --fixture target/debug/examples/staged-release-fixture --fixture-revision "$revision" \
-  --structs target/debug/smithy-benchmark-types --structs-revision "$revision" \
+  --fixture target/release/examples/staged-release-fixture --fixture-revision "$revision" \
+  --structs target/release/smithy-benchmark-types --structs-revision "$revision" \
   --checkout "$checkout" --dist "$checkout/rust/target/dist" \
   --smithplates-revision "$(git -C "$checkout" rev-parse HEAD)" \
   > target/registered-smithplates.json
 ```
 
-Use the revisions that actually produced your artifacts. For timing comparisons,
-build the linked host and fixture with the same release profile as the stock
-CLI and update the paths. Use the same binaries, toolchain, scratch filesystem
-and CPU affinity across repeats. The CLI requires measurement scratch outside
-the Git checkout so the consumer has a private cache and staging area outside
-its project. Build scratch can stay under `target`.
+Use the revisions that actually produced your artifacts. Use the same
+binaries, toolchain, scratch filesystem and CPU affinity across repeats.
+The CLI requires measurement scratch outside the Git checkout so the
+consumer has a private cache and staging area outside its project. Build
+scratch can stay under `target`.
 
 ## What the report measures
 
@@ -70,38 +73,42 @@ its project. Build scratch can stay under `target`.
 - Linked, stdin and registered paths use the same 1- and 1,000-operation
   HTTP fixtures. The linked host and external generator use the same source
   pin in CI. The stdin executable and registered lock match by executable
-  and model hashes. Bundled and runtime-source cells use equivalent pages
-  for timing. Outside the samples, an edited consumer copy must render a new
-  comment containing the expanded `GetItemInput` template value in all three
-  paths, and their edited trees must match.
+  and model hashes. The runtime cells use a consumer copy with an edited
+  structure template. Every edited sample must render the new comment
+  containing the expanded `GetItemInput` template value. Bundled samples
+  must omit it.
 - Each generation sample uses a fresh output and validates byte-for-byte
-  output parity. Unexpected diagnostics fail the run; the registered CLI's
-  expected review and digest notices are checked separately. Two warmup rounds
-  are discarded. A six-round schedule balances position and predecessor
-  across generation cells. The JSON includes tools, revisions, input/output
-  hashes, raw wall time, cgroup v2 peak memory and CPU counters, and the same
-  wall and memory summaries as the paired reports.
+  output parity within its template variant. Unexpected diagnostics fail the
+  run; the registered CLI's expected review and digest notices are checked
+  separately. Two warmup rounds are discarded. A six-round schedule balances
+  position and predecessor across generation cells. The JSON includes tools,
+  revisions, input/output hashes, raw wall time, cgroup v2 peak memory and CPU
+  counters, ancestor limits and the same wall and memory summaries as the
+  paired reports.
 
 ## Evidence and the 10× target
 
-A delegated validation run used the staged Smithplates preview `cfe1daaf`,
-matching linked host `718e191a`, stock CLI `ecc8ebe1` and the #84 fixture.
-All six cells matched at both sizes. The cold installer made 39 requests
-and transferred about 7.8 MB; warm made 14 catalog requests and reused
-both manifests, five models and two executables; offline made no requests.
+The six-round delegated validation used the staged Smithplates preview
+`cfe1daaf`, matching linked host `718e191a`, stock CLI `ecc8ebe1` and the #84
+fixture. The three paths agreed within each template variant. Median
+generation wall ms / cgroup peak MiB on the shared validation host:
 
-| Operations | Templates | Linked ms / MiB | Stdin ms / MiB | Registered ms / MiB |
+| Operations | Templates | Linked | Stdin | Registered |
 | ---: | --- | ---: | ---: | ---: |
-| 1 | Bundled | 42 / 3.0 | 47 / 4.4 | 72 / 10.5 |
-| 1 | Runtime | 43 / 3.8 | 56 / 5.1 | 85 / 11.3 |
-| 1,000 | Bundled | 735 / 66.8 | 699 / 85.7 | 969 / 90.5 |
-| 1,000 | Runtime | 669 / 70.5 | 686 / 89.3 | 1,008 / 91.9 |
+| 1 | Bundled | 47 / 7.9 | 52 / 4.8 | 75 / 10.4 |
+| 1 | Edited | 53 / 4.6 | 58 / 5.8 | 90 / 11.5 |
+| 1,000 | Bundled | 807 / 79.3 | 876 / 97.6 | 1,089 / 95.2 |
+| 1,000 | Edited | 889 / 75.1 | 853 / 91.3 | 1,359 / 95.6 |
 
-These are medians from six rounds on a shared validation host, with preview
-binaries; registered lock creation and planning are excluded from the table.
-At 1 operation, stock startup was 16 ms, offline lock creation was 41–57 ms
-and planning was 33–34 ms. Registered generation took longer and used more
-charged memory at both sizes in this run. Final measurements remain pending.
+At 1 operation, stock startup was 20 ms and registered lock creation and
+planning added separate medians of 53–71 ms and 26–28 ms. Registered
+generation took longer at both sizes in this validation. Final measurements
+with aligned release builds remain pending.
+
+The cold fixture made 39 requests and served about 7.8 MB of response bodies.
+Warm made 14 catalog requests and reused both manifests, five models and
+two executables. Offline made no requests. Resolver medians were 570 ms
+cold, 249 ms warm and 158 ms offline in the validation fixture build.
 
 The pinned Scala control remains the [Smithplates suite](README.md#full-paired-runs):
 Smithy 1.71.0 with Smithplates 0.12.0, including the JVM bridge and GraalVM

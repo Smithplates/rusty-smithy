@@ -6,12 +6,12 @@ import os
 import platform
 import shutil
 from pathlib import Path
-from secrets import token_hex
 from statistics import median
 from subprocess import CompletedProcess, check_output
 from tempfile import TemporaryDirectory, TemporaryFile
 
 from dependencies import HERE
+from full import runner
 from measure import measure
 from native_image import checksum
 from registered import COORDINATE, HOST, REGISTRY, Registered
@@ -25,6 +25,9 @@ CELLS = tuple((mode, runtime) for runtime in (False, True) for mode in MODES)
 PHASES = ("cold", "warm", "offline")
 SECOND_PUBLISHER = "other/checks:v1.0.0"
 WARMUPS = POLICY["warmups"]
+EDIT_PAGE = "py_models/structure.py"
+EDIT_PREFIX = b"# registered-benchmark "
+EDIT_OUTPUT = "public/client/src/generated/benchmark/example/get_item_input.py"
 
 
 def measured(command, cwd, parent):
@@ -160,9 +163,13 @@ def generate(root, parent, mode, args, registered, inputs, sources):
         return tree(cwd / "out"), samples
 
 
+def template_variant(runtime):
+    return "runtime_edited" if runtime else "bundled"
+
+
 def cell_name(cell):
     mode, runtime = cell
-    return f"{mode}_{'runtime' if runtime else 'bundled'}"
+    return f"{mode}_{template_variant(runtime)}"
 
 
 def order(index):
@@ -170,49 +177,35 @@ def order(index):
     return [CELLS[(index + offset) % len(CELLS)] for offset in (0, 1, -1, 2, -2, 3)]
 
 
-def generation(args, root, parent, registered, operations, rounds, source, templates):
+def generation(args, root, parent, registered, operations, rounds, edited):
     inputs = inputs_for("http", operations)
-    template_hash = digest(templates)
-    reference = None
+    references = {}
     samples = {cell_name(cell): {} for cell in CELLS}
     for index in range(-WARMUPS, rounds):
         for mode, runtime in order(index):
             files, row = generate(
-                root, parent, mode, args, registered, inputs, source if runtime else None
+                root, parent, mode, args, registered, inputs, edited if runtime else None
             )
-            if reference is None:
+            variant = template_variant(runtime)
+            if variant not in references:
                 verify("http", files, operations)
-                reference = files
+                references[variant] = files
             else:
-                compare(reference, files)
+                compare(references[variant], files)
+            expanded = EDIT_PREFIX + b"GetItemInput"
+            seen = expanded in files.get(EDIT_OUTPUT, b"").splitlines()
+            if seen != runtime:
+                raise ValueError(f"{mode}/{variant} rendered the template edit incorrectly")
             if index >= 0:
                 for phase, sample in row.items():
                     phases = samples[cell_name((mode, runtime))]
                     phases.setdefault(phase, []).append(sample)
-        if digest(template_files(source)) != template_hash:
-            raise ValueError("Runtime template inputs changed")
-
-    # Exercise a real template expression in a throwaway consumer copy.
-    with TemporaryDirectory(dir=root) as tmp:
-        edited = shutil.copytree(source, Path(tmp) / "templates")
-        page = edited / "py_models/structure.py"
-        marker = f"registered-benchmark-{token_hex(8)}"
-        page.write_bytes(page.read_bytes() + f"\n# {marker} {{{{ class }}}}\n".encode())
-        changed = None
-        for mode in MODES:
-            files, _ = generate(root, None, mode, args, registered, inputs, edited)
-            expected = f"# {marker} GetItemInput".encode()
-            if not any(expected in data.splitlines() for data in files.values()):
-                raise ValueError(f"{mode} did not render the edited structure template")
-            if changed is None:
-                changed = files
-            else:
-                compare(changed, files)
 
     return {
         "input_sha256": digest(inputs),
-        **output_identity(reference),
-        "runtime_edit": "py_models/structure.py rendered GetItemInput in all modes",
+        "outputs": {
+            variant: output_identity(files) for variant, files in references.items()
+        },
         "samples": {
             cell: {phase: summarize(rows) for phase, rows in phases.items()}
             for cell, phases in samples.items()
@@ -226,6 +219,13 @@ def summarize(rows):
         summary["resolution_ms_median"] = median(
             row["resolution_ns"] / 1e6 for row in rows
         )
+        summary["traffic_medians"] = {
+            category: {
+                key: median(row["traffic"][category][key] for row in rows)
+                for key in ("requests", "bytes", "cache_hits")
+            }
+            for category in rows[0]["traffic"]
+        }
     return {"summary": summary, "rows": rows}
 
 
@@ -253,8 +253,8 @@ def main():
         parser.error("--scratch must be outside Git checkouts for the stock CLI")
     args.smithplates = args.dist / f"smithplates-{HOST}"
     source = args.checkout / "rust/generator/templates"
-    templates = template_files(source)
     parent = None if args.smoke else memory_parent(cpu=True)
+    limits = runner(parent) if parent is not None else None
     rounds = 1 if args.smoke else args.rounds
     with TemporaryDirectory(dir=args.scratch) as tmp:
         root = Path(tmp).resolve()
@@ -264,10 +264,17 @@ def main():
         registered = Registered.from_checkout(
             args.cli, cache, args.smithplates, args.checkout
         )
+        # Use one disposable consumer edit across all runtime samples.
+        edited = shutil.copytree(source, root / "templates")
+        page = edited / EDIT_PAGE
+        page.write_bytes(page.read_bytes() + b"\n" + EDIT_PREFIX + b"{{ class }}\n")
+        template_hash = digest(template_files(edited))
         workloads = {
-            count: generation(args, root, parent, registered, count, rounds, source, templates)
+            count: generation(args, root, parent, registered, count, rounds, edited)
             for count in ((1,) if args.smoke else (1, 1000))
         }
+        if digest(template_files(edited)) != template_hash:
+            raise ValueError("Runtime template inputs changed")
     revision = check_output(["git", "rev-parse", "HEAD"], cwd=HERE, text=True).strip()
     tools = {
         name: {
@@ -287,16 +294,11 @@ def main():
         "environment": {
             "platform": platform.platform(),
             "python": platform.python_version(),
-            "cpu_affinity": sorted(os.sched_getaffinity(0)),
             "load_average": os.getloadavg(),
-            "cgroup_limits": {
-                name: (parent / name).read_text().strip()
-                for name in ("cpu.max", "memory.max", "memory.swap.max")
-            } if parent is not None else None,
+            "runner": limits,
             "checkout_revision": revision,
         },
         "tools": tools,
-        "template_sources_sha256": digest(templates),
         "staged_manifest_sha256": checksum(args.dist / "rusty-smithy.json"),
         "model_sha256": registered.models,
         "resolution": {
@@ -308,6 +310,8 @@ def main():
             "registered_publishers": [COORDINATE],
             "projection": "public",
             "plugin": "client",
+            "edited_template": EDIT_PAGE,
+            "edited_template_sources_sha256": template_hash,
             "http_operations": workloads,
         },
     }
