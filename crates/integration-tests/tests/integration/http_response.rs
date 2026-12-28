@@ -229,6 +229,7 @@ structure Bad {{ @httpHeader("X") item: {target} }}
 #[test_case(302, "map M { key: Unit, value: String }"; "unit map key")]
 #[test_case(302, "resource R { read: String }"; "invalid lifecycle target")]
 #[test_case(302, "@input structure In {}\nmap M { key: In, value: String }"; "dedicated map key")]
+#[test_case(302, "@output structure Out {}\nstructure Bad { @default(null) item: Out }"; "rejected default blocks redirect without cascading")]
 #[test_case(302, "@input structure In {}\noperation Bad { errors: [In] }"; "input without error trait")]
 #[test_case(302, "resource R { identifiers: { id: Unit } }"; "unit identifier")]
 #[test_case(302, "operation Bad { input: smithy.api#Identifier }"; "private prelude string input")]

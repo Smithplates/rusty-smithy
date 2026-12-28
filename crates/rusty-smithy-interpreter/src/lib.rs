@@ -1239,6 +1239,19 @@ fn finish_assembly<E>(
 ) -> Result<AssembledModel, E> {
     let emit: &mut Emit<'_, E> = &mut |d| {
         critical |= d.blocks_response_checks(None);
+        // An invalid default selector still blocks HTTP checks. Rejected member
+        // targets already have a resolution error and skip default diagnostics.
+        if let DiagnosticKind::InvalidTraitTarget {
+            target, trait_id, ..
+        } = &d.kind
+            && trait_id == defaults::ID
+            && matches!(
+                sources.member_target_failures.get(target),
+                Some(target::MemberTargetFailure::Restricted(_))
+            )
+        {
+            return Ok(());
+        }
         output(d)
     };
     let selectors_checked = if let Some(owner) = repair {

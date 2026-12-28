@@ -256,9 +256,10 @@ namespace {namespace}
     .unwrap();
     let build = build_without_suppressions(dir.path(), source);
     if filtered {
-        assert!(build.validate().unwrap().1.is_empty());
+        let (_, warnings) = build.validate().unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
         let result = build.build().unwrap();
-        assert!(result.warnings.is_empty());
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
         let model = built_model(&result);
         let traits = &model["shapes"]["smithy.api#Bad"]["traits"];
         assert_eq!(traits["smithy.api#httpError"], 500);
