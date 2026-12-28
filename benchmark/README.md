@@ -14,7 +14,7 @@ What does it cost to generate the **same files** on different hosts?
 The local smoke suite runs one verification and one measured invocation per
 host and case. Compare hosts within a workload. A single sample
 cannot establish a speedup. Use the [paired runner](#full-paired-runs) for
-repeated samples. Forgejo publication is [separate work](PLAN.md).
+repeated samples. The [Forgejo template](OPERATIONS.md) is inactive.
 
 | Artifact | OpenJDK and GraalVM JVMs | GraalVM Native Image | rusty-smithy | Check |
 | --- | --- | --- | --- | --- |

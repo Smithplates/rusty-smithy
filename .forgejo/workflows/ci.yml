@@ -54,6 +54,8 @@ jobs:
         run: cargo test --locked --workspace --all-features --all-targets
       - name: Run doc tests
         run: cargo test --locked --workspace --all-features --doc
+      - name: Check documentation examples and links
+        run: python3 scripts/check-docs.py
       - name: Package and smoke-test the stock Linux CLI
         run: |
           # Debian regular users omit sbin from PATH.

@@ -20,5 +20,5 @@ description: Implement or change a Smithy rule in the Rust workspace with focuse
    for alternatives. Keep visibility narrow. Document public contracts and
    errors. Return diagnostics for malformed input; avoid unchecked slicing,
    panics, unbounded recursion, unsafe code and speculative dependencies.
-5. Run the affected package tests, `cargo fmt --all`, then the README checks.
+5. Run the affected package tests, `cargo fmt --all`, then the checks in `CONTRIBUTING.md`.
    Inspect the diff for unnecessary clones, dependencies and wrapper types.
