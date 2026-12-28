@@ -289,7 +289,7 @@ impl Graph {
         mut local: impl FnMut(Diagnostic),
     ) -> AssembledModel {
         let mut entities = Vec::new();
-        let mut responses = Vec::new();
+        let mut http = Vec::new();
         let checks = GraphChecks {
             incomplete: &mut self.incomplete,
             entities: &mut entities,
@@ -310,7 +310,9 @@ impl Graph {
                     }
                     Kind::InvalidRecursion(_) if selected.is_some() => self.late.push(d),
                     Kind::InvalidMapKey(_) if selected.is_some() => self.map_keys.push(d),
-                    Kind::HttpResponseCodeSemantics(_) => responses.push(d),
+                    Kind::HttpResponseCodeSemantics(_) | Kind::UnexpectedHttpPayload(_) => {
+                        http.push(d);
+                    }
                     _ => local(d),
                 }
                 Ok::<_, Infallible>(())
@@ -321,7 +323,7 @@ impl Graph {
             |d| !matches!(&d.kind, Kind::ReusedOperationIo(id) if self.incomplete.contains(id)),
         );
         self.late.extend(entities);
-        self.late.extend(responses);
+        self.late.extend(http);
         model
     }
 }

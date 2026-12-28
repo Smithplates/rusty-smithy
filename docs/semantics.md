@@ -274,6 +274,27 @@ use compatible selections of documents to avoid combining mutually exclusive
 edges. Graph checks stop once every document has participated or after eight
 passes. They need not cover every possible selection.
 
+### HTTP request payloads
+
+GET, HEAD, TRACE and DELETE operations with a request body produce
+`HttpMethodSemantics.UnexpectedPayload` (`DANGER`) at `@http`. The check
+ignores method casing. It names the `@httpPayload` member or lists the
+unbound document members in sorted order. Bind inputs to URI labels,
+query parameters or headers to keep them out of the request body.
+
+To allow a body on one operation, put
+`@suppress(["HttpMethodSemantics.UnexpectedPayload"])` on that operation.
+Suppression on a shared input has no effect. The parent ID
+`HttpMethodSemantics` covers all its subevents. Neither ID suppresses
+response diagnostics. A `WARNING` override cannot lower this `DANGER`.
+
+Assembly and final projections check effective bindings. Removing
+`@httpQuery` or a suppression can block generation. `build-info` can
+retain both the payload event and an independent response warning.
+Native validation omits suppressed events and findings in the exact
+`smithy.api` namespace. See the [Java comparison](../crates/integration-tests/fixtures/http-method/README.md)
+for method warnings and malformed payload bindings that Java checks separately.
+
 ### HTTP response codes
 
 Assembly and final build projections check `HttpResponseCodeSemantics`
@@ -281,7 +302,7 @@ on effective traits, including applied and inherited bindings.
 
 | Condition | Diagnostic |
 | --- | --- |
-| Malformed `@http` URI pattern | Trait-value `ERROR` before response checks |
+| Malformed `@http` URI pattern | Trait-value `ERROR` before request and response checks |
 | `@http` code outside 100–999 | Trait-value `ERROR` |
 | `@http` code in 100–999 but outside 200–299 | `DANGER` (an omitted code defaults to 200) |
 | `@httpError` outside 400–499 for a client error or 500–599 for a server error | `DANGER` |
@@ -299,7 +320,7 @@ event rules pass.
 
 For a bare unresolved ID, assembly reports the reference and checks its
 absolute spelling against the trait or default schema. For example,
-`data: Integer = Missing` blocks response checks; `data: String = Missing`
+`data: Integer = Missing` blocks both HTTP checks; `data: String = Missing`
 leaves a 204 body warning visible. Java 1.75.1 also reports a separate
 default error for the integer. Both models fail assembly. See the
 [response cases](../crates/integration-tests/tests/integration/http_response.rs)

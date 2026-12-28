@@ -59,7 +59,11 @@ fn operation(code: &str, invalid: bool) {
 #[test_case("/x?k&k=v"; "repeated query key")]
 fn malformed_http_uri(uri: &str) {
     let report = assemble(&format!(
-        "$version: \"2\"\nnamespace example\n@http(method: \"POST\", uri: \"{uri}\", code: 302) operation Read {{}}\n"
+        r#"$version: "2"
+namespace example
+@readonly @http(method: "GET", uri: "{uri}", code: 302)
+operation Read {{ input := {{ data: Integer }} }}
+"#
     ));
     assert!(report.model.is_none());
     let [invalid] = report.diagnostics.as_slice() else {
@@ -422,11 +426,17 @@ fn unresolved_trait_reference(body: &str, redirect: bool) {
 
 #[test_case(r#"@http(method: "POST", uri: "/", code: example#Missing) operation Bad {}
 @http(method: "POST", uri: "/", code: 302) operation Read {}"#, "example#Bad", "smithy.api#http"; "unresolved http code blocks other redirect")]
-#[test_case(r#"@http(method: "POST", uri: Missing, code: 302) operation Read {}"#, "example#Read", "smithy.api#http"; "unresolved uri blocks redirect")]
+#[test_case(r#"@readonly @http(method: "GET", uri: Missing, code: 302)
+operation Read { input := { data: Integer } }"#, "example#Read", "smithy.api#http"; "unresolved uri blocks both HTTP events")]
 #[test_case(r#"@http(method: "POST", uri: "/", code: 204)
 operation Read { output := { @httpPayload(Missing) data: Blob } }"#, "example#ReadOutput$data", "smithy.api#httpPayload"; "malformed payload blocks body warning")]
 #[test_case(r#"@error(Missing) structure Bad {}
 @http(method: "POST", uri: "/", code: 302) operation Read {}"#, "example#Bad", "smithy.api#error"; "malformed error blocks redirect")]
+#[test_case(r#"structure Bad { @required @httpLabel(Missing) id: String }
+@http(method: "GET", uri: "/", code: 302) operation Read { input := { data: String } }"#, "example#Bad$id", "smithy.api#httpLabel"; "malformed label blocks both HTTP events")]
+#[test_case(r#"map Tags { key: String, value: String }
+structure Bad { @httpQueryParams(Missing) tags: Tags }
+@http(method: "GET", uri: "/", code: 302) operation Read { input := { data: String } }"#, "example#Bad$tags", "smithy.api#httpQueryParams"; "malformed query map blocks both HTTP events")]
 fn unresolved_trait_schema_error(body: &str, expected_target: &str, expected_trait: &str) {
     let report = assemble(&format!("$version: \"2\"\nnamespace example\n{body}\n"));
     assert!(report.model.is_none());

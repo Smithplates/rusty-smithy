@@ -1,7 +1,9 @@
 use std::fmt;
 use std::ops::Range;
 
-use crate::{AssemblyError, HttpResponseCodeEvent, Model, ResolvedShape, aggregate};
+use crate::{
+    AssemblyError, HttpResponseCodeEvent, Model, ResolvedShape, UnexpectedPayloadEvent, aggregate,
+};
 
 /// Outcome of validating all input documents.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +70,8 @@ pub struct Diagnostic {
 pub enum DiagnosticKind {
     /// An operation or error has an incompatible HTTP response code.
     HttpResponseCodeSemantics(HttpResponseCodeEvent),
+    /// The operation sends a payload with GET, HEAD, TRACE or DELETE.
+    UnexpectedHttpPayload(UnexpectedPayloadEvent),
     /// Standalone documentation without an eligible declaration.
     DanglingDocumentation,
     /// Repeated declaration or collision involving a built-in or generated shape.
@@ -369,7 +373,7 @@ impl DiagnosticKind {
 }
 
 impl Diagnostic {
-    pub(super) fn blocks_response_checks(&self, model: Option<&Model>) -> bool {
+    pub(super) fn blocks_http_checks(&self, model: Option<&Model>) -> bool {
         self.severity() == Severity::Error && !self.kind.is_noncritical_validation_error(model)
     }
 
@@ -384,6 +388,7 @@ impl Diagnostic {
             | DiagnosticKind::ZeroDefaultOutOfRange(..)
             | DiagnosticKind::InvalidBlobEncoding(_) => Severity::Warning,
             DiagnosticKind::UnknownMetadataTarget(_)
+            | DiagnosticKind::UnexpectedHttpPayload(_)
             | DiagnosticKind::PrivateResource(_)
             | DiagnosticKind::UnknownTraitValueTarget(_) => Severity::Danger,
             _ => Severity::Error,
@@ -418,6 +423,9 @@ impl fmt::Display for DiagnosticKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::HttpResponseCodeSemantics(event) => event.fmt(f),
+            Self::UnexpectedHttpPayload(event) => crate::http::write_event(
+                f, UnexpectedPayloadEvent::ID, &event.target, &event.message,
+            ),
             Self::InvalidTraitValue {
                 target,
                 trait_id: id,

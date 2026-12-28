@@ -87,6 +87,31 @@ check repeated timestamp order, member format precedence, target formats
 and defaults. To skip the transport tests, omit `--check-queries` and use
 Python 3.11+ in place of the virtual environment.
 
+### HTTP request payloads
+
+Run the [request](crates/integration-tests/tests/integration/http_method.rs)
+and [response](crates/integration-tests/tests/integration/http_response.rs)
+controls and the projection tests from the workspace root:
+
+```sh
+cargo test --locked -p integration-tests --test integration http_
+cargo test --locked -p rusty-smithy-build http
+```
+
+For the [WebSocket comparison](crates/integration-tests/fixtures/http-method/README.md#smithplates-websockets),
+use temporary copies of `smithy/smithy-files.smithy` from
+`templates/python/tests/http-fastapi-websocket-api` and
+`templates/typescript/tests/http-fetch-websocket-api` in `$SP`.
+Validate each file separately with `$SP/rust/traits/models` as an import.
+The original union targets trigger four errors per file before payload checks.
+
+In each copy, replace `input: ClientMessage` with
+`input := { @httpPayload message: ClientMessage }` and each
+`output: ServerMessage` with `output := { @httpPayload message: ServerMessage }`.
+Expect [payload diagnostics](docs/semantics.md#http-request-payloads) on
+`ChatStream` and `SendRoomMessage`. Suppress the exact event on those two
+operations and validate again. Both models should pass.
+
 ## Local code search
 
 From the workspace root:

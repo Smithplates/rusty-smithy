@@ -467,7 +467,8 @@ defaults. An alias replaces the artifact directory name.
   projection stop that projection. A decoded projection with a semantic
   error skips valid-only plugins but can still produce `build-info`. Rust
   reports the first projected validation error and can retain independent
-  [HTTP response diagnostics](semantics.md#http-response-codes).
+  [HTTP request](semantics.md#http-request-payloads) and
+  [response diagnostics](semantics.md#http-response-codes).
   A failed build can leave artifacts on disk.
 - Shape filters check inherited traits before pruning mixins. Removing a
   required list or map target also removes the dependent collection. The

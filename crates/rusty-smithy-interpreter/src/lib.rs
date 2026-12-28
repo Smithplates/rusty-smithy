@@ -18,7 +18,7 @@ mod diagnostic;
 mod entity;
 mod enums;
 mod graph;
-mod http_response;
+mod http;
 mod indexes;
 mod metadata;
 mod mixins;
@@ -35,7 +35,7 @@ use shape_id::{Scope, is_member_id, resolve_relative_root, root_case_collision};
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
 pub use entity::{EntityRef, ResolvedResource, ResolvedService};
 pub use enums::{CheckedEnums, ENUM_VALUE, EnumValues, UNIT};
-pub use http_response::HttpResponseCodeEvent;
+pub use http::{HttpResponseCodeEvent, UnexpectedPayloadEvent};
 pub use indexes::IDX;
 pub use metadata::MetadataValue;
 pub use operation::ResolvedOperation;
@@ -1147,7 +1147,7 @@ fn assemble_pass<'d, E>(
     let mut track = |d: Diagnostic, model: Option<&Model>, deferred: bool| {
         invalid.record(&d.kind);
         errors += usize::from(d.severity() >= Severity::Danger);
-        critical |= !deferred && d.blocks_response_checks(model);
+        critical |= !deferred && d.blocks_http_checks(model);
         output(d)
     };
     let emit: &mut Emit<'_, E> = &mut |d| track(d, None, false);
@@ -1234,7 +1234,7 @@ fn assemble_pass<'d, E>(
             Ok::<_, E>((case_conflicts, service, invalid_default || invalid_trait))
         })?;
     // Reconciliation delays graph diagnostics until after file-local findings.
-    let blocks = |d: &Diagnostic| d.blocks_response_checks(Some(&model));
+    let blocks = |d: &Diagnostic| d.blocks_http_checks(Some(&model));
     critical |= invalid_value || graph.is_some_and(|checks| checks.entities.iter().any(blocks));
     let repair = service.as_deref().filter(|_| !blocked && errors == 1);
     finish_assembly(
@@ -1258,7 +1258,7 @@ fn finish_assembly<E>(
     output: &mut Emit<'_, E>,
 ) -> Result<AssembledModel, E> {
     let emit: &mut Emit<'_, E> = &mut |d| {
-        critical |= d.blocks_response_checks(None);
+        critical |= d.blocks_http_checks(None);
         // An invalid default selector still blocks HTTP checks. Rejected member
         // targets already have a resolution error and skip default diagnostics.
         if let DiagnosticKind::InvalidTraitTarget {
@@ -1293,7 +1293,7 @@ fn finish_assembly<E>(
         checked
     };
     if !critical {
-        model.check_http_response_codes(declarations, sources, output)?;
+        model.check_http_bindings(declarations, sources, output)?;
     }
     Ok(AssembledModel {
         model,

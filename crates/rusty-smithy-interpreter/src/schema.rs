@@ -15,7 +15,7 @@ mod equality;
 
 use crate::{
     Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues, MetadataValue as Value,
-    Model, ResolvedMember, Traits, ValidationSources, defaults, http_response,
+    Model, ResolvedMember, Traits, ValidationSources, defaults, http,
     metadata::{self, GapStep, NodeStep, NumberParts},
     prelude,
     shape_id::ShapeId,
@@ -583,11 +583,11 @@ impl Model {
                 visitor.invalid(reason)?;
             }
         }
-        if id == http_response::HTTP
-            && let Value::Object(http) = value
-            && let Some(Value::String(uri)) = http.get("uri")
+        if id == http::HTTP
+            && let Value::Object(fields) = value
+            && let Some(Value::String(uri)) = fields.get("uri")
             && !uri.is_empty()
-            && let Some(reason) = http_response::uri_pattern_error(uri)
+            && let Some(reason) = http::uri_pattern_error(uri)
         {
             visitor.invalid(format!("$.uri: {reason}"))?;
         }
@@ -692,7 +692,7 @@ struct Visitor<'model, 'a, E> {
 
 impl<'model, E> Visitor<'model, '_, E> {
     fn invalid_at(&mut self, value: &Value, reason: String) -> Result<(), E> {
-        // Resolution already reported this ID. Only gate response checks.
+        // Resolution already reported this ID. Only gate HTTP checks.
         if self.gaps.is_missing(value) {
             self.cache.invalid_recovered = true;
             return Ok(());

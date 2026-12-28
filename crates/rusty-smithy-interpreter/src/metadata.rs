@@ -266,7 +266,7 @@ impl IdContext {
     pub(super) fn for_trait(id: &str) -> Self {
         if id == crate::TRAIT_ID {
             Self::TraitDefinition
-        } else if crate::http_response::is_response_trait(id) {
+        } else if crate::http::is_http_validation_trait(id) {
             Self::KeepSpelling
         } else {
             Self::Required
