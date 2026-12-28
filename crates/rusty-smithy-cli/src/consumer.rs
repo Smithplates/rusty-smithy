@@ -80,7 +80,6 @@ fn store(
     if cache.components().any(|part| part == Component::ParentDir) {
         return Err("cache directory must not contain `..`".into());
     }
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     for file in &input.config {
         let config = std::path::absolute(file).map_err(|e| e.to_string())?;
         let parent = config
@@ -88,7 +87,11 @@ fn store(
             .ok_or("cannot locate the build configuration directory")?
             .canonicalize()
             .map_err(|e| format!("{}: {e}", file.display()))?;
-        if cache.starts_with(&parent) || (parent.starts_with(&cwd) && cache.starts_with(&cwd)) {
+        if cache.starts_with(&parent)
+            || parent
+                .ancestors()
+                .any(|directory| cache.starts_with(directory) && directory.join(".git").exists())
+        {
             return Err(
                 "cache directory must be outside the project; pass a trusted --cache-dir".into(),
             );
