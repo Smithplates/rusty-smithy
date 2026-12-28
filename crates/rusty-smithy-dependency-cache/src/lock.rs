@@ -37,6 +37,16 @@ fn check_size(bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+fn check_bytes(expected: &[u8], current: &[u8]) -> io::Result<()> {
+    if expected != current {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "stale or noncanonical lock",
+        ));
+    }
+    Ok(())
+}
+
 impl<T: Serialize> Lock<T> {
     fn encode(&self) -> io::Result<Vec<u8>> {
         if self.schema_version != 1 {
@@ -52,22 +62,12 @@ impl<T: Serialize> Lock<T> {
         check_size(&bytes)?;
         Ok(bytes)
     }
-
-    fn check(&self, bytes: &[u8]) -> io::Result<()> {
-        if self.encode()? != bytes {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                "stale or noncanonical lock",
-            ));
-        }
-        Ok(())
-    }
 }
 
 impl<T: Serialize + DeserializeOwned> Lock<T> {
     fn decode(bytes: &[u8]) -> io::Result<Self> {
         let lock: Self = serde_json::from_slice(bytes)?;
-        lock.check(bytes)?;
+        check_bytes(&lock.encode()?, bytes)?;
         Ok(lock)
     }
 
@@ -78,7 +78,7 @@ impl<T: Serialize + DeserializeOwned> Lock<T> {
     pub fn require_locked(&self, project: &Path) -> io::Result<()> {
         let dir = directory(project, false)?;
         let bytes = read_bytes(&anchored(&dir).join(NAME))?;
-        self.check(&bytes)?;
+        check_bytes(&self.encode()?, &bytes)?;
         drop(Self::decode(&bytes)?);
         Ok(())
     }
@@ -90,6 +90,29 @@ impl<T: Serialize + DeserializeOwned> Lock<T> {
     /// Fails for stale input, locks that cannot round-trip as canonical v1 JSON,
     /// or filesystem errors.
     pub fn write(&self, project: &Path, previous: Option<&Self>) -> io::Result<()> {
+        self.write_lock(project, previous, false)
+    }
+
+    /// Compare and swap as in [`Self::write`], also accepting a lost comparison
+    /// if a fresh read finds these exact canonical bytes already published.
+    ///
+    /// # Errors
+    /// Fails if the current lock differs after a lost comparison or if lock
+    /// validation or a filesystem operation fails.
+    pub fn write_or_require_locked(
+        &self,
+        project: &Path,
+        previous: Option<&Self>,
+    ) -> io::Result<()> {
+        self.write_lock(project, previous, true)
+    }
+
+    fn write_lock(
+        &self,
+        project: &Path,
+        previous: Option<&Self>,
+        accept_identical: bool,
+    ) -> io::Result<()> {
         let bytes = self.encode()?;
         drop(Self::decode(&bytes)?);
         let dir = directory(project, false)?;
@@ -97,11 +120,19 @@ impl<T: Serialize + DeserializeOwned> Lock<T> {
         let _lock = UnlockOnDrop(&dir);
         let parent = anchored(&dir);
         let path = parent.join(NAME);
-        match (previous, read_bytes(&path)) {
-            (Some(old), Ok(current)) => old.check(&current)?,
-            (None, Err(error)) if error.kind() == ErrorKind::NotFound => {}
+        let comparison = match (previous, read_bytes(&path)) {
+            (Some(old), Ok(current)) => check_bytes(&old.encode()?, &current),
+            (None, Err(error)) if error.kind() == ErrorKind::NotFound => Ok(()),
             (_, Err(error)) => return Err(error),
-            (None, Ok(_)) => return Err(Error::new(ErrorKind::AlreadyExists, "lock exists")),
+            (None, Ok(_)) => Err(Error::new(ErrorKind::AlreadyExists, "lock exists")),
+        };
+        if let Err(conflict) = comparison {
+            return if accept_identical {
+                // The proposed bytes have already passed canonical validation.
+                check_bytes(&bytes, &read_bytes(&path)?)
+            } else {
+                Err(conflict)
+            };
         }
         let mut staged = NamedTempFile::new_in(parent)?;
         staged.write_all(&bytes)?;

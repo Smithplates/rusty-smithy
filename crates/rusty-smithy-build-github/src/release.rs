@@ -31,7 +31,7 @@ pub struct ReleaseRequest<'a> {
     pub repository: &'a str,
     /// Exact tag.
     pub tag: &'a str,
-    /// Exact host target triple, including ABI.
+    /// Exact host target triple, including ABI. [`ReleasePin::required_models`] ignores it.
     pub host: &'a str,
     /// Other releases explicitly declared by the consumer.
     pub dependencies: &'a [Dependency],
@@ -74,6 +74,33 @@ impl ReleasePin {
         &self,
         request: ReleaseRequest<'_>,
     ) -> Result<Vec<&AssetEvidence>, String> {
+        self.select_assets(request, Some(request.host))
+    }
+
+    /// Select only model imports for offline validation, regardless of `request.host`.
+    /// Binary-only packages return an empty list. All plugin declarations are checked.
+    ///
+    /// This returns evidence without opening files. Even for an empty list, read the
+    /// original metadata from the verified cache using [`Metadata::content`] and call
+    /// [`Self::validate_metadata`]. For each model, materialize a non-executable copy
+    /// using its pinned size and SHA-256. Keep the copy alive through import.
+    /// Use [`Self::required_assets`] and [`Self::replay`] for executable builds.
+    ///
+    /// # Errors
+    /// Rejects invalid or withdrawn releases, mismatched review or coordinates,
+    /// incompatible CLI versions, undeclared prerequisites and oversized models.
+    pub fn required_models(
+        &self,
+        request: ReleaseRequest<'_>,
+    ) -> Result<Vec<&AssetEvidence>, String> {
+        self.select_assets(request, None)
+    }
+
+    fn select_assets(
+        &self,
+        request: ReleaseRequest<'_>,
+        executable_host: Option<&str>,
+    ) -> Result<Vec<&AssetEvidence>, String> {
         let reviewed = request.reviewed()?;
         if !self.repository.eq_ignore_ascii_case(request.repository)
             || self.tag != request.tag
@@ -82,7 +109,9 @@ impl ReleasePin {
             return Err("release evidence differs from request or review".into());
         }
         self.validate(&mut BTreeSet::new())?;
-        let selected = self.manifest.selected(request.host, request.dependencies)?;
+        let selected = self
+            .manifest
+            .selected(executable_host, request.dependencies)?;
         let mut remaining = MAX_TOTAL;
         let mut required = Vec::new();
         for file in &self.assets {
@@ -201,7 +230,7 @@ impl Upload {
     }
 }
 
-fn positive_id(row: &Value) -> Result<u64, String> {
+pub(crate) fn positive_id(row: &Value) -> Result<u64, String> {
     row["id"]
         .as_u64()
         .filter(|id| *id > 0)
@@ -301,17 +330,9 @@ fn snapshot(
     request: ReleaseRequest<'_>,
     reviewed: Option<&ReleasePin>,
 ) -> Result<Snapshot, String> {
-    let repo = api(
-        transport,
-        &format!("https://api.github.com/repos/{}", request.repository),
-    )?;
-    let repository_id = positive_id(&repo)?;
-    let repository = repo["full_name"]
-        .as_str()
-        .ok_or("missing canonical repository")?;
-    if !repository.eq_ignore_ascii_case(request.repository)
-        || reviewed
-            .is_some_and(|pin| pin.repository != repository || pin.repository_id != repository_id)
+    let (repository, repository_id) = crate::repository_identity(transport, request.repository)?;
+    if reviewed
+        .is_some_and(|pin| pin.repository != repository || pin.repository_id != repository_id)
     {
         return Err("GitHub repository identity changed".into());
     }
@@ -332,14 +353,14 @@ fn snapshot(
     {
         return Err("expected the exact published release".into());
     }
-    let (tip, commit) = tagged::resolve_tag(transport, &root, request.tag)?;
-    let mut uploads = inventory(transport, repository, &url)?;
+    let (tip, commit) = tagged::resolve_ref(transport, &root, &format!("tags/{}", request.tag))?;
+    let mut uploads = inventory(transport, &repository, &url)?;
     let mut seen = BTreeSet::new();
     for asset in release["assets"]
         .as_array()
         .ok_or("missing release assets")?
     {
-        let embedded = Upload::parse(repository, asset)?;
+        let embedded = Upload::parse(&repository, asset)?;
         if !seen.insert(embedded.id) {
             return Err("inconsistent release inventory".into());
         }
@@ -349,7 +370,7 @@ fn snapshot(
             .reconcile(embedded)?;
     }
     Ok(Snapshot {
-        repository: repository.into(),
+        repository,
         repository_id,
         release_id,
         published_at: published_at.into(),

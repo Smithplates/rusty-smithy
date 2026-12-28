@@ -1,0 +1,198 @@
+{
+  "releases": [
+    {
+      "assets": [
+        {
+          "asset": "report-arm",
+          "assetId": 313,
+          "sha256": "5fdb045f5841ae23da40ef19a55ee4197891e33dc36bc9b3def094649ec56c0f",
+          "size": 23,
+          "url": "https://api.github.com/repos/Example/Tools/releases/assets/313"
+        },
+        {
+          "asset": "report-linux",
+          "assetId": 312,
+          "sha256": "e37c297c866ccb2e52038343720b9b5b53f8cb9c26bd2fab632140ab397f9237",
+          "size": 19,
+          "url": "https://api.github.com/repos/Example/Tools/releases/assets/312"
+        },
+        {
+          "asset": "traits.smithy",
+          "assetId": 311,
+          "sha256": "9d1553dc7ba9f7883f453bc132af07f80712f621f0a89dcb0a906a1fc221a451",
+          "size": 14,
+          "url": "https://api.github.com/repos/Example/Tools/releases/assets/311"
+        }
+      ],
+      "manifest": {
+        "authors": [
+          "A. Publisher"
+        ],
+        "description": "Render Python reports and check service conventions.",
+        "documentation": "https://example.org/tools",
+        "keywords": [
+          "reports"
+        ],
+        "languages": [
+          "python"
+        ],
+        "license": "MIT",
+        "minimumCliVersion": "0.1.0",
+        "models": [
+          {
+            "asset": "traits.smithy",
+            "sha256": "9d1553dc7ba9f7883f453bc132af07f80712f621f0a89dcb0a906a1fc221a451"
+          }
+        ],
+        "name": "Example tools",
+        "plugins": [
+          {
+            "args": [
+              "--settings",
+              "{settings}",
+              "--output",
+              "{output}"
+            ],
+            "name": "report",
+            "protocol": "smithy-run-v1",
+            "targets": {
+              "aarch64-unknown-linux-gnu": {
+                "asset": "report-arm",
+                "sha256": "5fdb045f5841ae23da40ef19a55ee4197891e33dc36bc9b3def094649ec56c0f"
+              },
+              "x86_64-unknown-linux-gnu": {
+                "asset": "report-linux",
+                "sha256": "e37c297c866ccb2e52038343720b9b5b53f8cb9c26bd2fab632140ab397f9237"
+              }
+            }
+          },
+          {
+            "args": [
+              "check"
+            ],
+            "name": "check-service",
+            "protocol": "smithy-run-v1",
+            "targets": {
+              "x86_64-unknown-linux-gnu": {
+                "asset": "report-linux",
+                "sha256": "e37c297c866ccb2e52038343720b9b5b53f8cb9c26bd2fab632140ab397f9237"
+              }
+            }
+          }
+        ],
+        "schemaVersion": 1,
+        "version": "1.2.4"
+      },
+      "metadata": {
+        "asset": "rusty-smithy.json",
+        "assetId": 310,
+        "sha256": "8f37dcf4e984a669bb13937590f6ac3fcb96aecec5405d1191b72f986e0bc09b",
+        "size": 1050,
+        "url": "https://api.github.com/repos/Example/Tools/releases/assets/310"
+      },
+      "publishedAt": "2026-01-02T00:00:00Z",
+      "releaseId": 210,
+      "status": "active",
+      "tag": "tools-v1.2.4"
+    },
+    {
+      "advisory": "Use tools-v1.2.4.",
+      "assets": [
+        {
+          "asset": "report-arm",
+          "assetId": 303,
+          "sha256": "5fdb045f5841ae23da40ef19a55ee4197891e33dc36bc9b3def094649ec56c0f",
+          "size": 23,
+          "url": "https://api.github.com/repos/Example/Tools/releases/assets/303"
+        },
+        {
+          "asset": "report-linux",
+          "assetId": 302,
+          "sha256": "e37c297c866ccb2e52038343720b9b5b53f8cb9c26bd2fab632140ab397f9237",
+          "size": 19,
+          "url": "https://api.github.com/repos/Example/Tools/releases/assets/302"
+        },
+        {
+          "asset": "traits.smithy",
+          "assetId": 301,
+          "sha256": "9d1553dc7ba9f7883f453bc132af07f80712f621f0a89dcb0a906a1fc221a451",
+          "size": 14,
+          "url": "https://api.github.com/repos/Example/Tools/releases/assets/301"
+        }
+      ],
+      "manifest": {
+        "authors": [
+          "A. Publisher"
+        ],
+        "description": "Render Python reports and check service conventions.",
+        "documentation": "https://example.org/tools",
+        "keywords": [
+          "reports"
+        ],
+        "languages": [
+          "python"
+        ],
+        "license": "MIT",
+        "minimumCliVersion": "0.1.0",
+        "models": [
+          {
+            "asset": "traits.smithy",
+            "sha256": "9d1553dc7ba9f7883f453bc132af07f80712f621f0a89dcb0a906a1fc221a451"
+          }
+        ],
+        "name": "Example tools",
+        "plugins": [
+          {
+            "args": [
+              "--settings",
+              "{settings}",
+              "--output",
+              "{output}"
+            ],
+            "name": "report",
+            "protocol": "smithy-run-v1",
+            "targets": {
+              "aarch64-unknown-linux-gnu": {
+                "asset": "report-arm",
+                "sha256": "5fdb045f5841ae23da40ef19a55ee4197891e33dc36bc9b3def094649ec56c0f"
+              },
+              "x86_64-unknown-linux-gnu": {
+                "asset": "report-linux",
+                "sha256": "e37c297c866ccb2e52038343720b9b5b53f8cb9c26bd2fab632140ab397f9237"
+              }
+            }
+          },
+          {
+            "args": [
+              "check"
+            ],
+            "name": "check-service",
+            "protocol": "smithy-run-v1",
+            "targets": {
+              "x86_64-unknown-linux-gnu": {
+                "asset": "report-linux",
+                "sha256": "e37c297c866ccb2e52038343720b9b5b53f8cb9c26bd2fab632140ab397f9237"
+              }
+            }
+          }
+        ],
+        "schemaVersion": 1,
+        "version": "1.2.3"
+      },
+      "metadata": {
+        "asset": "rusty-smithy.json",
+        "assetId": 300,
+        "sha256": "226327d0fb634389a309a1bdedede19a597a6172ff6c2e8fbda9b70ec32fe1d1",
+        "size": 1305,
+        "url": "https://api.github.com/repos/Example/Tools/releases/assets/300"
+      },
+      "publishedAt": "2026-01-02T00:00:00Z",
+      "releaseId": 200,
+      "status": "withdrawn",
+      "tag": "tools-v1.2.3"
+    }
+  ],
+  "repository": "Example/Tools",
+  "repositoryId": 100,
+  "schemaVersion": 1
+}

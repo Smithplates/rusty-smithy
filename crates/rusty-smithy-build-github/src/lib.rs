@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+pub mod catalog;
 mod json;
 mod manifest;
 mod records;
@@ -24,18 +25,30 @@ pub const METADATA: &str = "rusty-smithy.json";
 const MAX_METADATA: u64 = 256 * 1024;
 const MAX_JSON: u64 = 8 * 1024 * 1024;
 
-fn api(transport: &impl Transport, url: &str) -> Result<serde_json::Value, String> {
+fn api(transport: &dyn Transport, url: &str) -> Result<serde_json::Value, String> {
     api_with_headers(transport, url).map(|(value, _)| value)
 }
 
 fn api_with_headers(
-    transport: &impl Transport,
+    transport: &dyn Transport,
     url: &str,
 ) -> Result<(serde_json::Value, HeaderMap), String> {
     let (bytes, headers) =
         transport::fetch_with_headers(transport, url, "application/vnd.github+json", MAX_JSON)?;
     let value = json::parse(&bytes).map_err(|_| "invalid GitHub JSON")?;
     Ok((value, headers))
+}
+
+fn repository_identity(transport: &dyn Transport, name: &str) -> Result<(String, u64), String> {
+    let repo = api(transport, &format!("https://api.github.com/repos/{name}"))?;
+    let id = release::positive_id(&repo)?;
+    let canonical = repo["full_name"]
+        .as_str()
+        .ok_or("missing canonical repository")?;
+    if !canonical.eq_ignore_ascii_case(name) {
+        return Err("GitHub repository identity changed".into());
+    }
+    Ok((canonical.to_owned(), id))
 }
 
 #[cfg(test)]

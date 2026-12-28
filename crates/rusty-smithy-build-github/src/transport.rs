@@ -129,7 +129,7 @@ impl Transport for GitHub {
 }
 
 pub(crate) fn fetch(
-    transport: &impl Transport,
+    transport: &dyn Transport,
     url: &str,
     accept: &str,
     limit: u64,
@@ -169,7 +169,7 @@ fn content_length(headers: &HeaderMap, limit: u64) -> Result<Option<u64>, String
 }
 
 pub(crate) fn fetch_with_headers(
-    transport: &impl Transport,
+    transport: &dyn Transport,
     url: &str,
     accept: &str,
     limit: u64,

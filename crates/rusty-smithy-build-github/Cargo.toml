@@ -15,6 +15,12 @@ sha2 = "0.11"
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 url = "2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rusty-smithy-dependency-cache = { path = "../rusty-smithy-dependency-cache" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile = "3"
+
 [dev-dependencies]
 test-case.workspace = true
 

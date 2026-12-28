@@ -164,9 +164,9 @@ fn reviewed_shared_executable_and_model_replay() {
     );
 }
 
-#[test_case("models","report-linux"; "binary only")]
-#[test_case("plugins","traits.smithy"; "model only")]
-fn unregistered_release(omit: &str, selected: &str) {
+#[test_case("models","report-linux", 0; "binary only")]
+#[test_case("plugins","traits.smithy", 1; "model only")]
+fn unregistered_release(omit: &str, selected: &str, model_count: usize) {
     let mut fixture = Fixture::new();
     let mut manifest: Value = serde_json::from_slice(MANIFEST).unwrap();
     drop(manifest.as_object_mut().unwrap().remove(omit));
@@ -176,6 +176,124 @@ fn unregistered_release(omit: &str, selected: &str) {
     assert_eq!(result.pin.manifest.description, "${HOME}");
     assert_eq!(result.downloads.len(), 2);
     assert!(result.downloads.contains_key(selected));
+    let request = ReleaseRequest {
+        host: "",
+        ..REQUEST
+    };
+    assert_eq!(
+        result.pin.required_models(request).unwrap().len(),
+        model_count
+    );
+    let mut raw = result.downloads[METADATA].clone();
+    result.pin.validate_metadata(&raw).unwrap();
+    raw[0] ^= 1;
+    assert_eq!(
+        result.pin.validate_metadata(&raw).unwrap_err(),
+        "metadata disagrees with release pin"
+    );
+}
+
+#[test_case(HOST, "unexpected cached file set"; "missing executable on supported host")]
+#[test_case("x86_64-unknown-linux-musl", "unsupported host for report"; "no matching ABI")]
+#[test_case("aarch64-unknown-linux-gnu", "unsupported host for check-service"; "partial host support")]
+#[test_case("", "unsupported host for report"; "no host provided")]
+fn mixed_package_validation_skips_executables(host: &str, replay_error: &str) {
+    let package = parse_package(HISTORY.as_bytes()).unwrap();
+    let request = ReleaseRequest {
+        host,
+        ..reviewed(&package)
+    };
+    let pin = package.releases[0].pin();
+    let models = pin.required_models(request).unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].asset, "traits.smithy");
+    pin.validate_metadata(MANIFEST).unwrap();
+    let files = BTreeMap::from([
+        (METADATA.into(), MANIFEST.to_vec()),
+        ("traits.smithy".into(), b"example model\n".to_vec()),
+    ]);
+    assert_eq!(
+        pin.clone().replay(request, files).unwrap_err(),
+        replay_error
+    );
+}
+
+#[test]
+fn model_selection_checks_the_entire_review() {
+    let package = parse_package(HISTORY.as_bytes()).unwrap();
+    let mut pin = package.releases[0].pin().clone();
+    let executable = pin
+        .assets
+        .iter_mut()
+        .find(|a| a.asset == "report-arm")
+        .unwrap();
+    executable.asset_id = 400;
+    executable.url = records::asset_url(REQUEST.repository, 400);
+    assert!(pin.required_models(REQUEST).is_ok());
+    assert_eq!(
+        pin.required_models(reviewed(&package)).unwrap_err(),
+        "release evidence differs from request or review"
+    );
+}
+
+#[test_case("example/other", REQUEST.tag; "different repository")]
+#[test_case(REQUEST.repository, "tools-V1.2.3"; "case sensitive tag")]
+fn model_selection_checks_coordinate(repository: &str, tag: &str) {
+    let package = parse_package(HISTORY.as_bytes()).unwrap();
+    let request = ReleaseRequest {
+        repository,
+        tag,
+        ..REQUEST
+    };
+    assert_eq!(
+        package.releases[0]
+            .pin()
+            .required_models(request)
+            .unwrap_err(),
+        "release evidence differs from request or review"
+    );
+}
+
+#[test_case(|p| p.manifest.plugins.as_mut().unwrap()[0].protocol.clear(), "invalid plugin name, protocol or targets"; "invalid protocol")]
+#[test_case(|p| p.manifest.plugins.as_mut().unwrap()[0].targets.clear(), "invalid plugin name, protocol or targets"; "missing targets")]
+#[test_case(|p| p.manifest.minimum_cli_version = Some("9999.0.0".into()), "release requires a newer CLI"; "minimum CLI")]
+#[test_case(|p| p.manifest.models.as_mut().unwrap()[0].sha256 = "0".repeat(64), "asset evidence disagrees with manifest"; "corrupt model digest")]
+fn model_selection_rechecks_pin(change: fn(&mut ReleasePin), error: &str) {
+    let package = parse_package(HISTORY.as_bytes()).unwrap();
+    let mut pin = package.releases[0].pin().clone();
+    change(&mut pin);
+    assert_eq!(pin.required_models(REQUEST).unwrap_err(), error);
+}
+
+const FILE_LIMIT: u64 = 256 * 1024 * 1024;
+
+#[test_case([FILE_LIMIT - 1, 1, 1], true; "below file limit")]
+#[test_case([FILE_LIMIT, 1, 1], true; "at file limit")]
+#[test_case([FILE_LIMIT + 1, 1, 1], false; "above file limit")]
+#[test_case([FILE_LIMIT, FILE_LIMIT - 2, 1], true; "below total limit")]
+#[test_case([FILE_LIMIT, FILE_LIMIT - 1, 1], true; "at total limit")]
+#[test_case([FILE_LIMIT, FILE_LIMIT, 1], false; "above total limit")]
+fn selected_payload_limits(sizes: [u64; 3], valid: bool) {
+    let package = parse_package(HISTORY.as_bytes()).unwrap();
+    let mut pin = package.releases[0].pin().clone();
+    pin.manifest.plugins = None;
+    let mut models = Vec::new();
+    for (file, size) in pin.assets.iter_mut().zip(sizes) {
+        file.asset.push_str(".json");
+        file.size = size;
+        models.push(Asset {
+            asset: file.asset.clone(),
+            sha256: file.sha256.clone(),
+        });
+    }
+    pin.manifest.models = Some(models);
+    let selected = pin.required_models(REQUEST);
+    assert_eq!(selected, pin.required_assets(REQUEST));
+    if valid {
+        assert_eq!(selected.unwrap().len(), 3);
+    } else {
+        assert_eq!(selected.unwrap_err(), "release download limit exceeded");
+    }
 }
 
 fn tagged_fixture(raw: Vec<u8>) -> Fixture {
@@ -441,6 +559,13 @@ fn exact_host_required(host: &str) {
 fn withdrawn_before_network() {
     let raw = HISTORY.replace("\"active\"", "\"withdrawn\", \"advisory\":\"removed\"");
     let package = parse_package(raw.as_bytes()).unwrap();
+    assert_eq!(
+        package.releases[0]
+            .pin()
+            .required_models(reviewed(&package))
+            .unwrap_err(),
+        "withdrawn release"
+    );
     let mut fixture = Fixture::new();
     fixture.routes.clear();
     assert_eq!(
@@ -598,6 +723,7 @@ fn oversized_pin_metadata(tagged: bool) {
     }
     let error = "invalid metadata size or digest";
     assert_eq!(pin.required_assets(REQUEST).unwrap_err(), error);
+    assert_eq!(pin.required_models(REQUEST).unwrap_err(), error);
     assert_eq!(pin.validate_metadata(MANIFEST).unwrap_err(), error);
     let raw = serde_json::to_vec(&pin).unwrap();
     assert_eq!(
@@ -638,6 +764,7 @@ fn replay_rejects_an_edited_manifest() {
 }
 
 #[test_case(METADATA; "changed metadata bytes")]
+#[test_case("traits.smithy"; "changed model bytes")]
 #[test_case("report-linux"; "changed executable bytes")]
 fn replay_rehashes_original_files(name: &str) {
     let mut result = resolve(&Fixture::new(), REQUEST).unwrap();
@@ -806,7 +933,7 @@ fn declared_prerequisite_never_fetched() {
     manifest["dependencies"] = json!([{"repository":"Other/Models","tag":"V1"}]);
     let mut fixture = Fixture::new();
     fixture.publish(&manifest);
-    let dependencies = [Dependency {
+    let mut dependencies = [Dependency {
         repository: "other/models".into(),
         tag: "V1".into(),
     }];
@@ -814,5 +941,14 @@ fn declared_prerequisite_never_fetched() {
         dependencies: &dependencies,
         ..REQUEST
     };
-    assert!(resolve(&fixture, request).is_ok());
+    let pin = resolve(&fixture, request).unwrap().pin;
+    assert_eq!(pin.required_models(request).unwrap().len(), 1);
+    let error = "undeclared prerequisite Other/Models:V1";
+    assert_eq!(pin.required_models(REQUEST).unwrap_err(), error);
+    dependencies[0].tag = "v1".into();
+    let wrong_tag = ReleaseRequest {
+        dependencies: &dependencies,
+        ..REQUEST
+    };
+    assert_eq!(pin.required_models(wrong_tag).unwrap_err(), error);
 }
