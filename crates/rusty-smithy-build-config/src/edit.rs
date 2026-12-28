@@ -278,7 +278,7 @@ fn read_fields(raw: &RawValue) -> Result<Vec<(String, &RawValue)>, String> {
         type Value = Vec<(String, &'de RawValue)>;
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a JSON object")
+            f.write_str("an object containing build configuration fields")
         }
 
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {

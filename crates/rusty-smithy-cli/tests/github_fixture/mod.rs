@@ -465,6 +465,7 @@ impl Project {
         let mut record: Value =
             serde_json::from_slice(&package(PUBLISHER, 100, &self.metadata, &old_assets)).unwrap();
         record["releases"][0]["status"] = json!("withdrawn");
+        record["releases"][0]["advisory"] = json!("Use v2.0.0.");
         let created: Value =
             serde_json::from_slice(&package(PUBLISHER, 100, &upgraded, &new_assets)).unwrap();
         let mut release = created["releases"][0].clone();

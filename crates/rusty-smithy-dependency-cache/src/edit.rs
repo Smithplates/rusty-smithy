@@ -82,12 +82,6 @@ impl EditSnapshot {
         })
     }
 
-    /// Config paths in input order.
-    #[must_use]
-    pub fn paths(&self) -> &[PathBuf] {
-        &self.paths
-    }
-
     /// Original config bytes in input order.
     #[must_use]
     pub fn configs(&self) -> &[Vec<u8>] {

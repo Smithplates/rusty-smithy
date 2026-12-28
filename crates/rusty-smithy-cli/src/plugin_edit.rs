@@ -27,8 +27,8 @@ pub(crate) fn run(
 ) -> Result<(), String> {
     let destination = destination(&input.config, edit_config)?;
     let snapshot = EditSnapshot::read(&input.config).map_err(|error| error.to_string())?;
-    let sources = snapshot
-        .paths()
+    let sources = input
+        .config
         .iter()
         .zip(snapshot.configs())
         .map(|(path, bytes)| {
@@ -54,9 +54,17 @@ pub(crate) fn run(
     )?;
     check_references(&staged_sources, &next, &retired)?;
 
-    let digest = edit_digest(&snapshot, destination, &staged, &config, &requests, &next)?;
+    let digest = edit_digest(
+        &input.config,
+        &snapshot,
+        destination,
+        &staged,
+        &config,
+        &requests,
+        &next,
+    )?;
     let changed = snapshot.configs()[destination] != staged.as_bytes();
-    let path = snapshot.paths()[destination].display();
+    let path = input.config[destination].display();
     let recheck = || {
         if let Some(store) = &store {
             store.check_current(&requests.github, &next, &input.access.allow_unregistered)?;
@@ -184,6 +192,7 @@ struct EditPlan<'a> {
 }
 
 fn edit_digest(
+    paths: &[PathBuf],
     snapshot: &EditSnapshot,
     destination: usize,
     staged: &str,
@@ -191,8 +200,7 @@ fn edit_digest(
     requests: &DependencyRequests,
     next: &ReleaseLock,
 ) -> Result<Digest, String> {
-    let paths = snapshot
-        .paths()
+    let paths = paths
         .iter()
         .map(std::path::absolute)
         .collect::<io::Result<Vec<_>>>()
