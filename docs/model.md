@@ -5,7 +5,7 @@ model through the Smithy JSON AST, then write and reload Smithy 2.1 IDL.
 
 Use Rust 1.100.1 and the checkout containing this guide. Name its directory
 `rusty-smithy` and start in its parent directory. The [CLI installation
-example](../README.md#install-from-source) pins `859f138e`, which predates
+example](../README.md#install-from-source) pins `c21ad01f`, which predates
 `to_idl_with_version`.
 
 ## Create the project and inputs
