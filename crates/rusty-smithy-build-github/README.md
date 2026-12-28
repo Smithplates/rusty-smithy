@@ -1,7 +1,76 @@
-# GitHub release verification
+# GitHub catalogs and release verification
 
 `resolve` checks one GitHub release and returns bytes. It never installs,
-loads or runs them. This crate has no CLI, cache or registry lookup policy.
+loads or runs them. `catalog` only reads registry metadata.
+
+## Browse a registry
+
+Use the merged `GitHubConfig`. Omitted `github.repositories` selects ID
+`default`, `Jacoby6000/rusty-smithy-plugin-registry`, branch `db`. An
+explicit list replaces that default. `[]` disables registry queries.
+
+```json
+{"github":{"repositories":[{"id":"team","repository":"Example/Registry","ref":"review/db"}]}}
+```
+
+Bare refs name branches. Use `refs/heads/...`, `refs/tags/...` or a full
+40-digit commit SHA for an explicit selection. Registry IDs, refs and tags
+are case-sensitive. Repository lookup ignores ASCII case. Review configured
+registries and refs before trusting them. A project can choose its own catalog.
+
+```rust
+use rusty_smithy_build_config::GitHubConfig;
+use rusty_smithy_build_github::{GitHub, catalog::Catalog};
+
+fn browse(config: &GitHubConfig) -> Result<(), String> {
+    let github = GitHub::new(None);
+    let catalog = Catalog::online(config, &github)?;
+    for snapshot in catalog.snapshots() {
+        for row in &snapshot.releases {
+            println!("{} {}:{} {:?}", snapshot.source.id, row.repository, row.tag, row.status);
+        }
+    }
+    if let Some(record) = catalog.package("example/tools", None)? {
+        println!("{}: {} bytes", record.source.commit, record.raw.len());
+    }
+    Ok(())
+}
+```
+
+Each query resolves one commit per registry. It checks GitHub's canonical
+name and numeric ID, walks Git trees and verifies regular blobs up to 8 MiB
+each. It checks the list against every search row, including withdrawn
+versions. `package` reads the full history on demand and checks every
+projected field. A missing name returns `None`. A listed but missing file
+is an error. If multiple registries claim a name or numeric ID, pass
+`Some("team")` to select one. `repository_by_id` can locate a renamed
+package. Review its full release evidence before changing coordinates.
+
+### Offline replay on Linux
+
+Open `catalog::CatalogCache::new(path)` in a dedicated private directory
+outside the checkout. Use trusted parents and a trusted temporary directory.
+The cache requires Linux procfs, advisory locks and atomic rename.
+
+- `cache.refresh(config, &github)` resolves each ref again. It publishes
+  each registry's latest pointer after checking both indexes. Errors never
+  select a stale fallback. A new commit must retain all previously observed
+  withdrawals by repository ID and tag, even after a rename. This check
+  needs the prior cached indexes. `package` records only requested histories.
+- `cache.offline(config)` replays the latest selected commits.
+  `cache.pinned(config, &source)` reopens one historical commit without
+  moving the pointer. Neither accepts a transport. Check `is_offline()`
+  and display the commit: cached policy may be stale.
+- Both paths require private receipts for the exact source and file paths.
+  They recheck byte counts, SHA-256 and index agreement. A project lock or
+  a cached blob alone cannot establish provenance. The cache trusts the
+  local user. Keep its receipts separate from the project lock and consent.
+
+For locked builds check the latest known withdrawal status as well as the
+original evidence. Historical replay cannot detect later withdrawals.
+Treat missing metadata as unknown. Never infer approval from discovery.
+
+## Verify a release
 
 ```rust
 use rusty_smithy_build_github::{
@@ -74,3 +143,6 @@ withdrawals. Project-controlled pins never authorize code.
 The [v1 contract](https://github.com/Jacoby6000/rusty-smithy-plugin-registry/tree/e80954ce8aa51b2dfc8636f82498badb5398a29c)
 defines the schemas and semantic checks. `fixtures/` preserves its
 `examples/package.json` and `examples/rusty-smithy.json` byte for byte.
+`fixtures/catalog/` contains test-only output from
+[`indexes.generate`](https://github.com/Jacoby6000/rusty-smithy-plugin-registry/blob/e80954ce8aa51b2dfc8636f82498badb5398a29c/indexes.py)
+using `fixtures.package` and `next_release` with two publishers and a withdrawal.

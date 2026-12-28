@@ -160,7 +160,7 @@ fn add_registry(
     let git_ref = fields
         .get("ref")
         .map_or(Some("db"), Value::as_str)
-        .filter(|s| s.len() <= 255 && s.split('/').all(is_ref_component))
+        .filter(|s| is_github_registry_ref(s))
         .ok_or("invalid registry ref")?;
     let index = indices
         .entry(id.to_ascii_lowercase())
@@ -180,6 +180,12 @@ fn add_registry(
         });
     }
     Ok(())
+}
+
+/// Whether `value` is a safe slash-separated GitHub registry ref.
+#[must_use]
+pub fn is_github_registry_ref(value: &str) -> bool {
+    value.len() <= 255 && value.split('/').all(is_ref_component)
 }
 
 /// Whether `value` is a GitHub `owner/repo` accepted for dependencies and registries.

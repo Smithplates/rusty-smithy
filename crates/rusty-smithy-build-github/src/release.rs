@@ -201,7 +201,7 @@ impl Upload {
     }
 }
 
-fn positive_id(row: &Value) -> Result<u64, String> {
+pub(crate) fn positive_id(row: &Value) -> Result<u64, String> {
     row["id"]
         .as_u64()
         .filter(|id| *id > 0)
@@ -301,17 +301,9 @@ fn snapshot(
     request: ReleaseRequest<'_>,
     reviewed: Option<&ReleasePin>,
 ) -> Result<Snapshot, String> {
-    let repo = api(
-        transport,
-        &format!("https://api.github.com/repos/{}", request.repository),
-    )?;
-    let repository_id = positive_id(&repo)?;
-    let repository = repo["full_name"]
-        .as_str()
-        .ok_or("missing canonical repository")?;
-    if !repository.eq_ignore_ascii_case(request.repository)
-        || reviewed
-            .is_some_and(|pin| pin.repository != repository || pin.repository_id != repository_id)
+    let (repository, repository_id) = crate::repository_identity(transport, request.repository)?;
+    if reviewed
+        .is_some_and(|pin| pin.repository != repository || pin.repository_id != repository_id)
     {
         return Err("GitHub repository identity changed".into());
     }
@@ -332,14 +324,14 @@ fn snapshot(
     {
         return Err("expected the exact published release".into());
     }
-    let (tip, commit) = tagged::resolve_tag(transport, &root, request.tag)?;
-    let mut uploads = inventory(transport, repository, &url)?;
+    let (tip, commit) = tagged::resolve_ref(transport, &root, &format!("tags/{}", request.tag))?;
+    let mut uploads = inventory(transport, &repository, &url)?;
     let mut seen = BTreeSet::new();
     for asset in release["assets"]
         .as_array()
         .ok_or("missing release assets")?
     {
-        let embedded = Upload::parse(repository, asset)?;
+        let embedded = Upload::parse(&repository, asset)?;
         if !seen.insert(embedded.id) {
             return Err("inconsistent release inventory".into());
         }
@@ -349,7 +341,7 @@ fn snapshot(
             .reconcile(embedded)?;
     }
     Ok(Snapshot {
-        repository: repository.into(),
+        repository,
         repository_id,
         release_id,
         published_at: published_at.into(),

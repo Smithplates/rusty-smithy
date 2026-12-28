@@ -142,11 +142,11 @@ fn is_documentation(s: &str) -> bool {
         }
 }
 
-fn is_plugin(s: &str) -> bool {
+pub(crate) fn is_plugin(s: &str) -> bool {
     is_name(s, "_.-") && !s.ends_with('.') && !is_github_device_name(s)
 }
 
-fn is_target(s: &str) -> bool {
+pub(crate) fn is_target(s: &str) -> bool {
     s.split('-').count() >= 3
         && s.split('-').all(|part| {
             !part.is_empty()
@@ -159,6 +159,21 @@ fn is_target(s: &str) -> bool {
 fn unique_text(items: &[String]) -> bool {
     let mut seen = BTreeSet::new();
     items.iter().all(|s| !s.trim().is_empty() && seen.insert(s))
+}
+
+pub(crate) fn is_package_summary(
+    name: &str,
+    description: &str,
+    authors: &[String],
+    version: &str,
+    minimum_cli_version: Option<&str>,
+) -> bool {
+    !name.trim().is_empty()
+        && !description.trim().is_empty()
+        && !authors.is_empty()
+        && unique_text(authors)
+        && is_version(version)
+        && minimum_cli_version.is_none_or(is_version)
 }
 
 impl Plugin {
@@ -198,10 +213,13 @@ impl Manifest {
 
     fn validate_fields(&self, repository: &str) -> Result<(), String> {
         if self.schema_version != 1
-            || self.name.trim().is_empty()
-            || self.description.trim().is_empty()
-            || self.authors.is_empty()
-            || !unique_text(&self.authors)
+            || !is_package_summary(
+                &self.name,
+                &self.description,
+                &self.authors,
+                &self.version,
+                self.minimum_cli_version.as_deref(),
+            )
             || self.license.as_ref().is_some_and(|s| s.trim().is_empty())
             || self
                 .documentation
@@ -212,11 +230,6 @@ impl Manifest {
                 .iter()
                 .chain(&self.languages)
                 .all(|items| unique_text(items))
-            || !is_version(&self.version)
-            || self
-                .minimum_cli_version
-                .as_ref()
-                .is_some_and(|s| !is_version(s))
         {
             return Err("invalid v1 package information".into());
         }
