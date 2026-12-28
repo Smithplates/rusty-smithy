@@ -34,8 +34,8 @@ Record discrepancies and the version under test.
   Put `#[cfg(test)] mod tests` last in the
   corresponding `.rs` file. Cross-crate tests go in `crates/integration-tests/tests/`.
   Use Testcontainers for any required Docker services.
-- Run `cargo fmt --all` before committing. Run the README checks locally
-  and in CI. Fix warnings at the source.
+- Run `cargo fmt --all` before committing. Run the
+  [checks](CONTRIBUTING.md#checks) locally and in CI. Fix warnings at the source.
 - CI rejects exact structural duplicates involving a new or changed function.
   Compare the diff against the entire target revision. Prefer reuse. For intentional
   exceptions add only the fully qualified symbol to `ignore-matches.txt`,
@@ -45,6 +45,6 @@ Record discrepancies and the version under test.
 
 All packages inherit `workspace.package.version`. Change it and refresh
 `Cargo.lock` together in a reviewed PR. Derive the tag from the merged manifest
-as described in the README. Only push a tag when a release is requested.
+as described in [CONTRIBUTING.md](CONTRIBUTING.md#forgejo-releases). Only push a tag when a release is requested.
 Tag CI must validate the exact version and pass the same checks before publishing
 a Forgejo release. The compiler toolchain is independent of the package version.
