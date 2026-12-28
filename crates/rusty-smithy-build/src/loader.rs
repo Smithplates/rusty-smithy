@@ -17,8 +17,9 @@ const JAR_MANIFEST: &str = "META-INF/smithy/manifest";
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_MODEL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_JAR_MODEL_BYTES: u64 = 128 * 1024 * 1024;
-// Matches rusty_smithy_dependency_cache::EDIT_FILE_PREFIX.
+// Matches the edit artifacts in rusty-smithy-dependency-cache/src/edit/journal.rs.
 const EDIT_STAGING_PREFIX: &str = ".rusty-smithy-edit-";
+const EDIT_STAGE_SUFFIX_LEN: usize = 16;
 
 pub(crate) struct Loaded {
     pub snapshot: Snapshot,
@@ -239,14 +240,20 @@ impl Inputs<'_> {
                             let entry = entry?;
                             let name = entry.file_name();
                             let name = name.as_encoded_bytes();
-                            if name.starts_with(EDIT_STAGING_PREFIX.as_bytes()) {
-                                // An edit may remove this entry before the next metadata read.
-                                continue;
-                            }
-                            if name.starts_with(RELEASE_STAGING_PREFIX.as_bytes()) {
-                                // Skip staging before it can be queued and removed by its owner.
+                            let is_edit_artifact = name
+                                .strip_prefix(EDIT_STAGING_PREFIX.as_bytes())
+                                .is_some_and(|suffix| {
+                                    matches!(suffix, b"journal" | b"marker")
+                                        || (suffix.len() == EDIT_STAGE_SUFFIX_LEN
+                                            && suffix.iter().all(u8::is_ascii_alphanumeric))
+                                });
+                            let is_release_staging =
+                                name.starts_with(RELEASE_STAGING_PREFIX.as_bytes());
+                            if is_edit_artifact || is_release_staging {
+                                // Skip artifacts before queueing paths their owner may remove.
                                 match entry.file_type() {
-                                    Ok(kind) if kind.is_dir() => continue,
+                                    Ok(kind) if is_edit_artifact && !kind.is_dir() => continue,
+                                    Ok(kind) if is_release_staging && kind.is_dir() => continue,
                                     Ok(_) => {}
                                     Err(error) if error.kind() == ErrorKind::NotFound => continue,
                                     Err(error) => return Err(error),
@@ -556,10 +563,7 @@ mod tests {
     use test_case::test_case;
     use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-    use super::{
-        EDIT_STAGING_PREFIX, Inputs, JAR_MANIFEST, RELEASE_STAGING_PREFIX, check_resource,
-        read_entry,
-    };
+    use super::{Inputs, JAR_MANIFEST, RELEASE_STAGING_PREFIX, check_resource, read_entry};
 
     fn archive(entries: &[(&str, &str)]) -> Cursor<Vec<u8>> {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -621,23 +625,43 @@ mod tests {
         assert_eq!(inputs.documents.len(), 3);
     }
 
-    #[test]
-    fn skips_edit_staging_names_only_during_directory_discovery() {
+    #[test_case(".rusty-smithy-edit-journal"; "journal")]
+    #[test_case(".rusty-smithy-edit-marker"; "marker")]
+    #[test_case(".rusty-smithy-edit-AbCdEf0123456789"; "stage")]
+    fn skips_edit_staging_names_only_during_directory_discovery(name: &str) {
         let temp = tempfile::tempdir().unwrap();
-        let staged = temp
-            .path()
-            .join(format!("{EDIT_STAGING_PREFIX}example.smithy"));
-        fs::write(
-            &staged,
-            "$version: \"2\"\nnamespace example\nstring Value\n",
-        )
-        .unwrap();
+        let staged = temp.path().join(name);
+        fs::write(&staged, "").unwrap();
 
         let mut inputs = Inputs::default();
         inputs.discover(temp.path(), None, true).unwrap();
-        assert_eq!(inputs.documents, []);
+        assert_eq!(inputs.warnings, Vec::<String>::new());
         inputs.discover(&staged, None, true).unwrap();
-        assert_eq!(inputs.documents.len(), 1);
+        assert_eq!(
+            inputs.warnings,
+            [format!(
+                "Omitting unsupported model file: {}",
+                staged.display()
+            )]
+        );
+    }
+
+    #[test_case(".rusty-smithy-edit-example.smithy"; "prefixed model file")]
+    #[test_case(".rusty-smithy-edit-example/model.smithy"; "prefixed directory")]
+    #[test_case(".rusty-smithy-edit-AbCdEf0123456789/model.smithy"; "stage-shaped directory")]
+    fn discovers_models_under_edit_prefixed_paths(relative: &str) {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let model = "$version: \"2\"\nnamespace example\nstring Value\n";
+        fs::write(path, model).unwrap();
+
+        let mut inputs = Inputs::default();
+        inputs.discover(temp.path(), None, true).unwrap();
+        assert_eq!(
+            inputs.sources.get(Path::new(relative)).map(Vec::as_slice),
+            Some(model.as_bytes())
+        );
     }
 
     #[test]
