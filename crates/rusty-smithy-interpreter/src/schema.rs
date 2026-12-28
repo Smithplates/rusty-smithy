@@ -81,6 +81,7 @@ pub(super) struct ValidationCache<'a> {
     patterns: HashMap<&'a str, Rc<CompiledPattern>>,
     enums: BTreeMap<&'a str, EnumValues<usize>>,
     sources: Option<&'a ValidationSources>,
+    invalid_recovered: bool,
     pattern_nodes: HashMap<*const Value, Rc<CompiledPattern>>,
     legacy_enums: HashMap<*const Value, LegacyEnum<'a>>,
     bounds: HashMap<BoundsKey, Option<Bounds<'a>>>,
@@ -149,7 +150,7 @@ impl<'a> ValidationCache<'a> {
             })
     }
 
-    fn legacy_enum(&mut self, definition: &'a Value) -> Option<&LegacyEnum<'a>> {
+    fn legacy_enum(&mut self, definition: &'a Value, gaps: &GapNodes) -> Option<&LegacyEnum<'a>> {
         let Value::Array(items) = definition else {
             return None;
         };
@@ -164,14 +165,14 @@ impl<'a> ValidationCache<'a> {
                         let Value::Object(fields) = item else {
                             continue;
                         };
-                        if let Some(Value::String(wire)) = fields.get("value")
+                        if let Some(Value::String(wire)) = gaps.field(fields, "value")
                             && !index.wires.insert(wire)
                         {
                             index
                                 .errors
                                 .push((position, LegacyEnumError::DuplicateWire(wire)));
                         }
-                        match fields.get("name") {
+                        match gaps.field(fields, "name") {
                             Some(Value::String(name)) if !names.insert(name) => {
                                 index
                                     .errors
@@ -531,15 +532,7 @@ impl Model {
             enums,
             ..ValidationCache::for_assembly(sources)
         };
-        let mut invalid_recovered = false;
         for (target, id, origin, value, gaps) in ordered {
-            if matches!(gaps, [path] if path.is_empty()) {
-                // Resolution already reported the ID. Only gate response checks.
-                invalid_recovered |= self
-                    .visit_trait_value(target, id, value, &[], &mut cache, reject_invalid_trait)
-                    .is_err();
-                continue;
-            }
             self.visit_trait_value(target, id, value, gaps, &mut cache, |index, kind| {
                 emit(Diagnostic {
                     kind,
@@ -548,7 +541,7 @@ impl Model {
                 })
             })?;
         }
-        Ok(invalid_recovered)
+        Ok(cache.invalid_recovered)
     }
 
     fn visit_trait_value<'a, E>(
@@ -582,7 +575,7 @@ impl Model {
             let kind = (constraint == RANGE)
                 .then(|| self.constraint_target_kind(target, visitor.cache))
                 .flatten();
-            // Unresolved bounds lower to null. Bounds still checks the usable peer.
+            // A malformed bound does not prevent checking its usable peer.
             if let Some(bounds) = visitor.cache.bounds(constraint, kind, value)
                 && let Some(reason) = &bounds.error
             {
@@ -603,16 +596,17 @@ impl Model {
             && let Err(error) = visitor.cache.compile_pattern(value, pattern)
         {
             let reason = format!("$: invalid pattern {pattern:?}: {error}");
-            visitor.invalid(reason)?;
+            visitor.invalid_at(value, reason)?;
         }
         if id == ID_REF
             && let Value::Object(config) = value
-            && let Some(Value::String(selector)) = config.get("selector")
+            && let Some(node @ Value::String(selector)) = config.get("selector")
             && let Err(offset) = visitor.cache.references.check(self, selector, None)
         {
-            visitor.invalid(format!(
-                "$.selector: invalid or unsupported selector at byte {offset}"
-            ))?;
+            visitor.invalid_at(
+                node,
+                format!("$.selector: invalid or unsupported selector at byte {offset}"),
+            )?;
         }
         visitor.visit(id, value, format_args!("$"), 0, None)?;
         if id == crate::TRAIT_ID
@@ -628,7 +622,7 @@ impl Model {
             }
         }
         if id == ENUM
-            && let Some(index) = visitor.cache.legacy_enum(value)
+            && let Some(index) = visitor.cache.legacy_enum(value, &visitor.gaps)
         {
             for (position, error) in &index.errors {
                 (visitor.report)(
@@ -673,6 +667,16 @@ impl GapNodes {
     pub(super) fn is_missing(&self, value: &Value) -> bool {
         self.missing.contains(&std::ptr::from_ref(value))
     }
+
+    // Direct field checks must distinguish a supplied but unresolved field from an absent one.
+    fn field<'a>(&self, fields: &'a BTreeMap<String, Value>, name: &str) -> Option<&'a Value> {
+        let value = fields.get(name)?;
+        Some(if self.is_missing(value) {
+            &Value::Null
+        } else {
+            value
+        })
+    }
 }
 
 struct Visitor<'model, 'a, E> {
@@ -687,6 +691,15 @@ struct Visitor<'model, 'a, E> {
 }
 
 impl<'model, E> Visitor<'model, '_, E> {
+    fn invalid_at(&mut self, value: &Value, reason: String) -> Result<(), E> {
+        // Resolution already reported this ID. Only gate response checks.
+        if self.gaps.is_missing(value) {
+            self.cache.invalid_recovered = true;
+            return Ok(());
+        }
+        self.invalid(reason)
+    }
+
     fn invalid(&mut self, reason: String) -> Result<(), E> {
         (self.report)(
             self.index,
@@ -715,9 +728,6 @@ impl<'model, E> Visitor<'model, '_, E> {
         depth: usize,
         member: Option<SchemaMember<'model>>,
     ) -> Result<(), E> {
-        if self.gaps.is_missing(value) {
-            return Ok(());
-        }
         let Some(shape) = self.cache.schema(self.model, id) else {
             return Ok(());
         };
@@ -739,7 +749,10 @@ impl<'model, E> Visitor<'model, '_, E> {
             (kind, _) => defaults::is_scalar_value(kind, value),
         };
         if !valid {
-            return self.invalid(format!("{path}: expected {} value for {id}", shape.kind));
+            return self.invalid_at(
+                value,
+                format!("{path}: expected {} value for {id}", shape.kind),
+            );
         }
         let target = (shape.traits, self.cache.constraint_status(shape.id));
         let member = member.map(|member| (member.traits, member.constraints));
@@ -749,7 +762,7 @@ impl<'model, E> Visitor<'model, '_, E> {
             if depth == 0 && matches!(value, Value::Array(_)) {
                 self.index = reason.first_excess_index();
             }
-            self.invalid(format!("{path}: {}", reason.into_reason()))?;
+            self.invalid_at(value, format!("{path}: {}", reason.into_reason()))?;
         }
         match value {
             Value::Array(items) => {
@@ -845,14 +858,12 @@ impl<'model, E> Visitor<'model, '_, E> {
         path: fmt::Arguments<'_>,
         depth: usize,
     ) -> Result<(), E> {
-        if self.gaps.is_missing(value) {
-            return Ok(());
-        }
         if matches!(value, Value::Null) {
-            return if self
-                .cache
-                .constraint_status(shape.id)
-                .is_unavailable(SPARSE)
+            return if self.gaps.is_missing(value)
+                || self
+                    .cache
+                    .constraint_status(shape.id)
+                    .is_unavailable(SPARSE)
                 || shape
                     .traits
                     .get(SPARSE)
@@ -1071,7 +1082,7 @@ pub(super) fn constraint_error<'a: 'value, 'value>(
             }
             if kind == "string"
                 && let Some(definition) = effective(ENUM)
-                && let Some(index) = cache.legacy_enum(definition)
+                && let Some(index) = cache.legacy_enum(definition, &GapNodes::default())
                 && !index.wires.contains(text.as_str())
                 && cache.is_valid_prelude_trait(ENUM, definition)
             {

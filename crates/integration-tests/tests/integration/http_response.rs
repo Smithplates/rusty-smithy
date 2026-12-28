@@ -404,6 +404,12 @@ operation Read { output := { @httpHeader(example#Missing) name: String } }"#, fa
 structure Out with [Headers] {}
 @http(method: "POST", uri: "/", code: 204) operation Read { output: Out }"#, false; "inherited header binding")]
 #[test_case(r#"@http(method: example#Missing, uri: "/", code: 302) operation Read {}"#, true; "known redirect with unresolved method")]
+#[test_case(r#"@trait list checks { member: Check }
+structure Check { count: Integer }
+@checks([{count: Missing}]) @http(method: "POST", uri: "/", code: 302) operation Read {}"#, false; "integer field in trait list")]
+#[test_case(r#"@trait structure checks { names: Names }
+list Names { member: String }
+@checks(names: [Missing]) @http(method: "POST", uri: "/", code: 302) operation Read {}"#, true; "string item in trait structure")]
 fn unresolved_trait_reference(body: &str, redirect: bool) {
     let source = format!("$version: \"2\"\nnamespace example\n{body}\n");
     let report = assemble(&source);
@@ -442,6 +448,9 @@ fn unresolved_trait_schema_error(body: &str, expected_target: &str, expected_tra
 #[test_case("", "@sensitive(Missing) data: String", false; "sensitive annotation")]
 #[test_case("@readonly(Missing)", "data: String", false; "readonly annotation")]
 #[test_case("", "@documentation(Missing) data: String", true; "documentation string")]
+#[test_case("", "@length(min: Missing) @httpPayload data: Blob", false; "payload length bound")]
+#[test_case("", "@range(min: Missing) @httpResponseCode status: Integer\ndata: String", false; "status range bound")]
+#[test_case("", "@deprecated(message: Missing) data: String", true; "deprecation message")]
 #[test_case("", "data: Integer = Missing", false; "integer assignment")]
 #[test_case("", "@default(Missing) data: Integer", false; "explicit integer default")]
 #[test_case("", "@httpResponseCode status: Integer = Missing\ndata: String", false; "status default")]

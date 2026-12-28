@@ -44,7 +44,7 @@ pub(super) enum GapStep {
 
 pub(super) struct LoweredNode {
     pub value: MetadataValue,
-    // Gaps never contribute to a merged value, even when we retain the root spelling.
+    // Retain unresolved spellings for schema checks, never for merging.
     pub gaps: Vec<Vec<GapStep>>,
     pub malformed: bool,
 }
@@ -391,10 +391,6 @@ impl<E> NodeResolver<'_, '_, E> {
             self.reject(kind, &node.span, import.map(|target| &target.span))?;
             if !context.retains_unresolved_id() {
                 self.gaps.push(path.to_vec());
-                // A bare ID can still be checked against a trait or default schema.
-                if !path.is_empty() {
-                    return Ok(MetadataValue::Null);
-                }
             }
         }
         Ok(MetadataValue::String(id))
