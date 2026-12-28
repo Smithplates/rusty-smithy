@@ -28,7 +28,9 @@ Members are deliberately not alphabetical. The collision fixture checks Java can
 Rust files when the namespace is `metadata`.
 
 Pinned Java emits a 2.1 IDL header even for this 2.0 subset. Tests check
-Java's 2.1 and Rust's 2.0 headers and reload both outputs unchanged.
+Java's 2.1 and Rust's default 2.0 headers and reload both outputs unchanged.
+The [mixed-service fixture](../compatibility/README.md) also checks Rust's
+opt-in 2.1 output.
 
 ## Shape IDs
 

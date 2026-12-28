@@ -3765,6 +3765,27 @@ impl Model {
             .map(|_| ())
     }
 
+    /// Whether the model's own `@trait` selectors use no variables and read
+    /// only trait presence or service versions. This conservative check excludes
+    /// all ID reads, scoped assertions, projections and malformed selectors.
+    #[must_use]
+    pub fn has_only_name_independent_trait_selectors(&self) -> bool {
+        use attribute::Segment::Key;
+
+        let may_read_name = |attr: &Attribute<'_>| match attr {
+            Attribute::Plain(path, comparison) => !matches!(
+                (path.as_slice(), comparison),
+                ([Key("service"), Key("version")], _) | ([Key("trait"), Key(_)], None)
+            ),
+            Attribute::Scoped(..) => true,
+        };
+        self.traits.values().filter_map(constraint).all(|text| {
+            parser::parse(text).is_ok_and(|selector| {
+                selector.stream_len == 0 && !selector.reads_attribute(may_read_name)
+            })
+        })
+    }
+
     // Only the immutable graph crosses threads. No findings are emitted by
     // the probe: failures still need source locations and recovery checks.
     pub(super) fn with_selector_probe<T, E>(
