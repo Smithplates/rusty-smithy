@@ -1,5 +1,6 @@
 """Check local Markdown links and run the native walkthroughs from their fences."""
 
+import doctest
 import json
 import os
 import re
@@ -12,10 +13,15 @@ from urllib.parse import unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 FENCE = re.compile(r"^```([^\n]*)\n(.*?)^```[ \t]*$", re.MULTILINE | re.DOTALL)
 INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
+DESTINATION = r"(?:<([^>\n]*)>|((?!<)(?:[^\s()]|\([^\s()]*\))+))"
 LINK = re.compile(
-    r"(?:\]\(|^ {0,3}\[([^\]\n]+)\]:)[ \t]*(?:\n[ \t]*)?"
-    r"(?:<([^>\n]*)>|((?!<)(?:[^\s()]|\([^\s()]*\))+))",
+    r"(?:\]\(|^ {0,3}\[([^\]\n]+)\]:)[ \t]*(?:\n[ \t]*)?" + DESTINATION,
     re.MULTILINE,
+)
+HEADING_LINK = re.compile(
+    r"\[([^]]+)\]\([ \t]*"
+    + DESTINATION
+    + r"""(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^()]*\)))?[ \t]*\)"""
 )
 REFERENCE = re.compile(r"\]\[([^\[\]\n]+)\]")
 
@@ -30,12 +36,21 @@ def label(text):
 
 
 def anchors(lines):
+    """Return unique anchors for ATX headings.
+
+    >>> anchors(["  ## [Build Guide](guide(v2).md) ##"])
+    {'build-guide'}
+    >>> anchors(['## [Build Guide](<guide (v2).md> "Read (this) first")'])
+    {'build-guide'}
+    >>> anchors(["## [Build Guide][ref] and `[a](b)`"])
+    {'build-guide-and-ab'}
+    """
     names = set()
     for line in lines:
-        if heading := re.match(r"^#{1,6}\s+(.+)", line):
+        if heading := re.match(r"^ {0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$", line):
             # Treat link syntax inside code spans as visible text.
             title = INLINE_CODE.sub(lambda m: re.sub(r"[\[\]]", "", m[0]), heading[1])
-            title = re.sub(r"\[([^]]+)\]\([^)]+\)", r"\1", title)
+            title = HEADING_LINK.sub(r"\1", title)
             title = REFERENCE.sub("]", title)
             slug = re.sub(r"[^\w -]", "", title.strip().lower()).replace(" ", "-")
             name = slug
@@ -194,6 +209,8 @@ def check_examples(tmp):
 
 if __name__ == "__main__":
     os.chdir(ROOT)
+    if doctest.testmod().failed:
+        raise SystemExit(1)
     check_links()
     with tempfile.TemporaryDirectory() as directory:
         check_examples(Path(directory))
