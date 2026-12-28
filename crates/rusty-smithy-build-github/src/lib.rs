@@ -5,6 +5,7 @@ mod json;
 mod manifest;
 mod records;
 mod release;
+mod release_set;
 mod tagged;
 mod transport;
 
@@ -13,6 +14,7 @@ pub use records::{
     AssetEvidence, Metadata, ReleasePin, ReviewedPackage, ReviewedRelease, Status, parse_package,
 };
 pub use release::{ReleaseRequest, ReleaseTrust, VerifiedRelease, resolve};
+pub use release_set::validate_release_set;
 pub use transport::{GitHub, Response, Transport};
 pub use ureq::http::HeaderMap;
 
