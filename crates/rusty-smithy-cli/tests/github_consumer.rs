@@ -375,6 +375,34 @@ fn approved_build_rejects_plan_drift(change: &str) {
 }
 
 #[test]
+fn approval_covers_expanded_settings_without_printing_them() {
+    let mut project = Project::new(&["report"]);
+    project.config["projections"]["public"]["plugins"]["report::client"]["role"] =
+        json!("${TEST_ROLE}");
+    project.save();
+    let secret = "expanded-role-must-not-be-printed";
+    let run = |action, role, args: &[&str]| {
+        project
+            .command(action)
+            .args(["--trust-registry", TRUST])
+            .args(args)
+            .env("TEST_ROLE", role)
+            .output()
+            .unwrap()
+    };
+    success(&run("fetch", secret, &[]));
+    let planned = run("plan", secret, &[]);
+    success(&planned);
+    let digest = std::str::from_utf8(&planned.stdout).unwrap().trim();
+    let build = run("build", "different-role", &["--approve-plan", digest]);
+    failure(&build, "approval");
+    for stderr in [&planned.stderr, &build.stderr] {
+        assert!(!String::from_utf8_lossy(stderr).contains(secret));
+    }
+    project.idle();
+}
+
+#[test]
 fn explicit_plan_approval_is_enforced_after_all_github_dependencies_are_removed() {
     let mut project = Project::new(&["report"]);
     drop(project.fetch());
