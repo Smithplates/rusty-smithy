@@ -140,6 +140,44 @@ to retrieve original files by digest. Supply the exact filename map to
 metadata without network access. An offline snapshot cannot detect subsequent
 withdrawals. Project-controlled pins never authorize code.
 
+### Validate cached models without executables
+
+After checking the project lock, trusted snapshot, latest known policy and
+declared prerequisites, a Linux host can import just the models. For example,
+a package with an x86-64 generator can supply model imports on ARM64. Check
+the original metadata even for a package with no models. Keep the returned
+guards alive while loading their `path()` values as imports.
+
+```rust
+# #[cfg(target_os = "linux")]
+# mod linux {
+use rusty_smithy_build_github::{ReleasePin, ReleaseRequest};
+use rusty_smithy_dependency_cache::{Blob, Cache, Materialized};
+
+fn models(
+    cache: &Cache,
+    pin: &ReleasePin,
+    request: ReleaseRequest<'_>,
+) -> Result<Vec<Materialized>, Box<dyn std::error::Error>> {
+    let assets = pin.required_models(request)?;
+    let (size, digest) = pin.metadata.content();
+    let metadata = cache.open_verified(Blob { size, sha256: digest.parse()? })?;
+    pin.validate_metadata(std::io::read_to_string(metadata)?.as_bytes())?;
+    let mut imports = Vec::new();
+    for asset in assets {
+        let blob = Blob { size: asset.size, sha256: asset.sha256.parse()? };
+        imports.push(cache.materialize(blob, &asset.asset, false)?);
+    }
+    Ok(imports)
+}
+# }
+```
+
+For generation, select executable assets for the exact host target and
+check execution consent separately.
+
+## Contract fixtures
+
 The [v1 contract](https://github.com/Jacoby6000/rusty-smithy-plugin-registry/tree/e80954ce8aa51b2dfc8636f82498badb5398a29c)
 defines the schemas and semantic checks. `fixtures/` preserves its
 `examples/package.json` and `examples/rusty-smithy.json` byte for byte.
