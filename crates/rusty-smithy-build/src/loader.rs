@@ -19,6 +19,9 @@ const JAR_MANIFEST: &str = "META-INF/smithy/manifest";
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_MODEL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_JAR_MODEL_BYTES: u64 = 128 * 1024 * 1024;
+// Matches the edit artifacts in rusty-smithy-dependency-cache/src/edit/journal.rs.
+const EDIT_STAGING_PREFIX: &str = ".rusty-smithy-edit-";
+const EDIT_STAGE_SUFFIX_LEN: usize = 16;
 
 pub(crate) struct Loaded {
     pub snapshot: Snapshot,
@@ -239,31 +242,8 @@ impl Inputs<'_> {
                 .symlink_metadata()
                 .map_err(|error| format!("{}: {error}", path.display()))?;
             if metadata.is_dir() {
-                let mut children = fs::read_dir(&path)
-                    .and_then(|entries| {
-                        let mut children = Vec::new();
-                        for entry in entries {
-                            let entry = entry?;
-                            let child = entry.path();
-                            if child.file_name().is_some_and(|name| {
-                                name.as_encoded_bytes()
-                                    .starts_with(RELEASE_STAGING_PREFIX.as_bytes())
-                            }) {
-                                // Skip staging before it can be queued and removed by its owner.
-                                match entry.file_type() {
-                                    Ok(kind) if kind.is_dir() => continue,
-                                    Ok(_) => {}
-                                    Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                                    Err(error) => return Err(error),
-                                }
-                            }
-                            children.push(child);
-                        }
-                        Ok(children)
-                    })
+                let children = discover_children(&path)
                     .map_err(|error| format!("{}: {error}", path.display()))?;
-                // Siblings have the same prefix and a single normal filename.
-                children.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
                 pending.extend(children.into_iter().rev());
             } else if metadata.is_file() {
                 let relative = if path == base {
@@ -430,6 +410,37 @@ impl Inputs<'_> {
     }
 }
 
+fn discover_children(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut children = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.as_encoded_bytes();
+        let is_edit_artifact = name
+            .strip_prefix(EDIT_STAGING_PREFIX.as_bytes())
+            .is_some_and(|suffix| {
+                matches!(suffix, b"journal" | b"marker")
+                    || (suffix.len() == EDIT_STAGE_SUFFIX_LEN
+                        && suffix.iter().all(u8::is_ascii_alphanumeric))
+            });
+        let is_release_staging = name.starts_with(RELEASE_STAGING_PREFIX.as_bytes());
+        if is_edit_artifact || is_release_staging {
+            // Skip artifacts before queueing paths their owner may remove.
+            match entry.file_type() {
+                Ok(kind) if is_edit_artifact && !kind.is_dir() => continue,
+                Ok(kind) if is_release_staging && kind.is_dir() => continue,
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        children.push(entry.path());
+    }
+    // Siblings have the same prefix and a single normal filename.
+    children.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+    Ok(children)
+}
+
 fn check_resource(line: &str) -> Result<(), String> {
     if line.len() > 4096
         || line.split('/').any(|part| matches!(part, "" | "." | ".."))
@@ -561,7 +572,9 @@ mod tests {
     use test_case::test_case;
     use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-    use super::{Inputs, JAR_MANIFEST, RELEASE_STAGING_PREFIX, check_resource, read_entry};
+    use super::{
+        Inputs, JAR_MANIFEST, RELEASE_STAGING_PREFIX, check_resource, discover_children, read_entry,
+    };
 
     fn archive(entries: &[(&str, &str)]) -> Cursor<Vec<u8>> {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -621,6 +634,46 @@ mod tests {
 
         inputs.discover(&staging, None, false).unwrap();
         assert_eq!(inputs.documents.len(), 3);
+    }
+
+    #[test_case(".rusty-smithy-edit-journal"; "journal")]
+    #[test_case(".rusty-smithy-edit-marker"; "marker")]
+    #[test_case(".rusty-smithy-edit-AbCdEf0123456789"; "stage")]
+    fn skips_edit_staging_names_only_during_directory_discovery(name: &str) {
+        let temp = tempfile::tempdir().unwrap();
+        let staged = temp.path().join(name);
+        fs::write(&staged, "").unwrap();
+        let model = temp.path().join("model.smithy");
+        fs::write(&model, "$version: \"2\"\nnamespace example\nstring Value\n").unwrap();
+        assert_eq!(discover_children(temp.path()).unwrap(), [model]);
+
+        let mut inputs = Inputs::default();
+        inputs.discover(&staged, None, true).unwrap();
+        assert_eq!(
+            inputs.warnings,
+            [format!(
+                "Omitting unsupported model file: {}",
+                staged.display()
+            )]
+        );
+    }
+
+    #[test_case(".rusty-smithy-edit-example.smithy"; "prefixed model file")]
+    #[test_case(".rusty-smithy-edit-example/model.smithy"; "prefixed directory")]
+    #[test_case(".rusty-smithy-edit-AbCdEf0123456789/model.smithy"; "stage-shaped directory")]
+    fn discovers_models_under_edit_prefixed_paths(relative: &str) {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let model = "$version: \"2\"\nnamespace example\nstring Value\n";
+        fs::write(path, model).unwrap();
+
+        let mut inputs = Inputs::default();
+        inputs.discover(temp.path(), None, true).unwrap();
+        assert_eq!(
+            inputs.sources.get(Path::new(relative)).map(Vec::as_slice),
+            Some(model.as_bytes())
+        );
     }
 
     #[test]

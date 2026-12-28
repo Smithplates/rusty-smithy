@@ -3,8 +3,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use rusty_smithy_build_github::Status;
 use rusty_smithy_build_github::catalog::CatalogCache;
+use rusty_smithy_build_github::{METADATA, Status};
 use rusty_smithy_dependency_cache::{Cache, Digest};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -32,6 +32,7 @@ structure Visible {
 string Hidden
 "#;
 
+pub(super) const SECOND_TRUST: &str = "second=other/catalog@db";
 pub(super) const CONFIG: &str = "smithy-build.json";
 pub(super) const LOCK: &str = "rusty-smithy.lock";
 pub(super) const RELEASE_MODEL: &[u8] = b"$version: \"2.0\"\nnamespace release\nstring Payload\n";
@@ -336,6 +337,59 @@ impl Project {
         assert_eq!(offline.snapshots()[0].source.commit, NEXT_COMMIT);
         let error = offline.package(PUBLISHER, None).unwrap_err();
         assert!(error.contains("offline registry cache miss"), "{error}");
+    }
+
+    pub(super) fn seed_second_registry(&self) {
+        let (config, git) = catalog::second_registry();
+        let cache = CatalogCache::new(self.cache.join("github/catalog")).unwrap();
+        drop(cache.refresh(&config, &git).unwrap());
+    }
+
+    pub(super) fn seed_replacement(&self) {
+        let mut upgraded: Value = serde_json::from_slice(&self.metadata).unwrap();
+        upgraded["version"] = json!("2.0.0");
+        let upgraded = serde_json::to_vec(&upgraded).unwrap();
+        self.seed_blob(&upgraded);
+        let old_assets = [
+            asset(PUBLISHER, "report-linux", 301, EXECUTABLE),
+            asset(PUBLISHER, "traits.smithy", 302, RELEASE_MODEL),
+        ];
+        let new_assets = [
+            asset(PUBLISHER, "report-linux", 401, EXECUTABLE),
+            asset(PUBLISHER, "traits.smithy", 402, RELEASE_MODEL),
+        ];
+        let mut record: Value =
+            serde_json::from_slice(&package(PUBLISHER, 100, &self.metadata, &old_assets)).unwrap();
+        record["releases"][0]["status"] = json!("withdrawn");
+        record["releases"][0]["advisory"] = json!("Use v2.0.0.");
+        let created: Value =
+            serde_json::from_slice(&package(PUBLISHER, 100, &upgraded, &new_assets)).unwrap();
+        let mut release = created["releases"][0].clone();
+        release["tag"] = json!("v2.0.0");
+        release["releaseId"] = json!(400);
+        release["metadata"] = json!(asset(PUBLISHER, METADATA, 403, &upgraded));
+        record["releases"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, release);
+        let mut previous = search_row(
+            PUBLISHER,
+            100,
+            &serde_json::from_slice(&self.metadata).unwrap(),
+        );
+        previous.status = Status::Withdrawn;
+        let mut next = search_row(PUBLISHER, 100, &serde_json::from_slice(&upgraded).unwrap());
+        next.tag = "v2.0.0".into();
+        let git = catalog_responses(
+            NEXT_COMMIT,
+            &[next, previous],
+            &serde_json::to_vec(&record).unwrap(),
+            b"",
+        );
+        let cache = CatalogCache::new(self.cache.join("github/catalog")).unwrap();
+        let config = registry_config();
+        let catalog = cache.refresh(&config, &git).unwrap();
+        assert!(catalog.package(PUBLISHER, None).unwrap().is_some());
     }
 }
 

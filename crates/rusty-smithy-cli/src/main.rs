@@ -6,6 +6,8 @@ mod consumer;
 mod github;
 mod plugin;
 #[cfg(target_os = "linux")]
+mod plugin_edit;
+#[cfg(target_os = "linux")]
 mod release_imports;
 #[cfg(target_os = "linux")]
 mod release_lock;
@@ -38,7 +40,7 @@ struct Cli {
     command: Action,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 struct Diagnostics {
     /// Hide CLI warnings and set Java provider logging to SEVERE.
     #[arg(long, overrides_with = "quiet")]
@@ -69,8 +71,8 @@ impl Diagnostics {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Browse registry metadata without running a build.
-    Plugin(plugin::Discovery),
+    /// Browse registry metadata, or edit GitHub dependencies on Linux.
+    Plugin(plugin::Plugin),
     /// Verify and cache GitHub releases without executing dependencies.
     #[cfg(target_os = "linux")]
     Fetch {
@@ -127,6 +129,12 @@ struct ConfigInput {
     access: consumer::GitHubAccess,
 }
 
+impl ConfigInput {
+    fn load(&self) -> Result<(BuildConfig, DependencyRequests), String> {
+        github::load_config(&self.config)
+    }
+}
+
 #[derive(Args)]
 struct Inputs {
     #[command(flatten)]
@@ -137,7 +145,7 @@ struct Inputs {
 
 impl Inputs {
     fn load(&self) -> Result<(BuildConfig, DependencyRequests), String> {
-        let (mut config, requests) = BuildConfig::load_with_requests(&self.config.config)?;
+        let (mut config, requests) = self.config.load()?;
         config.sources.extend_from_slice(&self.sources);
         Ok((config, requests))
     }
@@ -222,8 +230,8 @@ fn run(
     cache_dir: Option<&Path>,
 ) -> Result<Vec<String>, String> {
     match action {
-        Action::Plugin(discovery) => {
-            discovery.run(cache_dir)?;
+        Action::Plugin(plugin) => {
+            plugin.run(cache_dir)?;
             Ok(Vec::new())
         }
         #[cfg(target_os = "linux")]
@@ -346,5 +354,44 @@ fn main() -> ExitCode {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::fs;
+    use std::io::pipe;
+    use std::os::fd::AsRawFd;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    use crate::github::load_config;
+
+    #[test]
+    fn reports_malformed_config_before_reading_a_later_pipe() {
+        let root = tempfile::tempdir().unwrap();
+        let malformed = root.path().join("malformed.json");
+        fs::write(&malformed, b"{").unwrap();
+        let (reader, writer) = pipe().unwrap();
+        let (send, receive) = mpsc::channel();
+        let load = thread::spawn(move || {
+            let paths = [
+                malformed,
+                PathBuf::from(format!("/proc/self/fd/{}", reader.as_raw_fd())),
+            ];
+            let error = load_config(&paths).err().unwrap();
+            send.send(error).unwrap();
+        });
+
+        let result = receive.recv_timeout(Duration::from_secs(5));
+        drop(writer);
+        load.join().unwrap();
+        let error = result.expect("loading a malformed config waited for the later pipe");
+        assert!(
+            error.contains("malformed.json: EOF while parsing an object"),
+            "{error}"
+        );
     }
 }

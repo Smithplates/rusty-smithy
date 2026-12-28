@@ -8,7 +8,9 @@ use rusty_smithy_build_github::Transport;
 use rusty_smithy_build_jvm::JavaLogging;
 
 use crate::release_imports::{self, ReleaseImports};
-use crate::release_lock::{ReleaseLock, ReleaseStore, ResolutionMode, empty_lock, load_lock};
+use crate::release_lock::{
+    ReleaseLock, ReleaseStore, ResolutionMode, empty_lock, load_lock, optional_lock,
+};
 use crate::{BuildInput, BuildPolicy, ConfigInput, HOST, approval, github};
 
 #[derive(Args)]
@@ -18,7 +20,7 @@ pub(crate) struct GitHubAccess {
     trust_registry: Vec<String>,
     /// Allow publisher-only verification of this unlisted OWNER/REPO:TAG.
     #[arg(long, value_name = "COORDINATE")]
-    allow_unregistered: Vec<GitHubDependency>,
+    pub(crate) allow_unregistered: Vec<GitHubDependency>,
 }
 
 impl GitHubAccess {
@@ -62,12 +64,14 @@ fn project_directory(input: &ConfigInput) -> Result<PathBuf, String> {
 }
 
 fn require_lock(project: &Path) -> Result<ReleaseLock, String> {
-    load_lock(project)?.ok_or_else(|| {
-        format!(
-            "missing {}: run rusty-smithy fetch first",
-            project.join("rusty-smithy.lock").display()
-        )
-    })
+    load_lock(project)?.ok_or_else(|| missing_lock(project))
+}
+
+fn missing_lock(project: &Path) -> String {
+    format!(
+        "missing {}: run rusty-smithy fetch first",
+        project.join("rusty-smithy.lock").display()
+    )
 }
 
 fn configuration_roots(input: &ConfigInput) -> Result<Vec<PathBuf>, String> {
@@ -91,7 +95,7 @@ fn configuration_roots(input: &ConfigInput) -> Result<Vec<PathBuf>, String> {
     Ok(roots)
 }
 
-fn store(
+pub(crate) fn store(
     input: &ConfigInput,
     request: &GitHubConfig,
     cache_dir: Option<&Path>,
@@ -112,7 +116,7 @@ fn store(
     ReleaseStore::new(&cache)
 }
 
-fn verify(
+pub(crate) fn verify(
     store: &ReleaseStore,
     input: &ConfigInput,
     config: &GitHubConfig,
@@ -138,13 +142,17 @@ pub(crate) fn fetch(
     update: bool,
     offline: bool,
 ) -> Result<(), String> {
-    let (_, requests) = BuildConfig::load_with_requests(&input.config)?;
     let project = project_directory(input)?;
-    let previous = if locked {
-        Some(require_lock(&project)?)
-    } else {
-        load_lock(&project)?
-    };
+    // An approved removal can restore the original lock bytes while we resolve.
+    let ((previous, requests), snapshot) =
+        ReleaseLock::load_with_config_sources(&project, &input.config, |result, sources| {
+            let previous = optional_lock(result)?;
+            if locked && previous.is_none() {
+                return Err(missing_lock(&project));
+            }
+            let (_, requests) = BuildConfig::merge_request_sources(sources)?;
+            Ok((previous, requests))
+        })?;
     let replay = if update { None } else { previous.as_ref() };
     let next = if requests.github.dependencies.is_empty() {
         empty_lock()
@@ -162,7 +170,7 @@ pub(crate) fn fetch(
     let result = if replay.is_some() {
         next.require_locked(&project)
     } else {
-        next.write_or_require_locked(&project, previous.as_ref())
+        snapshot.publish(&next, previous.as_ref())
     };
     result.map_err(|error| format!("{}: {error}", project.join("rusty-smithy.lock").display()))
 }

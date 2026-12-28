@@ -5,10 +5,11 @@ use std::path::Path;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
 
+use crate::edit::require_no_edit;
 use crate::storage::{UnlockOnDrop, anchored, directory, publish, regular_file};
 
-const NAME: &str = "rusty-smithy.lock";
-const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const NAME: &str = "rusty-smithy.lock";
+pub(super) const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Exact package coordinates and provider-defined pins. Contains no consent.
 /// Pins must round-trip through JSON. Providers validate their own semantics.
@@ -30,7 +31,7 @@ fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn check_size(bytes: &[u8]) -> io::Result<()> {
+pub(super) fn check_size(bytes: &[u8]) -> io::Result<()> {
     if bytes.len() > MAX_BYTES {
         return Err(Error::new(ErrorKind::InvalidData, "lock exceeds 16 MiB"));
     }
@@ -48,7 +49,11 @@ fn check_bytes(expected: &[u8], current: &[u8]) -> io::Result<()> {
 }
 
 impl<T: Serialize> Lock<T> {
-    fn encode(&self) -> io::Result<Vec<u8>> {
+    /// Encode canonical v1 JSON.
+    ///
+    /// # Errors
+    /// Fails for an unsupported schema, an unserializable pin or an oversized lock.
+    pub fn encode(&self) -> io::Result<Vec<u8>> {
         if self.schema_version != 1 {
             return Err(Error::new(
                 ErrorKind::InvalidData,
@@ -65,7 +70,12 @@ impl<T: Serialize> Lock<T> {
 }
 
 impl<T: Serialize + DeserializeOwned> Lock<T> {
-    fn decode(bytes: &[u8]) -> io::Result<Self> {
+    /// Decode only canonical v1 JSON.
+    ///
+    /// # Errors
+    /// Fails for malformed, oversized or noncanonical input.
+    pub fn decode(bytes: &[u8]) -> io::Result<Self> {
+        check_size(bytes)?;
         let lock: Self = serde_json::from_slice(bytes)?;
         check_bytes(&lock.encode()?, bytes)?;
         Ok(lock)
@@ -77,6 +87,9 @@ impl<T: Serialize + DeserializeOwned> Lock<T> {
     /// Fails for missing, stale, noncanonical or inaccessible locks.
     pub fn require_locked(&self, project: &Path) -> io::Result<()> {
         let dir = directory(project, false)?;
+        dir.lock_shared()?;
+        let _lock = UnlockOnDrop(&dir);
+        require_no_edit(&dir)?;
         let bytes = read_bytes(&anchored(&dir).join(NAME))?;
         check_bytes(&self.encode()?, &bytes)?;
         drop(Self::decode(&bytes)?);
@@ -113,12 +126,28 @@ impl<T: Serialize + DeserializeOwned> Lock<T> {
         previous: Option<&Self>,
         accept_identical: bool,
     ) -> io::Result<()> {
-        let bytes = self.encode()?;
-        drop(Self::decode(&bytes)?);
+        let bytes = self.validated_bytes()?;
         let dir = directory(project, false)?;
         dir.lock()?;
         let _lock = UnlockOnDrop(&dir);
-        let parent = anchored(&dir);
+        require_no_edit(&dir)?;
+        Self::write_guarded(&dir, &bytes, previous, accept_identical)
+    }
+
+    pub(super) fn validated_bytes(&self) -> io::Result<Vec<u8>> {
+        let bytes = self.encode()?;
+        drop(Self::decode(&bytes)?);
+        Ok(bytes)
+    }
+
+    // Caller holds the exclusive directory lock and has checked for pending edits.
+    pub(super) fn write_guarded(
+        dir: &std::fs::File,
+        bytes: &[u8],
+        previous: Option<&Self>,
+        accept_identical: bool,
+    ) -> io::Result<()> {
+        let parent = anchored(dir);
         let path = parent.join(NAME);
         let comparison = match (previous, read_bytes(&path)) {
             (Some(old), Ok(current)) => check_bytes(&old.encode()?, &current),
@@ -129,14 +158,14 @@ impl<T: Serialize + DeserializeOwned> Lock<T> {
         if let Err(conflict) = comparison {
             return if accept_identical {
                 // The proposed bytes have already passed canonical validation.
-                check_bytes(&bytes, &read_bytes(&path)?)
+                check_bytes(bytes, &read_bytes(&path)?)
             } else {
                 Err(conflict)
             };
         }
         let mut staged = NamedTempFile::new_in(parent)?;
-        staged.write_all(&bytes)?;
-        publish(&dir, staged, &path)
+        staged.write_all(bytes)?;
+        publish(dir, staged, &path)
     }
 
     /// Read `rusty-smithy.lock` from the project directory without changing it.
@@ -146,7 +175,14 @@ impl<T: Serialize + DeserializeOwned> Lock<T> {
     /// Re-encoding rejects duplicate keys and fields silently discarded by a pin.
     pub fn load(project: &Path) -> io::Result<Self> {
         let dir = directory(project, false)?;
-        Self::decode(&read_bytes(&anchored(&dir).join(NAME))?)
+        dir.lock_shared()?;
+        let _lock = UnlockOnDrop(&dir);
+        Self::load_guarded(&dir)
+    }
+
+    pub(super) fn load_guarded(dir: &std::fs::File) -> io::Result<Self> {
+        require_no_edit(dir)?;
+        Self::decode(&read_bytes(&anchored(dir).join(NAME))?)
     }
 }
 

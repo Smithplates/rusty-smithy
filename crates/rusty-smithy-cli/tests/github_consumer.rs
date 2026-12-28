@@ -3,6 +3,8 @@
 
 mod github_fixture;
 mod github_maven;
+#[path = "github_fixture/edit_tests.rs"]
+mod plugin_edits;
 
 use std::fs;
 use std::os::unix::fs::symlink;

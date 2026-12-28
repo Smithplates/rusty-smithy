@@ -89,15 +89,35 @@ pub(super) fn search_row(repository: &str, id: u64, manifest: &Manifest) -> Sear
     }
 }
 
-pub(super) fn registry_config() -> GitHubConfig {
+fn registry(id: &str, repository: &str) -> GitHubConfig {
     GitHubConfig {
         repositories: Some(vec![GitHubRegistry {
-            id: REGISTRY_ID.into(),
-            repository: REGISTRY.into(),
+            id: id.into(),
+            repository: repository.into(),
             git_ref: REGISTRY_REF.into(),
         }]),
         ..GitHubConfig::default()
     }
+}
+
+pub(super) fn registry_config() -> GitHubConfig {
+    registry(REGISTRY_ID, REGISTRY)
+}
+
+pub(super) fn second_registry() -> (GitHubConfig, impl Transport) {
+    let mut git = CatalogResponses::default();
+    git.add_catalog(
+        "other/catalog",
+        43,
+        COMMIT,
+        &CatalogFiles {
+            names: b"",
+            rows: br#"{"schemaVersion":1,"releases":[]}"#,
+            tools: b"",
+            checks: b"",
+        },
+    );
+    (registry("second", "other/catalog"), git)
 }
 
 pub(super) fn package(
@@ -126,7 +146,7 @@ pub(super) fn catalog_responses(
         42,
         commit,
         &CatalogFiles {
-            names: if rows.len() == 2 {
+            names: if rows.iter().any(|row| row.repository == LIBRARY) {
                 responses::NAMES
             } else {
                 b"example/tools\n"

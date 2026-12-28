@@ -1,16 +1,18 @@
 //! Typed Smithy build configuration and projection planning.
 
+mod edit;
 mod github;
 mod json;
 mod plan;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub use edit::{DependencyEdit, edit_github_dependency};
 pub use github::{
     GitHubConfig, GitHubDependency, GitHubRegistry, is_github_device_name, is_github_registry_ref,
     is_github_repository, validate_github_coordinate,
@@ -152,6 +154,24 @@ impl std::fmt::Debug for MavenConfig {
     }
 }
 
+/// Collect declared plugin IDs from each source before merging projections.
+///
+/// # Errors
+/// Returns an error with the source path if a source cannot be decoded.
+pub fn configured_plugin_ids(inputs: &[(&Path, &str)]) -> Result<BTreeSet<String>, String> {
+    let mut ids = BTreeSet::new();
+    for &(path, text) in inputs {
+        let file: ConfigFile = json::parse(text)
+            .and_then(|document| serde_json::from_value(document).map_err(|e| e.to_string()))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        ids.extend(file.plugins.into_keys());
+        for projection in file.projections.into_values() {
+            ids.extend(projection.plugins.into_keys());
+        }
+    }
+    Ok(ids)
+}
+
 impl BuildConfig {
     /// Read one `smithy-build.json` file.
     ///
@@ -205,22 +225,49 @@ impl BuildConfig {
     pub fn load_with_requests(
         paths: &[impl AsRef<Path>],
     ) -> Result<(Self, DependencyRequests), String> {
+        Self::merge_request_sources(paths.iter().map(|path| {
+            let path = path.as_ref();
+            (path, fs::read_to_string(path))
+        }))
+    }
+
+    /// Merge in-memory config sources in order, using each path as its file origin.
+    ///
+    /// # Errors
+    /// Requires at least one source, valid and compatible dependency declarations,
+    /// and a valid combined projection graph.
+    pub fn load_with_request_sources(
+        inputs: &[(&Path, &str)],
+    ) -> Result<(Self, DependencyRequests), String> {
+        Self::merge_request_sources(inputs.iter().map(|&(path, text)| (path, Ok(text))))
+    }
+
+    /// Merge config text in order, using each path as its file origin.
+    /// Requests each source only after the previous source has merged.
+    ///
+    /// # Errors
+    /// Requires at least one readable source, valid and compatible dependency
+    /// declarations, and a valid combined projection graph.
+    pub fn merge_request_sources<'a>(
+        inputs: impl IntoIterator<Item = (&'a Path, std::io::Result<impl AsRef<str>>)>,
+    ) -> Result<(Self, DependencyRequests), String> {
         let mut result = Self::default();
         let mut maven = MavenConfig::default();
         let mut github = github::GitHubMerge::default();
-        let Some(first) = paths.first() else {
-            return Err("Expected at least one configuration file".into());
-        };
-        for path in paths {
-            let path = path.as_ref();
-            let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut first = None;
+        for (path, text) in inputs {
+            let _ = first.get_or_insert(path);
+            let text = text.map_err(|e| format!("{}: {e}", path.display()))?;
             result
-                .add_file(path, &text, &mut maven, &mut github)
+                .add_file(path, text.as_ref(), &mut maven, &mut github)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
         }
+        let Some(first) = first else {
+            return Err("Expected at least one configuration file".into());
+        };
         result
             .finish()
-            .map_err(|e| format!("{}: {e}", first.as_ref().display()))?;
+            .map_err(|e| format!("{}: {e}", first.display()))?;
         Ok((
             result,
             DependencyRequests {

@@ -27,6 +27,25 @@ Keep credentials and execution consent out of the lock.
   writer's result if a fresh read matches the exact expected canonical bytes.
   A different result fails and stays in place.
 
+## Recoverable config edits
+
+`EditSnapshot::read` takes a read-only snapshot of the ordered config inputs and
+the lock beside the first config. Publication takes advisory directory locks in
+filesystem identity order and rechecks the bytes and file metadata. It stages
+the replacement config and lock in their own directories, preserving ownership,
+mode bits and POSIX access ACLs where a file already exists. Each replacement
+is atomic; a durable journal coordinates rollback and cleanup across the pair.
+
+Normal lock operations and edit previews refuse a pending journal. Run `plugin
+recover-edit` with the original ordered `-c` inputs to restore an interrupted
+edit or finish cleaning up a committed pair. Recovery checks the project lock,
+stages and any config still protected by the edit marker. It preserves later
+edits made in a separate config directory before marker creation or after
+marker removal. Processes that ignore advisory locks may observe an
+intermediate pair or interfere with publication or recovery. An interruption
+before the journal is installed leaves the original pair unchanged but may
+leave unreferenced `.rusty-smithy-edit-*` temporary files.
+
 ## User cache
 
 `Cache::new(root)` requires a 0700 directory owned by the caller.

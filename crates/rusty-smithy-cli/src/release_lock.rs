@@ -52,10 +52,17 @@ pub(crate) enum ResolutionMode {
     ModelsOnly,
     PreferCached,
     RefreshPublisher,
+    Edit,
 }
 
 pub(crate) fn load_lock(project: &Path) -> Result<Option<ReleaseLock>, String> {
-    match ReleaseLock::load(project) {
+    optional_lock(ReleaseLock::load(project))
+}
+
+pub(crate) fn optional_lock(
+    result: std::io::Result<ReleaseLock>,
+) -> Result<Option<ReleaseLock>, String> {
+    match result {
         Ok(lock) => Ok(Some(lock)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("rusty-smithy.lock: {error}")),
@@ -69,11 +76,19 @@ pub(crate) fn empty_lock() -> ReleaseLock {
     }
 }
 
-fn coordinate(repository: &str, tag: &str) -> String {
+pub(crate) fn coordinate(repository: &str, tag: &str) -> String {
     format!("{}:{tag}", repository.to_ascii_lowercase())
 }
 
 fn validate_lock(config: &GitHubConfig, lock: &ReleaseLock) -> Result<(), String> {
+    check_lock_dependencies(config, lock)?;
+    validate_release_set(lock.packages.values().map(|entry| &entry.pin))
+}
+
+pub(crate) fn check_lock_dependencies(
+    config: &GitHubConfig,
+    lock: &ReleaseLock,
+) -> Result<(), String> {
     if lock.schema_version != 1 || config.dependencies.len() != lock.packages.len() {
         return Err("rusty-smithy.lock does not match configured GitHub dependencies".into());
     }
@@ -87,7 +102,7 @@ fn validate_lock(config: &GitHubConfig, lock: &ReleaseLock) -> Result<(), String
             ));
         }
     }
-    validate_release_set(lock.packages.values().map(|entry| &entry.pin))
+    Ok(())
 }
 
 fn is_unregistered_allowed(unregistered: &[GitHubDependency], repository: &str, tag: &str) -> bool {
@@ -157,7 +172,7 @@ fn check_latest_policy(
     Ok(())
 }
 
-fn hash(bytes: &[u8]) -> Digest {
+pub(crate) fn hash(bytes: &[u8]) -> Digest {
     Digest(Sha256::digest(bytes).into())
 }
 
@@ -190,7 +205,7 @@ impl ReleaseStore {
         mode: ResolutionMode,
         unregistered: &[GitHubDependency],
     ) -> Result<ReleaseLock, String> {
-        if let Some(lock) = previous {
+        if let Some(lock) = previous.filter(|_| mode != ResolutionMode::Edit) {
             validate_lock(config, lock)?;
             for entry in lock
                 .packages
@@ -256,6 +271,21 @@ impl ReleaseStore {
         Ok(lock)
     }
 
+    /// Establish which providers a removed pin owned without requiring its payloads
+    /// or checking whether the current registry still allows it to run.
+    pub(crate) fn verify_retired(
+        &self,
+        config: &GitHubConfig,
+        entry: &Entry,
+    ) -> Result<(), String> {
+        if entry.review.is_some() {
+            drop(self.locked_record(config, &entry.pin.repository, entry, None)?);
+        } else {
+            self.check_publisher_receipt(&entry.pin)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_current(
         &self,
         config: &GitHubConfig,
@@ -305,14 +335,7 @@ impl ReleaseStore {
         }
         require_unregistered(allow_unregistered)?;
         if let Some(entry) = previous {
-            let (_, receipt) = publisher_receipt(&entry.pin)?;
-            Cache::open(&self.unregistered)
-                .and_then(|cache| cache.check_verified(receipt))
-                .map_err(|error| {
-                    format!(
-                        "cannot verify private publisher receipt ({error}); fetch the exact release online without replaying the lock to create it"
-                    )
-                })?;
+            self.check_publisher_receipt(&entry.pin)?;
             self.ensure_payloads(resolution, request, &entry.pin)?;
             return Ok((entry.pin.clone(), None));
         }
@@ -335,6 +358,17 @@ impl ReleaseStore {
         Ok((verified.pin, None))
     }
 
+    fn check_publisher_receipt(&self, pin: &ReleasePin) -> Result<(), String> {
+        let (_, receipt) = publisher_receipt(pin)?;
+        Cache::open(&self.unregistered)
+            .and_then(|cache| cache.check_verified(receipt))
+            .map_err(|error| {
+                format!(
+                    "cannot verify private publisher receipt ({error}); fetch the exact release online without replaying the lock to create it"
+                )
+            })
+    }
+
     fn reviewed_record(
         &self,
         resolution: &Resolution<'_>,
@@ -348,15 +382,34 @@ impl ReleaseStore {
                 .package(repository, Some(&latest.id))?
                 .ok_or_else(|| "current package missing".into());
         };
-        let review = entry.review.as_ref().ok_or("missing locked review")?;
         // Reuse the verified indexes for the current commit. A historical
         // commit from the project lock must already have private receipts.
+        let current = entry
+            .review
+            .as_ref()
+            .filter(|review| *latest == review.source);
+        self.locked_record(
+            resolution.config,
+            repository,
+            entry,
+            current.map(|_| &resolution.catalog),
+        )
+    }
+
+    fn locked_record(
+        &self,
+        config: &GitHubConfig,
+        repository: &str,
+        entry: &Entry,
+        current: Option<&Catalog<'_>>,
+    ) -> Result<PackageRecord, String> {
+        let review = entry.review.as_ref().ok_or("missing locked review")?;
         let verify = || {
-            let record = if *latest == review.source {
-                resolution.catalog.package(repository, Some(&latest.id))?
+            let record = if let Some(catalog) = current {
+                catalog.package(repository, Some(&review.source.id))?
             } else {
                 self.catalog
-                    .pinned(resolution.config, &review.source)?
+                    .pinned(config, &review.source)?
                     .package(repository, Some(&review.source.id))?
             }
             .ok_or("historical package missing")?;

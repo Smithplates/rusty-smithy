@@ -113,6 +113,15 @@ JSON
 printf 'namespace places\nstring City\n' > "$root/places.smithy"
 printf 'namespace weather\nuse places#City\nstructure Forecast { city: City }\n' > "$root/weather.smithy"
 run validate
+# Named streams must work without /proc. Bound both sides of the FIFO open.
+mkfifo "$root/config.fifo"
+timeout 10s tee "$root/config.fifo" < "$root/smithy-build.json" >/dev/null &
+writer=$!
+if ! timeout 10s env -i PATH=/bin HOME=/ "${runner[@]}" validate -c config.fifo; then
+    kill "$writer" 2>/dev/null || true
+    exit 1
+fi
+wait "$writer"
 test ! -e "$root/build"
 
 generate() {

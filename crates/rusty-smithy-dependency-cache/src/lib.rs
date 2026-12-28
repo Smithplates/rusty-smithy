@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 mod cache;
 #[cfg(target_os = "linux")]
+mod edit;
+#[cfg(target_os = "linux")]
 mod lock;
 #[cfg(target_os = "linux")]
 mod storage;
@@ -18,7 +20,12 @@ mod storage;
 #[cfg(target_os = "linux")]
 pub use cache::{Cache, Materialized};
 #[cfg(target_os = "linux")]
+pub use edit::{EditSnapshot, FetchSnapshot, with_config_sources};
+#[cfg(target_os = "linux")]
 pub use lock::Lock;
+
+/// Prefix reserved for edit transaction files.
+pub const EDIT_FILE_PREFIX: &str = ".rusty-smithy-edit-";
 
 /// SHA-256 of the original asset bytes, encoded as 64 lowercase hex digits.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
