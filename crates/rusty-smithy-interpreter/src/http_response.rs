@@ -2,7 +2,7 @@ use std::fmt;
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue as Value, Model, ResolvedShape,
-    Severity, Traits, ValidationSources, prelude,
+    Severity, Traits, ValidationSources, operation::ERROR, prelude,
 };
 
 const HTTP: &str = "smithy.api#http";
@@ -16,7 +16,10 @@ const NON_BODY_BINDINGS: [&str; 4] = [
 ];
 
 pub(super) fn is_response_trait(id: &str) -> bool {
-    matches!(id, HTTP | HTTP_ERROR | SUPPRESS) || NON_BODY_BINDINGS.contains(&id)
+    matches!(
+        id,
+        HTTP | HTTP_ERROR | ERROR | "smithy.api#httpPayload" | SUPPRESS
+    ) || NON_BODY_BINDINGS.contains(&id)
 }
 
 /// A response-code finding on an effective operation or error structure.
@@ -181,7 +184,7 @@ fn status_code(value: &Value) -> Option<i32> {
 }
 
 fn error_message(traits: &Traits, code: i32) -> Option<String> {
-    let Value::String(error) = traits.get("smithy.api#error")? else {
+    let Value::String(error) = traits.get(ERROR)? else {
         return None;
     };
     let range = match error.as_str() {

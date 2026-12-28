@@ -375,15 +375,14 @@ fn unresolved_trait_reference(body: &str, redirect: bool) {
     }
 }
 
-#[test]
-fn unresolved_http_code_blocks_other_redirect() {
-    let report = assemble(
-        r#"$version: "2"
-namespace example
-@http(method: "POST", uri: "/", code: example#Missing) operation Bad {}
-@http(method: "POST", uri: "/", code: 302) operation Read {}
-"#,
-    );
+#[test_case(r#"@http(method: "POST", uri: "/", code: example#Missing) operation Bad {}
+@http(method: "POST", uri: "/", code: 302) operation Read {}"#, "example#Bad", "smithy.api#http"; "unresolved http code blocks other redirect")]
+#[test_case(r#"@http(method: "POST", uri: "/", code: 204)
+operation Read { output := { @httpPayload(Missing) data: Blob } }"#, "example#ReadOutput$data", "smithy.api#httpPayload"; "malformed payload blocks body warning")]
+#[test_case(r#"@error(Missing) structure Bad {}
+@http(method: "POST", uri: "/", code: 302) operation Read {}"#, "example#Bad", "smithy.api#error"; "malformed error blocks redirect")]
+fn unresolved_trait_schema_error(body: &str, expected_target: &str, expected_trait: &str) {
+    let report = assemble(&format!("$version: \"2\"\nnamespace example\n{body}\n"));
     assert!(report.model.is_none());
     let [missing, invalid] = report.diagnostics.as_slice() else {
         panic!("{report:?}");
@@ -394,7 +393,8 @@ namespace example
     );
     assert!(
         matches!(&invalid.kind, DiagnosticKind::InvalidTraitValue { target, trait_id, .. }
-        if target == "example#Bad" && trait_id == "smithy.api#http")
+        if target == expected_target && trait_id == expected_trait),
+        "{report:?}"
     );
 }
 
