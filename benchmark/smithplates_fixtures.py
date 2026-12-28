@@ -17,6 +17,30 @@ from smoke import compare
 from workloads import tree
 
 
+# The pinned generator emits these warnings for successful fixtures.
+FIXTURE_WARNINGS = {
+    "python/http-fastapi-httpx-payloads-api": (
+        b"HTTP operation 'Store' on service 'example#TransferApi' (input example#StoreInput)"
+        b" declares route input members out of order: [quote, str, urlencode]; expected"
+        b" headers, then URI path labels in URI order, then queries: [str, quote, urlencode]\n"
+    ),
+    "rust/http-json-client-api": (
+        b"@httpProblem on error structure 'example#NotFound' in service 'example#Catalog'"
+        b" uses type 'urn:problem:not-found'; prefer an HTTPS URL to human-readable"
+        b" documentation (RFC 9457 recommends a URI reference identifying the problem type)\n"
+    ),
+}
+VARIANT_WARNINGS = {
+    "python/http-fastapi-httpx-combined-api": (
+        b"HTTP operation 'CreateShelfItem' on service 'example#WarehouseApi' (input"
+        b" example#CreateShelfItemInput) declares route input members out of order:"
+        b" [idempotencyKey, limit, tags, warehouseId, shelfId]; expected headers, then URI"
+        b" path labels in URI order, then queries: [idempotencyKey, warehouseId, shelfId,"
+        b" limit, tags]\n"
+    ),
+}
+
+
 def generate(command, root, work, model=None):
     return subprocess.run(
         command,
@@ -147,6 +171,23 @@ def matches_failures(stderr, validator, failures):
     return all(stderr.count(msg) == count for msg, count in failures.items())
 
 
+def check_success_diagnostics(case, mode, result, warning):
+    plugin = b"projection public: plugin smithplates::generated: "
+    executable = b"smithplates: warning: "
+    prefix = {
+        "reference": executable,
+        "smithplates": plugin,
+        "run": executable,
+        "registered": plugin + executable,
+    }[mode]
+    expected = prefix + warning if warning else b""
+    if result.stdout != b"" or result.stderr != expected:
+        raise ValueError(
+            f"{case} {mode}: unexpected success diagnostics: "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}; expected stderr={expected!r}"
+        )
+
+
 def check(host, binary, root, key, validator, sources=None, registered=None):
     language, name = key.split("/")
     fixture = root / "rust/target/fixtures" / key
@@ -159,6 +200,7 @@ def check(host, binary, root, key, validator, sources=None, registered=None):
         if validator or collision
         else None
     )
+    warning = FIXTURE_WARNINGS.get(key, b"")
     with TemporaryDirectory() as temp:
         work = Path(temp).resolve()
 
@@ -177,6 +219,8 @@ def check(host, binary, root, key, validator, sources=None, registered=None):
                 raise ValueError(f"{key}: expected collision without output")
         elif result.returncode or not reference:
             raise ValueError(f"{key}: reference failed: {result.stderr.decode()}")
+        elif failures is None:
+            check_success_diagnostics(key, "reference", result, warning)
 
         options = json.loads(settings.read_bytes())
         if use_sources(options, language, sources):
@@ -209,6 +253,7 @@ def check(host, binary, root, key, validator, sources=None, registered=None):
                 )
             if result.returncode:
                 raise ValueError(f"{key} {mode}: {result.stderr.decode()}")
+            check_success_diagnostics(key, mode, result, warning)
             compare(
                 {f"public/generated/{path}": data for path, data in reference.items()},
                 actual,
@@ -216,11 +261,12 @@ def check(host, binary, root, key, validator, sources=None, registered=None):
     return "invalid" if validator else "collision" if collision else "match"
 
 
-def matching_outputs(runs, reference=None):
+def matching_outputs(runs, reference=None, *, case="probe", warning=b""):
     for mode, result, output in runs:
         files = tree(output)
         if result.returncode or not files:
             raise ValueError(f"{mode} generation failed: {result.stderr.decode()}")
+        check_success_diagnostics(case, mode, result, warning)
         if reference is None:
             reference = files
         else:
@@ -247,7 +293,9 @@ def check_variants(report, invalid, host, binary, root, sources, registered):
             raise ValueError(f"Missing Java output for {key}")
         runs = builds(host, binary, root, case / "variant.smithy", settings, registered)
         reference = {f"public/generated/{p}": data for p, data in expected.items()}
-        for output, files in matching_outputs(runs, reference):
+        for output, files in matching_outputs(
+            runs, reference, case=key, warning=VARIANT_WARNINGS.get(key, b"")
+        ):
             print("validated", key, output.name, len(files))
         count += len(expected)
     print(f"Java variants: {len(cases)} matched, {count} files")
@@ -262,7 +310,7 @@ def check_queries(host, binary, root, sources, registered=None):
     for library in ("httpx", "httpx2"):
         options["python"]["http"]["client"]["httpLibrary"] = library
         runs = builds(host, binary, root, model, options, registered)
-        for output, _ in matching_outputs(runs):
+        for output, _ in matching_outputs(runs, case=f"queries {library}"):
             src = output / "public/generated/src"
             subprocess.run(
                 [sys.executable, "-B", tests / "query_timestamps.py", library],
@@ -296,7 +344,7 @@ def check_edits(host, binary, root, sources, registered=None):
             with (pages / page).open("a") as file:
                 file.write(f"\n{marker}{expression}\n")
             runs = builds(host, binary, root, public, options, registered)
-            for output, files in matching_outputs(runs):
+            for output, files in matching_outputs(runs, case=f"edited {page}"):
                 if not any(expected in data.splitlines() for data in files.values()):
                     raise ValueError(f"{output.name} ignored {page}")
 

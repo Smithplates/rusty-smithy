@@ -80,8 +80,10 @@ check_fixtures --template-sources "$SP/rust/generator/templates"
 The [fixture checker](benchmark/smithplates_fixtures.py) verifies both
 dependency pins and runs generators with an empty `PATH`. For both the
 native provider and stdin, expect **32 matching outputs, 25 validation
-failures without output and one path collision**. The checker verifies
-diagnostic targets and counts, including the two [HTTP 302 operations](docs/semantics.md#http-response-codes).
+failures without output and one path collision**. Successful generation,
+including validated counterparts and probes, requires empty stdout and exactly
+the expected warnings for each host. The checker verifies failure diagnostic
+targets and counts, including the two [HTTP 302 operations](docs/semantics.md#http-response-codes).
 Preassembled replay covers all 58 cases, including rejected IDLs.
 
 Both hosts check Java JPA with bundled templates on each run. Java does
@@ -115,7 +117,8 @@ The checker creates a fresh project lock with `fetch --offline`. It
 compares the reviewed generator hash and model hashes with the supplied
 executable and checkout. It then approves the `generated` alias for that
 test project and runs `build --locked --offline`. Use only trusted test
-inputs. This automatic approval is specific to the disposable catalog.
+inputs. It checks the registration notices before checking generator warnings.
+This automatic approval is specific to the disposable catalog.
 
 ### HTTP request payloads
 
