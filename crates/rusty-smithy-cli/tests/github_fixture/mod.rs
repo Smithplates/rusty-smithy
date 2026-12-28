@@ -1,34 +1,22 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use rusty_smithy_build_config::{GitHubConfig, GitHubRegistry};
+use rusty_smithy_build_github::Status;
 use rusty_smithy_build_github::catalog::CatalogCache;
-use rusty_smithy_build_github::{HeaderMap, METADATA, Response, Transport};
-use rusty_smithy_dependency_cache::{Blob, Cache, Digest};
+use rusty_smithy_dependency_cache::{Cache, Digest};
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
-#[path = "../../../rusty-smithy-build-github/fixtures/catalog/responses.rs"]
-#[allow(
-    dead_code,
-    reason = "Consumer tests construct their own release records"
-)]
-mod responses;
+mod catalog;
 
-use responses::{CatalogFiles, CatalogResponses};
-
-const REGISTRY: &str = "example/catalog";
-const PUBLISHER: &str = "example/tools";
-const LIBRARY: &str = "other/checks";
-const LIBRARY_COORDINATE: &str = "other/checks:v1.0.0";
-const TAG: &str = "v1.0.0";
-const PUBLISHED: &str = "2026-01-02T00:00:00Z";
-const LIBRARY_MODEL: &[u8] = b"$version: \"2.0\"\nnamespace library\nstring Shared\n";
+pub(super) use catalog::{COMMIT, COORDINATE, TRUST, blob};
+use catalog::{
+    LIBRARY, LIBRARY_COORDINATE, LIBRARY_MODEL, NEXT_COMMIT, PUBLISHER, REGISTRY, TAG, asset,
+    catalog_responses, package, registry_config, search_row,
+};
 pub(super) const HOST: &str = "x86_64-unknown-linux-gnu";
 pub(super) const PROJECT_MODEL: &str = r#"$version: "2.0"
 namespace project
@@ -44,9 +32,6 @@ structure Visible {
 string Hidden
 "#;
 
-pub(super) const TRUST: &str = "fixture=example/catalog@db";
-pub(super) const COORDINATE: &str = "example/tools:v1.0.0";
-pub(super) const COMMIT: &str = responses::FIRST;
 pub(super) const CONFIG: &str = "smithy-build.json";
 pub(super) const LOCK: &str = "rusty-smithy.lock";
 pub(super) const RELEASE_MODEL: &[u8] = b"$version: \"2.0\"\nnamespace release\nstring Payload\n";
@@ -73,20 +58,6 @@ done
 exit 1
 "#;
 
-pub(super) fn blob(raw: &[u8]) -> Blob {
-    Blob {
-        size: raw.len() as u64,
-        sha256: Digest(Sha256::digest(raw).into()),
-    }
-}
-
-fn asset(repository: &str, name: &str, id: u64, raw: &[u8]) -> Value {
-    json!({
-        "asset":name,"assetId":id,"url":format!("https://api.github.com/repos/{repository}/releases/assets/{id}"),
-        "sha256":blob(raw).sha256.to_string(),"size":raw.len()
-    })
-}
-
 pub(super) fn model_jar(path: &Path) {
     let mut jar = ZipWriter::new(fs::File::create(path).unwrap());
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
@@ -108,46 +79,6 @@ pub(super) fn model_jar(path: &Path) {
     drop(jar.finish().unwrap());
 }
 
-fn search_row(repository: &str, id: u64, metadata: &[u8]) -> Value {
-    let manifest: Value = serde_json::from_slice(metadata).unwrap();
-    let plugins: BTreeMap<_, _> = manifest["plugins"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|plugin| (plugin["name"].as_str().unwrap(), [HOST]))
-        .collect();
-    json!({
-        "repository":repository,"repositoryId":id,"tag":TAG,"status":"active",
-        "publishedAt":PUBLISHED,"name":manifest["name"],
-        "description":manifest["description"],"authors":manifest["authors"],
-        "version":manifest["version"],"keywords":[],"languages":[],"plugins":plugins
-    })
-}
-
-fn registry_config() -> GitHubConfig {
-    GitHubConfig {
-        repositories: Some(vec![GitHubRegistry {
-            id: "fixture".into(),
-            repository: REGISTRY.into(),
-            git_ref: "db".into(),
-        }]),
-        ..GitHubConfig::default()
-    }
-}
-
-fn package(repository: &str, id: u64, metadata: &[u8], assets: &[Value]) -> Vec<u8> {
-    let manifest: Value = serde_json::from_slice(metadata).unwrap();
-    serde_json::to_vec(&json!({"schemaVersion":1,"repository":repository,"repositoryId":id,"releases":[{
-        "tag":TAG,"releaseId":id+100,"publishedAt":PUBLISHED,"status":"active",
-        "metadata":asset(repository,METADATA,id+200,metadata),"manifest":manifest,"assets":assets
-    }]}))
-    .unwrap()
-}
-
-fn search_index(rows: &[Value]) -> Vec<u8> {
-    serde_json::to_vec(&json!({"schemaVersion":1,"releases":rows})).unwrap()
-}
-
 fn seed_catalog(
     cache: &Path,
     metadata: &[u8],
@@ -163,9 +94,17 @@ fn seed_catalog(
             asset(PUBLISHER, "traits.smithy", 302, RELEASE_MODEL),
         ],
     );
-    let mut rows = vec![search_row(PUBLISHER, 100, metadata)];
+    let mut rows = vec![search_row(
+        PUBLISHER,
+        100,
+        &serde_json::from_slice(metadata).unwrap(),
+    )];
     let checks = library.map_or_else(Vec::new, |metadata| {
-        rows.push(search_row(LIBRARY, 500, metadata));
+        rows.push(search_row(
+            LIBRARY,
+            500,
+            &serde_json::from_slice(metadata).unwrap(),
+        ));
         package(
             LIBRARY,
             500,
@@ -173,22 +112,7 @@ fn seed_catalog(
             &[asset(LIBRARY, "library.smithy", 701, LIBRARY_MODEL)],
         )
     });
-    let mut git = CatalogResponses::default();
-    git.add_catalog(
-        REGISTRY,
-        42,
-        COMMIT,
-        &CatalogFiles {
-            names: if library.is_some() {
-                responses::NAMES
-            } else {
-                b"example/tools\n"
-            },
-            rows: &search_index(&rows),
-            tools: &tools,
-            checks: &checks,
-        },
-    );
+    let git = catalog_responses(COMMIT, &rows, &tools, &checks);
 
     let cache = CatalogCache::new(cache.join("github/catalog")).unwrap();
     let config = registry_config();
@@ -398,27 +322,18 @@ impl Project {
     }
 
     pub(super) fn withdraw_from_index(&self) {
-        let mut row = search_row(PUBLISHER, 100, &self.metadata);
-        row["status"] = json!("withdrawn");
-        let mut git = CatalogResponses::default();
-        git.add_catalog(
-            REGISTRY,
-            42,
-            responses::SECOND,
-            &CatalogFiles {
-                names: b"example/tools\n",
-                rows: &search_index(&[row]),
-                tools: b"",
-                checks: b"",
-            },
+        let mut row = search_row(
+            PUBLISHER,
+            100,
+            &serde_json::from_slice(&self.metadata).unwrap(),
         );
-        // Serve the two indexes but no package record from the new commit.
-        git.blobs.retain(|_, raw| !raw.is_empty());
+        row.status = Status::Withdrawn;
+        let git = catalog_responses(NEXT_COMMIT, &[row], b"", b"");
         let cache = CatalogCache::new(self.cache.join("github/catalog")).unwrap();
         let config = registry_config();
         drop(cache.refresh(&config, &git).unwrap());
         let offline = cache.offline(&config).unwrap();
-        assert_eq!(offline.snapshots()[0].source.commit, responses::SECOND);
+        assert_eq!(offline.snapshots()[0].source.commit, NEXT_COMMIT);
         let error = offline.package(PUBLISHER, None).unwrap_err();
         assert!(error.contains("offline registry cache miss"), "{error}");
     }
