@@ -16,7 +16,6 @@ from registered import Registered
 from smoke import compare
 from workloads import tree
 
-
 # The pinned generator emits these warnings for successful fixtures.
 FIXTURE_WARNINGS = {
     "python/http-fastapi-httpx-payloads-api": (
