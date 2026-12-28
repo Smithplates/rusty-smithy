@@ -19,7 +19,7 @@ clone of the [repository](https://git.jacoby6000.com/JayKobe6k/rusty-smithy):
 ```sh
 git clone https://git.jacoby6000.com/JayKobe6k/rusty-smithy.git
 cd rusty-smithy
-git checkout --detach c581401f8e4078f40e8156871fadfc1d3755d462
+git checkout --detach 2cdc22aa0328282c48a4fb04bbeb995ad05d7fa3
 cargo install --locked --path crates/rusty-smithy-cli
 rusty-smithy --version
 ```
@@ -69,6 +69,15 @@ details in `build-info/` and copies of the inputs in `sources/`.
 **Build only trusted projects.** A build can run commands and load providers
 with your permissions. For untrusted models, limit validation time:
 `@pattern` uses a backtracking engine without a match timeout.
+
+## Dependency storage
+
+Rust applications can [verify an exact GitHub release](crates/rusty-smithy-build-github)
+and record pins in `rusty-smithy.lock`. The Linux
+[dependency cache](crates/rusty-smithy-dependency-cache) stores and rechecks
+local files for offline replay. The CLI rejects GitHub dependencies. It does
+not download release assets or prompt for permission to run them. See
+[what the caller must provide](docs/reference.md#github-release-verification-and-offline-replay).
 
 ## Next steps
 

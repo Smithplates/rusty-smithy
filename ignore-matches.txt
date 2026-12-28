@@ -1,0 +1,1 @@
+rusty_smithy_build_github::records::ReviewedRelease::pin

@@ -1,6 +1,6 @@
 # CLI and build configuration reference
 
-Applies to `c581401f`. See [Install from source](../README.md#install-from-source),
+Applies to `2cdc22aa`. See [Install from source](../README.md#install-from-source),
 [Build your first model](../README.md#build-your-first-model) and the
 [plugin guide](plugins.md).
 
@@ -35,7 +35,7 @@ Use `-h` or `--help` at the top level or after a command. Use
 | `-o, --output DIR` | Override `outputDirectory`. Defaults to `build/smithy` if neither is set. |
 | `--classpath PATHS` | Discover Java SPI providers and enable Java projection validation. |
 | `--bridge-classes DIR` | Load a precompiled `SmithyBridge.class` from a trusted directory. Requires `--classpath`. |
-| `--resolve-maven` | Resolve configured Maven dependencies as imports and add them to the provider classpath. Requires `--classpath`. GitHub release resolution is unavailable. |
+| `--resolve-maven` | Resolve configured Maven dependencies as imports and add them to the provider classpath. Requires `--classpath`. The CLI cannot resolve GitHub releases. |
 
 ### Diagnostics
 
@@ -68,7 +68,7 @@ the examples) is independent of the Smithy IDL version.
 | `projections` | Replace the entire definition by projection name. Add `source` if absent. |
 | `plugins` | Replace the entire settings object by full plugin ID. See [precedence](#plugin-precedence-and-selection). |
 | `maven.dependencies`, `maven.repositories` | Append coordinate strings and repository objects respectively. Resolution requires explicit opt-in. |
-| `github.dependencies`, `github.repositories` | Exact release coordinates and catalog selection. [Parsing only](#dependency-requests). |
+| `github.dependencies`, `github.repositories` | Exact release coordinates and catalog selection. [The CLI rejects nonempty dependency lists](#dependency-requests). |
 
 Relative `sources` and `imports`, including projection imports, start at
 the directory of the file declaring them. Relative `--config` paths,
@@ -140,11 +140,11 @@ without Maven resolution.
   `x-v1.2.3` are exact tags. Unknown GitHub and registry fields are errors.
   Each file may contain only one `github` key. Keys inside it must also be
   unique, including after environment expansion.
-- Omitting `github.repositories` everywhere selects the resolver default,
-  `Jacoby6000/rusty-smithy-plugin-registry` at `db`. Explicit lists replace
-  that default and append in file order. `[]` contributes no registries;
-  by itself it disables the default. Registry declarations alone request no
-  downloads.
+- Omitting `github.repositories` everywhere returns `None` for the default
+  catalog (`Jacoby6000/rusty-smithy-plugin-registry` at `db`). Explicit lists
+  replace that default and append in file order. `[]` contributes no
+  registries; by itself it disables the default. The caller handles catalog
+  lookup. Registry declarations alone request no downloads.
 - Each registry needs an `id` and `repository`. IDs start with an ASCII
   letter or digit and may also contain `.`, `_` and `-`. The case-sensitive
   `ref` defaults to `db`. Refs allow slash-separated components using the
@@ -156,6 +156,33 @@ In [rusty_smithy_build_config](../crates/rusty-smithy-build-config/src/github.rs
 parse `owner/repo:tag` with `str::parse::<GitHubDependency>()`. Use
 `validate_github_coordinate(repository, tag)` for separate fields and
 `is_github_repository(repository)` for a catalog.
+
+### GitHub release verification and offline replay
+
+These are separate Rust APIs. Neither CLI command reads `rusty-smithy.lock`
+or uses the dependency cache to satisfy GitHub dependencies.
+
+1. Read the full package record from a trusted registry commit and select
+   the exact reviewed tag. Keep the registry source and commit with the pin.
+   [rusty-smithy-build-github](../crates/rusty-smithy-build-github/README.md)
+   accepts a release request with the host target triple, declared
+   prerequisites and trust decision. Use `ReleaseTrust::UnregisteredExplicit` only with
+   explicit consent to trust the publisher for that coordinate. Never fall
+   back to it on a registry error.
+2. `resolve` verifies one release and returns a pin and the original
+   manifest, models and host executables. The caller checks the dependency
+   graph and verifies each prerequisite separately. The resolver does not
+   install or execute files.
+3. To support offline use, store validated pins in the project lock and
+   verified bytes in a private user cache outside the checkout. The
+   [dependency cache](../crates/rusty-smithy-dependency-cache/README.md)
+   requires Linux, procfs, advisory locks and atomic rename. Keep credentials
+   and execution consent out of the lock.
+4. Check the lock against project inputs. Give `ReleasePin::replay` the
+   request and the exact original files keyed by filename, including
+   `rusty-smithy.json`. Replay rechecks the files and trust policy without
+   contacting GitHub. It cannot detect later withdrawals. Obtain separate
+   permission before executing any plugin.
 
 ## Input discovery
 

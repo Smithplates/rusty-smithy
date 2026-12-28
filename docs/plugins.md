@@ -1,6 +1,6 @@
 # Choose and run a build plugin
 
-Applies to `c581401f`. Start with the [CLI installation](../README.md#install-from-source)
+Applies to `2cdc22aa`. Start with the [CLI installation](../README.md#install-from-source)
 and [weather project](../README.md#build-your-first-model).
 
 | If you need… | Use |
@@ -239,7 +239,9 @@ The following commands and provider names are illustrative.
    A separate JVM resolves dependencies first. The CLI adds resolved JARs
    to shared imports and the classpath before discovery. This flag only
    authorizes Maven. [GitHub requests](reference.md#dependency-requests)
-   with dependencies fail before resolution.
+   with dependencies fail before resolution. Rust applications can
+   [verify GitHub releases separately](reference.md#github-release-verification-and-offline-replay).
+   Verification grants no permission to execute a plugin.
 
 `SMITHY_MAVEN_CACHE` selects the cache. `SMITHY_MAVEN_REPOS` supplies
 pipe-separated repository URLs before configured repositories. Maven
