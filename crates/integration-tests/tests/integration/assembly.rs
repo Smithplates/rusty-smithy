@@ -722,6 +722,30 @@ fn preserves_collection_declarations(body: &str, expected: &str) {
 }
 
 #[test]
+fn inlines_shared_list_with_overlapping_mixin_declarations() {
+    let source = format!(
+        "{JAVA_HEADER}namespace ns
+@mixin structure Base {{ flag: String }}
+structure S with [Base] {{ flag: String, items: [String] }}
+structure Other {{ values: [String] }}"
+    );
+    let model = load_idl(&[("ns.smithy".into(), source)], Origin::Input);
+    let output = Output::with_version(&model, Version::V2_1);
+    assert_eq!(output.idl.len(), 1);
+    let text = &output.idl[0].1;
+    assert!(text.contains("items: [smithy.api#String]"), "{text}");
+    assert!(text.contains("values: [smithy.api#String]"), "{text}");
+    assert!(!text.contains("_Synthetic"), "{text}");
+
+    let restored = load_idl(&output.idl, output.origin);
+    assert_eq!(
+        restored.overlapping_declarations["ns#S"],
+        model.overlapping_declarations["ns#S"]
+    );
+    assert_eq!(Output::with_version(&restored, Version::V2_1), output);
+}
+
+#[test]
 fn retains_java_list_name_used_by_selector() {
     let model = from_json_ast(r#"{"smithy":"2.0","shapes":{
         "example.internal#Label":{"type":"string"},

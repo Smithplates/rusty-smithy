@@ -69,17 +69,21 @@ fn can_reload(
             drop(predicted.traits.insert(new.into(), traits));
         }
     }
-    // Only ordinary member targets can refer to an eligible collection.
-    for shape in predicted.shapes.values_mut() {
-        if let ResolvedShape::Structure(members)
-        | ResolvedShape::Union(members)
-        | ResolvedShape::Map(members)
-        | ResolvedShape::List(members) = shape
-        {
-            for member in members {
-                if let Some(target) = plan.get(member.target.as_str()) {
-                    member.target = generated(target).into();
-                }
+    // Mixin replay uses saved local declarations as well as effective members.
+    let effective_members = predicted
+        .shapes
+        .values_mut()
+        .filter_map(|shape| match shape {
+            ResolvedShape::Structure(members)
+            | ResolvedShape::Union(members)
+            | ResolvedShape::Map(members)
+            | ResolvedShape::List(members) => Some(members),
+            _ => None,
+        });
+    for members in effective_members.chain(predicted.overlapping_declarations.values_mut()) {
+        for member in members {
+            if let Some(target) = plan.get(member.target.as_str()) {
+                member.target = generated(target).into();
             }
         }
     }
