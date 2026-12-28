@@ -2,8 +2,6 @@
 
 #![cfg(target_os = "linux")]
 
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::fs;
 use std::io::Cursor;
 use std::os::unix::fs::PermissionsExt as _;
@@ -13,19 +11,12 @@ use rusty_smithy_build_config::{GitHubConfig, GitHubRegistry};
 use rusty_smithy_build_github::catalog::CatalogCache;
 use rusty_smithy_build_github::{HeaderMap, Response, Transport};
 use serde_json::{Value, json};
-use sha1::{Digest as _, Sha1};
 use test_case::test_case;
 
-const NAMES: &str =
-    include_str!("../../rusty-smithy-build-github/fixtures/catalog/plugin_list_index.txt");
-const ROWS: &str =
-    include_str!("../../rusty-smithy-build-github/fixtures/catalog/search-index.json");
-const TOOLS: &str =
-    include_str!("../../rusty-smithy-build-github/fixtures/catalog/packages/example/tools.json");
-const CHECKS: &str =
-    include_str!("../../rusty-smithy-build-github/fixtures/catalog/packages/other/checks.json");
-const FIRST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const SECOND: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+#[path = "../../rusty-smithy-build-github/fixtures/catalog/responses.rs"]
+mod responses;
+use responses::{CHECKS, CatalogFiles, CatalogResponses, FIRST, NAMES, ROWS, SECOND, TOOLS};
+
 const LINUX: &str = "x86_64-unknown-linux-gnu";
 const ARM: &str = "aarch64-unknown-linux-gnu";
 const UNSUPPORTED: &str = "x86_64-pc-windows-msvc";
@@ -63,59 +54,18 @@ const TEAM: Registry = Registry {
 };
 
 #[derive(Default)]
-struct FixtureTransport(BTreeMap<String, (&'static str, Vec<u8>)>);
+struct FixtureTransport(CatalogResponses);
 
 impl FixtureTransport {
-    fn json(&mut self, url: String, body: &Value) {
-        assert!(
-            self.0
-                .insert(
-                    url,
-                    ("application/vnd.github+json", body.to_string().into_bytes())
-                )
-                .is_none()
-        );
-    }
-
-    fn tree(&mut self, root: &str, digit: char, entries: &[Value]) -> String {
-        let sha = digit.to_string().repeat(40);
-        self.json(
-            format!("{root}/git/trees/{sha}"),
-            &json!({"sha": sha, "truncated": false, "tree": entries}),
-        );
-        sha
-    }
-
-    fn blob(&mut self, root: &str, path: &str, bytes: &[u8]) -> Value {
-        let mut hash = Sha1::new();
-        hash.update(format!("blob {}\0", bytes.len()));
-        hash.update(bytes);
-        let mut sha = String::new();
-        for byte in hash.finalize() {
-            write!(sha, "{byte:02x}").unwrap();
-        }
-        assert!(
-            self.0
-                .insert(
-                    format!("{root}/git/blobs/{sha}"),
-                    ("application/vnd.github.raw+json", bytes.to_vec())
-                )
-                .is_none()
-        );
-        json!({"path": path, "mode": "100644", "type": "blob", "sha": sha, "size": bytes.len()})
-    }
-
     fn add_registry(&mut self, registry: Registry) {
-        let root = format!("https://api.github.com/repos/{}", registry.repository);
-        let commit = registry.commit;
-        let mut names = NAMES.to_owned();
+        let mut names = std::str::from_utf8(NAMES).unwrap().to_owned();
         let mut rows = ROWS.to_owned();
         let mut tools: Value = serde_json::from_str(TOOLS).unwrap();
-        let mut checks: Value = serde_json::from_str(CHECKS).unwrap();
+        let mut checks: Value = serde_json::from_slice(CHECKS).unwrap();
         tools["releases"][0]["releaseNotes"] = json!(NOTES);
 
-        let tools_file = match registry.layout {
-            Layout::Original => "tools.json",
+        match registry.layout {
+            Layout::Original => {}
             Layout::Renamed => {
                 names = names.replace("example/tools", "example/new");
                 rows = rows.replace("Example/Tools", "Example/New");
@@ -123,7 +73,6 @@ impl FixtureTransport {
                     &tools.to_string().replace("Example/Tools", "Example/New"),
                 )
                 .unwrap();
-                "new.json"
             }
             Layout::ModelOnly => {
                 let mut index: Value = serde_json::from_str(&rows).unwrap();
@@ -141,53 +90,29 @@ impl FixtureTransport {
                 );
                 let assets = release["assets"].as_array_mut().unwrap();
                 assets.retain(|asset| asset["asset"] == "traits.smithy");
-                "tools.json"
             }
-        };
+        }
 
-        let tools = self.blob(&root, tools_file, tools.to_string().as_bytes());
-        let checks = self.blob(&root, "checks.json", checks.to_string().as_bytes());
-        let example = self.tree(&root, 'f', &[tools]);
-        let other = self.tree(&root, '1', &[checks]);
-        let packages = self.tree(
-            &root,
-            'e',
-            &[directory("example", &example), directory("other", &other)],
-        );
-        let names = self.blob(&root, "plugin_list_index.txt", names.as_bytes());
-        let rows = self.blob(&root, "search-index.json", rows.as_bytes());
-        let db = self.tree(&root, 'd', &[names, rows, directory("packages", &packages)]);
-        let tree = self.tree(&root, 'c', &[directory("plugin_db", &db)]);
-        self.json(
-            format!("{root}/git/commits/{commit}"),
-            &json!({"sha": commit, "tree": {"sha": tree}}),
-        );
-        self.json(
-            format!("{root}/git/ref/heads/db"),
-            &json!({"ref": "refs/heads/db", "object": {"type": "commit", "sha": commit}}),
-        );
-        self.json(
-            root,
-            &json!({"full_name": registry.repository, "id": registry.repository_id}),
+        self.0.add_catalog(
+            registry.repository,
+            registry.repository_id,
+            registry.commit,
+            &CatalogFiles {
+                names: names.as_bytes(),
+                rows: rows.as_bytes(),
+                tools: tools.to_string().as_bytes(),
+                checks: checks.to_string().as_bytes(),
+            },
         );
     }
 }
 
-fn directory(path: &str, sha: &str) -> Value {
-    json!({"path": path, "mode": "040000", "type": "tree", "sha": sha})
-}
-
 impl Transport for FixtureTransport {
     fn get(&self, url: &str, accept: &str) -> Result<Response, String> {
-        let (expected, bytes) = self
-            .0
-            .get(url)
-            .unwrap_or_else(|| panic!("unexpected request: {url}"));
-        assert_eq!(accept, *expected);
         Ok(Response {
             status: 200,
             headers: HeaderMap::new(),
-            body: Box::new(Cursor::new(bytes.clone())),
+            body: Box::new(Cursor::new(self.0.body(url, accept))),
         })
     }
 }
@@ -329,6 +254,28 @@ fn searches_unrelated_publishers(needle: &str, repository: &str, count: usize) {
             .all(|row| row["release"]["repository"] == repository),
         "{document}"
     );
+}
+
+#[test]
+fn matches_unicode_case_equivalents_in_query_keyword_and_language() {
+    let fixture = Fixture::new();
+    fixture.warm(&[DEFAULT], &[]);
+    let document = read_json(
+        &fixture.run(&[
+            "search",
+            "ruſt conventions",
+            "--keyword",
+            "ſtyle",
+            "--language",
+            "ruſt",
+            "--offline",
+            "--json",
+        ]),
+        None,
+    );
+    let releases = document["releases"].as_array().unwrap();
+    assert_eq!(releases.len(), 1, "{document}");
+    assert_eq!(releases[0]["release"]["repository"], "Other/Checks");
 }
 
 #[test_case(
@@ -587,7 +534,7 @@ fn invalid_discovery_exits_one(args: &[&str], diagnostic: &str) {
     arguments.extend(args);
     let output = fixture.run(&arguments);
     assert_exit(&output, 1);
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout.as_slice(), b"");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains(diagnostic), "{stderr}");
 }
@@ -597,7 +544,7 @@ fn missing_indexes_exit_one_in_offline_mode() {
     let fixture = Fixture::new();
     let output = fixture.run(&["--offline", "--json", "list"]);
     assert_exit(&output, 1);
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout.as_slice(), b"");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("cache miss") && stderr.contains("default"),
@@ -620,7 +567,7 @@ fn offline_discovery_refuses_an_older_cached_package_record() {
     assert_eq!(listed["registries"][0]["commit"], SECOND);
     let missing = fixture.run(&["versions", "example/tools", "--offline", "--json"]);
     assert_exit(&missing, 1);
-    assert!(missing.stdout.is_empty());
+    assert_eq!(missing.stdout.as_slice(), b"");
     let stderr = String::from_utf8_lossy(&missing.stderr);
     for text in ["cache miss", "packages/example/tools.json", SECOND] {
         assert!(stderr.contains(text), "{stderr}");
