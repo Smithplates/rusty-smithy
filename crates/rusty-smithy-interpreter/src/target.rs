@@ -420,8 +420,14 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 // Preserve a malformed member without inventing a Unit edge.
                 (String::new(), true, Aggregate::default())
             } else {
-                let (target, rejected, inline) =
-                    self.resolve(file, &member.target, 0, &mut failure, diagnostics);
+                let (target, rejected, inline) = self.resolve(
+                    file,
+                    &member.target,
+                    0,
+                    crate::aggregate::is_map_key(shape.kind.keyword(), name),
+                    &mut failure,
+                    diagnostics,
+                );
                 if !rejected {
                     self.contributions.extend(contribution(&target, false));
                 }
@@ -535,6 +541,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         file: &FileResolver<'_, 'a>,
         target: &'a Target,
         depth: usize,
+        is_map_key: bool,
         failure: &mut Option<MemberTargetFailure>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> (String, bool, Aggregate<'a>) {
@@ -553,8 +560,8 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
             Target::Absolute(text) | Target::Relative(text) => {
                 return match file.resolve_member_target(
                     text,
-                    matches!(target, Target::Absolute(_)),
-                    depth != 0,
+                    (matches!(target, Target::Absolute(_)), depth != 0),
+                    is_map_key,
                     diagnostics,
                 ) {
                     Ok(id) => (id, false, aggregate),
@@ -581,7 +588,8 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         let mut complete = true;
         let mut members = Vec::with_capacity(1 + usize::from(second.is_some()));
         for (index, (name, child)) in std::iter::once(first).chain(second).enumerate() {
-            let (id, rejected, inline) = self.resolve(file, child, depth + 1, failure, diagnostics);
+            let (id, rejected, inline) =
+                self.resolve(file, child, depth + 1, name == "key", failure, diagnostics);
             aggregate.add_inline(index, inline);
             complete &= !rejected;
             members.push(ResolvedMember {

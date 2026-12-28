@@ -55,6 +55,12 @@ fn operation(code: &str, invalid: bool) {
 #[test_case("", "structure Bad { foo: Unit }", &DiagnosticKind::UnitTarget("example#Bad$foo".into()); "unit member")]
 #[test_case("", "@input structure In {}\noperation A { input: In }\noperation B { input: In }",
     &DiagnosticKind::ReusedOperationIo("example#In".into()); "shared input")]
+#[test_case("", "resource R { read: Read }", &DiagnosticKind::InvalidRelationship {
+    property: "read", target: "example#Read".into()
+}; "missing lifecycle trait")]
+#[test_case("", "resource R { identifiers: { id: String }, operations: [Read] }",
+    &DiagnosticKind::InvalidRelationship { property: "operations", target: "example#Read".into() };
+    "missing identifier binding")]
 fn independent_redirect(metadata: &str, shape: &str, expected: &DiagnosticKind) {
     let report = assemble(&format!(
         r#"$version: "2"
@@ -65,6 +71,30 @@ namespace example
 "#
     ));
     check_redirect(&report, expected, true);
+}
+
+#[test_case("resource R { resources: [R] }", &DiagnosticKind::ResourceCycle("example#R".into()), false; "resource cycle")]
+#[test_case("resource R { operations: [Read] }\nservice S { operations: [Read], resources: [R] }",
+    &DiagnosticKind::MultipleBindings("example#Read".into()), false; "multiple operation bindings")]
+#[test_case("resource R { read: Read }", &DiagnosticKind::InvalidRelationship {
+    property: "read", target: "example#Read".into()
+}, true; "resource lifecycle")]
+fn reconciled_redirect(shape: &str, expected: &DiagnosticKind, redirect: bool) {
+    let api = parse_document(&format!(
+        r#"$version: "2"
+namespace example
+string V
+@http(method: "POST", uri: "/", code: 302) operation Read {{}}
+{shape}
+"#
+    ))
+    .unwrap();
+    let repeat = parse_document("namespace example\nstring V").unwrap();
+    let files = [("api", &api), ("repeat", &repeat)];
+    let report = assemble_with_diagnostics(&files);
+    check_redirect(&report, expected, redirect);
+    let first = rusty_smithy_interpreter::assemble(&files).unwrap_err();
+    assert_eq!(first.message, expected.to_string());
 }
 
 fn check_redirect(report: &AssemblyReport, expected: &DiagnosticKind, redirect: bool) {
@@ -83,22 +113,39 @@ fn check_redirect(report: &AssemblyReport, expected: &DiagnosticKind, redirect: 
     }
 }
 
-#[test_case("structure Bad { item: other#Hidden }", &DiagnosticKind::PrivateTarget("other#Hidden".into()), true; "private member")]
-#[test_case("operation Bad { output: other#Hidden }", &DiagnosticKind::PrivateTarget("other#Hidden".into()), true; "private output")]
-#[test_case("structure Bad { item: other#Missing }", &DiagnosticKind::UnknownTarget("other#Missing".into()), false; "missing member")]
-#[test_case("operation Bad { errors: [other#Hidden] }", &DiagnosticKind::InvalidOperationTarget {
+#[test_case("structure Bad { item: other#Hidden }", "structure Hidden {}", &DiagnosticKind::PrivateTarget("other#Hidden".into()), true; "private member")]
+#[test_case("operation Bad { output: other#Hidden }", "structure Hidden {}", &DiagnosticKind::PrivateTarget("other#Hidden".into()), true; "private output")]
+#[test_case("structure Bad { item: other#Missing }", "structure Hidden {}", &DiagnosticKind::UnknownTarget("other#Missing".into()), false; "missing member")]
+#[test_case("operation Bad { errors: [other#Hidden] }", "structure Hidden {}", &DiagnosticKind::InvalidOperationTarget {
     property: "errors", target: "other#Hidden".into()
 }, false; "private structure is not an error")]
-fn redirect_with_foreign_target(shape: &str, expected: &DiagnosticKind, redirect: bool) {
+#[test_case("map M { key: other#Hidden, value: String }", "integer Hidden",
+    &DiagnosticKind::InvalidMapKey("other#Hidden".into()), false; "private integer key")]
+#[test_case("structure S { m: {other#Hidden: String} }", "integer Hidden",
+    &DiagnosticKind::InvalidMapKey("other#Hidden".into()), false; "private inline integer key")]
+#[test_case("map M { key: other#Hidden, value: String }", "string Hidden",
+    &DiagnosticKind::PrivateTarget("other#Hidden".into()), true; "private string key")]
+#[test_case("service S { operations: [other#Hidden] }", "integer Hidden",
+    &DiagnosticKind::InvalidRelationship { property: "operations", target: "other#Hidden".into() }, false; "private nonoperation")]
+#[test_case("service S { errors: [other#Hidden] }", r#"@error("client") structure Hidden {}"#,
+    &DiagnosticKind::PrivateTarget("other#Hidden".into()), true; "private service error")]
+#[test_case("resource R { identifiers: { id: other#Hidden } }", "integer Hidden",
+    &DiagnosticKind::InvalidRelationship { property: "identifiers", target: "other#Hidden".into() }, false; "private integer identifier")]
+fn redirect_with_foreign_target(
+    shape: &str,
+    hidden: &str,
+    expected: &DiagnosticKind,
+    redirect: bool,
+) {
     let api = parse_document(&format!(
-        r#"$version: "2"
+        r#"$version: "2.1"
 namespace example
 @http(method: "POST", uri: "/", code: 302) operation Read {{}}
 {shape}
 "#
     ))
     .unwrap();
-    let other = parse_document("namespace other\n@private structure Hidden {}").unwrap();
+    let other = parse_document(&format!("namespace other\n@private {hidden}")).unwrap();
     let report = assemble_with_diagnostics(&[("api", &api), ("other", &other)]);
     check_redirect(&report, expected, redirect);
 }
@@ -106,6 +153,8 @@ namespace example
 #[test_case(99, ""; "below trait range")]
 #[test_case(1000, ""; "above trait range")]
 #[test_case(302, "operation Bad { input: String }"; "critical target failure")]
+#[test_case(302, "map M { key: Unit, value: String }"; "unit map key")]
+#[test_case(302, "resource R { read: String }"; "invalid lifecycle target")]
 fn critical_error_prevents_response_check(code: u16, shape: &str) {
     let report = assemble(&format!(
         r#"$version: "2"
@@ -120,7 +169,10 @@ namespace example
     assert_eq!(error.severity(), Severity::Error);
     assert!(matches!(
         error.kind,
-        DiagnosticKind::InvalidTraitValue { .. } | DiagnosticKind::InvalidOperationTarget { .. }
+        DiagnosticKind::InvalidTraitValue { .. }
+            | DiagnosticKind::InvalidOperationTarget { .. }
+            | DiagnosticKind::UnitTarget(_)
+            | DiagnosticKind::InvalidRelationship { .. }
     ));
 }
 

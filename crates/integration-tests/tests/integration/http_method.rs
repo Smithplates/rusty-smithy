@@ -187,3 +187,35 @@ union Bad {}
         DiagnosticKind::UnexpectedHttpPayload(_)
     ));
 }
+
+#[test]
+fn reconciled_graph_error_precedes_payload() {
+    let api = parse_document(
+        r#"$version: "2"
+namespace example
+string V
+@http(method: "GET", uri: "/") operation Read { input := { data: String } }
+resource R { read: Read }
+"#,
+    )
+    .unwrap();
+    let repeat = parse_document("namespace example\nstring V").unwrap();
+    let files = [("api", &api), ("repeat", &repeat)];
+    let report = assemble_with_diagnostics(&files);
+    let [graph, payload] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert!(matches!(
+        graph.kind,
+        DiagnosticKind::InvalidRelationship {
+            property: "read",
+            ..
+        }
+    ));
+    assert!(matches!(
+        payload.kind,
+        DiagnosticKind::UnexpectedHttpPayload(_)
+    ));
+    let first = rusty_smithy_interpreter::assemble(&files).unwrap_err();
+    assert_eq!(first.message, graph.kind.to_string());
+}
