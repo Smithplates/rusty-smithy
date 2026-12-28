@@ -21,7 +21,7 @@ use journal::{Journal, read_access_acl};
 
 /// Read configs while holding shared edit locks on their directories.
 ///
-/// For regular files, both the input path's parent and a symlink target's
+/// For regular files, the input path's parent and any named symlink target's
 /// parent are locked. They need read and search permission; their ancestors
 /// need only search permission.
 /// The callback must not reacquire edit locks.
@@ -37,19 +37,36 @@ pub fn with_config_read<T>(
     let mut directories = BTreeMap::new();
     for path in paths {
         let path_error = |error: Error| format!("{}: {error}", path.display());
-        if !path.metadata().map_err(path_error)?.is_file() {
+        let metadata = path.metadata().map_err(path_error)?;
+        if !metadata.is_file() {
             continue;
         }
-        let mut add = |path: &Path| add_read_parent(path, &mut directories);
-        add(path)
-            .and_then(|()| add(&path.canonicalize()?))
-            .map_err(path_error)?;
+        add_read_parent(path, &mut directories).map_err(path_error)?;
+        match path.canonicalize() {
+            Ok(target) => add_read_parent(&target, &mut directories).map_err(path_error)?,
+            Err(error)
+                if error.kind() == ErrorKind::NotFound && is_open_unlinked(path, &metadata) => {}
+            Err(error) => return Err(path_error(error)),
+        }
     }
     let _locks = lock_directories(directories.values(), false).map_err(storage_error)?;
     for dir in directories.values() {
         require_no_edit(dir).map_err(storage_error)?;
     }
     read()
+}
+
+fn is_open_unlinked(path: &Path, expected: &Metadata) -> bool {
+    if expected.nlink() != 0 {
+        return false;
+    }
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let Ok(file) = open(path, flags, Mode::empty()) else {
+        return false;
+    };
+    File::from(file).metadata().is_ok_and(|metadata| {
+        metadata.nlink() == 0 && Identity::from(&metadata) == Identity::from(expected)
+    })
 }
 
 fn add_read_parent(path: &Path, directories: &mut BTreeMap<Identity, File>) -> io::Result<()> {

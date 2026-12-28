@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::Write as _;
+use std::io::{Seek as _, Write as _};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::{Command, Output, Stdio};
 
@@ -350,4 +350,17 @@ fn native_validation_can_read_a_piped_config() {
         .write_all(br#"{"version":"1.0"}"#)
         .unwrap();
     success(&child.wait_with_output().unwrap());
+}
+
+#[test]
+fn native_validation_can_read_an_anonymous_config_file() {
+    let mut config = tempfile::tempfile().unwrap();
+    config.write_all(br#"{"version":"1.0"}"#).unwrap();
+    config.rewind().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rusty-smithy"))
+        .args(["validate", "-c", "/dev/stdin"])
+        .stdin(config)
+        .output()
+        .unwrap();
+    success(&output);
 }

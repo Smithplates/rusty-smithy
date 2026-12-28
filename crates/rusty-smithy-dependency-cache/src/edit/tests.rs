@@ -107,6 +107,47 @@ fn config_read_accepts_an_anonymous_pipe() {
     assert_eq!(config, "config");
 }
 
+#[test_case(false; "unlinked regular file")]
+#[test_case(true; "linked regular file")]
+fn config_read_requires_a_canonical_target_if_links_remain(keep_link: bool) {
+    use std::os::fd::AsRawFd;
+    use std::path::PathBuf;
+
+    let root = tempdir().unwrap();
+    let config = root.path().join("config");
+    fs::write(&config, b"config").unwrap();
+    let reader = fs::File::open(&config).unwrap();
+    if keep_link {
+        fs::hard_link(&config, root.path().join("linked-config")).unwrap();
+    }
+    fs::remove_file(&config).unwrap();
+    let paths = [PathBuf::from(format!(
+        "/proc/self/fd/{}",
+        reader.as_raw_fd()
+    ))];
+
+    let result = with_config_read(&paths, || {
+        assert!(!keep_link, "read a linked file without locking its target");
+        fs::read(&paths[0]).map_err(|error| error.to_string())
+    });
+    if keep_link {
+        assert!(result.unwrap_err().contains("No such file or directory"));
+    } else {
+        assert_eq!(result.unwrap(), b"config");
+    }
+}
+
+#[test]
+fn config_read_rejects_a_missing_named_file() {
+    let root = tempdir().unwrap();
+    let paths = [root.path().join("config")];
+    fs::write(&paths[0], b"config").unwrap();
+    fs::remove_file(&paths[0]).unwrap();
+
+    let error = with_config_read::<()>(&paths, || panic!("missing config read")).unwrap_err();
+    assert!(error.contains("No such file or directory"));
+}
+
 #[test]
 fn config_read_rejects_a_search_only_parent() {
     if rustix::process::geteuid().is_root() {
