@@ -21,14 +21,14 @@ use journal::{Journal, read_access_acl};
 
 /// Read configs while holding shared edit locks on their directories.
 ///
-/// Both the input path's parent and a symlink target's parent are locked.
-/// They need read and search permission; their ancestors need only search
-/// permission.
+/// For regular files, both the input path's parent and a symlink target's
+/// parent are locked. They need read and search permission; their ancestors
+/// need only search permission.
 /// The callback must not reacquire edit locks.
 ///
 /// # Errors
-/// Fails if an existing directory cannot be opened, locked or checked, an edit
-/// is pending, or the callback fails.
+/// Fails if an input cannot be statted, a required directory cannot be opened,
+/// locked or checked, an edit is pending, or the callback fails.
 pub fn with_config_read<T>(
     paths: &[PathBuf],
     read: impl FnOnce() -> Result<T, String>,
@@ -36,9 +36,14 @@ pub fn with_config_read<T>(
     let storage_error = |error: Error| error.to_string();
     let mut directories = BTreeMap::new();
     for path in paths {
+        let path_error = |error: Error| format!("{}: {error}", path.display());
+        if !path.metadata().map_err(path_error)?.is_file() {
+            continue;
+        }
         let mut add = |path: &Path| add_read_parent(path, &mut directories);
-        let result = add(path).and_then(|()| add(&path.canonicalize()?));
-        result.map_err(|error| format!("{}: {error}", path.display()))?;
+        add(path)
+            .and_then(|()| add(&path.canonicalize()?))
+            .map_err(path_error)?;
     }
     let _locks = lock_directories(directories.values(), false).map_err(storage_error)?;
     for dir in directories.values() {
@@ -295,6 +300,13 @@ impl Inputs {
     }
 
     fn open_parent(path: &Path) -> io::Result<(Target, File)> {
+        let spelling = path.as_os_str().as_encoded_bytes();
+        if spelling.ends_with(b"/") || spelling.ends_with(b"/.") {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "expected a config filename without trailing directory syntax",
+            ));
+        }
         let name = path
             .file_name()
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "expected a config filename"))?;

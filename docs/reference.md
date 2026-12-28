@@ -91,7 +91,7 @@ the directory of the file declaring them. Relative `--config` paths,
 positional sources, `outputDirectory` and `--output` start at the directory
 where you invoke the CLI.
 
-On Linux, reading configs requires shared edit locks on their parent
+On Linux, reading regular config files requires shared edit locks on their parent
 directories, including the parents of symbolic link targets. These directories
 need read and search permission; their ancestors need only search permission.
 

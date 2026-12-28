@@ -1,4 +1,5 @@
 use std::fs::{self, File};
+use std::io::Write as _;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::{Command, Output, Stdio};
 
@@ -331,4 +332,22 @@ fn native_validation_can_read_through_a_config_symlink(link_file: bool) {
         .output()
         .unwrap();
     success(&output);
+}
+
+#[test]
+fn native_validation_can_read_a_piped_config() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rusty-smithy"))
+        .args(["validate", "-c", "/dev/stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"version":"1.0"}"#)
+        .unwrap();
+    success(&child.wait_with_output().unwrap());
 }

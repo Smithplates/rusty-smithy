@@ -15,8 +15,13 @@ pub(crate) fn load_catalog_config(paths: &[PathBuf]) -> Result<GitHubConfig, Str
     if paths.is_empty() {
         return Ok(GitHubConfig::default());
     }
-    let (_, requests) = BuildConfig::load_with_requests(paths)?;
-    Ok(requests.github)
+    let load = || BuildConfig::load_with_requests(paths).map(|(_, requests)| requests.github);
+    #[cfg(target_os = "linux")]
+    {
+        rusty_smithy_dependency_cache::with_config_read(paths, load)
+    }
+    #[cfg(not(target_os = "linux"))]
+    load()
 }
 
 #[cfg(target_os = "linux")]

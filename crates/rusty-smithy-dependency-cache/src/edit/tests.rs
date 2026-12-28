@@ -87,6 +87,27 @@ fn config_read_holds_shared_locks_on_link_and_target_directories() {
 }
 
 #[test]
+fn config_read_accepts_an_anonymous_pipe() {
+    use std::io::{Write, pipe};
+    use std::os::fd::AsRawFd;
+    use std::path::PathBuf;
+
+    let (reader, mut writer) = pipe().unwrap();
+    writer.write_all(b"config").unwrap();
+    drop(writer);
+    let paths = [PathBuf::from(format!(
+        "/proc/self/fd/{}",
+        reader.as_raw_fd()
+    ))];
+
+    let config = with_config_read(&paths, || {
+        fs::read_to_string(&paths[0]).map_err(|error| error.to_string())
+    })
+    .unwrap();
+    assert_eq!(config, "config");
+}
+
+#[test]
 fn config_read_rejects_a_search_only_parent() {
     if rustix::process::geteuid().is_root() {
         return;
@@ -227,4 +248,23 @@ fn refuses_aliased_inputs_before_writing(symbolic: bool) {
         fs::hard_link(&paths[0], &paths[1]).unwrap();
     }
     assert!(EditSnapshot::read(&paths).is_err());
+}
+
+#[test_case("config.json/"; "trailing slash")]
+#[test_case("config.json/."; "trailing dot component")]
+fn refuses_directory_syntax_on_config_file(name: &str) {
+    let root = tempdir().unwrap();
+    let config = root.path().join("config.json");
+    fs::write(&config, b"config").unwrap();
+    let paths = [root.path().join(name)];
+
+    assert_eq!(
+        fs::read(&paths[0]).unwrap_err().kind(),
+        std::io::ErrorKind::NotADirectory
+    );
+    assert_eq!(
+        EditSnapshot::read(&paths).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(fs::read(config).unwrap(), b"config");
 }

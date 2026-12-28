@@ -3,7 +3,7 @@
 #![cfg(target_os = "linux")]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::process::{Command, Output};
 
 use rusty_smithy_build_config::{GitHubConfig, GitHubRegistry};
@@ -478,6 +478,24 @@ fn explicit_config_selects_registry_without_resolving_dependencies_or_running_to
         fs::read_to_string(fixture.project.path().join("discovery.json")).unwrap(),
         config
     );
+}
+
+#[test]
+fn discovery_refuses_a_config_with_a_pending_edit_marker() {
+    let fixture = Fixture::new();
+    fixture.warm(&[DEFAULT], &[]);
+    drop(fixture.write_config("discovery.json", &[DEFAULT]));
+    symlink(
+        ".rusty-smithy-edit-0123456789abcdef",
+        fixture.project.path().join(".rusty-smithy-edit-marker"),
+    )
+    .unwrap();
+
+    let output = fixture.run(&["--config", "discovery.json", "--offline", "--json", "list"]);
+    assert_exit(&output, 1);
+    assert_eq!(output.stdout.as_slice(), b"");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("interrupted plugin edit"), "{stderr}");
 }
 
 #[test]
