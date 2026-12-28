@@ -787,6 +787,12 @@ structure Record {{ labels: [Label] }}"
 
 #[test_case("box", &format!("namespace ns\n{BOX_SELECTOR}"); "Java box on Integer")]
 #[test_case("qualified-box", &format!("namespace ns\n{QUALIFIED_BOX_SELECTOR}"); "qualified Java box on Integer")]
+#[test_case("list-key", r#"metadata "ns#_Syntheticlist_tsmithy_dapi_hString" = true
+namespace ns
+structure S { items: [String] }"#; "metadata keyed by Rust list ID")]
+#[test_case("future-member-key", r#"metadata "ns#_SyntheticListOf__String$member" = true
+namespace ns
+structure S { items: [String] }"#; "metadata keyed by predicted Java member ID")]
 #[test_case("empty-projection", r#"namespace example.internal
 string Label
 @trait(selector: "member $private(> [trait|private]) $internal(> [id|name *= 'internal']) :not([@: @{var|private|(first)} {=} @{var|internal}])")
@@ -879,8 +885,40 @@ fn check_collection_names(directory: &Path, model: &Model) {
     assert_eq!(&from_json_ast(&reloaded.json).unwrap(), model);
 }
 
+#[test_case("SearchOutput", ""; "shared Java list ID")]
+#[test_case("SearchOutput", "$member"; "shared Java list member ID")]
+#[test_case("SearchInput", ""; "Java map ID")]
+#[test_case("SearchInput", "$value"; "Java map value ID")]
+fn preserves_metadata_lookup_by_collection_id(owner: &str, suffix: &str) {
+    let mut model = load_mixed_projection();
+    let key = |model: &Model| {
+        let target = &model.shapes[&format!("example.api#{owner}")].members()[0].target;
+        format!("{target}{suffix}")
+    };
+    assert!(
+        model
+            .metadata
+            .insert(key(&model), MetadataValue::Boolean(true))
+            .is_none()
+    );
+    let output = Output::with_version(&model, Version::V2_1);
+    let restored = load_idl(&output.idl, output.origin);
+    assert_eq!(
+        restored.metadata.get(&key(&restored)),
+        Some(&MetadataValue::Boolean(true))
+    );
+    assert_eq!(
+        Output::with_version(&restored, Version::V2_1).idl,
+        output.idl
+    );
+}
+
 #[test_case("metadata", "metadata ref = \"ns#_SyntheticListOf__String$member\""; "metadata member ID")]
 #[test_case("metadata", "metadata ref = \"ns#_Syntheticlist_tsmithy_dapi_hString\""; "metadata spells the regenerated ID")]
+#[test_case("metadata", r#"metadata "ns#_Syntheticlist_tsmithy_dapi_hString" = true"#; "metadata key spells the predicted Rust ID")]
+#[test_case("metadata", r#"metadata "ns#_Syntheticlist_tsmithy_dapi_hString$member" = true"#; "metadata key spells the predicted Rust member ID")]
+#[test_case("other", r#"namespace other
+service Api { version: "ns#_SyntheticListOf__String$member" }"#; "service version spells a member ID")]
 #[test_case("metadata", r#"metadata shapeClosures = [{id: "ns#API", includeBySelector: "list [id|name *= 'ListOf']"}]"#; "closure selects Java list name")]
 #[test_case("metadata", r#"metadata validators = [{name: "EmitEachSelector", severity: "DANGER",
     message: "Unexpected list", configuration: {selector: "list [id|name *= 'smithy']"}}]"#; "validator matches Rust list name")]

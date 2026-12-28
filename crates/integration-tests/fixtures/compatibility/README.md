@@ -39,6 +39,12 @@ model and checks that a second write would inline the same collections.
 A collision, failed validation or unstable rewrite keeps all collections
 explicit so nested and shared targets stay together.
 
+`renameShapes` rewrites matching shape and member IDs in JSON keys and
+string values. The writer checks metadata (including top-level keys),
+trait applications and service versions for both loaders' spellings.
+`preserves_metadata_lookup_by_collection_id` looks up metadata using the
+reloaded list or map target from the Java fixture.
+
 When the model contains a service, the writer checks each new Rust or Java
 name against all declarations, service aliases and other generated names
 across namespaces, ignoring case. This can keep unrelated collections

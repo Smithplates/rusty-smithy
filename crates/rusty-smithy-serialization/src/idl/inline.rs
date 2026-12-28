@@ -122,6 +122,9 @@ fn plan_collections(model: &Model) -> BTreeMap<&str, Collection> {
             }
             ResolvedShape::Service(service) => {
                 has_service = true;
+                if let Some(version) = &service.version {
+                    preserve_id(version, &mut candidates);
+                }
                 for (target, name) in &service.rename {
                     let _ = candidates.remove(target.as_str());
                     let _ = reserved.insert(name.to_ascii_lowercase());
@@ -142,12 +145,8 @@ fn plan_collections(model: &Model) -> BTreeMap<&str, Collection> {
             }
         }
     }
-    for node in model
-        .metadata
-        .values()
-        .chain(model.traits.values().flat_map(BTreeMap::values))
-    {
-        preserve_references(node, &mut candidates);
+    for entries in std::iter::once(&model.metadata).chain(model.traits.values()) {
+        preserve_entries(entries, &mut candidates);
     }
 
     // Java follows mixin edges and can reject lists Rust considers compatible.
@@ -190,25 +189,28 @@ fn plan_collections(model: &Model) -> BTreeMap<&str, Collection> {
     plan
 }
 
-// Resolved ID references and literal strings share a representation. Keep
-// declarations for shape and member IDs found in either keys or values.
+// renameShapes rewrites matching strings (including service versions) and
+// object keys. A member ID also depends on its enclosing shape's name.
+fn preserve_id(text: &str, candidates: &mut HashSet<&str>) {
+    let _ = candidates.remove(text.split_once('$').map_or(text, |p| p.0));
+}
+
+fn preserve_entries(entries: &BTreeMap<String, MetadataValue>, candidates: &mut HashSet<&str>) {
+    for (key, value) in entries {
+        preserve_id(key, candidates);
+        preserve_references(value, candidates);
+    }
+}
+
 fn preserve_references(node: &MetadataValue, candidates: &mut HashSet<&str>) {
-    let preserve = |text: &str, ids: &mut HashSet<&str>| {
-        let _ = ids.remove(text.split_once('$').map_or(text, |p| p.0));
-    };
     match node {
-        MetadataValue::String(s) => preserve(s, candidates),
+        MetadataValue::String(s) => preserve_id(s, candidates),
         MetadataValue::Array(values) => {
             for value in values {
                 preserve_references(value, candidates);
             }
         }
-        MetadataValue::Object(entries) => {
-            for (key, value) in entries {
-                preserve(key, candidates);
-                preserve_references(value, candidates);
-            }
-        }
+        MetadataValue::Object(entries) => preserve_entries(entries, candidates),
         _ => {}
     }
 }
