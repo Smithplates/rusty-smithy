@@ -237,7 +237,13 @@ namespace example
 "#
     ))
     .unwrap();
-    let other = parse_document(&format!("namespace other\n@private {hidden}")).unwrap();
+    let other = parse_document(&format!(
+        r#"$version: "2.1"
+namespace other
+@private {hidden}
+"#
+    ))
+    .unwrap();
     let report = assemble_with_diagnostics(&[("api", &api), ("other", &other)]);
     check_redirect(&report, expected, redirect);
 }
