@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use rusty_smithy_build_config::{GitHubConfig, GitHubRegistry};
@@ -114,14 +114,9 @@ impl CatalogCache {
             .get(&format!("plugin_db/{name}"))
             .filter(|r| r.source == *source && r.blob.size <= MAX_JSON)
             .ok_or("invalid registry cache receipt")?;
-        let mut bytes = Vec::new();
-        let _ = self
-            .blobs
-            .open_verified(receipt.blob)
-            .map_err(storage)?
-            .read_to_end(&mut bytes)
-            .map_err(storage)?;
-        Ok(bytes)
+        self.blobs
+            .read_verified(receipt.blob, MAX_JSON)
+            .map_err(storage)
     }
 
     pub(super) fn store_package(

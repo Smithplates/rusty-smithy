@@ -59,6 +59,19 @@ test "$2" != "$SMITHY_ROOT_DIR/out/public/$SMITHY_ARTIFACT_NAME"
 /bin/cat > model.json
 /bin/cat "$1" > settings.json
 "#;
+pub(super) const BLOCKING_EXECUTABLE: &[u8] = br#"#!/bin/sh
+set -eu
+/bin/cat > model.json
+printf '%s\n' "$PWD" > "$SMITHY_ROOT_DIR/pending"
+/bin/mv "$SMITHY_ROOT_DIR/pending" "$SMITHY_ROOT_DIR/ready"
+tries=0
+while [ "$tries" -lt 300 ]; do
+    test ! -f "$SMITHY_ROOT_DIR/proceed" || exit 0
+    /bin/sleep 0.1
+    tries=$((tries + 1))
+done
+exit 1
+"#;
 
 pub(super) fn blob(raw: &[u8]) -> Blob {
     Blob {
@@ -349,6 +362,10 @@ impl Project {
     }
 
     pub(super) fn plan(&self, args: &[&str]) -> String {
+        self.plan_with_executable(args, EXECUTABLE)
+    }
+
+    pub(super) fn plan_with_executable(&self, args: &[&str], executable: &[u8]) -> String {
         let output = self.run("plan", args);
         success(&output);
         let stdout = std::str::from_utf8(&output.stdout).unwrap();
@@ -364,7 +381,7 @@ impl Project {
         assert!(summary.contains(COORDINATE), "{summary}");
         assert!(summary.contains(&format!("{REGISTRY}@db")), "{summary}");
         assert!(
-            summary.contains(&blob(EXECUTABLE).sha256.to_string()),
+            summary.contains(&blob(executable).sha256.to_string()),
             "{summary}"
         );
         self.idle();

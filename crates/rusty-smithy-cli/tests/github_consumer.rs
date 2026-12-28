@@ -5,15 +5,18 @@ mod github_fixture;
 mod github_maven;
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rusty_smithy_dependency_cache::Lock;
 use serde_json::{Value, json};
 use test_case::test_case;
 
 use github_fixture::{
-    COMMIT, CONFIG, COORDINATE, EXECUTABLE, LOCK, PROJECT_MODEL, Project, RELEASE_MODEL, TRUST,
-    blob, failure, success,
+    BLOCKING_EXECUTABLE, COMMIT, CONFIG, COORDINATE, EXECUTABLE, LOCK, PROJECT_MODEL, Project,
+    RELEASE_MODEL, TRUST, blob, failure, success,
 };
 
 fn start_fetch(project: &Project, config: &str) -> Child {
@@ -246,25 +249,27 @@ fn plan_verifies_payload_larger_than_the_file_size_limit() {
 #[test_case("source", "report.json"; "executable is ignored under source root")]
 #[test_case("projection", "report.smithy"; "IDL named executable is ignored under projection import root")]
 #[test_case("projection", "report.jar"; "executable is ignored under projection import root")]
-fn release_staging_is_excluded_from_model_discovery(root: &str, executable: &str) {
+fn release_staging_is_outside_model_discovery(root: &str, executable: &str) {
     let mut project = Project::with_executable(&["report"], false, (executable, EXECUTABLE));
-    let models = project.root.join("models");
+    let models = project.cache.with_file_name("models");
     let scratch = models.join("scratch");
     fs::create_dir_all(&scratch).unwrap();
+    let alias = project.root.join("model-root");
+    symlink(&models, &alias).unwrap();
     if root == "source" {
         fs::rename(
             project.root.join("model.smithy"),
             models.join("model.smithy"),
         )
         .unwrap();
-        project.config["sources"] = json!(["models"]);
+        project.config["sources"] = json!(["model-root"]);
     } else {
         fs::write(
             models.join("projected.smithy"),
             "$version: \"2.0\"\nnamespace projected\nstring Imported\n",
         )
         .unwrap();
-        project.config["projections"]["public"]["imports"] = json!(["models"]);
+        project.config["projections"]["public"]["imports"] = json!(["model-root"]);
     }
     project.save();
     drop(project.fetch());
@@ -298,11 +303,14 @@ fn release_staging_is_excluded_from_model_discovery(root: &str, executable: &str
 }
 
 #[test]
-fn existing_output_directory_cannot_supply_staging_or_project_imports() {
+fn output_tmpdir_falls_back_and_configured_output_imports_are_rejected() {
     let mut project = Project::new(&["report"]);
+    let output = project.cache.with_file_name("output");
+    project.config["outputDirectory"] = json!(output);
+    project.save();
     drop(project.fetch());
     let digest = project.plan(&[]);
-    let scratch = project.root.join("out/scratch");
+    let scratch = output.join("scratch");
     fs::create_dir_all(&scratch).unwrap();
     for (action, args) in [
         ("validate", &[][..]),
@@ -318,24 +326,162 @@ fn existing_output_directory_cannot_supply_staging_or_project_imports() {
             .env("TMPDIR", &scratch)
             .output()
             .unwrap();
-        failure(&result, "is inside the build output directory");
-        failure(&result, "model staging directory");
+        success(&result);
     }
     assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
-    assert!(!project.root.join("started").exists());
-    assert!(!project.root.join("out/public").exists());
 
-    fs::rename(
-        project.root.join("local.jar"),
-        project.root.join("out/local.jar"),
-    )
-    .unwrap();
-    project.config["imports"] = json!(["out/local.jar"]);
+    let import = output.join("local.jar");
+    fs::rename(project.root.join("local.jar"), &import).unwrap();
+    project.config["imports"] = json!([import]);
     project.save();
     failure(
         &project.run("validate", &[]),
         "local.jar is inside the build output directory",
     );
+}
+
+#[test]
+fn staging_does_not_open_unused_projection_imports() {
+    let mut project = Project::new(&["report"]);
+    symlink("loop", project.root.join("loop")).unwrap();
+    project.config["projections"]["unused"] = json!({"imports":["loop/models"]});
+    project.save();
+    drop(project.fetch());
+    success(&project.run("validate", &[]));
+
+    let digest = project.plan(&["--projection", "public"]);
+    success(&project.run(
+        "build",
+        &[
+            "--projection",
+            "public",
+            "--locked",
+            "--approve-plan",
+            &digest,
+        ],
+    ));
+}
+
+#[test]
+fn staging_reports_when_no_temporary_directory_is_safe() {
+    let mut project = Project::new(&["report"]);
+    project.config["sources"] = json!(["/"]);
+    project.save();
+    drop(project.fetch());
+
+    let output = project.run("validate", &[]);
+    failure(&output, "cannot stage GitHub releases");
+    failure(&output, "narrow the model roots or set TMPDIR");
+    project.idle();
+}
+
+#[test_case(false, "models/scratch"; "same roots")]
+#[test_case(true, "models/scratch"; "different config roots")]
+#[test_case(false, "../scratch"; "safe tmpdir")]
+#[test_case(false, "../missing"; "missing tmpdir")]
+fn concurrent_approved_builds_keep_release_and_provider_files_out_of_sources(
+    narrow: bool,
+    tmpdir: &str,
+) {
+    let mut project =
+        Project::with_executable(&["report"], false, ("report-linux", BLOCKING_EXECUTABLE));
+    let models = project.root.join("models");
+    let public = models.join("public");
+    let scratch = project.root.join(tmpdir);
+    fs::create_dir_all(&public).unwrap();
+    if !scratch.ends_with("missing") {
+        fs::create_dir(&scratch).unwrap();
+    }
+    fs::rename(
+        project.root.join("model.smithy"),
+        public.join("model.smithy"),
+    )
+    .unwrap();
+    project.config["sources"] = json!(["models"]);
+    project.save();
+    drop(project.fetch());
+
+    let first_config = if narrow {
+        project.config["sources"] = json!(["models/public"]);
+        fs::write(
+            project.root.join("narrow.json"),
+            serde_json::to_vec(&project.config).unwrap(),
+        )
+        .unwrap();
+        "narrow.json"
+    } else {
+        CONFIG
+    };
+    let first_args = [
+        "--config",
+        first_config,
+        "--output",
+        "out-one",
+        "--plugin",
+        "client",
+    ];
+    let second_args = [
+        "--output",
+        "out-two",
+        "--projection",
+        "source",
+        "--plugin",
+        "sources",
+    ];
+    let first_plan = project.plan_with_executable(&first_args, BLOCKING_EXECUTABLE);
+    let second_plan = project.plan_with_executable(&second_args, BLOCKING_EXECUTABLE);
+    let build = |plan: &str, args: &[&str]| {
+        let mut command = project.command("build");
+        let _ = command
+            .env("TMPDIR", &scratch)
+            .args([
+                "--trust-registry",
+                TRUST,
+                "--locked",
+                "--approve-plan",
+                plan,
+            ])
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+    let mut first = build(&first_plan, &first_args).spawn().unwrap();
+    let ready = project.root.join("ready");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready.is_file()
+        && Instant::now() < deadline
+        && first.try_wait().is_ok_and(|status| status.is_none())
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Release and reap the blocked provider before asserting any results.
+    let provider_path = fs::read_to_string(ready);
+    let second = provider_path
+        .as_ref()
+        .ok()
+        .map(|_| build(&second_plan, &second_args).output());
+    let proceed = fs::write(project.root.join("proceed"), "");
+    let first = first.wait_with_output().unwrap();
+    success(&first);
+    proceed.unwrap();
+    let provider_path = provider_path.unwrap();
+    let provider_path = std::path::Path::new(provider_path.trim());
+    assert!(!provider_path.starts_with(project.root.canonicalize().unwrap()));
+    if scratch.ends_with("../scratch") {
+        assert!(provider_path.starts_with(scratch.canonicalize().unwrap()));
+    } else if let Ok(scratch) = scratch.canonicalize() {
+        assert!(!provider_path.starts_with(scratch));
+    }
+    success(&second.unwrap().unwrap());
+    let sources = project.root.join("out-two/source/sources");
+    assert_eq!(
+        fs::read_to_string(sources.join("manifest")).unwrap(),
+        "public/model.smithy\n"
+    );
+    if scratch.exists() {
+        assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
+    }
 }
 
 #[test]

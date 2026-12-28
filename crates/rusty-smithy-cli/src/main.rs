@@ -252,16 +252,17 @@ fn run(
             if !requests.github.dependencies.is_empty() {
                 return Err("GitHub release dependencies require Linux".into());
             }
+            #[cfg(target_os = "linux")]
+            let mut imports =
+                consumer::validation_imports(&inputs.config, &config, cache_dir, &requests.github)?;
             let build = SmithyBuild::new(config);
             #[cfg(target_os = "linux")]
-            let (build, _imports) = {
+            let build = {
                 let mut build = build;
-                let mut imports =
-                    consumer::validation_imports(&inputs.config, cache_dir, &requests.github)?;
                 if let Some(imports) = imports.as_mut() {
                     imports.register(&mut build)?;
                 }
-                (build, imports)
+                build
             };
             build.validate().map(|(_, warnings)| warnings)
         }
@@ -273,7 +274,7 @@ fn run(
             #[cfg(target_os = "linux")]
             let mut imports = releases
                 .as_ref()
-                .map(|releases| releases.imports(false))
+                .map(|releases| releases.imports(&input.inputs.config, &config, false))
                 .transpose()?
                 .flatten();
             #[cfg(not(target_os = "linux"))]

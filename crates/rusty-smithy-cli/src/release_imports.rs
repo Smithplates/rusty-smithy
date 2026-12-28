@@ -1,36 +1,40 @@
 use std::collections::{BTreeMap, btree_map::Entry};
+use std::fs::Permissions;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
 
-use rusty_smithy_build::SmithyBuild;
+use rusty_smithy_build::{BuildConfig, SmithyBuild};
 use rusty_smithy_build_executable::{ExecutableInput, ExecutablePlugin};
 use rusty_smithy_build_github::ReleasePin;
 use rusty_smithy_dependency_cache::{Cache, Materialized};
+use tempfile::TempDir;
 
 use super::{HOST, release_lock};
 use release_lock::ReleaseLock;
 
 /// Owns the verified copies used by assembly and generation.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 #[must_use = "keep the release files alive through assembly and generation"]
 pub(crate) struct ReleaseImports {
     models: Vec<Materialized>,
     executables: Vec<Materialized>,
     plugins: Vec<(String, ExecutablePlugin)>,
+    staging: TempDir,
 }
 
 impl ReleaseImports {
+    fn new(staging: TempDir) -> Self {
+        Self {
+            models: Vec::new(),
+            executables: Vec::new(),
+            plugins: Vec::new(),
+            staging,
+        }
+    }
+
     /// Register explicit model imports and consume the pending providers, retaining the files.
     pub(crate) fn register(&mut self, build: &mut SmithyBuild) -> Result<(), String> {
-        let staging = self
-            .models
-            .iter()
-            .chain(&self.executables)
-            .map(|copy| {
-                copy.path()
-                    .parent()
-                    .ok_or("missing release staging directory")
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        build.exclude_model_directories(staging)?;
         build.try_register_plugins(std::mem::take(&mut self.plugins))?;
         build.add_imports(self.models.iter().map(|model| model.path().to_owned()));
         Ok(())
@@ -48,7 +52,13 @@ impl ReleaseImports {
             })?;
             let copy = match copies.entry(target.asset.as_str()) {
                 Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(materialize(cache, pin, &target.asset, true)?),
+                Entry::Vacant(entry) => entry.insert(materialize(
+                    cache,
+                    pin,
+                    &target.asset,
+                    true,
+                    self.staging.path(),
+                )?),
             };
             let provider = ExecutablePlugin::new(ExecutableInput {
                 name: plugin.name.clone(),
@@ -58,7 +68,8 @@ impl ReleaseImports {
                 after: plugin.after.clone().unwrap_or_default(),
                 executable: copy.path().to_owned(),
             })
-            .map_err(|error| format!("{origin}: plugin `{}`: {error}", plugin.name))?;
+            .map_err(|error| format!("{origin}: plugin `{}`: {error}", plugin.name))?
+            .with_staging_directory(self.staging.path().to_owned());
             self.plugins.push((origin.clone(), provider));
         }
         self.executables.extend(copies.into_values());
@@ -66,29 +77,120 @@ impl ReleaseImports {
     }
 }
 
+// Resolve existing ancestors and symlinks before `..`. Keep unresolved components
+// for the overlap check; the loader decides whether a model path must be readable.
+fn resolve_root(path: &Path) -> io::Result<PathBuf> {
+    if let Ok(real) = path.canonicalize() {
+        return Ok(real);
+    }
+    let absolute = std::path::absolute(path)?;
+    let mut resolved = PathBuf::new();
+    for part in absolute.components() {
+        if part == Component::ParentDir {
+            let _ = resolved.pop();
+        } else {
+            resolved.push(part);
+            if let Ok(real) = resolved.canonicalize() {
+                resolved = real;
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn staging_directory(config: &BuildConfig, mut roots: Vec<PathBuf>) -> Result<TempDir, String> {
+    let output = config
+        .output_directory
+        .as_deref()
+        .unwrap_or(Path::new("build/smithy"));
+    let model_paths = config
+        .sources
+        .iter()
+        .chain(&config.imports)
+        .chain(config.projections.values().flat_map(|p| &p.imports))
+        .map(PathBuf::as_path)
+        .chain([output]);
+    for path in model_paths {
+        roots.push(resolve_root(path).map_err(|error| format!("{}: {error}", path.display()))?);
+    }
+    let mut rejected = Vec::new();
+    for candidate in [
+        std::env::temp_dir(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/var/tmp"),
+    ] {
+        let create = || -> io::Result<TempDir> {
+            let parent = candidate.canonicalize()?;
+            if roots.iter().any(|root| parent.starts_with(root)) {
+                return Err(io::Error::other(
+                    "inside the project, a model root or the build output",
+                ));
+            }
+            let staging = tempfile::Builder::new()
+                .prefix("rusty-smithy-")
+                .permissions(Permissions::from_mode(0o700))
+                .tempdir_in(parent)?;
+            if roots.iter().any(|root| root.starts_with(staging.path())) {
+                return Err(io::Error::other(
+                    "contains the project, a model root or the build output",
+                ));
+            }
+            Ok(staging)
+        };
+        match create() {
+            Ok(staging) => return Ok(staging),
+            Err(error) => rejected.push(format!("{}: {error}", candidate.display())),
+        }
+    }
+    Err(format!(
+        "cannot stage GitHub releases; narrow the model roots or set TMPDIR to a writable directory outside the project, model roots and build output ({})",
+        rejected.join("; ")
+    ))
+}
+
 /// Materialize a verified lock's model imports. Only call with `models_only`
 /// set to false after approving execution.
 pub(crate) fn imports(
     cache: &Cache,
     lock: &ReleaseLock,
+    config: &BuildConfig,
+    project_roots: Vec<PathBuf>,
     models_only: bool,
-) -> Result<ReleaseImports, String> {
+) -> Result<Option<ReleaseImports>, String> {
     let mut entries: Vec<_> = lock.packages.values().collect();
     entries.sort_by_key(|entry| entry.position);
+    if !entries.iter().any(|entry| {
+        let manifest = &entry.pin.manifest;
+        manifest
+            .models
+            .as_ref()
+            .is_some_and(|models| !models.is_empty())
+            || (!models_only
+                && manifest
+                    .plugins
+                    .as_ref()
+                    .is_some_and(|plugins| !plugins.is_empty()))
+    }) {
+        return Ok(None);
+    }
 
-    let mut imports = ReleaseImports::default();
+    let mut imports = ReleaseImports::new(staging_directory(config, project_roots)?);
     for entry in entries {
         let pin = &entry.pin;
         for model in pin.manifest.models.iter().flatten() {
-            imports
-                .models
-                .push(materialize(cache, pin, &model.asset, false)?);
+            imports.models.push(materialize(
+                cache,
+                pin,
+                &model.asset,
+                false,
+                imports.staging.path(),
+            )?);
         }
         if !models_only {
             imports.prepare_plugins(cache, pin)?;
         }
     }
-    Ok(imports)
+    Ok(Some(imports))
 }
 
 fn materialize(
@@ -96,6 +198,7 @@ fn materialize(
     pin: &ReleasePin,
     name: &str,
     executable: bool,
+    staging: &Path,
 ) -> Result<Materialized, String> {
     let contextualize =
         |error: &str| format!("{}:{}: asset `{name}`: {error}", pin.repository, pin.tag);
@@ -106,14 +209,14 @@ fn materialize(
         .ok_or_else(|| contextualize("missing pinned asset evidence"))?;
     let blob = release_lock::asset_blob(evidence).map_err(|error| contextualize(&error))?;
     cache
-        .materialize(blob, name, executable)
+        .materialize_in(blob, name, executable, staging)
         .map_err(|error| contextualize(&error.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::Path;
 
     use rusty_smithy_build::BuildConfig;
@@ -122,11 +225,28 @@ mod tests {
     use serde_json::json;
     use sha2::{Digest as _, Sha256};
 
-    use super::{Cache, HOST, ReleaseImports, ReleasePin, SmithyBuild, imports, materialize};
+    use super::{
+        Cache, HOST, ReleaseImports, ReleasePin, SmithyBuild, imports, materialize, resolve_root,
+    };
     use crate::release_lock::{Entry, asset_blob, empty_lock};
 
     const MODEL: &[u8] = b"$version: \"2\"\nnamespace example.models\nstring Label\n";
     const EXE: &[u8] = b"fixture provider";
+
+    #[test]
+    fn resolves_missing_output_below_a_symlinked_ancestor() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("real/existing")).unwrap();
+        symlink(root.join("real/existing"), root.join("link")).unwrap();
+
+        let output = root.join("link/../missing/out");
+        assert!(!output.exists());
+        assert_eq!(
+            resolve_root(&output).unwrap(),
+            root.join("real/missing/out")
+        );
+    }
 
     fn fixture(repository: &str, model: &str, host: &str, id: u64) -> ReleasePin {
         let evidence = |asset: &str, asset_id, bytes: &[u8]| AssetEvidence {
@@ -205,7 +325,9 @@ mod tests {
                     .is_none()
             );
         }
-        let materialized = imports(&cache, &lock, true).unwrap();
+        let materialized = imports(&cache, &lock, &BuildConfig::default(), Vec::new(), true)
+            .unwrap()
+            .unwrap();
         let paths: Vec<_> = materialized
             .models
             .iter()
@@ -248,21 +370,11 @@ mod tests {
             .put_verified(asset_blob(executable).unwrap(), EXE)
             .unwrap();
 
-        let mut imports = ReleaseImports::default();
+        let mut imports = ReleaseImports::new(tempfile::tempdir_in(temp.path()).unwrap());
         imports.prepare_plugins(&cache, &pin).unwrap();
         assert_eq!(imports.executables.len(), 1);
         assert_eq!(imports.plugins.len(), 2);
         let path = imports.executables[0].path().to_owned();
-        let mut inside_output = SmithyBuild::new(BuildConfig {
-            output_directory: Some(path.parent().unwrap().to_owned()),
-            ..BuildConfig::default()
-        });
-        assert!(
-            imports
-                .register(&mut inside_output)
-                .unwrap_err()
-                .contains("inside the build output directory")
-        );
         let mut build = SmithyBuild::new(BuildConfig::default());
         imports.register(&mut build).unwrap();
         assert_eq!(fs::read(&path).unwrap(), EXE);
@@ -279,7 +391,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let cache = Cache::new(temp.path().join("cache")).unwrap();
         let pin = fixture("Publisher/Models", "model.smithy", HOST, 1);
-        let error = materialize(&cache, &pin, "missing.smithy", false).unwrap_err();
+        let error = materialize(&cache, &pin, "missing.smithy", false, temp.path()).unwrap_err();
         assert_eq!(
             error,
             "Publisher/Models:Preview-v1.2.3: asset `missing.smithy`: missing pinned asset evidence"

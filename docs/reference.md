@@ -263,8 +263,10 @@ Linux. The project lock records the declared order, registry provenance and
 record digests, exact release evidence and asset pins. Only `fetch` writes it.
 The cache holds manifest, model and selected executable files under
 `github/releases`, separate from `github/catalog`. Keep the cache outside
-the checkout. Keep `TMPDIR` outside the build output directory. An offline
-cache miss stops the operation.
+the checkout. Verified release copies and provider scratch use a private
+directory under `TMPDIR` when it is writable and outside the checkout,
+configuration directories, model roots and build output. Otherwise the CLI
+tries `/tmp` and `/var/tmp`. An offline cache miss stops the operation.
 
 Before offline CI, restore the trusted cache outside the checkout or run
 `fetch --locked` online with the same trust flags and cache location. An

@@ -91,13 +91,7 @@ impl std::fmt::Debug for BuildSession<'_> {
 impl BuildSession<'_> {
     fn refresh(&mut self, output: &Path) -> Result<&Loaded, String> {
         let config = &self.build.config;
-        loader::refresh(
-            &mut self.base,
-            &config.sources,
-            &config.imports,
-            output,
-            &self.build.discovery_exclusions,
-        )
+        loader::refresh(&mut self.base, &config.sources, &config.imports, output)
     }
 
     /// Rediscover and compare model inputs, returning the validated model and warnings.
@@ -159,7 +153,6 @@ type ProjectionValidator = dyn Fn(&str, &BTreeSet<String>) -> Result<ProjectionV
 /// Configured build with its own plugin and transform registries.
 pub struct SmithyBuild {
     config: BuildConfig,
-    discovery_exclusions: BTreeSet<PathBuf>,
     registry: Registry,
     transforms: BTreeMap<String, Box<ProjectionTransformer>>,
     validators: Vec<Box<ProjectionValidator>>,
@@ -186,7 +179,6 @@ impl SmithyBuild {
     pub fn new(config: BuildConfig) -> Self {
         Self {
             config,
-            discovery_exclusions: BTreeSet::new(),
             registry: plugins::standard(),
             transforms: BTreeMap::new(),
             validators: Vec::new(),
@@ -198,37 +190,6 @@ impl SmithyBuild {
     /// Append dependency models to the shared imports before assembly.
     pub fn add_imports(&mut self, imports: impl IntoIterator<Item = PathBuf>) {
         self.config.imports.extend(imports);
-    }
-
-    /// Skip staging directories during recursive model discovery.
-    /// Model files passed as explicit roots can still be loaded.
-    ///
-    /// # Errors
-    /// Rejects staging directories inside the build output and paths that
-    /// cannot be resolved.
-    pub fn exclude_model_directories<'a>(
-        &mut self,
-        directories: impl IntoIterator<Item = &'a Path>,
-    ) -> Result<(), String> {
-        let output = loader::canonical_output(&self.output()?)?;
-        let mut exclusions = BTreeSet::new();
-        for directory in directories {
-            let path = directory
-                .canonicalize()
-                .map_err(|error| format!("{}: {error}", directory.display()))?;
-            if output
-                .as_ref()
-                .is_some_and(|output| path.starts_with(output))
-            {
-                return Err(format!(
-                    "model staging directory {} is inside the build output directory",
-                    directory.display()
-                ));
-            }
-            let _ = exclusions.insert(path);
-        }
-        self.discovery_exclusions.append(&mut exclusions);
-        Ok(())
     }
 
     /// Register one provider by its base name. `source` identifies it in diagnostics.
@@ -297,7 +258,7 @@ impl SmithyBuild {
     /// # Errors
     /// Returns source discovery, parsing and validation failures.
     pub fn validate(&self) -> Result<(Model, Vec<String>), String> {
-        let base = self.load(&self.config.imports, &self.output()?)?;
+        let base = loader::load(&self.config.sources, &self.config.imports, &self.output()?)?;
         Ok((base.snapshot.input.into_model(), base.warnings))
     }
 
@@ -317,17 +278,8 @@ impl SmithyBuild {
     /// Returns model, transform, configuration, output or plugin failures.
     pub fn build(&self) -> Result<BuildResult, String> {
         let output = self.output()?;
-        let base = self.load(&self.config.imports, &output)?;
+        let base = loader::load(&self.config.sources, &self.config.imports, &output)?;
         self.execute(&base, &output)
-    }
-
-    fn load(&self, imports: &[PathBuf], output: &Path) -> Result<Loaded, String> {
-        loader::load(
-            &self.config.sources,
-            imports,
-            output,
-            &self.discovery_exclusions,
-        )
     }
 
     fn execute(&self, base: &Loaded, output: &Path) -> Result<BuildResult, String> {
@@ -375,7 +327,7 @@ impl SmithyBuild {
                 } else {
                     let mut imports = self.config.imports.clone();
                     imports.extend_from_slice(&projection.imports);
-                    imported = self.load(&imports, output)?;
+                    imported = loader::load(&self.config.sources, &imports, output)?;
                     result.warnings.extend(
                         imported
                             .warnings

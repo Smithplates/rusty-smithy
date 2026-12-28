@@ -22,7 +22,8 @@ use manifest::is_hex;
 
 /// Reserved name and download key for the original publisher manifest.
 pub const METADATA: &str = "rusty-smithy.json";
-const MAX_METADATA: u64 = 256 * 1024;
+/// Maximum size of a publisher manifest in bytes.
+pub const MAX_METADATA: u64 = 256 * 1024;
 const MAX_JSON: u64 = 8 * 1024 * 1024;
 
 fn api(transport: &dyn Transport, url: &str) -> Result<serde_json::Value, String> {

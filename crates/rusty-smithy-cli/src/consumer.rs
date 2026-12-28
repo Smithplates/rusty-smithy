@@ -70,6 +70,27 @@ fn require_lock(project: &Path) -> Result<ReleaseLock, String> {
     })
 }
 
+fn configuration_roots(input: &ConfigInput) -> Result<Vec<PathBuf>, String> {
+    let mut roots = Vec::new();
+    for file in &input.config {
+        let config = std::path::absolute(file).map_err(|e| e.to_string())?;
+        let parent = config
+            .parent()
+            .ok_or("cannot locate the build configuration directory")?
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", file.display()))?;
+        roots.extend(
+            parent
+                .ancestors()
+                .skip(1)
+                .filter(|directory| directory.join(".git").exists())
+                .map(Path::to_owned),
+        );
+        roots.push(parent);
+    }
+    Ok(roots)
+}
+
 fn store(
     input: &ConfigInput,
     request: &GitHubConfig,
@@ -80,22 +101,13 @@ fn store(
     if cache.components().any(|part| part == Component::ParentDir) {
         return Err("cache directory must not contain `..`".into());
     }
-    for file in &input.config {
-        let config = std::path::absolute(file).map_err(|e| e.to_string())?;
-        let parent = config
-            .parent()
-            .ok_or("cannot locate the build configuration directory")?
-            .canonicalize()
-            .map_err(|e| format!("{}: {e}", file.display()))?;
-        if cache.starts_with(&parent)
-            || parent
-                .ancestors()
-                .any(|directory| cache.starts_with(directory) && directory.join(".git").exists())
-        {
-            return Err(
-                "cache directory must be outside the project; pass a trusted --cache-dir".into(),
-            );
-        }
+    if configuration_roots(input)?
+        .iter()
+        .any(|root| cache.starts_with(root))
+    {
+        return Err(
+            "cache directory must be outside the project; pass a trusted --cache-dir".into(),
+        );
     }
     ReleaseStore::new(&cache)
 }
@@ -176,16 +188,28 @@ impl Releases {
         Ok(())
     }
 
-    pub(crate) fn imports(&self, models_only: bool) -> Result<Option<ReleaseImports>, String> {
-        self.store
-            .as_ref()
-            .map(|store| release_imports::imports(&store.cache, &self.lock, models_only))
-            .transpose()
+    pub(crate) fn imports(
+        &self,
+        input: &ConfigInput,
+        config: &BuildConfig,
+        models_only: bool,
+    ) -> Result<Option<ReleaseImports>, String> {
+        let Some(store) = &self.store else {
+            return Ok(None);
+        };
+        release_imports::imports(
+            &store.cache,
+            &self.lock,
+            config,
+            configuration_roots(input)?,
+            models_only,
+        )
     }
 }
 
 pub(crate) fn validation_imports(
     input: &ConfigInput,
+    config: &BuildConfig,
     cache_dir: Option<&Path>,
     requests: &GitHubConfig,
 ) -> Result<Option<ReleaseImports>, String> {
@@ -208,7 +232,7 @@ pub(crate) fn validation_imports(
         lock,
         store: Some(store),
     };
-    let imports = releases.imports(true)?;
+    let imports = releases.imports(input, config, true)?;
     releases.recheck(requests, &input.access)?;
     Ok(imports)
 }

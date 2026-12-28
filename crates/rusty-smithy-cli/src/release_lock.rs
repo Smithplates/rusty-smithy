@@ -1,13 +1,13 @@
 use std::{
     collections::BTreeMap,
-    io::{ErrorKind, Read},
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
 use rusty_smithy_build_config::{GitHubConfig, GitHubDependency};
 use rusty_smithy_build_github::{
-    AssetEvidence, Dependency, METADATA, ReleasePin, ReleaseRequest, ReleaseTrust, Status,
-    Transport, VerifiedRelease,
+    AssetEvidence, Dependency, MAX_METADATA, METADATA, ReleasePin, ReleaseRequest, ReleaseTrust,
+    Status, Transport, VerifiedRelease,
     catalog::{Catalog, CatalogCache, PackageRecord, SearchRelease, Source},
     resolve, validate_release_set,
 };
@@ -349,10 +349,10 @@ impl ReleaseStore {
                 .ok_or_else(|| "current package missing".into());
         };
         let review = entry.review.as_ref().ok_or("missing locked review")?;
-        // Fetching the current package online can prime its receipt. A historical
+        // Reuse the verified indexes for the current commit. A historical
         // commit from the project lock must already have private receipts.
         let verify = || {
-            let record = if *latest == review.source && resolution.transport.is_some() {
+            let record = if *latest == review.source {
                 resolution.catalog.package(repository, Some(&latest.id))?
             } else {
                 self.catalog
@@ -425,18 +425,12 @@ impl ReleaseStore {
         for file in files {
             let (name, blob) = file?;
             let checked = if name == METADATA {
-                self.cache.open_verified(blob).map(Some)
+                self.cache.read_verified(blob, MAX_METADATA).map(Some)
             } else {
                 self.cache.check_verified(blob).map(|()| None)
             };
             match checked {
-                Ok(Some(mut cached)) => {
-                    let mut raw = Vec::new();
-                    let _ = cached
-                        .read_to_end(&mut raw)
-                        .map_err(|error| format!("cached {name}: {error}"))?;
-                    pin.validate_metadata(&raw)?;
-                }
+                Ok(Some(raw)) => pin.validate_metadata(&raw)?,
                 Ok(None) => {}
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     let _ = missing.insert(name, blob);

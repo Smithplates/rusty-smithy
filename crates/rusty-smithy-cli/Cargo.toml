@@ -22,6 +22,7 @@ unicase = "2.9"
 rusty-smithy-build-executable = { path = "../rusty-smithy-build-executable" }
 rusty-smithy-dependency-cache = { path = "../rusty-smithy-dependency-cache" }
 sha2 = "0.11"
+tempfile = "3"
 
 [dev-dependencies]
 test-case.workspace = true
