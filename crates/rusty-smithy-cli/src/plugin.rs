@@ -5,6 +5,7 @@ use clap::{Args, Subcommand};
 use rusty_smithy_build_github::catalog::{Catalog, PackageRecord, SearchRelease, Snapshot, Source};
 use rusty_smithy_build_github::{Metadata, ReleasePin, ReviewedRelease, Status, Transport};
 use serde::Serialize;
+use unicase::UniCase;
 
 use crate::github;
 
@@ -64,13 +65,17 @@ struct Filters {
     language: Option<String>,
 }
 
+fn fold_case(value: &str) -> String {
+    UniCase::new(value).to_folded_case()
+}
+
 fn matches_keyword(row: &SearchRelease, needle: &str) -> bool {
     [&row.repository, &row.name, &row.description]
         .into_iter()
         .chain(&row.authors)
         .chain(&row.keywords)
         .chain(row.plugins.keys())
-        .any(|field| field.to_lowercase().contains(needle))
+        .any(|field| fold_case(field).contains(needle))
 }
 
 impl Discovery {
@@ -149,9 +154,9 @@ impl Discovery {
         let terms: Vec<_> = query
             .into_iter()
             .chain(filters.keyword.as_deref())
-            .map(str::to_lowercase)
+            .map(fold_case)
             .collect();
-        let language = filters.language.as_deref().map(str::to_lowercase);
+        let language = filters.language.as_deref().map(fold_case);
         let platform = header.platform;
         let releases = snapshots
             .iter()
@@ -164,7 +169,7 @@ impl Discovery {
             .filter(|(_, row)| {
                 terms.iter().all(|term| matches_keyword(row, term))
                     && language.as_ref().is_none_or(|language| {
-                        row.languages.iter().any(|s| s.to_lowercase() == *language)
+                        row.languages.iter().any(|s| fold_case(s) == *language)
                     })
                     && platform.is_none_or(|platform| {
                         row.plugins.is_empty()
