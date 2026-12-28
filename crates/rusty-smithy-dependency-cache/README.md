@@ -38,8 +38,10 @@ is atomic; a durable journal coordinates rollback and cleanup across the pair.
 
 Normal lock operations and edit previews refuse a pending journal. Run `plugin
 recover-edit` with the original ordered `-c` inputs to restore an interrupted
-edit or finish cleaning up a committed pair. Recovery refuses files that no
-longer match the journal. Processes that ignore advisory locks may observe an
+edit or finish cleaning up a committed pair. Recovery checks the project lock,
+stages and any config still protected by the edit marker. It preserves later
+edits made in a separate config directory before marker creation or after
+marker removal. Processes that ignore advisory locks may observe an
 intermediate pair or interfere with publication or recovery. An interruption
 before the journal is installed leaves the original pair unchanged but may
 leave unreferenced `.rusty-smithy-edit-*` temporary files.

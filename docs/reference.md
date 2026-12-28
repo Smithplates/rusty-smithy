@@ -334,8 +334,11 @@ publication was interrupted, builds, validation, fetches and further edits
 using the affected files stop until recovery. Keep the staged recovery files.
 Run `rusty-smithy plugin -c FILE recover-edit` with the original `-c` inputs in
 the same order. Recovery rolls back an uncommitted edit or finishes cleanup
-for a committed edit. It needs no trust flags or network access. Then preview
-again before approving any further change.
+for a committed edit. It needs no trust flags or network access. If a later
+edit in a separate config directory succeeded, recovery preserves that edit
+and its lock. Review the combined inputs and run `fetch --update` if the
+original project lock needs updating. Preview again before approving any
+further change.
 
 ### GitHub release verification and offline replay
 

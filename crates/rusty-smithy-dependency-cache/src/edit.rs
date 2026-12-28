@@ -486,9 +486,10 @@ impl EditSnapshot {
 
     /// Recover an interrupted edit using its original ordered config paths.
     /// Rolls back edits interrupted before commit and finishes committed cleanup.
+    /// Preserves subsequent edits in a separate config directory once unmarked.
     ///
     /// # Errors
-    /// Fails if the journal, paths or files no longer match the recorded edit,
+    /// Fails if the journal, paths or protected files no longer match the recorded edit,
     /// or if a filesystem operation fails.
     pub fn recover(paths: &[PathBuf]) -> io::Result<()> {
         let inputs = Inputs::open(paths)?;

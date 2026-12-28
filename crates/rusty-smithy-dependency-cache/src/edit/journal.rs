@@ -20,8 +20,8 @@ const JOURNAL: &str = ".rusty-smithy-edit-journal";
 const MARKER: &str = ".rusty-smithy-edit-marker";
 const STAGE_SUFFIX_LEN: usize = 16;
 const ACCESS_ACL: &str = "system.posix_acl_access";
-// Earlier records cannot verify the ACLs of the files they track.
-const JOURNAL_VERSION: u32 = 2;
+// Earlier records cannot establish when the destination marker was required.
+const JOURNAL_VERSION: u32 = 3;
 
 pub(super) fn is_reserved(name: &OsStr) -> bool {
     name == NAME || name == JOURNAL || name == MARKER || is_stage_name(name)
@@ -66,6 +66,14 @@ enum Phase {
     Committed,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+enum Progress {
+    Preparing,
+    Active(Phase),
+    // Retain the last active phase to verify the surviving project lock.
+    Released(Phase),
+}
+
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Journal {
@@ -74,11 +82,29 @@ pub(super) struct Journal {
     destination: usize,
     config: Pair,
     lock: Pair,
-    phase: Phase,
+    progress: Progress,
 }
 
 impl Journal {
     pub(super) fn begin(
+        inputs: &Inputs,
+        snapshot: &EditSnapshot,
+        destination: usize,
+        config: &[u8],
+        lock: &[u8],
+    ) -> io::Result<Self> {
+        let mut journal = Self::prepare(inputs, snapshot, destination, config, lock)?;
+        if let Some(dir) = journal.marker_dir(inputs) {
+            // An atomic, no-clobber marker uses the unique config stage as its token.
+            symlinkat(&journal.config.stage, dir, MARKER)?;
+            dir.sync_all()?;
+            journal.replace_record(inputs, Progress::Active(Phase::Pending))?;
+            inputs.first_dir().sync_all()?;
+        }
+        Ok(journal)
+    }
+
+    fn prepare(
         inputs: &Inputs,
         snapshot: &EditSnapshot,
         destination: usize,
@@ -110,7 +136,11 @@ impl Journal {
             destination,
             config,
             lock,
-            phase: Phase::Pending,
+            progress: if target.directory == inputs.lock.directory {
+                Progress::Active(Phase::Pending)
+            } else {
+                Progress::Preparing
+            },
         };
         let staged = journal.stage_journal(inputs)?;
         drop(
@@ -123,23 +153,13 @@ impl Journal {
         staged_config.disable_cleanup(true);
         staged_lock.disable_cleanup(true);
         inputs.first_dir().sync_all()?;
-        if let Some(dir) = journal.marker_dir(inputs) {
-            // An atomic, no-clobber marker uses the unique config stage as its token.
-            symlinkat(&journal.config.stage, dir, MARKER)?;
-            dir.sync_all()?;
-        }
         Ok(journal)
     }
 
     pub(super) fn publish(mut self, inputs: &Inputs, snapshot: &EditSnapshot) -> io::Result<()> {
-        let committed = match self.apply(inputs, snapshot) {
-            Ok(staged) => staged,
-            Err(error) => return Err(self.rollback_after(inputs, &error)),
-        };
-        if let Err(error) = committed.persist(anchored(inputs.first_dir()).join(JOURNAL)) {
-            return Err(self.rollback_after(inputs, &error.error));
+        if let Err(error) = self.apply(inputs, snapshot) {
+            return Err(self.rollback_after(inputs, &error));
         }
-        self.phase = Phase::Committed;
         // A failed sync after replacing the record leaves cleanup to recovery.
         // Both public files were already synced before the commit record.
         inputs
@@ -154,11 +174,8 @@ impl Journal {
             })
     }
 
-    fn apply(&mut self, inputs: &Inputs, snapshot: &EditSnapshot) -> io::Result<NamedTempFile> {
-        self.check_record(inputs)?;
-        if self.marker_dir(inputs).is_some() && !self.has_marker(inputs)? {
-            return Err(interference());
-        }
+    fn apply(&mut self, inputs: &Inputs, snapshot: &EditSnapshot) -> io::Result<()> {
+        self.check_protection(inputs)?;
         snapshot.recheck(inputs)?;
         let [config, lock] = self.files(inputs);
         config.apply()?;
@@ -174,11 +191,7 @@ impl Journal {
                 snapshot.check_config(inputs, index)?;
             }
         }
-        self.check_record(inputs)?;
-        self.phase = Phase::Committed;
-        let result = self.stage_journal(inputs);
-        self.phase = Phase::Pending;
-        result
+        self.replace_record(inputs, Progress::Active(Phase::Committed))
     }
 
     pub(super) fn recover(inputs: &Inputs) -> io::Result<()> {
@@ -189,7 +202,7 @@ impl Journal {
         }
     }
 
-    fn rollback_after(&self, inputs: &Inputs, failure: &Error) -> Error {
+    fn rollback_after(self, inputs: &Inputs, failure: &Error) -> Error {
         match self.finish(inputs) {
             Ok(()) => Error::new(failure.kind(), failure.to_string()),
             Err(rollback) => Error::new(
@@ -199,25 +212,16 @@ impl Journal {
         }
     }
 
-    fn finish(&self, inputs: &Inputs) -> io::Result<()> {
+    fn finish(mut self, inputs: &Inputs) -> io::Result<()> {
+        self.release(inputs)?;
+        unlinkat(inputs.first_dir(), JOURNAL, AtFlags::empty())?;
+        inputs.first_dir().sync_all()
+    }
+
+    fn release(&mut self, inputs: &Inputs) -> io::Result<()> {
         self.check_record(inputs)?;
         let has_marker = self.has_marker(inputs)?;
-        let files = self.files(inputs);
-        // Validate both pairs before any recovery mutation.
-        for tracked in &files {
-            let state = tracked.state(self.phase)?;
-            // A missing marker can mean setup or cleanup was interrupted.
-            if !has_marker
-                && self.marker_dir(inputs).is_some()
-                && self.phase == Phase::Pending
-                && state == State::Published
-            {
-                return Err(interference());
-            }
-        }
-        for tracked in files.iter().rev() {
-            tracked.finish(self.phase)?;
-        }
+        self.finish_files(inputs, has_marker)?;
         self.check_record(inputs)?;
         if let Some(dir) = self.marker_dir(inputs) {
             if has_marker {
@@ -230,8 +234,55 @@ impl Journal {
             // deleting the primary journal.
             dir.sync_all()?;
         }
-        unlinkat(inputs.first_dir(), JOURNAL, AtFlags::empty())?;
-        inputs.first_dir().sync_all()
+        Ok(())
+    }
+
+    fn finish_files(&mut self, inputs: &Inputs, has_marker: bool) -> io::Result<()> {
+        let [config, lock] = self.files(inputs);
+        // Validate both pairs before any recovery mutation. Outside the marker's
+        // lifetime another project may have edited the live config.
+        match self.progress {
+            Progress::Preparing => {
+                let lock_state = lock.state(Phase::Pending)?;
+                let has_stage = config.has_unpublished_stage()?;
+                // Cleanup removes the lock stage first and can itself be interrupted.
+                if lock_state == State::Published
+                    || (!has_stage && lock_state != State::Clean)
+                    || (has_marker && config.state(Phase::Pending)? == State::Published)
+                {
+                    return Err(interference());
+                }
+                lock.finish(Phase::Pending)?;
+                if config.has_unpublished_stage()? {
+                    unlinkat(config.dir, &config.pair.stage, AtFlags::empty())?;
+                }
+                config.dir.sync_all()
+            }
+            Progress::Active(phase) => {
+                if !has_marker && self.marker_dir(inputs).is_some() {
+                    return Err(interference());
+                }
+                let _ = config.state(phase)?;
+                let _ = lock.state(phase)?;
+                lock.finish(phase)?;
+                config.finish(phase)?;
+                if has_marker {
+                    self.replace_record(inputs, Progress::Released(phase))?;
+                    inputs.first_dir().sync_all()?;
+                }
+                Ok(())
+            }
+            Progress::Released(phase) => {
+                if lock.state(phase)? != State::Clean
+                    || config.staged_fingerprint()?.is_some()
+                    || (has_marker && config.state(phase)? != State::Clean)
+                {
+                    return Err(interference());
+                }
+                // Retry a failed sync before allowing the marker to disappear.
+                inputs.first_dir().sync_all()
+            }
+        }
     }
 
     fn marker_dir<'a>(&self, inputs: &'a Inputs) -> Option<&'a File> {
@@ -285,6 +336,8 @@ impl Journal {
         if record.version != JOURNAL_VERSION
             || record.inputs != inputs.configs
             || record.destination >= inputs.configs.len()
+            || (!matches!(record.progress, Progress::Active(_))
+                && record.marker_dir(inputs).is_none())
             || record.config.before.is_none()
             || !record.config.is_valid()
             || !record.lock.is_valid()
@@ -302,10 +355,37 @@ impl Journal {
         Ok(())
     }
 
+    fn check_protection(&self, inputs: &Inputs) -> io::Result<()> {
+        self.check_record(inputs)?;
+        if self.marker_dir(inputs).is_some() && !self.has_marker(inputs)? {
+            return Err(interference());
+        }
+        Ok(())
+    }
+
+    fn replace_record(&mut self, inputs: &Inputs, next: Progress) -> io::Result<()> {
+        let previous = self.progress;
+        self.progress = next;
+        let staged = self.stage_journal(inputs);
+        self.progress = previous;
+        let staged = staged?;
+        self.check_protection(inputs)?;
+        drop(
+            staged
+                .persist(anchored(inputs.first_dir()).join(JOURNAL))
+                .map_err(|error| error.error)?,
+        );
+        self.progress = next;
+        Ok(())
+    }
+
     fn stage_journal(&self, inputs: &Inputs) -> io::Result<NamedTempFile> {
         let mut staged = temp_file(inputs.first_dir())?;
         let bytes = serde_json::to_vec(self)?;
-        if bytes.len() > MAX_BYTES {
+        // Reserve room for the longest transition before installing the journal.
+        let length = bytes.len() - serde_json::to_vec(&self.progress)?.len()
+            + serde_json::to_vec(&Progress::Released(Phase::Committed))?.len();
+        if length > MAX_BYTES {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
                 "edit journal exceeds 16 MiB",
@@ -442,18 +522,30 @@ struct Tracked<'a> {
 }
 
 impl Tracked<'_> {
+    fn staged_fingerprint(&self) -> io::Result<Option<Fingerprint>> {
+        Fingerprint::read(self.dir, &self.pair.stage, self.limit)
+    }
+
+    fn has_unpublished_stage(&self) -> io::Result<bool> {
+        match self.staged_fingerprint()? {
+            Some(staged) if staged == self.pair.after => Ok(true),
+            None => Ok(false),
+            Some(_) => Err(interference()),
+        }
+    }
+
     fn state(&self, phase: Phase) -> io::Result<State> {
         let current = Fingerprint::read(self.dir, self.target, self.limit)?;
-        let staged = Fingerprint::read(self.dir, &self.pair.stage, self.limit)?;
+        let staged = self.staged_fingerprint()?;
         let before = self.pair.before.as_ref();
         let after = Some(&self.pair.after);
         match (phase, current.as_ref(), staged.as_ref()) {
             (Phase::Pending, live, temp) if live == before && temp == after => Ok(State::Ready),
             (Phase::Pending, live, None) if live == before => Ok(State::Clean),
+            (Phase::Committed, live, None) if live == after => Ok(State::Clean),
             (Phase::Pending | Phase::Committed, live, temp) if live == after && temp == before => {
                 Ok(State::Published)
             }
-            (Phase::Committed, live, None) if live == after => Ok(State::Clean),
             _ => Err(interference()),
         }
     }
@@ -525,8 +617,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        ACCESS_ACL, EditSnapshot, Inputs, JOURNAL, Journal, MARKER, Phase, State, anchored,
-        temp_file,
+        ACCESS_ACL, EditSnapshot, Inputs, JOURNAL, Journal, MARKER, Phase, Progress, State,
+        anchored, temp_file,
     };
     use crate::Lock;
     use crate::edit::read_config_sources;
@@ -578,6 +670,31 @@ mod tests {
         fn begin(&self) -> Journal {
             let next = lock(2).encode().unwrap();
             Journal::begin(&self.inputs, &self.snapshot, 1, b"edited", &next).unwrap()
+        }
+
+        fn interrupt(&self, progress: Progress) -> Journal {
+            let _locks = self.inputs.lock(true).unwrap();
+            let phase = match progress {
+                Progress::Preparing => {
+                    let next = lock(2).encode().unwrap();
+                    return Journal::prepare(&self.inputs, &self.snapshot, 1, b"edited", &next)
+                        .unwrap();
+                }
+                Progress::Active(phase) | Progress::Released(phase) => phase,
+            };
+            let mut journal = self.begin();
+            if phase == Phase::Committed {
+                journal.apply(&self.inputs, &self.snapshot).unwrap();
+                self.inputs.first_dir().sync_all().unwrap();
+            } else {
+                let [config, lock] = journal.files(&self.inputs);
+                config.apply().unwrap();
+                lock.apply().unwrap();
+            }
+            if progress == Progress::Released(phase) {
+                journal.release(&self.inputs).unwrap();
+            }
+            journal
         }
 
         fn assert_no_artifacts(&self, has_lock: bool) {
@@ -670,13 +787,7 @@ mod tests {
     #[test_case(true; "lock present before an interrupted publication")]
     fn unfinished_pair_is_hidden_and_restored(has_lock: bool) {
         let fixture = Fixture::new(has_lock);
-        {
-            let _locks = fixture.inputs.lock(true).unwrap();
-            let journal = fixture.begin();
-            let [config, lock] = journal.files(&fixture.inputs);
-            config.apply().unwrap();
-            lock.apply().unwrap();
-        }
+        drop(fixture.interrupt(Progress::Active(Phase::Pending)));
         let project = fixture.root.path();
         assert!(
             Lock::<u8>::load(project)
@@ -709,25 +820,141 @@ mod tests {
         fixture.assert_no_artifacts(has_lock);
     }
 
-    #[test_case(false; "interrupted before marker creation")]
-    #[test_case(true; "interrupted after rollback removed marker")]
-    fn recovers_primary_journal_without_destination_marker(after_rollback: bool) {
+    #[test_case(Progress::Preparing; "interrupted before marker creation")]
+    #[test_case(Progress::Released(Phase::Pending); "interrupted after rollback removed marker")]
+    fn recovers_primary_journal_without_destination_marker(progress: Progress) {
         let fixture = Fixture::new(true);
-        {
-            let _locks = fixture.inputs.lock(true).unwrap();
-            let journal = fixture.begin();
-            if after_rollback {
-                let [config, lock] = journal.files(&fixture.inputs);
-                config.apply().unwrap();
-                lock.apply().unwrap();
-                lock.finish(Phase::Pending).unwrap();
-                config.finish(Phase::Pending).unwrap();
-            }
-            fs::remove_file(fixture.paths[1].with_file_name(MARKER)).unwrap();
-        }
+        drop(fixture.interrupt(progress));
         EditSnapshot::recover(&fixture.paths).unwrap();
         assert_eq!(fs::read(&fixture.paths[1]).unwrap(), b"second");
         assert_eq!(Lock::load(fixture.root.path()).unwrap(), lock(1));
+        fixture.assert_no_artifacts(true);
+    }
+
+    #[test_case(Progress::Preparing, true; "before marker creation")]
+    #[test_case(Progress::Preparing, false; "before marker creation without a lock")]
+    #[test_case(Progress::Released(Phase::Pending), true; "after rollback")]
+    #[test_case(Progress::Released(Phase::Pending), false; "after rollback without a lock")]
+    #[test_case(Progress::Released(Phase::Committed), true; "after replacing a lock")]
+    #[test_case(Progress::Released(Phase::Committed), false; "after creating a lock")]
+    fn recovery_preserves_a_later_secondary_edit(progress: Progress, has_lock: bool) {
+        let fixture = Fixture::new(has_lock);
+        drop(fixture.interrupt(progress));
+        let project = fixture.root.path();
+        let previous = if progress == Progress::Released(Phase::Committed) {
+            Some(lock(2))
+        } else {
+            has_lock.then(|| lock(1))
+        };
+
+        let secondary = &fixture.paths[1..];
+        let later = secondary[0].parent().unwrap();
+        EditSnapshot::read(secondary)
+            .unwrap()
+            .publish(0, b"newer", &lock(3), || Ok(()))
+            .unwrap();
+        let inode = fs::metadata(&secondary[0]).unwrap().ino();
+        EditSnapshot::recover(&fixture.paths).unwrap();
+        EditSnapshot::recover(&fixture.paths).unwrap();
+        assert_eq!(fs::metadata(&secondary[0]).unwrap().ino(), inode);
+        assert_eq!(fs::read(&secondary[0]).unwrap(), b"newer");
+        assert_eq!(Lock::load(later).unwrap(), lock(3));
+        assert_eq!(
+            project.read_dir().unwrap().count(),
+            2 + usize::from(previous.is_some())
+        );
+        assert_eq!(later.read_dir().unwrap().count(), 2);
+        let (current, fetch) =
+            Lock::<u8>::load_with_config_sources(project, &fixture.paths, |current, sources| {
+                assert_eq!(sources.nth(1).unwrap().1.unwrap(), "newer");
+                Ok(current.ok())
+            })
+            .unwrap();
+        assert_eq!(current, previous);
+        fetch.publish(&lock(4), current.as_ref()).unwrap();
+        lock(4).require_locked(project).unwrap();
+    }
+
+    #[test_case(Phase::Pending; "pending")]
+    #[test_case(Phase::Committed; "committed")]
+    fn recovery_requires_the_marker_during_publication(phase: Phase) {
+        let fixture = Fixture::new(true);
+        let journal = fixture.interrupt(Progress::Active(phase));
+        let marker = fixture.paths[1].with_file_name(MARKER);
+        fs::remove_file(&marker).unwrap();
+        assert!(EditSnapshot::recover(&fixture.paths).is_err());
+        symlink("unrelated", &marker).unwrap();
+        assert!(EditSnapshot::recover(&fixture.paths).is_err());
+        assert_eq!(fs::read_link(&marker).unwrap(), PathBuf::from("unrelated"));
+        fs::remove_file(&marker).unwrap();
+        assert_eq!(fs::read(&fixture.paths[1]).unwrap(), b"edited");
+        assert_eq!(
+            fs::read(fixture.paths[1].with_file_name(&journal.config.stage)).unwrap(),
+            b"second"
+        );
+        let root = fixture.root.path();
+        assert_eq!(
+            fs::read(root.join(NAME)).unwrap(),
+            lock(2).encode().unwrap()
+        );
+        assert_eq!(
+            fs::read(root.join(&journal.lock.stage)).unwrap(),
+            lock(1).encode().unwrap()
+        );
+        symlink(&journal.config.stage, marker).unwrap();
+        EditSnapshot::recover(&fixture.paths).unwrap();
+        fixture.assert_no_artifacts(true);
+    }
+
+    #[test_case(Progress::Preparing; "replaced configuration stage")]
+    #[test_case(Progress::Released(Phase::Pending); "unexpected stage after rollback")]
+    #[test_case(Progress::Released(Phase::Committed); "unexpected stage after commit")]
+    fn recovery_rejects_unrelated_stages_without_a_marker(progress: Progress) {
+        let fixture = Fixture::new(true);
+        let journal = fixture.interrupt(progress);
+        let stage = fixture.paths[1].with_file_name(&journal.config.stage);
+        fs::write(&stage, b"external").unwrap();
+        assert!(EditSnapshot::recover(&fixture.paths).is_err());
+        assert_eq!(fs::read(stage).unwrap(), b"external");
+        assert!(fixture.root.path().join(JOURNAL).exists());
+        if progress == Progress::Preparing {
+            assert!(fixture.root.path().join(journal.lock.stage).exists());
+        }
+    }
+
+    #[test_case(Progress::Preparing; "before marker creation")]
+    #[test_case(Progress::Released(Phase::Pending); "after rollback")]
+    #[test_case(Progress::Released(Phase::Committed); "after commit")]
+    fn recovery_still_checks_the_primary_lock_without_a_marker(progress: Progress) {
+        let fixture = Fixture::new(true);
+        let journal = fixture.interrupt(progress);
+        let primary = fixture.root.path().join(NAME);
+        fs::write(&primary, b"external").unwrap();
+        assert!(EditSnapshot::recover(&fixture.paths).is_err());
+        assert_eq!(fs::read(primary).unwrap(), b"external");
+        assert!(fixture.root.path().join(JOURNAL).exists());
+        if progress == Progress::Preparing {
+            assert!(
+                fixture.paths[1]
+                    .with_file_name(journal.config.stage)
+                    .exists()
+            );
+        }
+    }
+
+    #[test_case(Progress::Preparing; "after marker creation")]
+    #[test_case(Progress::Released(Phase::Pending); "before marker removal after rollback")]
+    #[test_case(Progress::Released(Phase::Committed); "before marker removal after commit")]
+    fn recovery_retries_with_a_matching_marker(progress: Progress) {
+        let fixture = Fixture::new(true);
+        let journal = fixture.interrupt(progress);
+        let marker = fixture.paths[1].with_file_name(MARKER);
+        symlink(&journal.config.stage, &marker).unwrap();
+        if progress == Progress::Preparing {
+            // Simulate a recovery interrupted between the two stage removals.
+            fs::remove_file(fixture.root.path().join(journal.lock.stage)).unwrap();
+        }
+        EditSnapshot::recover(&fixture.paths).unwrap();
         fixture.assert_no_artifacts(true);
     }
 
@@ -789,15 +1016,8 @@ mod tests {
     #[test]
     fn committed_pair_survives_interrupted_cleanup() {
         let fixture = Fixture::new(true);
-        {
-            let _locks = fixture.inputs.lock(true).unwrap();
-            let mut journal = fixture.begin();
-            let staged = journal.apply(&fixture.inputs, &fixture.snapshot).unwrap();
-            let project = fixture.inputs.first_dir();
-            drop(staged.persist(anchored(project).join(JOURNAL)).unwrap());
-            project.sync_all().unwrap();
-            fs::remove_file(fixture.root.path().join(&journal.lock.stage)).unwrap();
-        }
+        let journal = fixture.interrupt(Progress::Active(Phase::Committed));
+        fs::remove_file(fixture.root.path().join(&journal.lock.stage)).unwrap();
         EditSnapshot::recover(&fixture.paths).unwrap();
         assert_eq!(fs::read(&fixture.paths[1]).unwrap(), b"edited");
         assert_eq!(Lock::load(fixture.root.path()).unwrap(), lock(2));
@@ -807,13 +1027,7 @@ mod tests {
     #[test]
     fn recovery_preserves_interfering_files_and_the_other_half() {
         let fixture = Fixture::new(true);
-        {
-            let _locks = fixture.inputs.lock(true).unwrap();
-            let journal = fixture.begin();
-            let [config, lock] = journal.files(&fixture.inputs);
-            config.apply().unwrap();
-            lock.apply().unwrap();
-        }
+        drop(fixture.interrupt(Progress::Active(Phase::Pending)));
         fs::write(&fixture.paths[1], b"external edit").unwrap();
         assert!(EditSnapshot::recover(&fixture.paths).is_err());
         assert_eq!(fs::read(&fixture.paths[1]).unwrap(), b"external edit");
@@ -843,14 +1057,8 @@ mod tests {
             result => result.unwrap(),
         }
         fixture.snapshot = EditSnapshot::read(&fixture.paths).unwrap();
-        let staged_path = {
-            let _locks = fixture.inputs.lock(true).unwrap();
-            let journal = fixture.begin();
-            let [config, lock] = journal.files(&fixture.inputs);
-            config.apply().unwrap();
-            lock.apply().unwrap();
-            config_path.with_file_name(&journal.config.stage)
-        };
+        let journal = fixture.interrupt(Progress::Active(Phase::Pending));
+        let staged_path = config_path.with_file_name(&journal.config.stage);
 
         let changed = if change_stage {
             &staged_path
