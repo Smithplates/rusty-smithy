@@ -193,7 +193,7 @@ pub fn is_github_repository(value: &str) -> bool {
         && !owner.starts_with('-')
         && !owner.ends_with('-')
         && !owner.contains("--")
-        && !is_device_name(owner)
+        && !is_github_device_name(owner)
         && owner
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -202,13 +202,19 @@ pub fn is_github_repository(value: &str) -> bool {
         && !name
             .rsplit_once('.')
             .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("git"))
-        && !is_device_name(name.split_once('.').map_or(name, |(stem, _)| stem))
+        && !is_github_device_name(name)
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn is_device_name(name: &str) -> bool {
+/// Whether a GitHub package path component uses a reserved Windows device stem.
+/// Applies to owners, repository names, assets and plugin IDs on every host.
+#[must_use]
+pub fn is_github_device_name(component: &str) -> bool {
+    let name = component
+        .split_once('.')
+        .map_or(component, |(stem, _)| stem);
     match name.as_bytes() {
         [port @ .., b'1'..=b'9'] => {
             port.eq_ignore_ascii_case(b"com") || port.eq_ignore_ascii_case(b"lpt")

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub use github::{
-    GitHubConfig, GitHubDependency, GitHubRegistry, is_github_repository,
+    GitHubConfig, GitHubDependency, GitHubRegistry, is_github_device_name, is_github_repository,
     validate_github_coordinate,
 };
 use json::LiteralValue;

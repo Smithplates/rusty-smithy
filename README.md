@@ -357,6 +357,7 @@ This permission covers Maven only.
 | `rusty-smithy-build` | Model discovery, `SmithyBuild`, `SmithyBuildPlugin`, contexts, manifests and standard plugins |
 | `rusty-smithy-smithplates` | [Opt-in native Smithplates generator and runnable catalog example](crates/rusty-smithy-smithplates) |
 | `rusty-smithy-build-jvm` | [Opt-in Java SPI providers and Maven resolution](crates/rusty-smithy-build-jvm) |
+| `rusty-smithy-build-github` | [Exact release verification and offline replay](crates/rusty-smithy-build-github) |
 | `rusty-smithy-cli` | `validate` and `build` commands |
 
 Use `SmithyBuild::try_register_plugin` and `register_transform` to extend a
