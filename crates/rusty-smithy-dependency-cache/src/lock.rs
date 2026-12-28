@@ -126,13 +126,28 @@ impl<T: Serialize + DeserializeOwned> Lock<T> {
         previous: Option<&Self>,
         accept_identical: bool,
     ) -> io::Result<()> {
-        let bytes = self.encode()?;
-        drop(Self::decode(&bytes)?);
+        let bytes = self.validated_bytes()?;
         let dir = directory(project, false)?;
         dir.lock()?;
         let _lock = UnlockOnDrop(&dir);
         require_no_edit(&dir)?;
-        let parent = anchored(&dir);
+        Self::write_guarded(&dir, &bytes, previous, accept_identical)
+    }
+
+    pub(super) fn validated_bytes(&self) -> io::Result<Vec<u8>> {
+        let bytes = self.encode()?;
+        drop(Self::decode(&bytes)?);
+        Ok(bytes)
+    }
+
+    // Caller holds the exclusive directory lock and has checked for pending edits.
+    pub(super) fn write_guarded(
+        dir: &std::fs::File,
+        bytes: &[u8],
+        previous: Option<&Self>,
+        accept_identical: bool,
+    ) -> io::Result<()> {
+        let parent = anchored(dir);
         let path = parent.join(NAME);
         let comparison = match (previous, read_bytes(&path)) {
             (Some(old), Ok(current)) => check_bytes(&old.encode()?, &current),
@@ -143,14 +158,14 @@ impl<T: Serialize + DeserializeOwned> Lock<T> {
         if let Err(conflict) = comparison {
             return if accept_identical {
                 // The proposed bytes have already passed canonical validation.
-                check_bytes(&bytes, &read_bytes(&path)?)
+                check_bytes(bytes, &read_bytes(&path)?)
             } else {
                 Err(conflict)
             };
         }
         let mut staged = NamedTempFile::new_in(parent)?;
-        staged.write_all(&bytes)?;
-        publish(&dir, staged, &path)
+        staged.write_all(bytes)?;
+        publish(dir, staged, &path)
     }
 
     /// Read `rusty-smithy.lock` from the project directory without changing it.

@@ -45,32 +45,100 @@ pub fn with_config_sources<'a, T>(
     paths: &'a [PathBuf],
     consume: impl FnOnce(&mut dyn Iterator<Item = (&'a Path, io::Result<String>)>) -> Result<T, String>,
 ) -> Result<T, String> {
-    ConfigSources::resolve(paths).with_sources(|_, sources| consume(sources))
+    ConfigSources::resolve(paths).with_sources(None, |_, sources| consume(sources))
 }
 
 impl<T: Serialize + DeserializeOwned> Lock<T> {
     /// Read the project lock and consume ordered config sources under one set
     /// of shared directory locks, including the project even for streamed input.
-    /// The callback must not reacquire these locks.
+    /// The callback must not reacquire these locks. The returned snapshot
+    /// releases the locks before resolution and rechecks named inputs on publish.
     ///
     /// # Errors
     /// Fails on directory locking or callback errors. The callback receives the
     /// result of the lock read (including a missing lock) before reading sources.
     pub fn load_with_config_sources<'a, R>(
-        project: &Path,
+        project: &'a Path,
         paths: &'a [PathBuf],
         consume: impl FnOnce(
             io::Result<Self>,
             &mut dyn Iterator<Item = (&'a Path, io::Result<String>)>,
         ) -> Result<R, String>,
-    ) -> Result<R, String> {
+    ) -> Result<(R, FetchSnapshot<'a>), String> {
         let mut configs = ConfigSources::resolve(paths);
-        let project = directory(project, false)
+        let dir = directory(project, false)
             .and_then(|dir| remember_directory(dir, &mut configs.directories));
-        configs.with_sources(|directories, sources| {
-            let previous = project.and_then(|id| Self::load_guarded(&directories[&id]));
+        let project_id = dir.as_ref().ok().copied();
+        let mut named = Vec::new();
+        let result = configs.with_sources(Some(&mut named), |directories, sources| {
+            let previous = dir.and_then(|id| Self::load_guarded(&directories[&id]));
             consume(previous, sources)
-        })
+        })?;
+        let snapshot = FetchSnapshot {
+            project,
+            project_id: project_id.ok_or("missing project directory")?,
+            directories: configs.directories,
+            named,
+        };
+        Ok((result, snapshot))
+    }
+}
+
+/// Named config inputs read alongside a project lock. Streams are consumed once.
+#[derive(Debug)]
+pub struct FetchSnapshot<'a> {
+    project: &'a Path,
+    project_id: Identity,
+    directories: BTreeMap<Identity, File>,
+    named: Vec<NamedConfig<'a>>,
+}
+
+#[derive(Debug)]
+struct NamedConfig<'a> {
+    path: &'a Path,
+    alias_directory: Option<Identity>,
+    target: Target,
+    identity: Identity,
+    digest: Digest,
+}
+
+impl FetchSnapshot<'_> {
+    /// Publish with the same comparison as [`Lock::write_or_require_locked`]
+    /// while holding the project and config directory locks together.
+    ///
+    /// # Errors
+    /// Fails on changed inputs, pending edits, lock conflicts or storage errors.
+    pub fn publish<T: Serialize + DeserializeOwned>(
+        self,
+        next: &Lock<T>,
+        previous: Option<&Lock<T>>,
+    ) -> io::Result<()> {
+        let bytes = next.validated_bytes()?;
+        let _locks = lock_directories(self.directories.values(), true)?;
+        for dir in self.directories.values() {
+            require_no_edit(dir)?;
+        }
+        if Identity::from(&directory(self.project, false)?.metadata()?) != self.project_id {
+            return Err(stale());
+        }
+        for config in self.named {
+            // Check the original spelling, including links, before reading the
+            // pinned target. Never open a replacement stream for reading.
+            let source = resolve_config_source(config.path, &mut BTreeMap::new())?;
+            if source.alias_directory != config.alias_directory
+                || !matches!(source.input, ConfigInput::Named(target) if target == config.target)
+            {
+                return Err(stale());
+            }
+            let dir = &self.directories[&config.target.directory];
+            let file = regular_file_at(dir, &config.target.name)?;
+            if Identity::from(&file.metadata()?) != config.identity
+                || Digest(Sha256::digest(io::read_to_string(file)?).into()) != config.digest
+            {
+                return Err(stale());
+            }
+        }
+        Lock::write_guarded(&self.directories[&self.project_id], &bytes, previous, true)
     }
 }
 
@@ -109,7 +177,8 @@ impl<'a> ConfigSources<'a> {
     }
 
     fn with_sources<T>(
-        self,
+        &mut self,
+        mut capture: Option<&mut Vec<NamedConfig<'a>>>,
         consume: impl FnOnce(
             &BTreeMap<Identity, File>,
             &mut dyn Iterator<Item = (&'a Path, io::Result<String>)>,
@@ -121,25 +190,28 @@ impl<'a> ConfigSources<'a> {
         } = self;
         let _locks =
             lock_directories(directories.values(), false).map_err(|error| error.to_string())?;
-        let mut sources = sources.into_iter().map(|(path, source)| {
+        let mut sources = sources.drain(..).map(|(path, source)| {
             (
                 path,
-                source.and_then(|source| Self::read_source(&directories, path, &source)),
+                source.and_then(|source| {
+                    Self::read_source(directories, path, source, capture.as_deref_mut())
+                }),
             )
         });
-        consume(&directories, &mut sources)
+        consume(directories, &mut sources)
     }
 
     fn read_source(
         directories: &BTreeMap<Identity, File>,
-        path: &Path,
-        source: &ConfigSource,
+        path: &'a Path,
+        source: ConfigSource,
+        capture: Option<&mut Vec<NamedConfig<'a>>>,
     ) -> io::Result<String> {
         if let Some(alias) = source.alias_directory {
             require_no_edit(&directories[&alias])?;
         }
         let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOCTTY;
-        let mut file = match &source.input {
+        let file = match &source.input {
             ConfigInput::Named(target) => {
                 let dir = &directories[&target.directory];
                 require_no_edit(dir)?;
@@ -160,8 +232,16 @@ impl<'a> ConfigSources<'a> {
                 file
             }
         };
-        let mut text = String::new();
-        let _ = file.read_to_string(&mut text)?;
+        let text = io::read_to_string(&file)?;
+        if let (Some(named), ConfigInput::Named(target)) = (capture, source.input) {
+            named.push(NamedConfig {
+                path,
+                alias_directory: source.alias_directory,
+                target,
+                identity: Identity::from(&file.metadata()?),
+                digest: Digest(Sha256::digest(&text).into()),
+            });
+        }
         Ok(text)
     }
 }
@@ -388,8 +468,7 @@ impl EditSnapshot {
             .configs
             .get(destination)
             .ok_or("unknown edit destination")?;
-        let next = lock.encode().map_err(storage_error)?;
-        drop(Lock::<T>::decode(&next).map_err(storage_error)?);
+        let next = lock.validated_bytes().map_err(storage_error)?;
         let inputs = Inputs::open(&self.paths).map_err(storage_error)?;
         let _locks = inputs.lock(true).map_err(storage_error)?;
         inputs.require_no_edit().map_err(storage_error)?;

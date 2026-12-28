@@ -143,9 +143,8 @@ pub(crate) fn fetch(
     offline: bool,
 ) -> Result<(), String> {
     let project = project_directory(input)?;
-    // An add followed by a removal can restore the original lock bytes.
-    // Capture the CAS baseline and its config together before resolution.
-    let (previous, requests) =
+    // An approved removal can restore the original lock bytes while we resolve.
+    let ((previous, requests), snapshot) =
         ReleaseLock::load_with_config_sources(&project, &input.config, |result, sources| {
             let previous = optional_lock(result)?;
             if locked && previous.is_none() {
@@ -171,7 +170,7 @@ pub(crate) fn fetch(
     let result = if replay.is_some() {
         next.require_locked(&project)
     } else {
-        next.write_or_require_locked(&project, previous.as_ref())
+        snapshot.publish(&next, previous.as_ref())
     };
     result.map_err(|error| format!("{}: {error}", project.join("rusty-smithy.lock").display()))
 }

@@ -194,7 +194,7 @@ fn approved_edit_and_fetch_update_share_the_project_lock() {
     let lock = fs::read(project.root.join(LOCK)).unwrap();
     if edited.status.success() {
         if !fetched.status.success() {
-            failure(&fetched, "stale or noncanonical lock");
+            failure(&fetched, "stale edit inputs");
         }
         assert_eq!(config["github"]["dependencies"], serde_json::json!([]));
         assert_eq!(

@@ -1,5 +1,6 @@
 use std::fs::{self, Permissions};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
 use std::sync::Barrier;
 use std::thread;
 
@@ -7,7 +8,7 @@ use tempfile::tempdir;
 use test_case::test_case;
 
 use super::read_config_sources;
-use super::{ConfigSources, EditSnapshot, NAME};
+use super::{ConfigSources, EditSnapshot, FetchSnapshot, NAME};
 use crate::Lock;
 use crate::storage::directory;
 
@@ -75,7 +76,7 @@ fn config_read_holds_shared_locks_on_link_and_target_directories() {
     let target_dir = directory(target.path(), false).unwrap();
     let paths = [alias];
     ConfigSources::resolve(&paths)
-        .with_sources(|_, sources| {
+        .with_sources(None, |_, sources| {
             assert!(alias_dir.try_lock().is_err());
             assert!(target_dir.try_lock().is_err());
             alias_dir.try_lock_shared().unwrap();
@@ -88,8 +89,9 @@ fn config_read_holds_shared_locks_on_link_and_target_directories() {
     target_dir.try_lock().unwrap();
 }
 
-#[test]
-fn fetch_holds_project_and_layer_locks_together_before_removal() {
+#[test_case(false; "approved addition")]
+#[test_case(true; "manual addition with stale empty lock")]
+fn fetch_holds_project_and_layer_locks_together_before_removal(manual: bool) {
     let root = tempdir().unwrap();
     let layer = tempdir().unwrap();
     let paths = [root.path().join("base"), layer.path().join("config")];
@@ -101,11 +103,14 @@ fn fetch_holds_project_and_layer_locks_together_before_removal() {
     };
     empty.write(root.path(), None).unwrap();
     let added = lock(2);
-    EditSnapshot::read(&paths)
-        .unwrap()
-        .publish(1, b"added", &added, || Ok(()))
-        .unwrap();
-    let removal = EditSnapshot::read(&paths).unwrap();
+    if manual {
+        fs::write(&paths[1], b"added").unwrap();
+    } else {
+        EditSnapshot::read(&paths)
+            .unwrap()
+            .publish(1, b"added", &added, || Ok(()))
+            .unwrap();
+    }
 
     // A stream does not contribute its parent to the config directory locks.
     let stream = root.path().join("stream");
@@ -113,23 +118,84 @@ fn fetch_holds_project_and_layer_locks_together_before_removal() {
     let inputs = [stream, paths[1].clone()];
     let project_dir = directory(root.path(), false).unwrap();
     let layer_dir = directory(layer.path(), false).unwrap();
-    let previous = Lock::load_with_config_sources(root.path(), &inputs, |previous, sources| {
-        let previous = previous.unwrap();
-        assert_eq!(previous, added);
-        assert!(project_dir.try_lock().is_err());
-        assert!(layer_dir.try_lock().is_err());
-        assert_eq!(sources.next().unwrap().1.unwrap(), "");
-        assert_eq!(sources.next().unwrap().1.unwrap(), "added");
-        Ok(previous)
-    })
-    .unwrap();
+    let (previous, snapshot) =
+        Lock::load_with_config_sources(root.path(), &inputs, |previous, sources| {
+            let previous = previous.unwrap();
+            assert_eq!(&previous, if manual { &empty } else { &added });
+            assert!(project_dir.try_lock().is_err());
+            assert!(layer_dir.try_lock().is_err());
+            assert_eq!(sources.next().unwrap().1.unwrap(), "");
+            assert_eq!(sources.next().unwrap().1.unwrap(), "added");
+            Ok(previous)
+        })
+        .unwrap();
 
-    removal.publish(1, b"", &empty, || Ok(())).unwrap();
-    let error = added
-        .write_or_require_locked(root.path(), Some(&previous))
-        .unwrap_err();
+    if manual {
+        // Another fetch repairs the stale lock before the approved removal
+        // restores exactly the lock bytes seen by the first fetch.
+        added.write(root.path(), Some(&empty)).unwrap();
+    }
+    EditSnapshot::read(&paths)
+        .unwrap()
+        .publish(1, b"", &empty, || Ok(()))
+        .unwrap();
+    let error = snapshot.publish(&added, Some(&previous)).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     empty.require_locked(root.path()).unwrap();
+}
+
+fn initial_fetch<'a>(project: &'a Path, paths: &'a [PathBuf], expected: &str) -> FetchSnapshot<'a> {
+    let (text, snapshot) =
+        Lock::<u8>::load_with_config_sources(project, paths, |prior, sources| {
+            assert_eq!(prior.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+            Ok(sources.next().unwrap().1.unwrap())
+        })
+        .unwrap();
+    assert_eq!(text, expected);
+    snapshot
+}
+
+#[test_case(|_, file| fs::write(file, "changed").unwrap(), "stale"; "in place change")]
+#[test_case(|_, file| {
+    fs::rename(file, file.with_file_name("old")).unwrap();
+    fs::write(file, "config").unwrap();
+}, "stale"; "same bytes on new inode")]
+#[test_case(|alias, file| {
+    let other = file.with_file_name("other");
+    fs::hard_link(file, &other).unwrap();
+    fs::remove_file(alias).unwrap();
+    symlink(other, alias).unwrap();
+}, "stale"; "retargeted link to same inode")]
+#[test_case(|_, file| fs::write(file.with_file_name(".rusty-smithy-edit-marker"), "").unwrap(),
+    "plugin recover-edit"; "pending edit on target directory")]
+fn fetch_rechecks_named_layers_before_creating_a_lock(change: fn(&Path, &Path), expected: &str) {
+    let project = tempdir().unwrap();
+    let layer = tempdir().unwrap();
+    let file = layer.path().join("config");
+    let paths = [project.path().join("alias")];
+    fs::write(&file, "config").unwrap();
+    symlink(&file, &paths[0]).unwrap();
+    let snapshot = initial_fetch(project.path(), &paths, "config");
+
+    change(&paths[0], &file);
+    let error = snapshot.publish(&lock(1), None).unwrap_err();
+    assert!(error.to_string().contains(expected), "{error}");
+    assert!(!project.path().join(NAME).exists());
+}
+
+#[test_case(false; "missing lock")]
+#[test_case(true; "identical concurrent writer")]
+fn fetch_publishes_without_reopening_a_stream(concurrent: bool) {
+    let root = tempdir().unwrap();
+    let paths = [root.path().join("stream")];
+    symlink("/dev/null", &paths[0]).unwrap();
+    let snapshot = initial_fetch(root.path(), &paths, "");
+    fs::remove_file(&paths[0]).unwrap();
+    if concurrent {
+        lock(1).write(root.path(), None).unwrap();
+    }
+    snapshot.publish(&lock(1), None).unwrap();
+    lock(1).require_locked(root.path()).unwrap();
 }
 
 #[test]
@@ -144,13 +210,13 @@ fn config_read_keeps_the_resolved_target_when_a_symlink_changes() {
     fs::write(pending.path().join(".rusty-smithy-edit-marker"), "").unwrap();
     let paths = [root.path().join("alias")];
     symlink(&clean_config, &paths[0]).unwrap();
-    let sources = ConfigSources::resolve(&paths);
+    let mut sources = ConfigSources::resolve(&paths);
 
     fs::remove_file(&paths[0]).unwrap();
     symlink(&pending_config, &paths[0]).unwrap();
 
     sources
-        .with_sources(|_, sources| {
+        .with_sources(None, |_, sources| {
             assert_eq!(sources.next().unwrap().1.unwrap(), "committed");
             Ok(())
         })
@@ -163,7 +229,6 @@ fn config_read_keeps_the_resolved_target_when_a_symlink_changes() {
 fn config_read_accepts_an_anonymous_pipe() {
     use std::io::{Write, pipe};
     use std::os::fd::AsRawFd;
-    use std::path::PathBuf;
 
     let (reader, mut writer) = pipe().unwrap();
     writer.write_all(b"config").unwrap();
@@ -185,12 +250,14 @@ fn config_read_rejects_a_retargeted_stream() {
     let (reader, writer) = std::io::pipe().unwrap();
     drop(writer);
     symlink(format!("/proc/self/fd/{}", reader.as_raw_fd()), &paths[0]).unwrap();
-    let sources = ConfigSources::resolve(&paths);
+    let mut sources = ConfigSources::resolve(&paths);
 
     fs::remove_file(&paths[0]).unwrap();
     symlink("/dev/null", &paths[0]).unwrap();
     let error = sources
-        .with_sources(|_, sources| Ok(sources.next().unwrap().1.unwrap_err()))
+        .with_sources(None, |_, sources| {
+            Ok(sources.next().unwrap().1.unwrap_err())
+        })
         .unwrap();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 }
@@ -199,7 +266,6 @@ fn config_read_rejects_a_retargeted_stream() {
 #[test_case(true; "linked regular file")]
 fn config_read_requires_a_canonical_target_if_links_remain(keep_link: bool) {
     use std::os::fd::AsRawFd;
-    use std::path::PathBuf;
 
     let root = tempdir().unwrap();
     let config = root.path().join("config");
@@ -262,7 +328,7 @@ fn config_read_locks_a_symlinked_parent_below_a_search_only_ancestor() {
     let paths = [alias.join("config")];
     let original = root.path().metadata().unwrap().permissions();
     fs::set_permissions(root.path(), Permissions::from_mode(0o100)).unwrap();
-    let result = ConfigSources::resolve(&paths).with_sources(|_, sources| {
+    let result = ConfigSources::resolve(&paths).with_sources(None, |_, sources| {
         assert!(dir.try_lock().is_err());
         Ok(sources.next().unwrap().1)
     });
