@@ -201,8 +201,9 @@ impl BuildInput {
             classpath.as_os_str()
         } else {
             let jars = rusty_smithy_build_jvm::resolve_maven(classpath, requests)?;
-            resolved = std::env::join_paths(std::env::split_paths(classpath).chain(jars.iter().cloned()))
-                .map_err(|e| e.to_string())?;
+            resolved =
+                std::env::join_paths(std::env::split_paths(classpath).chain(jars.iter().cloned()))
+                    .map_err(|e| e.to_string())?;
             build.add_imports(jars);
             resolved.as_os_str()
         };
@@ -215,14 +216,23 @@ impl BuildInput {
     }
 }
 
-fn run(action: Action, logging: JavaLogging, cache_dir: Option<&Path>) -> Result<Vec<String>, String> {
+fn run(
+    action: Action,
+    logging: JavaLogging,
+    cache_dir: Option<&Path>,
+) -> Result<Vec<String>, String> {
     match action {
         Action::Plugin(discovery) => {
             discovery.run(cache_dir)?;
             Ok(Vec::new())
         }
         #[cfg(target_os = "linux")]
-        Action::Fetch { config, locked, update, offline } => {
+        Action::Fetch {
+            config,
+            locked,
+            update,
+            offline,
+        } => {
             consumer::fetch(&config, cache_dir, locked, update, offline)?;
             Ok(Vec::new())
         }
@@ -234,28 +244,40 @@ fn run(action: Action, logging: JavaLogging, cache_dir: Option<&Path>) -> Result
         Action::Validate(inputs) => {
             let (config, requests) = inputs.load()?;
             if !requests.maven.dependencies.is_empty() {
-                return Err(format!("validation cannot resolve Maven; {MAVEN_PERMISSION}"));
+                return Err(
+                    "validation cannot resolve Maven dependencies; use local model imports".into(),
+                );
             }
             #[cfg(target_os = "linux")]
             let mut config = config;
             #[cfg(target_os = "linux")]
-            let _imports = consumer::validation_imports(&inputs.config, cache_dir, &requests.github, &mut config)?;
+            let _imports = consumer::validation_imports(
+                &inputs.config,
+                cache_dir,
+                &requests.github,
+                &mut config,
+            )?;
             #[cfg(not(target_os = "linux"))]
             if !requests.github.dependencies.is_empty() {
                 return Err("GitHub release dependencies require Linux".into());
             }
-            SmithyBuild::new(config).validate().map(|(_, warnings)| warnings)
+            SmithyBuild::new(config)
+                .validate()
+                .map(|(_, warnings)| warnings)
         }
         Action::Build { input, policy } => {
             let (config, requests) = input.load(policy.offline)?;
             #[cfg(target_os = "linux")]
             let mut config = config;
             #[cfg(target_os = "linux")]
-            let releases = consumer::build_releases(&input, &config, &requests, logging, cache_dir, &policy)?;
+            let releases =
+                consumer::build_releases(&input, &config, &requests, logging, cache_dir, &policy)?;
             #[cfg(target_os = "linux")]
-            let mut imports = releases.as_ref()
+            let mut imports = releases
+                .as_ref()
                 .map(|releases| releases.imports(&mut config, false))
-                .transpose()?;
+                .transpose()?
+                .flatten();
             #[cfg(not(target_os = "linux"))]
             if !requests.github.dependencies.is_empty() {
                 return Err("GitHub release dependencies require Linux".into());
@@ -269,12 +291,14 @@ fn run(action: Action, logging: JavaLogging, cache_dir: Option<&Path>) -> Result
             }
             #[cfg(target_os = "linux")]
             if let Some(releases) = &releases {
-                releases.recheck(&requests.github)?;
+                releases.recheck(&requests.github, &input.inputs.config.access)?;
             }
             input.register_java(&mut build, &requests.maven, logging)?;
             #[cfg(target_os = "linux")]
-            if input.classpath.is_some() && let Some(releases) = &releases {
-                releases.recheck(&requests.github)?;
+            if input.classpath.is_some()
+                && let Some(releases) = &releases
+            {
+                releases.recheck(&requests.github, &input.inputs.config.access)?;
             }
             let result = build.build()?;
             #[cfg(target_os = "linux")]
@@ -298,9 +322,11 @@ fn main() -> ExitCode {
         Action::Fetch { config, .. } => Some(&config.diagnostics),
         #[cfg(target_os = "linux")]
         Action::Plan(input) => Some(&input.inputs.config.diagnostics),
-        Action::Validate(inputs) | Action::Build { input: BuildInput { inputs, .. }, .. } => {
-            Some(&inputs.config.diagnostics)
-        }
+        Action::Validate(inputs)
+        | Action::Build {
+            input: BuildInput { inputs, .. },
+            ..
+        } => Some(&inputs.config.diagnostics),
     };
     // Argument indices are local to each command; subcommand flags are later.
     let logging = diagnostics

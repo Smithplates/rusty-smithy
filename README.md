@@ -292,8 +292,7 @@ relative to the invocation directory. Repeat `--config` to merge files.
 
 Group dependencies and repositories under their provider in `smithy-build.json`.
 `maven` follows Java Smithy. `github` is a Rust extension for declaring exact
-release tags and selecting trusted catalogs. This example is for configuration
-inspection; the CLI cannot resolve GitHub releases yet.
+release tags and selecting trusted catalogs.
 
 ```json
 {
@@ -342,11 +341,92 @@ for separate fields and `is_github_repository(repository)` for a catalog.
 `BuildConfig::load_with_requests` returns the merged config and both requests
 without contacting either provider. Embedders must handle every dependency
 and obtain explicit authorization before downloading or running code.
-`BuildConfig::load`, `load_many`, `load_with_resolver`, `validate` and `build`
-reject GitHub dependencies before Maven resolution or JVM startup.
-For Maven-only builds, `build --resolve-maven --classpath ...` opts into
+`BuildConfig::load`, `load_many` and `load_with_resolver` cannot resolve GitHub
+dependencies. On the CLI, `build --resolve-maven --classpath ...` opts into
 [Maven resolution and executable providers](crates/rusty-smithy-build-jvm).
 This permission covers Maven only.
+
+### Build with a reviewed GitHub release (Linux)
+
+Replace the example repository, tag and provider ID below with those for a
+reviewed release. The provider ID comes from the release manifest and can differ
+from the repository name. Replace one `run::` command with one configuration
+entry per artifact you want generated.
+
+```json
+{
+  "version": "1.0",
+  "sources": ["model"],
+  "github": { "dependencies": ["team/generator:rust-v0.1.0"] },
+  "plugins": {
+    "report::client": { "service": "example#Api" },
+    "report::admin": { "service": "example#Admin" }
+  }
+}
+```
+
+Use `--trust-registry default` to trust the implicit catalog. For an explicit
+registry, use `--trust-registry team=team/catalog@db`. Repeat this option for
+each configured registry. The ID, repository and ref must match; take those
+values from a source you trust. The checkout's registry settings and lockfile
+cannot establish trust. The user cache defaults to `$XDG_CACHE_HOME/rusty-smithy`
+or `$HOME/.cache/rusty-smithy`. A trusted `--cache-dir DIR` overrides both.
+Keep the cache outside the checkout.
+
+```sh
+rusty-smithy fetch --trust-registry default
+rusty-smithy validate --trust-registry default
+rusty-smithy plan --trust-registry default
+rusty-smithy build --trust-registry default --locked --offline --approve-plan "$APPROVED_PLAN"
+```
+
+1. `fetch` checks registry and release evidence, caches the original manifest,
+   models, and target binaries, and creates `rusty-smithy.lock` beside the
+   first config. It runs no provider code. Review and commit the lock.
+   Repeating `fetch` checks the existing lock; `--locked` requires one.
+   Use `fetch --update` to change pins after reviewing dependency or catalog
+   changes. `fetch --offline` uses verified private cache entries only.
+2. `validate` always works offline. It assembles sources, local imports and
+   cached GitHub model imports without opening cached executables or starting
+   providers. Model JARs use `META-INF/smithy/manifest` and never enter the
+   Java classpath. Missing assets report the cache miss; populate the cache
+   with `fetch` first.
+3. `plan` checks the locked cache offline, shows provenance and executable
+   hashes on stderr, and prints a SHA-256 digest on stdout. Review the
+   effective configuration and selected providers before supplying that
+   digest as `APPROVED_PLAN`. Use the same `--config`, source paths, projection
+   and artifact filters, output override, and JVM options for plan and build.
+   The digest changes with effective settings, environment expansion and
+   release pins. It grants consent for the invocation, without pinning edits
+   to model files, templates, local commands or JVM libraries.
+4. `build` requires the matching digest and locked evidence for GitHub
+   dependencies. It verifies every selected release before starting providers.
+   Online builds refresh registry policy and can fill missing pinned payloads.
+   Offline builds see only withdrawals known to the local cache. A cold cache
+   can hydrate a lock from the current catalog commit; if that ref moved,
+   restore the original trusted cache or explicitly update and reapprove.
+
+In CI, set `APPROVED_PLAN` in protected configuration from a separately
+reviewed `plan` run. Never compute it from the checkout being approved. Keep
+passing `--approve-plan` on every invocation, even if the checkout removes
+all GitHub dependencies. Build from the same checkout-relative layout and
+target; paths in opaque settings are hashed as expanded strings. For an
+empty GitHub dependency set, `fetch` can write an empty lock before a
+`--locked` build.
+
+Publisher-only development releases require an explicit
+`--allow-unregistered owner/repo:tag` per coordinate, in addition to the
+execution plan for builds. Use online `fetch` first to record publisher
+evidence. Registry errors, renamed or withdrawn publishers, and listed
+publishers without a review of the exact tag cannot use this opt-in.
+
+Mixed builds still require `--resolve-maven --classpath ...` for Maven.
+Java discovery runs provider constructors and can only report a conflicting
+Java provider name after discovery. The GitHub lock does not pin Maven JAR
+contents. Maven resolution is unavailable for `validate` or `build --offline`;
+use local model imports and, for builds, an explicit trusted local classpath.
+`run::` and Java providers retain their existing permissions. `--offline`
+governs dependency resolution; it does not restrict what plugins can do.
 
 ### Browse GitHub plugins
 

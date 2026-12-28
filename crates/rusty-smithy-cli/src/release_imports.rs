@@ -108,6 +108,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use rusty_smithy_build_github::{AssetEvidence, Metadata};
+    use rusty_smithy_dependency_cache::Digest;
     use serde_json::json;
     use sha2::{Digest as _, Sha256};
 
@@ -125,7 +126,7 @@ mod tests {
             asset_id,
             url: format!("https://api.github.com/repos/{repository}/releases/assets/{asset_id}"),
             size: bytes.len() as u64,
-            sha256: format!("{:x}", Sha256::digest(bytes)),
+            sha256: Digest(Sha256::digest(bytes).into()).to_string(),
         };
         let model = evidence(model, id + 2, MODEL);
         let executable = evidence("fixture-provider", id + 3, EXE);

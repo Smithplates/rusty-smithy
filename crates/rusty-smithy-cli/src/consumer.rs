@@ -8,7 +8,7 @@ use rusty_smithy_build_github::Transport;
 use rusty_smithy_build_jvm::JavaLogging;
 
 use crate::release_imports::{self, ReleaseImports};
-use crate::release_lock::{ReleaseLock, ReleaseStore, empty_lock, load_lock};
+use crate::release_lock::{ReleaseLock, ReleaseStore, ResolutionMode, empty_lock, load_lock};
 use crate::{BuildInput, BuildPolicy, ConfigInput, HOST, approval, github};
 
 #[derive(Args)]
@@ -27,9 +27,12 @@ impl GitHubAccess {
             self.trust_registry.iter().any(|choice| {
                 choice.split_once('=').is_some_and(|(approved_id, source)| {
                     approved_id == id
-                        && source.split_once('@').is_some_and(|(approved_repo, approved_ref)| {
-                            approved_repo.eq_ignore_ascii_case(repository) && approved_ref == git_ref
-                        })
+                        && source
+                            .split_once('@')
+                            .is_some_and(|(approved_repo, approved_ref)| {
+                                approved_repo.eq_ignore_ascii_case(repository)
+                                    && approved_ref == git_ref
+                            })
                 })
             })
         };
@@ -60,7 +63,10 @@ fn project_directory(input: &ConfigInput) -> Result<PathBuf, String> {
 
 fn require_lock(project: &Path) -> Result<ReleaseLock, String> {
     load_lock(project)?.ok_or_else(|| {
-        format!("missing {}: run rusty-smithy fetch first", project.join("rusty-smithy.lock").display())
+        format!(
+            "missing {}: run rusty-smithy fetch first",
+            project.join("rusty-smithy.lock").display()
+        )
     })
 }
 
@@ -77,10 +83,15 @@ fn store(
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     for file in &input.config {
         let config = std::path::absolute(file).map_err(|e| e.to_string())?;
-        let parent = config.parent().ok_or("cannot locate the build configuration directory")?
-            .canonicalize().map_err(|e| format!("{}: {e}", file.display()))?;
+        let parent = config
+            .parent()
+            .ok_or("cannot locate the build configuration directory")?
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", file.display()))?;
         if cache.starts_with(&parent) || (parent.starts_with(&cwd) && cache.starts_with(&cwd)) {
-            return Err("cache directory must be outside the project; pass a trusted --cache-dir".into());
+            return Err(
+                "cache directory must be outside the project; pass a trusted --cache-dir".into(),
+            );
         }
     }
     ReleaseStore::new(&cache)
@@ -92,11 +103,17 @@ fn verify(
     config: &GitHubConfig,
     previous: Option<&ReleaseLock>,
     offline: bool,
-    models_only: bool,
+    mode: ResolutionMode,
 ) -> Result<ReleaseLock, String> {
     let api = (!offline).then(github::transport).transpose()?;
     let transport = api.as_ref().map(|api| -> &dyn Transport { api });
-    store.resolve(config, transport, previous, models_only, &input.access.allow_unregistered)
+    store.resolve(
+        config,
+        transport,
+        previous,
+        mode,
+        &input.access.allow_unregistered,
+    )
 }
 
 pub(crate) fn fetch(
@@ -108,14 +125,23 @@ pub(crate) fn fetch(
 ) -> Result<(), String> {
     let (_, requests) = BuildConfig::load_with_requests(&input.config)?;
     let project = project_directory(input)?;
-    let previous = if locked { Some(require_lock(&project)?) } else { load_lock(&project)? };
+    let previous = if locked {
+        Some(require_lock(&project)?)
+    } else {
+        load_lock(&project)?
+    };
     let replay = if update { None } else { previous.as_ref() };
     let next = if requests.github.dependencies.is_empty() {
         empty_lock()
     } else {
         let store = store(input, &requests.github, cache_dir)?;
-        let next = verify(&store, input, &requests.github, replay, offline, false)?;
-        store.check_current(&requests.github, &next)?;
+        let mode = if offline {
+            ResolutionMode::PreferCached
+        } else {
+            ResolutionMode::RefreshPublisher
+        };
+        let next = verify(&store, input, &requests.github, replay, offline, mode)?;
+        store.check_current(&requests.github, &next, &input.access.allow_unregistered)?;
         next
     };
     let result = if replay.is_some() {
@@ -133,16 +159,29 @@ pub(crate) struct Releases {
 }
 
 impl Releases {
-    pub(crate) fn recheck(&self, config: &GitHubConfig) -> Result<(), String> {
-        self.lock.require_locked(&self.project).map_err(|e| format!("rusty-smithy.lock: {e}"))?;
+    pub(crate) fn recheck(
+        &self,
+        config: &GitHubConfig,
+        access: &GitHubAccess,
+    ) -> Result<(), String> {
+        self.lock
+            .require_locked(&self.project)
+            .map_err(|e| format!("rusty-smithy.lock: {e}"))?;
         if let Some(store) = &self.store {
-            store.check_current(config, &self.lock)?;
+            store.check_current(config, &self.lock, &access.allow_unregistered)?;
         }
         Ok(())
     }
 
-    pub(crate) fn imports(&self, config: &mut BuildConfig, models_only: bool) -> Result<Option<ReleaseImports>, String> {
-        self.store.as_ref().map(|store| release_imports::imports(config, &store.cache, &self.lock, models_only)).transpose()
+    pub(crate) fn imports(
+        &self,
+        config: &mut BuildConfig,
+        models_only: bool,
+    ) -> Result<Option<ReleaseImports>, String> {
+        self.store
+            .as_ref()
+            .map(|store| release_imports::imports(config, &store.cache, &self.lock, models_only))
+            .transpose()
     }
 }
 
@@ -158,10 +197,21 @@ pub(crate) fn validation_imports(
     let project = project_directory(input)?;
     let previous = require_lock(&project)?;
     let store = store(input, requests, cache_dir)?;
-    let lock = verify(&store, input, requests, Some(&previous), true, true)?;
-    let releases = Releases { project, lock, store: Some(store) };
+    let lock = verify(
+        &store,
+        input,
+        requests,
+        Some(&previous),
+        true,
+        ResolutionMode::ModelsOnly,
+    )?;
+    let releases = Releases {
+        project,
+        lock,
+        store: Some(store),
+    };
     let imports = releases.imports(config, true)?;
-    releases.recheck(requests)?;
+    releases.recheck(requests, &input.access)?;
     Ok(imports)
 }
 
@@ -169,35 +219,57 @@ fn describe(lock: &ReleaseLock) {
     for (coordinate, entry) in &lock.packages {
         let pin = &entry.pin;
         if let Some(review) = &entry.review {
-            eprintln!("{coordinate}: reviewed by {}@{} ({})",
-                review.source.repository, review.source.git_ref, review.source.commit);
+            eprintln!(
+                "{coordinate}: reviewed by {}@{} ({})",
+                review.source.repository, review.source.git_ref, review.source.commit
+            );
         } else {
             eprintln!("{coordinate}: explicitly allowed unregistered release");
         }
         for plugin in pin.manifest.plugins.as_deref().unwrap_or_default() {
             if let Some(asset) = plugin.targets.get(HOST) {
-                eprintln!("  {} ({HOST}): {} sha256 {}", plugin.name, asset.asset, asset.sha256);
+                eprintln!(
+                    "  {} ({HOST}): {} sha256 {}",
+                    plugin.name, asset.asset, asset.sha256
+                );
             }
         }
     }
 }
 
-pub(crate) fn plan(input: &BuildInput, logging: JavaLogging, cache_dir: Option<&Path>) -> Result<(), String> {
+pub(crate) fn plan(
+    input: &BuildInput,
+    logging: JavaLogging,
+    cache_dir: Option<&Path>,
+) -> Result<(), String> {
     let (config, requests) = input.load(false)?;
     let config_input = &input.inputs.config;
     let project = project_directory(config_input)?;
     let lock = if requests.github.dependencies.is_empty() {
         let empty = empty_lock();
         if load_lock(&project)?.is_some() {
-            empty.require_locked(&project).map_err(|e| format!("rusty-smithy.lock: {e}; run fetch --update"))?;
+            empty
+                .require_locked(&project)
+                .map_err(|e| format!("rusty-smithy.lock: {e}; run fetch --update"))?;
         }
         empty
     } else {
         let previous = require_lock(&project)?;
         let store = store(config_input, &requests.github, cache_dir)?;
-        let lock = verify(&store, config_input, &requests.github, Some(&previous), true, false)?;
-        let releases = Releases { project, lock, store: Some(store) };
-        releases.recheck(&requests.github)?;
+        let lock = verify(
+            &store,
+            config_input,
+            &requests.github,
+            Some(&previous),
+            true,
+            ResolutionMode::PreferCached,
+        )?;
+        let releases = Releases {
+            project,
+            lock,
+            store: Some(store),
+        };
+        releases.recheck(&requests.github, &config_input.access)?;
         releases.lock
     };
     let digest = approval::digest(input, &config, &requests, &lock, logging)?;
@@ -217,11 +289,14 @@ pub(crate) fn build_releases(
     if github.dependencies.is_empty() && policy.approve_plan.is_none() && !policy.locked {
         return Ok(None);
     }
-    let approve = if github.dependencies.is_empty() {
-        policy.approve_plan
-    } else {
-        Some(policy.approve_plan.ok_or("GitHub dependencies require --approve-plan SHA256; run rusty-smithy plan")?)
-    };
+    let approve =
+        if github.dependencies.is_empty() {
+            policy.approve_plan
+        } else {
+            Some(policy.approve_plan.ok_or(
+                "GitHub dependencies require --approve-plan SHA256; run rusty-smithy plan",
+            )?)
+        };
     let config_input = &input.inputs.config;
     let project = project_directory(config_input)?;
     let previous = if policy.locked || !github.dependencies.is_empty() {
@@ -232,7 +307,11 @@ pub(crate) fn build_releases(
     let empty = empty_lock();
     // Preflight the approval before network access. Only use the lock to run a
     // build after its evidence has been independently rederived below.
-    let candidate = if github.dependencies.is_empty() { &empty } else { previous.as_ref().ok_or("missing GitHub lock")? };
+    let candidate = if github.dependencies.is_empty() {
+        &empty
+    } else {
+        previous.as_ref().ok_or("missing GitHub lock")?
+    };
     if let Some(expected) = approve
         && expected != approval::digest(input, config, requests, candidate, logging)?
     {
@@ -245,12 +324,26 @@ pub(crate) fn build_releases(
         if empty != previous {
             return Err("GitHub dependency selection changed; run fetch --update".into());
         }
-        return Ok(Some(Releases { project, lock: empty, store: None }));
+        return Ok(Some(Releases {
+            project,
+            lock: empty,
+            store: None,
+        }));
     }
     let store = store(config_input, github, cache_dir)?;
-    let lock = verify(&store, config_input, github, previous.as_ref(), policy.offline, false)?;
-    let releases = Releases { project, lock, store: Some(store) };
-    releases.recheck(github)?;
+    let lock = verify(
+        &store,
+        config_input,
+        github,
+        previous.as_ref(),
+        policy.offline,
+        ResolutionMode::PreferCached,
+    )?;
+    let releases = Releases {
+        project,
+        lock,
+        store: Some(store),
+    };
     describe(&releases.lock);
     Ok(Some(releases))
 }

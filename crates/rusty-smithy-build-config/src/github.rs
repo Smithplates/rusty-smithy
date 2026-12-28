@@ -30,7 +30,7 @@ pub struct GitHubConfig {
 /// assert_eq!(dependency.tag, "rust-v1.2.3");
 /// # Ok::<(), &'static str>(())
 /// ```
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct GitHubDependency {
     /// GitHub `owner/repo`.
     pub repository: String,

@@ -18,6 +18,7 @@ struct Plan<'a> {
     target: &'static str,
     config_files: Vec<PathBuf>,
     config: BuildConfig,
+    dependencies: Vec<(String, &'a str)>,
     registries: Option<Vec<(&'a str, String, &'a str)>>,
     releases: &'a ReleaseLock,
     projection: Option<&'a str>,
@@ -36,7 +37,9 @@ struct Java<'a> {
 
 fn plan_path(root: &Path, path: &Path) -> Result<PathBuf, String> {
     let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-    Ok(path.strip_prefix(root).map_or_else(|_| path.clone(), Path::to_owned))
+    Ok(path
+        .strip_prefix(root)
+        .map_or_else(|_| path.clone(), Path::to_owned))
 }
 
 fn normalize_paths(config: &BuildConfig, root: &Path) -> Result<BuildConfig, String> {
@@ -49,7 +52,10 @@ fn normalize_paths(config: &BuildConfig, root: &Path) -> Result<BuildConfig, Str
     for path in paths {
         *path = plan_path(root, path)?;
     }
-    let output = config.output_directory.as_deref().unwrap_or(Path::new("build/smithy"));
+    let output = config
+        .output_directory
+        .as_deref()
+        .unwrap_or(Path::new("build/smithy"));
     config.output_directory = Some(plan_path(root, output)?);
     Ok(config)
 }
@@ -64,9 +70,22 @@ fn java_plan<'a>(
         return Ok(None);
     };
     let classpath = env::split_paths(classpath)
-        .map(|path| plan_path(root, if path.as_os_str().is_empty() { Path::new(".") } else { &path }))
+        .map(|path| {
+            plan_path(
+                root,
+                if path.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    &path
+                },
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
-    let bridge_classes = input.bridge_classes.as_deref().map(|path| plan_path(root, path)).transpose()?;
+    let bridge_classes = input
+        .bridge_classes
+        .as_deref()
+        .map(|path| plan_path(root, path))
+        .transpose()?;
     let logging = match logging {
         JavaLogging::JvmDefault => ("jvm-default", None),
         JavaLogging::SmithyDefault => ("smithy-default", None),
@@ -96,10 +115,30 @@ pub(crate) fn digest(
     logging: JavaLogging,
 ) -> Result<Digest, String> {
     let root = env::current_dir().map_err(|e| e.to_string())?;
-    let config_files = input.inputs.config.config.iter().map(|path| plan_path(&root, path))
+    let config_files = input
+        .inputs
+        .config
+        .config
+        .iter()
+        .map(|path| plan_path(&root, path))
         .collect::<Result<Vec<_>, _>>()?;
+    let dependencies = requests
+        .github
+        .dependencies
+        .iter()
+        .map(|d| (d.repository.to_ascii_lowercase(), d.tag.as_str()))
+        .collect();
     let registries = requests.github.repositories.as_ref().map(|registries| {
-        registries.iter().map(|r| (r.id.as_str(), r.repository.to_ascii_lowercase(), r.git_ref.as_str())).collect()
+        registries
+            .iter()
+            .map(|r| {
+                (
+                    r.id.as_str(),
+                    r.repository.to_ascii_lowercase(),
+                    r.git_ref.as_str(),
+                )
+            })
+            .collect()
     });
     let plan = Plan {
         schema: "rusty-smithy-execution-plan-v1",
@@ -107,6 +146,7 @@ pub(crate) fn digest(
         target: HOST,
         config_files,
         config: normalize_paths(config, &root)?,
+        dependencies,
         registries,
         releases,
         projection: input.projection.as_deref(),

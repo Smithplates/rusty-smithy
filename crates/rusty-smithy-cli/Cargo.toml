@@ -23,8 +23,10 @@ rusty-smithy-dependency-cache = { path = "../rusty-smithy-dependency-cache" }
 sha2 = "0.11"
 
 [dev-dependencies]
+sha1 = "0.11"
 test-case.workspace = true
 tempfile = "3"
+zip = { version = "9", default-features = false }
 
 [lints]
 workspace = true

@@ -909,13 +909,17 @@ dependencies = [
  "mimalloc",
  "rusty-smithy-build",
  "rusty-smithy-build-config",
+ "rusty-smithy-build-executable",
  "rusty-smithy-build-github",
  "rusty-smithy-build-jvm",
+ "rusty-smithy-dependency-cache",
  "serde",
  "serde_json",
  "sha1",
+ "sha2",
  "tempfile",
  "test-case",
+ "zip",
 ]
 
 [[package]]
