@@ -62,7 +62,7 @@ class Registered:
             f"  smithplates ({HOST}): {target['asset']} sha256 {self.executable}\n"
         ).encode()
 
-    def prepare(self, build, config, alias, cwd):
+    def prepare(self, build, config, alias, cwd, *, runner=None):
         """Approve only the matching local test release, before timing generation."""
         github = {"dependencies": [COORDINATE], "repositories": [REGISTRY]}
         build.write_text(json.dumps(dict(config, github=github)))
@@ -72,8 +72,11 @@ class Registered:
         select = ["--projection", "public", "--plugin", alias]
 
         def run(action, *flags):
+            command = [*cli, action, *policy, *flags]
+            if runner is not None:
+                return runner(action, command)
             result = subprocess.run(
-                [*cli, action, *policy, *flags],
+                command,
                 env={"PATH": ""},
                 cwd=cwd,
                 capture_output=True,

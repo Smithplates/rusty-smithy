@@ -110,6 +110,7 @@ python3 benchmark/native_image.py --graal-home "$graal_home" --smithplates
 ### Use native Smithplates from Rust
 
 For the Rust generator, see the [in-process adapter and paired stdin benchmark](../crates/rusty-smithy-smithplates).
+For the installed Linux CLI, see [registered Smithplates measurements](REGISTERED.md).
 The following instructions measure the older Scala provider compiled with GraalVM.
 
 Build the [stdin adapter](SmithplatesRun.java) after preparing the JARs. This

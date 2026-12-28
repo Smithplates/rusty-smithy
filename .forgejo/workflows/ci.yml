@@ -69,6 +69,16 @@ jobs:
           else
             bash scripts/package-linux-cli.sh
           fi
+      - name: Check registered Smithplates parity and cache behavior
+        run: |
+          if ! /usr/bin/python3 -m venv target/registered-ci; then
+            apt-get update
+            apt-get install -y --no-install-recommends python3-venv
+            /usr/bin/python3 -m venv target/registered-ci
+          fi
+          target/registered-ci/bin/python -m pip install 'jsonschema==4.26.0'
+          PYTHON="$PWD/target/registered-ci/bin/python" \
+            PATH="$CARGO_HOME/bin:/usr/bin:/bin" bash benchmark/smoke-smithplates-registered.sh
       - name: Validate tag and publish Forgejo release
         if: forgejo.event_name == 'push' && startsWith(forgejo.ref, 'refs/tags/')
         env:
