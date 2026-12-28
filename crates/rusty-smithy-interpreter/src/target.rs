@@ -548,16 +548,17 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         diagnostics: &mut Vec<Diagnostic>,
     ) -> (String, bool, Aggregate<'a>) {
         let mut aggregate = Aggregate::default();
+        let mut reject = |kind, span: &Range<usize>| {
+            *failure = Some(MemberTargetFailure::Rejected);
+            diagnostics.push(Diagnostic {
+                kind,
+                primary: SourceRange::new(file.source, span),
+                related: None,
+            });
+            (String::new(), true, Aggregate::default())
+        };
         let (first, second, span) = match target {
-            Target::Elided(span) => {
-                *failure = Some(MemberTargetFailure::Rejected);
-                diagnostics.push(Diagnostic {
-                    kind: DiagnosticKind::NestedElision,
-                    primary: SourceRange::new(file.source, span),
-                    related: None,
-                });
-                return (String::new(), true, aggregate);
-            }
+            Target::Elided(span) => return reject(DiagnosticKind::NestedElision, span),
             Target::EnumValue(_) => return (UNIT.into(), false, aggregate),
             Target::Absolute(text) | Target::Relative(text) => {
                 return match file.resolve_member_target(
@@ -576,13 +577,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 };
             }
             Target::List { span, .. } | Target::Map { span, .. } if depth >= MAX_INLINE_DEPTH => {
-                *failure = Some(MemberTargetFailure::Rejected);
-                diagnostics.push(Diagnostic {
-                    kind: DiagnosticKind::InlineDepthExceeded,
-                    primary: SourceRange::new(file.source, span),
-                    related: None,
-                });
-                return (String::new(), true, aggregate);
+                return reject(DiagnosticKind::InlineDepthExceeded, span);
             }
             Target::List { member, span } => (("member", member), None, span),
             Target::Map { key, value, span } => (("key", key), Some(("value", value)), span),
@@ -599,12 +594,13 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 target: id,
             });
         }
+        let value = members.get(1).map(|member| member.target.as_str());
+        let id = inline_collection_id(file.state.namespace, &members[0].target, value);
         let shape = if second.is_some() {
             ResolvedShape::Map(members)
         } else {
             ResolvedShape::List(members)
         };
-        let id = synthetic_id(file.state.namespace, &shape);
         if complete {
             if self.origins.contains_key(&id) {
                 if second.is_some() {
@@ -680,13 +676,16 @@ fn member_target_contribution<'s, 'p: 's>(
     }
 }
 
-// Escape punctuation and the escape character itself. `_t` only starts a
-// target, so ordered tuples of absolute IDs have an unambiguous encoding.
-fn synthetic_id(namespace: &str, shape: &ResolvedShape) -> String {
-    let mut id = format!("{namespace}#_Synthetic{}", shape.keyword());
-    for member in shape.members() {
+/// Predict the ID assembly reserves for `[first]` or `{first: value}` given
+/// absolute targets. The generated spelling can change between releases.
+#[must_use]
+pub fn inline_collection_id(namespace: &str, first: &str, value: Option<&str>) -> String {
+    let kind = if value.is_some() { "map" } else { "list" };
+    let mut id = format!("{namespace}#_Synthetic{kind}");
+    // Escape punctuation and the escape character so `_t` only starts a target.
+    for target in std::iter::once(first).chain(value) {
         id.push_str("_t");
-        for ch in member.target.chars() {
+        for ch in target.chars() {
             match ch {
                 '_' => id.push_str("__"),
                 '.' => id.push_str("_d"),

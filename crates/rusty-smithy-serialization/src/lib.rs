@@ -1,4 +1,4 @@
-//! Transform assembled Smithy 2.0 models into JSON ASTs and canonical IDL.
+//! Transform assembled Smithy models into JSON ASTs and canonical IDL.
 //! Source comments, imports and positions belong to the parser, not the model.
 
 mod idl;
@@ -12,11 +12,12 @@ use rusty_smithy_interpreter::{
     ResolvedShape, prelude,
 };
 
-pub use idl::to_idl;
+pub use idl::{to_idl, to_idl_with_version};
 pub use json::{
     ModelSnapshot, from_json_ast, from_json_reader, from_projected_json_ast, json_ast_to_idl,
     parse_json_value, to_json_ast, to_json_writer, to_projected_json_ast,
 };
+pub use rusty_smithy_ast::Version;
 
 // Java ShapeId.compareTo folds ASCII case, then breaks ties by spelling.
 fn compare_ids(left: &str, right: &str) -> std::cmp::Ordering {

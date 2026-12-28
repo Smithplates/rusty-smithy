@@ -36,9 +36,11 @@ pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, Sourc
 pub use entity::{EntityRef, ResolvedResource, ResolvedService};
 pub use enums::{CheckedEnums, ENUM_VALUE, EnumValues, UNIT};
 pub use http_response::HttpResponseCodeEvent;
+pub use indexes::IDX;
 pub use metadata::MetadataValue;
 pub use operation::ResolvedOperation;
 pub use schema::normalize_trait_value;
+pub use target::inline_collection_id;
 
 /// Effective applications keyed by absolute trait ID.
 pub type Traits = BTreeMap<String, MetadataValue>;
@@ -283,6 +285,17 @@ impl Model {
     #[must_use]
     pub fn is_mixin(&self, id: &str) -> bool {
         has_trait(&self.traits, id, mixins::MIXIN)
+    }
+
+    /// Iterate the member declarations used for sparse output, if the shape exists.
+    pub fn member_declarations(
+        &self,
+        id: &str,
+    ) -> impl Iterator<Item = (&ResolvedMember, Option<&Traits>)> + use<'_> {
+        self.shapes
+            .get_key_value(id)
+            .into_iter()
+            .flat_map(|(id, shape)| self.members_with_traits(id, shape).declarations())
     }
 
     /// Visit metadata by key, then all shapes by absolute ID. Generated inline

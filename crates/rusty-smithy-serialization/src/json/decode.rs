@@ -95,7 +95,7 @@ pub fn json_ast_to_idl(json: &str) -> Result<BTreeMap<String, String>, String> {
             return Err(format!("invalid apply target {target:?}"));
         }
     }
-    crate::idl::write_documents(&model, Some(&applies))
+    crate::idl::write_documents(&model, crate::Version::V2_0, Some(&applies))
 }
 
 fn decode(

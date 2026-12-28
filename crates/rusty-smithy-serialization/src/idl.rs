@@ -1,15 +1,16 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use rusty_smithy_ast::{EnumKind, SimpleType};
+use rusty_smithy_ast::{EnumKind, SimpleType, Version};
 use rusty_smithy_interpreter::{
-    ENUM_VALUE, EntityRef, MemberIter, MetadataValue, Model, ModelVisitor, OperationRef,
+    ENUM_VALUE, EntityRef, IDX, MemberIter, MetadataValue, Model, ModelVisitor, OperationRef,
     ResolvedOperation, Traits,
 };
 
 use crate::{Field, Fields, validate_for_write};
 
-const HEADER: &str = "$version: \"2.0\"\n\n";
+mod inline;
+
 const METADATA_FILE: &str = "metadata.smithy";
 // A hyphen cannot occur in a namespace, so this name cannot collide.
 const METADATA_FALLBACK_FILE: &str = "model-metadata.smithy";
@@ -22,8 +23,22 @@ const METADATA_FALLBACK_FILE: &str = "model-metadata.smithy";
 ///
 /// Returns an error if the model fails serialization validation.
 pub fn to_idl(model: &Model) -> Result<BTreeMap<String, String>, String> {
+    to_idl_with_version(model, Version::V2_0)
+}
+
+/// Write documents as in [`to_idl`], selecting the IDL version for every file.
+/// Smithy 2.1 uses member indexes and inlines eligible synthetic collections.
+/// Generated IDs can change on reload. Tagged values remain decoded.
+///
+/// # Errors
+///
+/// Returns an error if the model fails serialization validation.
+pub fn to_idl_with_version(
+    model: &Model,
+    version: Version,
+) -> Result<BTreeMap<String, String>, String> {
     validate_for_write(model)?;
-    write_documents(model, None)
+    write_documents(model, version, None)
 }
 
 #[derive(Default)]
@@ -34,12 +49,18 @@ pub(crate) struct MemberApplies {
 
 pub(crate) fn write_documents(
     model: &Model,
+    version: Version,
     applies: Option<&MemberApplies>,
 ) -> Result<BTreeMap<String, String>, String> {
+    let (header, inline) = match version {
+        Version::V2_0 => ("$version: \"2.0\"\n\n", None),
+        Version::V2_1 => ("$version: \"2.1\"\n\n", Some(inline::collections(model))),
+    };
     let mut writer = IdlWriter {
         namespaces: BTreeMap::new(),
         metadata: Vec::new(),
         model,
+        inline: inline.as_ref(),
         joint_assembly: applies.is_some(),
     };
     if let Some(applies) = applies {
@@ -53,7 +74,7 @@ pub(crate) fn write_documents(
     for (namespace, mut shapes) in writer.namespaces {
         // Keep applies on their original side of the declaring shape.
         shapes.sort_by(|(left, _), (right, _)| crate::compare_ids(left, right));
-        let mut file = format!("{HEADER}namespace {namespace}\n");
+        let mut file = format!("{header}namespace {namespace}\n");
         for (_, declaration) in shapes {
             file.push_str(&declaration);
         }
@@ -61,7 +82,7 @@ pub(crate) fn write_documents(
     }
     if !writer.metadata.is_empty() {
         crate::json::sort_metadata_keys(&mut writer.metadata);
-        let mut metadata = HEADER.to_owned();
+        let mut metadata = header.to_owned();
         for (_, statement) in writer.metadata {
             metadata.push_str(&statement);
         }
@@ -79,6 +100,7 @@ struct IdlWriter<'a> {
     namespaces: BTreeMap<&'a str, Vec<(&'a str, String)>>,
     metadata: Vec<(&'a str, String)>,
     model: &'a Model,
+    inline: Option<&'a BTreeMap<&'a str, inline::Collection>>,
     joint_assembly: bool,
 }
 
@@ -227,6 +249,10 @@ impl<'a> ModelVisitor<'a> for IdlWriter<'a> {
         members: MemberIter<'a>,
     ) -> Result<(), Self::Error> {
         let model = self.model;
+        let inline = self.inline;
+        if inline.is_some_and(|collections| collections.contains_key(id)) {
+            return Ok(());
+        }
         let joint_assembly = self.joint_assembly;
         let declaration = self.start_shape(id, keyword)?;
         let assignment = EnumKind::from_keyword(keyword).map(|_| ENUM_VALUE);
@@ -247,13 +273,23 @@ impl<'a> ModelVisitor<'a> for IdlWriter<'a> {
                     .expect("writing to a String cannot fail");
                 continue;
             }
+            // Validation restricts idx to structure and union members. Inherited
+            // overrides stay on the explicit applications above.
+            let index = match inline.and(traits).and_then(|traits| traits.get(IDX)) {
+                Some(MetadataValue::Number(value)) => Some(value),
+                _ => None,
+            };
             write_traits(
                 declaration,
                 "    ",
                 traits.into_iter().flatten(),
-                assignment,
+                assignment.or(index.map(|_| IDX)),
             )?;
-            write!(declaration, "    {}", member.name).expect("writing to a String cannot fail");
+            declaration.push_str("    ");
+            if let Some(index) = index {
+                write!(declaration, "{index}. ").expect("writing to a String cannot fail");
+            }
+            declaration.push_str(&member.name);
             if let Some(key) = assignment {
                 if let Some(value) = traits.and_then(|t| t.get(key)) {
                     if !model.is_inferred_enum_value(&format!("{id}${}", member.name)) {
@@ -264,8 +300,12 @@ impl<'a> ModelVisitor<'a> for IdlWriter<'a> {
                     return Err(format!("missing enum value for {id}${}", member.name));
                 }
             } else {
-                write!(declaration, ": {}", member.target)
-                    .expect("writing to a String cannot fail");
+                declaration.push_str(": ");
+                declaration.push_str(
+                    inline
+                        .and_then(|collections| collections.get(member.target.as_str()))
+                        .map_or(&member.target, |collection| &collection.syntax),
+                );
             }
             declaration.push('\n');
         }
