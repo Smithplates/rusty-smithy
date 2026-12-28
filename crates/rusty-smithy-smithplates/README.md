@@ -1,8 +1,8 @@
 # Generate a client and repository in process
 
-The `smithplates` provider links the [Rust generator and trait definitions](https://github.com/Jacoby6000/Smithplates/tree/119be6587f55234e02433ea1d69fa3dafc8bcd3e/rust)
+The `smithplates` provider links the [Rust generator and trait definitions](https://github.com/Jacoby6000/Smithplates/tree/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/rust)
 into your own Rust host. The stock CLI does not register this provider.
-Java Smithy projects use the [stdin command](https://github.com/Jacoby6000/Smithplates/blob/119be6587f55234e02433ea1d69fa3dafc8bcd3e/docs/usage/rust-run.md).
+Java Smithy projects use the [stdin command](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/docs/usage/rust-run.md).
 
 ## Run the example
 
@@ -70,7 +70,7 @@ each build when removing shapes or changing output paths.
 ## Compare against stdin
 
 Use Python 3.11+, Linux with cgroup v2 and a matching
-[Smithplates executable](https://github.com/Jacoby6000/Smithplates/blob/119be6587f55234e02433ea1d69fa3dafc8bcd3e/docs/usage/rust-install.md).
+[Smithplates executable](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/docs/usage/rust-install.md).
 From the workspace root, after building the release example:
 
 ```sh
@@ -127,7 +127,7 @@ systemd-run --user --wait --pipe --quiet --same-dir \
 
 The script runs the native provider and stdin with each source mode.
 For runtime sources it sets `python.enableExternalTemplates` and
-[`python.templateSourcesDirectory`](https://github.com/Jacoby6000/Smithplates/blob/119be6587f55234e02433ea1d69fa3dafc8bcd3e/docs/usage/rust-custom-templates.md#edit-renderer-sources)
+[`python.templateSourcesDirectory`](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/docs/usage/rust-custom-templates.md#edit-renderer-sources)
 per alias. The generator checks and interprets the Python pages and fragments
 in process. DDL, static deck files, typed view construction and repository
 assembly stay the same. No compiler runs during generation.
@@ -155,7 +155,7 @@ measured 1.05× and 1.04× on this workload. Other jobs ran concurrently.
 Small differences varied with load, especially on the catalog. All five
 input and output hashes matched the earlier bundled runs.
 
-### Paired rerun on the current pin
+### Historical paired rerun on Smithplates `119be658`
 
 Rust host `95fae4bdf1df9d87f0ef40aac165d9223291bcb9`, Smithplates
 `119be6587f55234e02433ea1d69fa3dafc8bcd3e` for the linked generator,
@@ -187,7 +187,9 @@ over stdin. Paired CPU ratios were 1.10× and 1.11×; wall ratios were 1.04×
 and 1.09×. CPU time excludes scheduling waits but still depends on clock
 speed and shared resources.
 
-## Check the Scala fixtures
+## Check the Smithplates fixtures
 
 See [Smithplates fixtures](../../CONTRIBUTING.md#smithplates-fixtures)
-for the pinned checkout, both template modes, query tests and expected results.
+for the 55 historical Scala v0.12.1 fixtures and three additional SQL
+fixtures. Both hosts use bundled Java JPA templates. The second run also
+checks runtime sources for Python, TypeScript and Rust.

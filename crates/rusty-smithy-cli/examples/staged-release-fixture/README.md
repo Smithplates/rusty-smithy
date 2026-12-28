@@ -1,19 +1,22 @@
 # Staged release fixture
 
-Linux test support. Build with `cargo build --locked --offline -p rusty-smithy-cli --example staged-release-fixture`.
-Run `target/debug/examples/staged-release-fixture` directly, including from
-Python, once per measurement:
+Linux x86-64 test support. From the host workspace, build the helper and run it
+once per measurement:
 
 ```sh
-staged-release-fixture --cache-dir "$cache" online --dist "$dist" --structs "$types_executable"
-staged-release-fixture --cache-dir "$cache" offline
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+host=x86_64-unknown-linux-gnu
+cargo build --locked --offline --target "$host" -p rusty-smithy-cli --example staged-release-fixture
+fixture="$CARGO_TARGET_DIR/$host/debug/examples/staged-release-fixture"
+"$fixture" --cache-dir "$cache" online --dist "$dist" --structs "$types_executable"
+"$fixture" --cache-dir "$cache" offline
 ```
 
 Use an empty disposable cache outside the consumer checkout for a cold run.
 `--cache-dir` may be absolute or relative to the working directory. Like the
 stock CLI, the fixture rejects paths with `..` components.
-Repeat the first command against the same cache and inputs for a warm run.
-The second command reads only the verified cache, so it needs no staged paths.
+Repeat `online` against the same cache and inputs for a warm run.
+`offline` reads only the verified cache, so it needs no staged paths.
 Use separate caches for different staged bytes or `--structs` variants.
 
 `--dist` is the staged Smithplates distribution with the original

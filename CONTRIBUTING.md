@@ -47,24 +47,30 @@ and run outside this check. Run examples only from a trusted checkout.
 
 ## Smithplates fixtures
 
-Use a trusted Smithplates checkout at `119be6587f55234e02433ea1d69fa3dafc8bcd3e`.
-Follow its [parity guide](https://github.com/Jacoby6000/Smithplates/blob/119be6587f55234e02433ea1d69fa3dafc8bcd3e/docs/contributing/rust-parity.md)
-to audit the v0.12.1 references, assemble all 55 historical projections and
-compare the CLI against 1,050 tracked files and one expected collision.
-Keep the original IDLs, Scala references and reviewed exceptions.
+Use a trusted Smithplates checkout at the revision pinned for both `smithplates`
+and `smithplates-traits` in the [provider manifest](crates/rusty-smithy-smithplates/Cargo.toml).
+Follow its [parity guide](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/docs/contributing/rust-parity.md)
+to audit the Scala v0.12.1 references, assemble all 58 projections and
+compare the CLI against 1,083 tracked files with the reviewed exceptions.
+The 55 historical fixtures account for 1,050 files and one expected path
+collision. Three new fixtures add 33 files: `java/sql-entities`,
+`python/sql-migration-engine` and `python/sql-uuid`.
 
 From this workspace, set `SP` to the absolute checkout path. These checks
 execute generated Python clients. Use trusted templates and `uv`:
 
 ```sh
 SP=/path/to/Smithplates
-cargo build --release --locked -p rusty-smithy-smithplates --example catalog
-cargo build --release --locked --manifest-path "$SP/rust/Cargo.toml" --bin smithplates
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+host=$(rustc -vV | awk '$1 == "host:" {print $2}')
+cargo build --release --locked --target "$host" -p rusty-smithy-smithplates --example catalog
+cargo build --release --locked --manifest-path "$SP/rust/Cargo.toml" \
+  --target "$host" --target-dir "$SP/rust/target" --bin smithplates
 uv sync --locked --project "$SP/language-test-harnesses/python"
 check_fixtures() {
   "$SP/language-test-harnesses/python/.venv/bin/python" -B \
-    benchmark/smithplates_fixtures.py --host target/release/examples/catalog \
-    --smithplates "$SP/rust/target/release/smithplates" --checkout "$SP" \
+    benchmark/smithplates_fixtures.py --host "$CARGO_TARGET_DIR/$host/release/examples/catalog" \
+    --smithplates "$SP/rust/target/$host/release/smithplates" --checkout "$SP" \
     --check-queries "$@"
 }
 check_fixtures
@@ -73,19 +79,46 @@ check_fixtures --template-sources "$SP/rust/generator/templates"
 
 The [fixture checker](benchmark/smithplates_fixtures.py) verifies both
 dependency pins and runs generators with an empty `PATH`. For both the
-native provider and stdin, expect **29 matching outputs, 25 validation
-failures without output and one path collision**. The checker verifies
-diagnostic targets and counts, including the two [HTTP 302 operations](docs/semantics.md#http-response-codes).
-Preassembled replay compares all 55 cases, including rejected IDLs.
+native provider and stdin, expect **32 matching outputs, 25 validation
+failures without output and one path collision**. Successful generation,
+including validated counterparts and probes, requires empty stdout and exactly
+the expected warnings for each host. The checker verifies failure diagnostic
+targets and counts, including the two [HTTP 302 operations](docs/semantics.md#http-response-codes).
+Preassembled replay covers all 58 cases, including rejected IDLs.
 
-The second run compares runtime templates with bundled output and diagnostics.
-Python, TypeScript and Rust must each render a disposable page edit for a
+Both hosts check Java JPA with bundled templates on each run. Java does
+not accept `templateSourcesDirectory`. For Python, TypeScript and Rust,
+the second run compares runtime output and diagnostics with the bundled
+results. Each language must also render a disposable page edit for a
 public client and reject it for an authenticated client without writing files.
-`--check-queries` runs [timestamp tests](https://github.com/Jacoby6000/Smithplates/blob/119be6587f55234e02433ea1d69fa3dafc8bcd3e/rust/generator/tests/query_timestamps.py)
+`--check-queries` runs [timestamp tests](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/rust/generator/tests/query_timestamps.py)
 for sync and async HTTPX and HTTPX2 clients from both hosts. Mock requests
 check repeated timestamp order, member format precedence, target formats
 and defaults. To skip the transport tests, omit `--check-queries` and use
 Python 3.11+ in place of the virtual environment.
+
+To compare the 25 validated counterparts separately, run
+`scripts/rust-java/smoke.py --variants` in the trusted Smithplates checkout
+with Smithy CLI 1.71.0 and `SMITHPLATES_BIN` set to the same executable.
+Require a successful exit and `25 PASS` before using the printed report
+directory. Failed API checks can leave generated files in the report.
+Pass `--java-variants "$REPORT"` to `check_fixtures`. Each original
+invalid model must still fail validation.
+
+### Compare a registered generator
+
+On Linux x86-64, prepare a [disposable catalog](crates/rusty-smithy-cli/examples/staged-release-fixture/README.md)
+with `example/tools:v1.0.0`. Add `--registered "$CLI" "$CACHE"` to the
+fixture checker. Use the extracted stock CLI, that catalog cache and
+the staged executable from the same release for `--smithplates`.
+A separate local build can have a different checksum.
+
+The checker creates a fresh project lock with `fetch --offline`. It
+compares the reviewed generator hash and model hashes with the supplied
+executable and checkout. It then approves the `generated` alias for that
+test project and runs `build --locked --offline`. Use only trusted test
+inputs. It checks the registration notices before checking generator warnings.
+This automatic approval is specific to the disposable catalog.
 
 ### HTTP request payloads
 
@@ -269,6 +302,55 @@ install -Dm755 "$name/rusty-smithy" "$HOME/.local/bin/rusty-smithy"
 Add `$HOME/.local/bin` to `PATH` to use `rusty-smithy` by name. Remove
 the extracted directory and both archive files after installation.
 Uninstall with `rm "$HOME/.local/bin/rusty-smithy"`.
+
+### Check installed plugins
+
+Use trusted local builds. The [installed CLI test](benchmark/installed_plugins.py)
+executes the commands in the [consumer walkthrough](docs/github-plugins.md).
+It supplies approvals only for its disposable project. The test creates a
+new private cache; use a `TMPDIR` outside any Git checkout.
+For separate timings of resolution, startup, planning and generation, see
+[registered Smithplates measurements](benchmark/REGISTERED.md).
+
+After the Linux CLI dry run, set `SP` to a trusted Smithplates checkout at
+the [adapter revision](crates/rusty-smithy-smithplates/Cargo.toml). Follow
+`docs/contributing/rust-distribution.md` in that checkout for the Java,
+Rust and isolation requirements, then run
+`uv run --no-project --with jsonschema==4.26.0 scripts/rust-dist/package.py --verify --manifest`.
+From this workspace run:
+
+```sh
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+host=x86_64-unknown-linux-gnu
+helpers="$CARGO_TARGET_DIR/$host/debug"
+package=rusty-smithy-$(python3 scripts/release-tag.py)-$host
+cargo build --locked --target "$host" -p rusty-smithy-cli --example staged-release-fixture
+cargo build --locked --target "$host" -p rusty-smithy-benchmark --bin smithy-benchmark-types
+installed_plugins() {
+  python3 -B benchmark/installed_plugins.py \
+    --archive "target/dist/$package.tar.gz" \
+    --fixture "$helpers/examples/staged-release-fixture" \
+    --dist "$SP/rust/target/dist" --structs "$helpers/smithy-benchmark-types" "$@"
+}
+installed_plugins
+installed_plugins --full "$SP" > target/installed-full.json
+```
+
+The first run checks archive extraction, offline discovery, dependency
+edits, concurrent project lock creation, validation, approval and replay.
+A [fixture](crates/rusty-smithy-cli/examples/staged-release-fixture/README.md)
+provides the release bytes and counts requests during setup. After the CLI
+run, the fixture resolves both releases offline and checks for zero requests.
+The installed CLI runs with an empty `PATH`. The second run also requires Bubblewrap,
+user namespaces and procfs. It starts four fixture processes against one
+empty cache. It then isolates the CLI from the network, mounts
+the cache read-only and tests corruption and conflicts. It verifies typed
+substitutions and invalid fields in Python, TypeScript and Rust templates,
+then compares Petstore output with a separate stdin run.
+Keep `target/installed-full.json` with the tested revisions. It records
+binary hashes, installer and offline resolver counters, and output digests. Test
+withdrawals separately with the [consumer tests](crates/rusty-smithy-cli/tests/github_consumer.rs).
+No tags or releases are created.
 
 ## Forgejo releases
 
