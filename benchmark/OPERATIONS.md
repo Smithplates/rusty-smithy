@@ -12,6 +12,18 @@ guest image, manual full measurement, test tag or production read-back has
 been verified. Keep the template outside `.forgejo/workflows` pending review
 and authorization. **A real tag also triggers release CI.**
 
+Forgejo v17.0.3 discovers workflows in the tagged commit's tree. A tag on a
+commit without `.forgejo/workflows/benchmark.yml` cannot start a benchmark,
+even if the commit can build the CLI. Before rollout, require an authorized
+protected tag policy: admission for every matching tag must reject creates
+and updates unless the target commit contains the trusted installed workflow.
+Enforce this before accepting the tag; runner admission alone cannot reject
+tags for which no job is created. Keep activation blocked until this narrower
+policy is approved and enforced. #32's all-tags requirement remains blocked
+unless tag events are routed independently through trusted code or an
+authorized decision narrows that requirement. A manual full dispatch from
+`main` can measure an older ref, but cannot advance the tag baseline.
+
 ## Implementation
 
 - Dispatch from `main`. `target_ref` defaults to `main`; pass a branch, tag or
@@ -29,8 +41,9 @@ and authorization. **A real tag also triggers release CI.**
   host mounts, token, shared cache or host service sockets. It supplies a
   read-only Git bundle and a blank 4 MiB data disk. No guest filesystem is
   mounted on the host. The VM has six hours. A host lock rejects overlap.
-- A separate writer receives the run ID, attempt, repository run number and
-  SHA-256 of the handoff. The digest detects substitutions; trust in
+- A separate writer receives the run ID, repository run number, and the
+  measurement job's attempt and SHA-256 as outputs. A writer-only retry uses
+  the original measurement attempt. The digest detects substitutions; trust in
   the measurement job and workflow remains essential. [Replay](evidence.py)
   accepts only the framed raw files, pins fixed identities against calibration,
   checks sizes, fields and schedule, and renders with the installed suite.
@@ -102,8 +115,9 @@ and authorization. **A real tag also triggers release CI.**
 - In an authorized **disposable** project with release CI disabled, adapt the
   fixed repository URL in `workflow.py` and the results link. Verify runner
   admission rejects forged jobs, the reader cannot push, and the writer cannot
-  change other branches or tags. Verify Forgejo Runner v7+ contexts, `after`
-  for annotated tags, run attempt increments, outputs, queueing and timeouts.
+  change other branches or tags. Verify protected tag admission rejects commits
+  without the trusted installed workflow. Verify Forgejo Runner v7+ contexts,
+  `after` for annotated tags, writer-only retries, outputs, queueing and timeouts.
   Test a manual full run, smoke, competing tags, deletion, replay and read-back.
   Confirm results pushes cause neither recursive runs nor releases.
 - Require separate approval for production activation and measurements.

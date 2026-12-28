@@ -15,6 +15,7 @@ on:
         default: smoke
         options: [smoke, full]
   push:
+    # Install only after protected tag admission enforces the tagged-tree policy.
     tags: ['**']
 
 concurrency:
@@ -31,6 +32,7 @@ jobs:
     timeout-minutes: 390
     outputs:
       digest: ${{ steps.collect.outputs.digest }}
+      attempt: ${{ steps.collect.outputs.attempt }}
     steps:
       - id: collect
         env:
@@ -50,8 +52,9 @@ jobs:
     steps:
       - env:
           DIGEST: ${{ needs.measure.outputs.digest }}
+          MEASURE_ATTEMPT: ${{ needs.measure.outputs.attempt }}
         run: |
           cd /opt/bench/suite
           env -i PATH=/usr/bin:/bin HOME=/opt/bench/writer GIT_TERMINAL_PROMPT=0 \
-            python3 -B benchmark/workflow.py publish "$FORGEJO_RUN_ID" "$FORGEJO_RUN_ATTEMPT" \
+            python3 -B benchmark/workflow.py publish "$FORGEJO_RUN_ID" "$MEASURE_ATTEMPT" \
             "$FORGEJO_RUN_NUMBER" "$DIGEST"

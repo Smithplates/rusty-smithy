@@ -8,6 +8,7 @@ import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
+from textwrap import dedent
 from unittest.mock import patch
 
 import evidence
@@ -123,10 +124,44 @@ class WorkflowTests(unittest.TestCase):
             redirect_stdout(output),
         ):
             workflow.measure(10, 1, "push", self.run.ref, self.run.target_sha, "", "")
-            digest = output.getvalue().strip().removeprefix("digest=")
+            outputs = dict(line.split("=", 1) for line in output.getvalue().splitlines())
+            template = (HERE / "benchmark.yml").read_text()
+            measure, _, publish = template.partition("\n  publish:\n")
+            for name in ("attempt", "digest"):
+                self.assertIn(
+                    f"{name}: ${{{{ steps.collect.outputs.{name} }}}}", measure
+                )
+            bindings, _, command = publish.partition("        run: |\n")
+            self.assertIn("DIGEST: ${{ needs.measure.outputs.digest }}", bindings)
+            self.assertIn(
+                "MEASURE_ATTEMPT: ${{ needs.measure.outputs.attempt }}", bindings
+            )
+            # Expand the template's shell arguments without the installed suite.
+            invocation = subprocess.check_output(
+                [
+                    "/bin/sh",
+                    "-ec",
+                    'cd() { :; }\nenv() { printf "%s\\n" "$@"; }\n' + dedent(command),
+                ],
+                env={
+                    "FORGEJO_RUN_ID": "10",
+                    "FORGEJO_RUN_ATTEMPT": "2",
+                    "FORGEJO_RUN_NUMBER": "7",
+                    "DIGEST": outputs["digest"],
+                    "MEASURE_ATTEMPT": outputs["attempt"],
+                },
+                text=True,
+            ).splitlines()
+            run_id, attempt, number, digest = invocation[-4:]
+            self.assertEqual(
+                (run_id, attempt, number, digest), ("10", "1", "7", outputs["digest"])
+            )
             with self.assertRaisesRegex(ValueError, "handoff"):
                 workflow.publish_result(10, 1, "7", "wrong")
-            workflow.publish_result(10, 1, "7", digest)
+            (root / "10-2").hardlink_to(root / "10-1")
+            with self.assertRaisesRegex(ValueError, "Wrong attempt"):
+                workflow.publish_result(10, 2, "7", digest)
+            workflow.publish_result(int(run_id), int(attempt), number, digest)
 
         def read(path):
             return subprocess.check_output(

@@ -92,6 +92,7 @@ def measure(run_id, attempt, event, *inputs):
             file.flush()
             os.fchmod(file.fileno(), 0o640)
             os.link(file.name, SPOOL / f"{run_id}-{attempt}")
+        print(f"attempt={attempt}")
         print("digest=" + sha256(data).hexdigest())
 
 
