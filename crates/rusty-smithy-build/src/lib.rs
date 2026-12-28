@@ -27,6 +27,10 @@ pub use registry::{PluginContext, PluginOrder, SmithyBuildPlugin};
 pub use rusty_smithy_build_config::{BuildConfig, MavenConfig, ProjectionConfig, TransformConfig};
 pub use rusty_smithy_serialization::parse_json_value;
 
+/// Reserved directory name prefix for stock CLI release staging.
+/// Recursive model discovery skips matching directories below explicit input roots.
+pub const RELEASE_STAGING_PREFIX: &str = ".rusty-smithy-release-staging-";
+
 /// Paths written through plugin manifests, grouped by projection and artifact.
 #[derive(Debug, Default)]
 pub struct BuildResult {

@@ -6,6 +6,7 @@ mod github_maven;
 
 use std::fs;
 use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -412,6 +413,42 @@ fn concurrent_approved_builds_keep_release_and_provider_files_out_of_sources(
     } else {
         CONFIG
     };
+    let (provider_path, manifest) = concurrent_approved_sources(&project, first_config, &scratch);
+    assert!(!provider_path.starts_with(project.root.canonicalize().unwrap()));
+    if scratch.ends_with("../scratch") {
+        assert!(provider_path.starts_with(scratch.canonicalize().unwrap()));
+    } else if let Ok(scratch) = scratch.canonicalize() {
+        assert!(!provider_path.starts_with(scratch));
+    }
+    assert_eq!(manifest, "public/model.smithy\n");
+    if scratch.exists() {
+        assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn concurrent_approved_build_skips_staging_in_its_external_model_root() {
+    let mut project =
+        Project::with_executable(&["report"], false, ("report-linux", BLOCKING_EXECUTABLE));
+    let external = project.cache.with_file_name("external-models");
+    let scratch = external.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    let _ = fs::copy(project.root.join(CONFIG), project.root.join("first.json")).unwrap();
+    project.config["sources"] = json!(["model.smithy", external]);
+    project.save();
+    drop(project.fetch());
+
+    let (provider_path, manifest) = concurrent_approved_sources(&project, "first.json", &scratch);
+    assert!(provider_path.starts_with(scratch.canonicalize().unwrap()));
+    assert_eq!(manifest, "model.smithy\n");
+    assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
+}
+
+fn concurrent_approved_sources(
+    project: &Project,
+    first_config: &str,
+    scratch: &Path,
+) -> (PathBuf, String) {
     let first_args = [
         "--config",
         first_config,
@@ -433,7 +470,7 @@ fn concurrent_approved_builds_keep_release_and_provider_files_out_of_sources(
     let build = |plan: &str, args: &[&str]| {
         let mut command = project.command("build");
         let _ = command
-            .env("TMPDIR", &scratch)
+            .env("TMPDIR", scratch)
             .args([
                 "--trust-registry",
                 TRUST,
@@ -465,23 +502,10 @@ fn concurrent_approved_builds_keep_release_and_provider_files_out_of_sources(
     let first = first.wait_with_output().unwrap();
     success(&first);
     proceed.unwrap();
-    let provider_path = provider_path.unwrap();
-    let provider_path = std::path::Path::new(provider_path.trim());
-    assert!(!provider_path.starts_with(project.root.canonicalize().unwrap()));
-    if scratch.ends_with("../scratch") {
-        assert!(provider_path.starts_with(scratch.canonicalize().unwrap()));
-    } else if let Ok(scratch) = scratch.canonicalize() {
-        assert!(!provider_path.starts_with(scratch));
-    }
     success(&second.unwrap().unwrap());
-    let sources = project.root.join("out-two/source/sources");
-    assert_eq!(
-        fs::read_to_string(sources.join("manifest")).unwrap(),
-        "public/model.smithy\n"
-    );
-    if scratch.exists() {
-        assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
-    }
+    let manifest =
+        fs::read_to_string(project.root.join("out-two/source/sources/manifest")).unwrap();
+    (PathBuf::from(provider_path.unwrap().trim()), manifest)
 }
 
 #[test]

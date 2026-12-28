@@ -4,7 +4,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
-use rusty_smithy_build::{BuildConfig, SmithyBuild};
+use rusty_smithy_build::{BuildConfig, RELEASE_STAGING_PREFIX, SmithyBuild};
 use rusty_smithy_build_executable::{ExecutableInput, ExecutablePlugin};
 use rusty_smithy_build_github::ReleasePin;
 use rusty_smithy_dependency_cache::{Cache, Materialized};
@@ -127,7 +127,7 @@ fn staging_directory(config: &BuildConfig, mut roots: Vec<PathBuf>) -> Result<Te
                 ));
             }
             let staging = tempfile::Builder::new()
-                .prefix("rusty-smithy-")
+                .prefix(RELEASE_STAGING_PREFIX)
                 .permissions(Permissions::from_mode(0o700))
                 .tempdir_in(parent)?;
             if roots.iter().any(|root| root.starts_with(staging.path())) {
