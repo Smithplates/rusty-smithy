@@ -664,6 +664,143 @@ fn no_fallback_if_reviewed_upload_disappears() {
 }
 
 #[test]
+fn release_set_requires_the_actual_prerequisite_after_replay() {
+    let tools = resolve(&Fixture::new(), REQUEST).unwrap();
+    let models = model_pin("other/models", 1, &["Third/Library"]);
+    let dependencies = [Dependency {
+        repository: "third/library".into(),
+        tag: "V1".into(),
+    }];
+    let downloads = BTreeMap::from([
+        (
+            METADATA.into(),
+            serde_json::to_vec(&models.manifest).unwrap(),
+        ),
+        ("model.smithy".into(), b"namespace other".to_vec()),
+    ]);
+    let models = models
+        .replay(
+            ReleaseRequest {
+                repository: "other/models",
+                tag: "V1",
+                dependencies: &dependencies,
+                ..REQUEST
+            },
+            downloads,
+        )
+        .unwrap();
+    assert_eq!(
+        validate_release_set([&tools.pin, &models.pin]).unwrap_err(),
+        "other/models:V1 requires missing prerequisite Third/Library:V1"
+    );
+    let library = model_pin("third/library", 2, &[]);
+    validate_release_set([&tools.pin, &models.pin, &library]).unwrap();
+}
+
+fn model_pin(repository: &str, id: u64, requires: &[&str]) -> ReleasePin {
+    let sha = records::digest(b"namespace other");
+    let dependencies: Vec<_> = requires
+        .iter()
+        .map(|name| json!({"repository": name, "tag": "V1"}))
+        .collect();
+    let manifest: Manifest = serde_json::from_value(json!({
+        "schemaVersion": 1, "name": "Models", "version": "1.0.0",
+        "authors": ["Other"], "description": "Shared shapes",
+        "models": [{"asset": "model.smithy", "sha256": sha}],
+        "dependencies": dependencies,
+    }))
+    .unwrap();
+    let raw = serde_json::to_vec(&manifest).unwrap();
+    ReleasePin {
+        repository: repository.into(),
+        repository_id: id,
+        release_id: id,
+        tag: "V1".into(),
+        published_at: "2026-01-02T00:00:00Z".into(),
+        manifest,
+        metadata: Metadata::Tagged {
+            commit: "a".repeat(40),
+            size: raw.len() as u64,
+            sha256: records::digest(&raw),
+        },
+        assets: vec![AssetEvidence {
+            asset: "model.smithy".into(),
+            asset_id: id,
+            url: records::asset_url(repository, id),
+            size: b"namespace other".len() as u64,
+            sha256: sha,
+        }],
+    }
+}
+
+#[test_case("Example/TOOLS", 1, 1, 1, "duplicate GitHub repository"; "case folded repository at another tag")]
+#[test_case("other/models", 100, 1, 1, "duplicate GitHub repository"; "repository ID under another name")]
+#[test_case("other/models", 1, 200, 1, "duplicate GitHub release ID 200"; "release ID")]
+#[test_case("other/models", 1, 1, 300, "duplicate asset identity"; "uploaded metadata and model")]
+#[test_case("other/models", 1, 1, 303, "duplicate asset identity"; "unselected target and model")]
+fn conflicting_release_identities(
+    name: &str,
+    repository_id: u64,
+    release_id: u64,
+    asset_id: u64,
+    error: &str,
+) {
+    let tools = resolve(&Fixture::new(), REQUEST).unwrap();
+    let mut models = model_pin(name, asset_id, &[]);
+    models.repository_id = repository_id;
+    models.release_id = release_id;
+    validate_release_set([&models]).unwrap();
+    let message = validate_release_set([&tools.pin, &models]).unwrap_err();
+    assert!(message.contains(error), "{message}");
+}
+
+#[test]
+fn release_set_checks_tags_even_for_visited_prerequisites() {
+    let mut models = model_pin("a/models", 1, &[]);
+    models.tag = "v1".into();
+    let tools = model_pin("b/tools", 2, &["A/Models"]);
+    assert_eq!(
+        validate_release_set([&models, &tools]).unwrap_err(),
+        "b/tools:V1 requires A/Models:V1, found tag v1"
+    );
+}
+
+#[test]
+fn release_set_allows_shared_prerequisites_in_any_order() {
+    let pins = [
+        model_pin("a/root", 1, &["b/left", "c/right"]),
+        model_pin("b/left", 2, &["D/Base"]),
+        model_pin("c/right", 3, &["d/base"]),
+        model_pin("d/base", 4, &[]),
+    ];
+    validate_release_set(&pins).unwrap();
+    validate_release_set(pins.iter().rev()).unwrap();
+}
+
+#[test]
+fn release_set_checks_disconnected_cycles() {
+    let pins = [
+        model_pin("a/free", 1, &[]),
+        model_pin("b/one", 2, &["c/two"]),
+        model_pin("c/two", 3, &["B/ONE"]),
+    ];
+    assert!(
+        validate_release_set(&pins)
+            .unwrap_err()
+            .contains("release dependency cycle")
+    );
+}
+
+#[test]
+fn deep_release_chain_uses_bounded_stack() {
+    let mut pins: Vec<_> = (1..4096)
+        .map(|id| model_pin(&format!("a/p{id}"), id, &[&format!("a/p{}", id + 1)]))
+        .collect();
+    pins.push(model_pin("a/p4096", 4096, &[]));
+    validate_release_set(&pins).unwrap();
+}
+
+#[test]
 fn declared_prerequisite_never_fetched() {
     let mut manifest: Value = serde_json::from_slice(MANIFEST).unwrap();
     manifest["dependencies"] = json!([{"repository":"Other/Models","tag":"V1"}]);

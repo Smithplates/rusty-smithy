@@ -36,8 +36,12 @@ fn fetch(record: &[u8], host: &str) -> Result<VerifiedRelease, String> {
   lockfiles and logs. Disable `ureq` and `ureq_proto` wire tracing.
 - Pass the exact host target triple and separately declared prerequisites.
   Each plugin needs a host executable. The resolver checks dependency
-  coordinates; the caller must verify each prerequisite and check the graph.
-  No transitive fetches occur. Require separate consent before any execution.
+  coordinates against those declarations. After resolving or replaying every
+  declared release, call `validate_release_set(releases.iter().map(|r| &r.pin))`
+  across all registries. It checks repository names (ignoring ASCII case),
+  repository, release and asset IDs, exact prerequisite tags and cycles.
+  It preserves declaration order and never fetches missing prerequisites.
+  Require separate consent before any execution.
 
 ## Evidence and limits
 
