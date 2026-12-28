@@ -148,14 +148,16 @@ fn validate_model(
     input: ValidationInput<'_>,
     empty_applies: &[String],
     removed_traits: &BTreeSet<String>,
-    mut report: impl FnMut(DiagnosticKind) -> Result<(), DiagnosticKind>,
+    mut report: impl FnMut(String) -> Result<(), String>,
 ) -> Result<(), String> {
     let model = match input {
         ValidationInput::Model(model) => model,
         ValidationInput::Assembled(assembled) => assembled.model(),
     };
     match input {
-        ValidationInput::Model(model) => model.validate_relationships(&mut report),
+        ValidationInput::Model(model) => {
+            model.validate_relationships(|kind| report(kind.to_string()).map_err(|_| kind))
+        }
         ValidationInput::Assembled(assembled) => model
             .validate_operation_targets()
             .and_then(|()| assembled.validate_entities()),
@@ -178,16 +180,21 @@ fn validate_model(
             {
                 continue;
             }
+            let target = model.shapes.get(&member.target);
             if model.is_operation_or_io(&member.target)
                 || matches!(
-                    model.shapes.get(&member.target),
+                    target,
                     Some(ResolvedShape::Service(_) | ResolvedShape::Resource(_))
                 )
             {
-                return Err(format!(
+                let error = format!(
                     "invalid member target {} for {id}${}",
                     member.target, member.name
-                ));
+                );
+                if !matches!(target, Some(ResolvedShape::Structure(_))) {
+                    return Err(error);
+                }
+                report(error)?;
             }
             if model.is_trait(&member.target) {
                 return Err(format!(
@@ -201,20 +208,25 @@ fn validate_model(
                     member.target, member.name
                 ));
             }
-            if !model.shapes.contains_key(&member.target)
-                && !prelude::is_member_target_from(&member.target, namespace)
-            {
-                return Err(format!(
-                    "unknown target {} for {id}${}",
-                    member.target, member.name
-                ));
+            if target.is_none() && !prelude::is_member_target_from(&member.target, namespace) {
+                let error = format!("unknown target {} for {id}${}", member.target, member.name);
+                if !prelude::is_member_target_from(&member.target, "smithy.api") {
+                    return Err(error);
+                }
+                report(error)?;
             }
             if model.is_target_private_from(&member.target, namespace) {
-                report(DiagnosticKind::PrivateTarget(member.target.clone()))
-                    .map_err(|error| error.to_string())?;
+                report(DiagnosticKind::PrivateTarget(member.target.clone()).to_string())?;
             }
         }
     }
+    let mut report = |kind: DiagnosticKind| {
+        if kind.is_noncritical_validation_error(Some(model)) {
+            report(kind.to_string()).map_err(|_| kind)
+        } else {
+            Err(kind)
+        }
+    };
     model
         .visit_aggregate_errors(&mut report)
         .map_err(|error| error.to_string())?;

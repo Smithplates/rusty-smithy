@@ -39,11 +39,8 @@ pub(super) fn inspect(
         crate::ValidationInput::Model(&model),
         &empty_applies,
         removed_traits,
-        |kind| {
-            if !kind.is_noncritical_validation_error(Some(&model)) {
-                return Err(kind);
-            }
-            let _ = first.get_or_insert_with(|| kind.to_string());
+        |message| {
+            let _ = first.get_or_insert(message);
             Ok(())
         },
     )

@@ -339,7 +339,7 @@ impl Model {
     }
 
     /// Validate operation, service and resource relationships in a decoded model.
-    /// The callback can defer privacy, I/O reuse and graph errors for diagnostic plugins.
+    /// The callback can defer noncritical errors for diagnostic plugins.
     ///
     /// # Errors
     /// Returns invalid operation targets and the first error returned by `report`.
@@ -348,7 +348,13 @@ impl Model {
         mut report: impl FnMut(DiagnosticKind) -> Result<(), DiagnosticKind>,
     ) -> Result<(), DiagnosticKind> {
         self.check_operation_targets(&mut report)?;
-        self.check_entities(&mut |_, _, kind| report(kind))
+        self.check_entities(&mut |_, _, kind| {
+            if kind.is_noncritical_validation_error(Some(self)) {
+                report(kind)
+            } else {
+                Err(kind)
+            }
+        })
     }
 
     fn check_entities<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
@@ -554,7 +560,8 @@ impl Model {
         if self.is_mixin(target) {
             return Err(DiagnosticKind::MixinTarget(target.into()));
         }
-        if kind.is_none() && !prelude::lookup(target).is_some_and(|s| s.is_public) {
+        let catalog = prelude::lookup(target);
+        if kind.is_none() && catalog.is_none() {
             return Err(DiagnosticKind::UnknownTarget(target.into()));
         }
         let namespace = crate::mixins::namespace(owner);
@@ -562,12 +569,12 @@ impl Model {
             "resources" => kind == Some("resource"),
             "errors" => {
                 match self.check_operation_target(namespace, property, target, false, local_kind) {
-                    Err(kind @ DiagnosticKind::PrivateTarget(_)) => return Err(kind),
+                    Err((kind @ DiagnosticKind::PrivateTarget(_), _)) => return Err(kind),
                     result => result.is_ok(),
                 }
             }
             "identifiers" => local_kind.map_or_else(
-                || self.is_string_target(namespace, target),
+                || self.is_string_target("smithy.api", target),
                 |kind| {
                     crate::aggregate::is_string_kind(kind) && !self.has_dedicated_io_marker(target)
                 },
@@ -584,6 +591,8 @@ impl Model {
                 property,
                 target: target.into(),
             })
+        } else if catalog.is_some_and(|s| !s.is_public) {
+            Err(DiagnosticKind::UnknownTarget(target.into()))
         } else if self.is_target_private_from(target, namespace) {
             Err(DiagnosticKind::PrivateTarget(target.into()))
         } else {
