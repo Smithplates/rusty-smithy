@@ -7,6 +7,10 @@ edition.workspace = true
 name = "rusty-smithy"
 path = "src/main.rs"
 
+[[example]]
+name = "staged-release-fixture"
+test = true
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 mimalloc = { version = "0.1.52", features = ["v2"], optional = true }
