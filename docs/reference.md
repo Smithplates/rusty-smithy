@@ -266,7 +266,10 @@ The cache holds manifest, model and selected executable files under
 the checkout. Verified release copies and provider scratch use a private
 directory under `TMPDIR` when it is writable and outside the checkout,
 configuration directories, model roots and build output. Otherwise the CLI
-tries `/tmp` and `/var/tmp`. An offline cache miss stops the operation.
+tries `/tmp` and `/var/tmp`. Directory names starting with
+`.rusty-smithy-release-staging-` are reserved: recursive model discovery skips
+them, including staging owned by another build. Explicit model paths can still
+be loaded. An offline cache miss stops the operation.
 
 Before offline CI, restore the trusted cache outside the checkout or run
 `fetch --locked` online with the same trust flags and cache location. An
