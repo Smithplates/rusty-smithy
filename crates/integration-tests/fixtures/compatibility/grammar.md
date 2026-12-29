@@ -1,13 +1,17 @@
-# Smithy IDL grammar coverage
+# Check Smithy IDL grammar coverage
 
-This indexes the [IDL grammar](https://smithy.io/2.0/spec/idl.html#smithy-idl-abnf)
-by production. Each row groups related rules and cites the checks they share.
-Links point to test sources. Run `cargo test --locked --workspace FILTER`
-with a test name from the source. For Java comparisons, use the
-[assembly runner](../assembly/check.sh) and [named-aggregate checks][java-aggregates].
-The **2.1** rows require version `2.1` or bare `2`. They include the
-[hex tag grammar](https://smithy.io/2.0/spec/idl.html#hex-tag) defined
-separately from the main ABNF.
+1. Find the [IDL grammar](https://smithy.io/2.0/spec/idl.html#smithy-idl-abnf)
+   production below. Rows marked **2.1** require version `2.1` or bare `2`,
+   including the separate [hex tag grammar](https://smithy.io/2.0/spec/idl.html#hex-tag).
+2. Open the linked source. Run `cargo test --locked --workspace FILTER`
+   from the workspace root, replacing `FILTER` with the test name. Check
+   both the accepted projection and the near miss. Confirm the filter ran
+   the intended case.
+3. Compare with Java using the [assembly runner](../assembly/check.sh)
+   and [named-aggregate checks][java-aggregates]. Account for the
+   [limits and differences](#limits-and-differences) before reporting a mismatch.
+
+## File structure, comments and controls
 
 | Productions | Positive example and projection | Near miss and diagnostic |
 | --- | --- | --- |
@@ -15,6 +19,11 @@ separately from the main ABNF.
 | `WS`, `Comma`, `SP`, `NL`, `BR` | [Repeated commas, tabs and LF/CRLF with byte ranges][lexical] | [Comma at statement break, newline before `=` (spans and messages)][lexical] |
 | `NotNL`, `Comment`, `DocumentationComment`, `LineComment` | [Raw `//` and `///` token ranges][lexer], [inline and indented documentation retention][lexical], [first scalar at U+10FFF][rust-comment-boundary] | [Comment replacing a required space or separating a target (spans and messages)][lexical]; [U+11000 accepted past the ABNF limit](#limits-and-differences) |
 | `ControlStatement`, `version_string` | [Declared vs selected version and escaped value][parser], [decoded control key][controls] | [Malformed minor, unsupported version and unquoted value][parser] |
+
+## Metadata and literals
+
+| Productions | Positive example and projection | Near miss and diagnostic |
+| --- | --- | --- |
 | `MetadataStatement`, `NodeValue`, `NodeKeyword`, `NodeStringValue` | [Literal keys, unresolved IDs and lowercase keywords][nodes] | [Case-changed keywords remain shape IDs][nodes], [incomplete absolute and member IDs][node-parser] |
 | `NodeArray`, `NodeObject`, `NodeObjectKvp`, `NodeObjectKey` | [Nested metadata entries and byte spans][nodes] | [Duplicate decoded key, missing delimiter or value][node-parser] |
 | `Number`, `DecimalPoint`, `DigitOneToNine`, `E`, `Exp`, `Frac`, `Int`, `Minus`, `Plus`, `Zero` | [Numeric spelling and adjacent IDs][nodes], [signed exponents and `0`/`-0` token spans][lexer] | [Leading zero, incomplete exponent][node-parser], [trailing dot][lexical] |
@@ -22,6 +31,11 @@ separately from the main ABNF.
 | `TextBlock`, `TextBlockContent`, `ThreeDquotes` | [CRLF normalization, indentation and raw range][lexical] | [Parser spans and messages for missing opening newline, two closing quotes and invalid escape][rust-block-errors]; [pinned Java opener and closer diagnostics][java-block-errors] |
 | **2.1:** `TaggedStringLiteral`, `RawQuotedText`, `RawQuotedChar`, `RawTextBlock`, `RawTextBlockContent` | [Tagged quoted strings and raw blocks vs ordinary values][tagged] | [Parser spans and messages for missing opening newline, two closing quotes, malformed raw quoted strings and invalid tag payloads][rust-raw-block-errors]; [pinned Java 2.1 opener and closer diagnostics][java-block-errors]; [2.0 rejection at `#`][nodes] |
 | **2.1:** `HexContent`, `HexPair` | [Hex block resumes after a comment][hex-content] | [Space, comma or comment splitting a pair][hex-pair] |
+
+## Declarations, members and relationships
+
+| Productions | Positive example and projection | Near miss and diagnostic |
+| --- | --- | --- |
 | `NamespaceStatement`, `UseSection`, `UseStatement` | [Namespace and ordered import ranges][headers] | [Empty component, unqualified or member import][parser] |
 | `ShapeStatements`, `ShapeOrApplyStatement`, `ShapeStatement`, `Shape` | [Declaration, singular apply and block apply order][traits] | [Annotated apply or late import][traits] |
 | `SimpleShape`, `SimpleTypeName` | [Each keyword through JSON reload][shapes] | [Uppercase keyword spans and `expected supported shape type` in `parses_simple_shape_keywords`][shapes] |
@@ -39,43 +53,49 @@ separately from the main ABNF.
 
 ## Limits and differences
 
-- [File versions and synthetic IDs](README.md): compare generated targets
-  by resolved edges, not Java suffixes. Omitted headers select 2.0.
-- A [later version][controls] applies to earlier controls. A [text block](../traits)
-  can contain an apparent `$version` line. Rust checks the declaration again
-  after each retry. A successful strict replay must parse the same declaration
-  found during discovery. Each pass gets its own limit of 64 retries per statement
-  and 64 document retries.
-- [Named-aggregate parity][java-aggregates]: Java normalizes maps to `key`
-  first, so the shared fixture declares `key` first.
-- `EnumShapeMembers` uses `1*` in the ABNF. Rust 2.0 accepts empty local enum
-  bodies when mixins supply members.
-- [Lexical provenance and locations](../assembly/README.md): Java reports
-  `1.` at the number; Rust reports the dot. Rust spans are half-open UTF-8
-  byte ranges. The parser accepts EOF after the last statement or comment
-  even where the grammar spells a final newline.
-- The ABNF caps the first scalar immediately after `//` in `LineComment`
-  at U+10FFF; later scalars follow `NotNL` through U+10FFFF. The
-  [Rust lexer][rust-comment-boundary] and [pinned Java fixture][java-comment-boundary]
-  accept both U+10FFF and U+11000 immediately after `//`. Ordinary IDL
-  comments follow Java here. Inside `#hex`, Rust enforces the [first-scalar
-  limit and complete byte pairs][hex-pair].
-- The [pinned Java probes][java-block-errors] check ordinary 2.0 and tagged
-  raw 2.1 blocks separately. Both report `Text block must start with a new line`
-  for a missing opening newline. With two closing quotes at EOF, both report
-  `Expected: '"', but found '[EOF]'` at 4:3. Java wraps the ordinary failures
-  at the opener (2:12); raw failures surface as runtime exceptions.
-  [Rust's ordinary parser][rust-block-errors] reports `expected a line break`
-  at the next quoted token and `expected node value` over the unterminated block.
-  [Rust's tagged string parser][rust-raw-block-errors] reports
-  `raw text block must start with a newline` at the opener and
-  `expected string after tag` over the unterminated block.
+### Verify version selection and shape order
+
+- Rust selects 2.0 without a header. A [later version][controls] applies to
+  earlier controls. A [text block](../traits) can hide an apparent `$version`
+  line. Rust rechecks the declaration after each retry. Strict replay must
+  parse the declaration found during discovery. Each pass allows 64 retries
+  per statement and 64 document retries.
+- Compare [synthetic IDs](README.md) by resolved edges, not Java suffixes.
+  The [shared map][java-aggregates] declares `key` first because Java always
+  puts it first.
+- Despite `1*` in `EnumShapeMembers`, Rust 2.0 accepts an empty local enum
+  body when mixins supply members.
+
+### Compare lexical boundaries
+
+Use half-open UTF-8 byte ranges for [Rust locations](../assembly/README.md).
+For `1.`, Java marks the number; Rust marks the dot. Rust accepts EOF after
+the final statement or comment even where the grammar requires a newline.
+
+`LineComment` caps the first scalar after `//` at U+10FFF; later scalars
+follow `NotNL` through U+10FFFF. The [Rust lexer][rust-comment-boundary]
+and [pinned Java fixture][java-comment-boundary] accept U+10FFF and U+11000
+immediately after `//` in ordinary comments. In `#hex`, Rust enforces the
+[first-scalar limit and complete byte pairs][hex-pair].
+
+Compare ordinary 2.0 and tagged raw 2.1 blocks separately. The
+[pinned Java probes][java-block-errors] wrap ordinary failures at the opener
+(2:12) but throw runtime exceptions for raw blocks.
+
+| Parser | Missing opening newline | Two closing quotes at EOF |
+| --- | --- | --- |
+| Java, both forms | `Text block must start with a new line` | `Expected: '"', but found '[EOF]'` at 4:3 |
+| [Rust, ordinary][rust-block-errors] | `expected a line break` at the next quoted token | `expected node value` over the unterminated block |
+| [Rust, tagged][rust-raw-block-errors] | `raw text block must start with a newline` at the opener | `expected string after tag` over the unterminated block |
+
+### Check size limits, not timing
+
 - [Nested nodes][node-parser] stop at 64 containers. [Truncation tests][lexer]
-  check token progress and UTF-8 boundaries. [Wide structures][shapes]
-  check 4,096 members through JSON and IDL and reject a late duplicate.
-  [Recursive graphs][aggregates] check assembly of a 4,097-shape cycle
-  with a terminating union alternative.
-  These are size and correctness checks, not timing guarantees.
+  check token progress and UTF-8 boundaries.
+- [Wide structures][shapes] round-trip 4,096 members through JSON and IDL
+  and reject a late duplicate.
+- [Recursive graphs][aggregates] assemble a 4,097-shape cycle with a
+  terminating union alternative.
 
 [aggregates]: ../../tests/aggregates.rs
 [bindings]: ../../tests/integration/bindings.rs

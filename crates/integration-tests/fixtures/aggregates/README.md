@@ -1,40 +1,39 @@
-# Named aggregates, Smithy 2.0
+# Check Smithy 2.0 named aggregates
 
-`data.smithy` and `keys.smithy` cover forward references, an imported
-string key, recursive alternatives, `Unit`, metadata member IDs and omitted
-custom list/map traits on aggregates and members, including `apply`.
-`expected/` records the [Java pin](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a)
-in both input orders. Each other input is an independent rejection.
+From this directory, compare both input orders with `expected/`. Use JDK 25
+and set `root` to the compiled [Java pin](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a).
 
 ```sh
-# From this directory with JDK 25; root is the compiled pinned checkout.
 export SMITHY_JAVA_CP="$root/classes:$root/smithy-model/src/main/resources"
-bash check.sh               # compare live Java output
-bash check.sh --regenerate  # update expected/ before comparing
+bash check.sh
 cargo test --locked -p integration-tests --test aggregates
 ```
 
-The tests compare compact JSON byte for byte and reload Java's 2.1 IDL.
-Rust preserves a `value`-first map through both writers; Java's map model
-orders `key` first. The shared fixture declares `key` first.
+Only run `bash check.sh --regenerate` to replace `expected/` before comparison.
+Review the diff.
 
-`required.smithy` rejects both structures in the required cycle, not the
-incoming `Prefix`. `blocked.smithy` rejects only the union: it has no
-finite alternative, but the structure has no structure-only cycle.
+`data.smithy` and `keys.smithy` test forward references, an imported string
+key, recursive alternatives, `Unit` and metadata member IDs. Custom list/map
+traits omit arguments on aggregates and members, including `apply`. Expect
+identical compact JSON bytes and a successful reload of Java's 2.1 IDL.
+The shared map puts `key` first to match Java. Both Rust writers also
+preserve `value` first when declared that way.
 
-Compare error severity, category, line and count. Java points to the shape
-keyword for `Target`, `Union` and `ShapeRecursion`, and to the member name
-for `UnitType`. Rust marks the offending target or the shape name.
+## Check rejections
 
-Both reject case-only root and member collisions and forbidden `@default`
-targets. Both accept `Severity` as a map key and structure member default
-target within `smithy.api`, and report only `Union` when an acyclic
-structure requires an empty union. If another union targets that structure,
-Java also reports `ShapeRecursion` for the dependent union; Rust suppresses it.
-For `union Wrapper { only: Loop }` and `union Loop { next: Loop }`, Java reports
-both unions; Rust reports only `Loop`.
-For a self-recursive union with a forbidden `@input` alternative, Java also
-reports recursion on the union. Rust suppresses that cascade and still reports
-an independent required structure cycle.
-Java reports unknown list and map fields as warnings; Rust rejects them.
-Rust marks the later case collision; Java reports both IDs.
+Assemble each remaining input alone. Compare severity, category, line and
+count. Java marks the shape keyword for `Target`, `Union` and `ShapeRecursion`
+and the member name for `UnitType`. Rust marks the target or shape name.
+
+| Case | Expected diagnostics |
+| --- | --- |
+| `required.smithy` | Both structures in the required cycle, not the incoming `Prefix`. |
+| `blocked.smithy` | Only the union lacks a finite alternative. The structure has no structure-only cycle. |
+| Acyclic structure requiring an empty union | Both report only `Union`. If another union targets that structure, only Java adds `ShapeRecursion` for the dependent union. |
+| `union Wrapper { only: Loop }` and `union Loop { next: Loop }` | Java reports both unions; Rust reports only `Loop`. |
+| Self-recursive union with a forbidden `@input` alternative | Java also reports union recursion. Rust suppresses that error but still reports an independent required structure cycle. |
+| Case-only root or member collision | Both reject it. Java marks both IDs; Rust marks the later one. |
+| Unknown list or map fields | Java warns; Rust rejects them. |
+
+Both reject forbidden `@default` targets. Within `smithy.api`, both accept
+`Severity` as a map key and as a structure member default target.

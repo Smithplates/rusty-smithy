@@ -1,7 +1,7 @@
-# Resource bindings and target elision
+# Check resource bindings and target elision
 
-Smithy 2.0, [Java 4a9450b](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model).
-With compiled classes and model resources on `CP`, run here:
+Run the Smithy 2.0 probes here with compiled [Java 4a9450b](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model)
+classes and model resources on `CP`. Use fresh paths `first`, `second` and `third`:
 
 ```sh
 java -cp "$CP" ../assembly/Interchange.java first api.smithy data.smithy
@@ -12,21 +12,22 @@ java -cp "$CP" ../assembly/Interchange.java third composition.smithy
 diff -ru composed third
 ```
 
-Both orders produced identical JSON and IDL. Offline tests compare the
-complete JSON and reload explicit Java 2.1 IDL.
-`for` is syntax only. `ItemId` resolves in the resource's namespace;
-the consuming file imports only `Item`. The Java advisory about missing
-`@references` on `Key` is outside this comparison.
+Both orders produced identical JSON and IDL. Expect silent diffs. Offline
+tests compare the full JSON and reload Java's explicit 2.1 IDL. `for` is
+syntax only: the consumer imports `Item`, but `ItemId` resolves in the
+resource's namespace. Ignore Java's missing `@references` advisory on `Key`.
 
-`composition.smithy` combines resource traits, a resource-bound structure
-mixin and two agreeing parents on inline input. Java retains mixin references
-and emits member overrides as `apply` entries. Compare effective models after
-expansion, including `count = 2` on input and `count = null` on output.
-The live check regenerates `composed/` and sends Rust IDL with `with` and
-member `apply` statements to Java.
+For `composition.smithy`, compare expanded models. The inline input combines
+resource traits, a resource-bound structure mixin and two agreeing parents.
+Check `count = 2` on input and `count = null` on output. Java retains mixin
+references and writes member overrides as `apply` entries. The [live check](../assembly/check.sh)
+recreates `composed/` in temporary storage and sends Rust IDL with `with`
+and member `apply` statements to Java.
 
-Additional probes used `$version: "2.0"` and `namespace example.weather`
-on separate lines. `R` below is `resource R {identifiers: {id: String}}`.
+## Probe binding errors
+
+Put `$version: "2.0"` and `namespace example.weather` on separate lines.
+Where a case starts with `R`, declare `resource R {identifiers: {id: String}}`.
 
 | Body | Java | Rust |
 | --- | --- | --- |
@@ -43,19 +44,21 @@ on separate lines. `R` below is `resource R {identifiers: {id: String}}`.
 Both accept `x: String $id` and `@required()$id` as members in `S for R`.
 
 The [IDL grammar](https://smithy.io/2.0/spec/idl.html#smithy-idl-abnf)
-allows `ForResource` on all aggregates. Java also accepted union, list
-and map probes using matching identifiers. The [elision prose](https://smithy.io/2.0/spec/idl.html#target-elision)
-describes identifiers; follow `ApplyResourceBasedTargets` for properties
-and cross-namespace private access. Unlike its property overwrite, compare
-absolute targets before selecting one. Equal candidates do not conflict,
-but an identifier and property still cannot share a name.
+allows `ForResource` on every aggregate. Java accepted unions, lists and
+maps with matching identifiers. The [elision prose](https://smithy.io/2.0/spec/idl.html#target-elision)
+covers identifiers. For properties and cross-namespace private access,
+compare with `ApplyResourceBasedTargets`. Rust compares absolute targets
+instead of letting a property overwrite an identifier. Equal targets agree,
+but an identifier and a property still cannot share a name.
 
-With `@mixin structure A {id: String}` and `@mixin structure B {id: Integer}`
-on lines 3 and 4, `structure S with [A B] {$id}` produces `Model` at 5:25.
-With `B` and `R` instead, `structure S for R with [B] {$id}` produces `Model`
-at 5:29. Rust highlights `$id` and links the conflicting parent. Java rejects
-identifiers directly on a resource mixin; inherit resource traits only.
+## Compare competing parents
 
-If `R` instead targets `Unknown` and `S` uses `[A]`, Java reports the unresolved
-ID and a mixin conflict. Rust reports the unresolved target and compares only
-resolved candidates.
+Put `@mixin structure A {id: String}` and `@mixin structure B {id: Integer}`
+on lines 3 and 4. Java reports `Model` at 5:25 for `structure S with [A B] {$id}`.
+Replace those parents with `B` and `R`: `structure S for R with [B] {$id}`
+gives `Model` at 5:29. Rust highlights `$id` and links the conflicting parent.
+Java rejects identifiers directly on a resource mixin; inherit only resource traits.
+
+Finally, pair `A` with `R`. Set the identifier target in `R` to `Unknown`
+and use `[A]` on `S`. Java reports the unresolved ID and a mixin conflict.
+Rust reports the unresolved target and compares only resolved candidates.

@@ -1,105 +1,104 @@
 # Smithy generation benchmarks
 
-What does it cost to generate the **same files** on different hosts?
+Compare the cost of producing **the same files** on four hosts. Each invocation
+starts a new CLI, builds the `source` projection and writes one artifact.
+Compare hosts within a row, not different generators or output languages.
 
-- `smithy-jvm`: official Smithy CLI launched by OpenJDK on `PATH`.
-- `smithy-graalvm-jvm`: the same JARs and CLI arguments launched by
-  `--graal-home/bin/java` with the Graal JIT enabled.
-- `smithy-graalvm-native`: the same CLI compiled ahead of time with GraalVM
-  Native Image. The executable contains the providers and starts without Java.
-- `rusty-smithy`: release Rust binary. Only SPI workloads use the JVM bridge.
-- `rusty-smithy-native-plugin` (optional): Rust passes the projected JSON
-  model to a native Smithplates executable. No JVM starts.
+| Goal | Procedure | What a pass means |
+| --- | --- | --- |
+| Check a local build | [Prepare](#prepare-once), then [run smoke](#run-offline) | Each host reproduced the reference once. No speedup claim. |
+| Compare time and memory | [Full paired runs](#full-paired-runs) | A complete run yields 24 paired observations per case. |
+| Audit an existing comparison | [Replay](#replay-and-interpretation) | The raw records support the report. No CLI required. |
+| Check the packaged CLI and Rust Smithplates | [Registered measurements](REGISTERED.md) | Separate fixture, pins and cache rules. |
 
-The local smoke suite runs one verification and one measured invocation per
-host and case. Compare hosts within a workload. A single sample
-cannot establish a speedup. Use the [paired runner](#full-paired-runs) for
-repeated samples. The [Forgejo template](OPERATIONS.md) is inactive.
+[Forgejo publication](OPERATIONS.md) remains inactive. See the
+[benchmark plan](PLAN.md) for coverage and open work.
 
-| Artifact | OpenJDK and GraalVM JVMs | GraalVM Native Image | rusty-smithy | Check |
-| --- | --- | --- | --- | --- |
-| `model` | Built-in | Built-in | Built-in | Projected JSON AST, service and operation count |
-| `types` | `run::types` | `run::types` | `run::types` | Generated Rust structs, `rustc` |
-| `types-ts` | `run::types-ts` | `run::types-ts` | `run::types-ts` | Generated TypeScript interfaces, `tsc --strict` |
-| `openapi` | Java SPI | Linked provider | JVM bridge | OpenAPI paths, response schema and complete document |
-| `typescript-client-codegen` | Java SPI | Linked provider | JVM bridge | Entire client source tree, commands and `tsc` |
-| `smithplates-python` | Scala SPI | Linked provider | JVM bridge | Async `httpx` client, Python bytecode compilation |
-| `smithplates-rust` | Scala SPI | Linked provider | JVM bridge | Async `reqwest` client, `cargo check --locked --offline` |
-| `smithplates-typescript` | Scala SPI | Linked provider | JVM bridge | `fetch` client, `tsc --strict` |
+## Choose a workload
 
-The default `standard` suite runs the first five rows. `--suite smithplates`
-runs its own `model` control and the last three rows. Each row times one CLI
-build including startup, assembly, generation and writes. The client language
-is the output, not the generator runtime. These measurements do not time
-compilation or HTTP requests.
+`smithy-jvm` runs the official CLI on OpenJDK. `smithy-graalvm-jvm` uses the
+same JARs and arguments with the Graal JIT. `smithy-graalvm-native` links
+those providers into a standalone Native Image CLI. `rusty-smithy` runs the
+release Rust CLI. Only provider rows start its Java bridge.
+
+| Suite | Artifact | Generation path | Preflight checks |
+| --- | --- | --- | --- |
+| Both | `model` | Built-in, separate control per suite | Projected JSON AST, service, routes, inputs and responses |
+| `standard` | `types` | `run::types` on every host | Rust structs, field types and counts, `rustc` |
+| `standard` | `types-ts` | `run::types-ts` on every host | Interfaces only, `tsc --strict` |
+| `standard` | `openapi` | Java provider | Paths, labels, response schemas and complete document |
+| `standard` | `typescript-client-codegen` | Java provider | Command count, client tree and `tsc` against its project |
+| `smithplates` | `smithplates-python` | Scala provider | Async `httpx` bindings, responses and Python syntax |
+| `smithplates` | `smithplates-rust` | Scala provider | Async `reqwest` bindings, responses and `cargo check --locked --offline` |
+| `smithplates` | `smithplates-typescript` | Scala provider | `fetch` bindings, responses and `tsc --strict` |
+
+The two `types` cases feed the projected JSON to one prebuilt
+[fixture generator](../crates/rusty-smithy-benchmark). Its type mapping only
+covers these fixtures. The upstream TypeScript client also generates commands,
+protocol serialization and runtime configuration. Rust pays for Java generation
+on that row. Python syntax checks do not import client dependencies.
+
+`--size small` (default), `multi` and `large` select 1, 8 and 128 operations;
+`all` runs all three. [Workloads](workloads.py) expands the
+[Catalog seed](models/catalog.smithy) into one file, route, input and output
+per operation. Each `restJson1` GET has a required path label, a required
+`name` and an optional `note`. Every host imports the protocol model.
+Smithplates adds `@tags(["items"])` and spells out
+`@httpService(serialization: "json")` because the Java trait provider inserts
+that default. This sweep varies operation count, not service complexity.
 
 ## Prepare once
 
-Use Linux with pidfds, Python 3.11+, stable Rust, OpenJDK, GraalVM 25
-with Native Image and its C toolchain, Node.js 20+ and npm. Run from the
-workspace root. Build the target **separately**
-from the suite; use a revision containing `rusty-smithy-cli`. The suite has no
-dependency on the target's Rust crates. Adjust both JDK paths below.
-The examples use OpenJDK 21 for the baseline; prefer matching JDK versions
-for full comparisons. Repeat the environment setup in each new shell.
+Use trusted code and binaries: local runs execute as your user. Start at the
+suite workspace root on Linux with pidfds, Python 3.11+, Git, stable Rust,
+OpenJDK, GraalVM 25 with Native Image and a C toolchain, Node.js 20+ and npm.
+Preparation needs network access. Use a separate, clean target checkout with
+`rusty-smithy-cli`. Never substitute a binary from another ref.
+
+Adjust the paths. Keep these variables in the same shell. OpenJDK 21 is an
+example; prefer matching JDK versions for comparisons. Record both Git SHAs,
+the compiler versions and the target binary hash with your build record.
 
 ```sh
 export JAVA_HOME=/usr/lib/jvm/java-21-openjdk
 export PATH="$JAVA_HOME/bin:$PATH"
 graal_home=/usr/lib/jvm/java-25-graalvm
-
-cargo build --locked --release -p rusty-smithy-benchmark
-python3 benchmark/dependencies.py
-npm ci --prefix benchmark --ignore-scripts --no-audit --no-fund
-python3 benchmark/native_image.py --graal-home "$graal_home"
-
-# Point this at the checkout under test.
 target_repo=../rusty-smithy-build
-cargo build --locked --release --manifest-path "$target_repo/Cargo.toml" -p rusty-smithy-cli
+git rev-parse HEAD
+target_sha=$(git -C "$target_repo" rev-parse HEAD)
+printf '%s\n' "$target_sha"
+rustc -Vv
+(cd "$target_repo" && rustc -Vv && cargo build --locked --release \
+  --target-dir target -p rusty-smithy-cli --bin rusty-smithy)
 cli=$(realpath "$target_repo/target/release/rusty-smithy")
+sha256sum "$cli"
+npm ci --prefix benchmark --ignore-scripts --no-audit --no-fund
 ```
 
-Preparation downloads Maven Central JARs to `target/benchmark/jars` and checks
-[SHA-256 pins](jars.sha256). The Java CLI, model, build, OpenAPI and protocol
-libraries are **1.71.0**. The TypeScript and AWS TypeScript providers are
-**0.31.1**, with additional codegen libraries from **1.58.0**. Only one copy of
-each JAR goes on the classpath. This tests released binaries, independently
-of the [IDL conformance pin](../PLAN.md). The [npm lock](package-lock.json)
-supplies the generated client's dependencies and compiler for offline checks.
-
-The [image builder](native_image.py)
-traces each suite's workloads for reflection and resources, then links its locked
-classpath. Rebuild when changing providers or workloads. Native Image cannot
-discover arbitrary new plugin JARs at runtime. The runner checks the executable
-and JAR digests and records the compiler separately from `java -version`.
-Keep OpenJDK first on `PATH` for both the baseline and Rust's Java bridge.
-The runner rejects identical JVM launchers, disabled JITs and injected options
-(`JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`). It checks JVMCI
-compiler selection before timing and records both versions and launcher hashes.
-For each build, the runner sets its own `JDK_JAVA_OPTIONS` to apply the same
-`SEVERE` Java logging level to both JVMs and Rust's bridge. Each Java launcher
-prints one options notice. This avoids timing per-file provider logs on Rust.
-The timings include fresh JVM startup;
-they do not isolate steady-state JIT performance.
-
-For Rust targets supporting precompiled bridge classes, build them once
-with the same JDK as the JVM baseline. Pass `--bridge-classes target/bridge`
-to the runner. Omitting that option measures the CLI's default source launch.
-The report identifies the mode; keep them separate in historical comparisons.
+Stop on any failed step. For `standard` (default), build the suite's generator,
+fetch the pinned classpath and compile `target/benchmark/smithy-native`:
 
 ```sh
-cp=$(cd benchmark && python3 -c 'import os, dependencies; print(os.pathsep.join(map(str, dependencies.jars().values())))')
-javac -proc:none -cp "$cp" -d target/bridge \
-  "$target_repo/crates/rusty-smithy-build-jvm/src/SmithyBridge.java"
+cargo build --locked --release --target-dir target -p rusty-smithy-benchmark
+python3 benchmark/dependencies.py
+python3 benchmark/native_image.py --graal-home "$graal_home"
 ```
+
+[dependencies.py](dependencies.py) checks Maven Central downloads under
+`target/benchmark/jars` against [jars.sha256](jars.sha256). Smithy CLI,
+model, build, OpenAPI and protocol libraries use **1.71.0**. TypeScript and
+AWS TypeScript providers use **0.31.1**, with codegen dependencies from
+**1.58.0**. Each artifact appears once. These released binaries have a
+separate pin from [IDL conformance](../PLAN.md). The [npm lock](package-lock.json)
+supplies the compiler and client dependencies for offline checks.
 
 ### Smithplates preparation
 
-For [Smithplates 0.12.0](https://github.com/Jacoby6000/smithplates/releases/tag/v0.12.0),
-prepare the [extra Maven dependencies](smithplates.sha256), the
-[Rust client check](rust-check/Cargo.toml) and a separate Native Image.
-This keeps Scala and template libraries off the standard suite's classpath.
-If running only Smithplates, skip the standard image and stdin generator builds.
+For `--suite smithplates`, use this block instead of the standard build.
+It includes the common JARs, adds [Smithplates 0.12.0](https://github.com/Jacoby6000/smithplates/releases/tag/v0.12.0)
+and its [dependencies](smithplates.sha256), primes the [Rust client
+check](rust-check/Cargo.toml) and builds `target/benchmark/smithplates-native`.
+The standard classpath never loads the Scala or template libraries.
 
 ```sh
 python3 benchmark/dependencies.py --smithplates
@@ -107,27 +106,49 @@ cargo fetch --locked --manifest-path benchmark/rust-check/Cargo.toml
 python3 benchmark/native_image.py --graal-home "$graal_home" --smithplates
 ```
 
+For either suite, [native_image.py](native_image.py) traces the eight-operation
+cases for reflection and resources, then links the providers. Rebuild after
+changing a workload or provider. Native Image cannot discover arbitrary new
+JARs at runtime. Keep the adjacent JSON manifest: the runner checks the image
+and JAR locks and records the Native Image compiler separately from the JVMs.
+
+### Choose the bridge
+
+Omit `--bridge-classes` to measure the default Java source launch. For a
+target that supports precompiled classes, compile its bridge with the baseline
+JDK after fetching the JARs. Use a fresh directory for each target:
+
+```sh
+cp=$(cd benchmark && python3 -c 'import os, dependencies; print(os.pathsep.join(map(str, dependencies.jars().values())))')
+bridge=$(mktemp -d "$PWD/target/bridge.XXXXXXXX")
+"$JAVA_HOME/bin/javac" -proc:none -cp "$cp" -d "$bridge" \
+  "$target_repo/crates/rusty-smithy-build-jvm/src/SmithyBridge.java"
+```
+
+Pass `--bridge-classes "$bridge"` for that mode only. The report records
+the mode and, for precompiled runs, the class hash. Do not mix modes.
+
 ### Use native Smithplates from Rust
 
-For the Rust generator, see the [in-process adapter and paired stdin benchmark](../crates/rusty-smithy-smithplates).
-For the installed Linux CLI, see [registered Smithplates measurements](REGISTERED.md).
-The following instructions measure the older Scala provider compiled with GraalVM.
-
-Build the [stdin adapter](SmithplatesRun.java) after preparing the JARs. This
-target works independently of the full native Smithy CLI (`--smithplates`).
+This optional **smoke-only** host runs the Scala 0.12.0 provider as a
+native subprocess, not the [Rust adapter](../crates/rusty-smithy-smithplates)
+or [registered plugin](REGISTERED.md). After Smithplates preparation, build
+the separate [stdin adapter](SmithplatesRun.java):
 
 ```sh
 python3 benchmark/native_image.py --graal-home "$graal_home" --smithplates-run
 ```
 
-The builder traces the bundled Python, Rust and TypeScript HTTP clients and
-checks each native output against the eight-operation reference. It also
-compares Python sync, Python OpenTelemetry and TypeScript Axios against the
-JVM adapter. These extra checks run at image build time only. Copy
-`target/benchmark/smithplates-run` to the machine running the Rust CLI.
-Use an absolute executable path in your project's `smithy-build.json`.
-Keep the model sources and trait imports. Replace the `smithplates::client`
-entry under `plugins` with:
+The builder checks the three bundled clients against the eight-operation
+pins. It also compares Python sync, Python OpenTelemetry and TypeScript Axios
+with the JVM adapter at build time only. Rebuild after changing the source,
+recipe, tracing inputs or seed. Smoke checks the fingerprints and records
+them with the locks and executable digest under `native_plugin`.
+
+To use the adapter outside the suite, copy `target/benchmark/smithplates-run`
+to the CLI machine. Keep the model sources and imported trait JARs in
+`smithy-build.json`. Replace `smithplates::client` under `plugins` with
+this entry, using the actual absolute executable path:
 
 ```json
 {
@@ -137,8 +158,8 @@ entry under `plugins` with:
 }
 ```
 
-Put the original plugin settings object in `smithplates.json` relative to
-`SMITHY_ROOT_DIR` (the project root). For example, for the Catalog service:
+Save the original settings object as `smithplates.json` under
+`SMITHY_ROOT_DIR` (project root). For Catalog, for example:
 
 ```json
 {
@@ -156,27 +177,20 @@ Put the original plugin settings object in `smithplates.json` relative to
 }
 ```
 
-Run `"$cli" build --projection source --plugin client --output out`.
-Rust reads any imported trait JARs as model archives. It starts the executable
-in `out/source/client/` and sends the projected Smithy JSON AST on stdin.
-The executable reassembles it with Smithy 1.71.0 and invokes Smithplates
-0.12.0. Use the default `sendPrelude: false`. Missing settings, invalid
-models or zero generated files fail the build. Set `SMITHPLATES_LOG_LEVEL`
-in the `run` entry's `env` to override `WARNING`. This image targets the
-bundled HTTP clients; external Scala templates and runtime plugin loading
-are outside its scope.
+Run `"$cli" build --projection source --plugin client --output out` from
+that project. Keep `sendPrelude` at its default `false`. Rust reads the
+trait archives and sends the projected JSON on stdin. The adapter runs in
+`out/source/client/`, reassembles with Smithy 1.71.0 and invokes Smithplates.
+Missing settings, invalid models and empty generation fail. Set
+`SMITHPLATES_LOG_LEVEL` in the `run` entry's `env` to override `WARNING`.
+This image supports bundled HTTP clients, not external Scala templates or
+runtime plugin loading.
 
 ## Run offline
 
-Use trusted local binaries. The smoke runner executes them as your user.
-Use a systemd user session supporting `DelegateSubgroup`. The user manager
-can have a different `PATH` from your shell. Setting `PATH` only before
-`systemd-run` can leave GraalVM first inside the service. Pass `PATH`
-explicitly with `--setenv` and forward `JAVA_HOME` for tools that consult it.
-Keep GraalVM separate via `--graal-home`.
-
-Check the service resolves `java` to the selected OpenJDK before running.
-The command must print the OpenJDK version and exit successfully:
+Use cgroup v2 and a systemd user manager with `DelegateSubgroup`. The manager
+may have a different `PATH`. Forward it and `JAVA_HOME` explicitly. Check
+that the service finds the baseline OpenJDK for both Smithy and Rust's bridge:
 
 ```sh
 systemd-run --user --wait --pipe --quiet --same-dir \
@@ -184,7 +198,15 @@ systemd-run --user --wait --pipe --quiet --same-dir \
   sh -c 'test "$(command -v java)" -ef "$JAVA_HOME/bin/java" && java -version'
 ```
 
-Run the standard smoke suite in its own delegated cgroup v2 subtree:
+Require a successful exit and the intended OpenJDK version. Remove injected
+`JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS` and `JDK_JAVA_OPTIONS` from the run
+environment. [Smoke](smoke.py) rejects identical launchers, unexpected JVM
+vendors or compiler flags, disabled JITs and injected options. It records
+versions, launcher hashes and JVMCI selection. Its own `JDK_JAVA_OPTIONS`
+sets `SEVERE` logging for both JVMs and the bridge. Expect one options notice
+per Java launch, not per-file provider logs.
+
+Run the standard cases with memory accounting:
 
 ```sh
 systemd-run --user --wait --pipe --quiet --same-dir \
@@ -193,154 +215,136 @@ systemd-run --user --wait --pipe --quiet --same-dir \
   python3 benchmark/smoke.py --rust-cli "$cli" --graal-home "$graal_home" --size all
 ```
 
-Run all three Smithplates languages with the precompiled bridge:
+Or run Smithplates with the precompiled bridge:
 
 ```sh
 systemd-run --user --wait --pipe --quiet --same-dir \
   --setenv="PATH=$PATH" --setenv="JAVA_HOME=$JAVA_HOME" \
   -p Delegate=memory -p DelegateSubgroup=runner \
   python3 benchmark/smoke.py --rust-cli "$cli" --graal-home "$graal_home" \
-    --suite smithplates --size all --bridge-classes target/bridge
+    --suite smithplates --size all --bridge-classes "$bridge"
 ```
 
-Append `--smithplates-run` to that command to compare the native subprocess
-alongside the four hosts. Only the three client rows gain a fifth measurement;
-the Rust model control is shared. For this host the runner removes `JAVA_HOME`,
-uses an empty search path and passes no classpath. Preflight compares stdin
-with the verified model. The clock includes Rust assembly, serialization,
-process launch, reassembly and generation. `smoke.json` records the adapter
-source, build recipe, dependency locks and executable digests under
-`native_plugin`. Rebuild after changing the adapter, tracing code or Catalog
-seed. The runner rejects images without a matching recipe fingerprint.
+Append `--smithplates-run` to the second command for `rusty-smithy-native-plugin`.
+Only client rows gain a fifth sample. Rust shares its model control, gets an
+empty search path, no `JAVA_HOME` and no classpath. The clock includes Rust
+assembly, serialization, process launch, reassembly and generation.
 
-Smithplates uses the same Catalog routes with `@tags(["items"])` and
-`@httpService(serialization: "json")`. The Java trait provider fills in the
-serialization default; specifying it explicitly keeps the projected JSON
-identical on every host. The runner checks request construction and response
-declarations against the pinned templates before timing. Recheck those patterns
-when upgrading Smithplates. Python compilation checks syntax without importing
-runtime dependencies.
-
-Without delegated memory accounting, run a timing-only check. This mode
-stops when the CLI exits and cannot track detached descendants:
+Without delegation, check wiring only:
 
 ```sh
 python3 benchmark/smoke.py --rust-cli "$cli" --graal-home "$graal_home" --time-only
 ```
 
-`--size` accepts `small` (default), `multi`, `large` or `all`. The
-[Catalog seed](models/catalog.smithy) uses `restJson1` with a path label,
-required response field and optional field. The larger fixtures generate
-8 or 128 operations, each with its own file, route, input and output.
-This measures scaling with operation count, not service complexity.
+This stops at CLI exit and checks for a leftover process group. It cannot
+track detached descendants. A dash for peak means **unmeasured**, not zero.
+Successful smoke prints a fresh `target/benchmark/smoke-*/` with `README.md`
+and `smoke.json` (inputs, tools, artifact identities and one sample per host).
 
-The runner selects `source` and exactly one artifact, with fresh inputs and
-empty output directories per process. All hosts import the same protocol
-model explicitly. Both JVMs use the Native Image build classpath.
-The stdin cases send the projected JSON AST to the same
-[prebuilt executable](../crates/rusty-smithy-benchmark). Its type mapping
-is deliberately limited to these fixtures. `types-ts` generates interfaces
-only. `typescript-client-codegen` runs the upstream Java generator, including
-commands, protocol serialization and client runtime configuration. On Rust,
-that row includes the JVM bridge and Java generation.
+### What gates a sample
 
-During preflight, `--capture` saves the generator's stdin for comparison
-against the verified model. Measured runs omit that extra write. The runner
-checks every measured output against the verified reference. Model and
-OpenAPI JSON ignore whitespace and object key order and reject duplicate keys.
-Source trees must match byte for byte, including paths. The complete reference
-tree must also match [the expected digests](outputs.json) before sampling.
-This catches missing files even when every host runs the same faulty plugin.
-When changing a fixture or generator, inspect the output diff and update only
-the affected pins after checking the new trees across all applicable hosts.
-Compilation and comparison are outside the clock. On success, the command
-prints a fresh `target/benchmark/smoke-*/` directory containing a Markdown
-table and `smoke.json` with raw measurements and input/output identities.
+1. For each size, verify the model first. Preflight runs each host in a fresh
+   directory. For stdin generators, `--capture` must reproduce the verified
+   projection. Measured invocations omit that extra write.
+2. Check each host's operations and compile or type-check its sources offline.
+   Compare all paths and bytes. Only model and OpenAPI JSON ignore whitespace
+   and object key order; duplicate keys fail. Reject empty, stray or symlinked
+   artifacts. The reference must also match [outputs.json](outputs.json):
+   every host could share the same missing file.
+3. Compare each subsequent output with that reference outside the clock.
+   On mismatch, inspect the changed files and fixture settings. Recheck
+   request and response patterns on template upgrades. Only change affected
+   pins after reviewing the diff across every applicable host.
 
 ## Full paired runs
 
-Reserve an exclusive Linux runner. Fix CPU affinity, quotas, memory and swap
-limits and keep caches, JVM settings and tool versions consistent. Use a clean
-suite checkout, trusted immutable binaries and the preparation steps above.
-Check the target revision against the binary's build record. `--target-sha`,
-`--runner-class` and `--exclusive` are operator declarations. The runner
-records binary hashes but cannot prove their source or detect other tenants.
+Reserve an exclusive Linux runner. Fix affinity, CPU quota, memory, swap,
+cache policy, tool versions and JVM settings. Use a clean suite and immutable
+binaries from [preparation](#prepare-once). Match `$target_sha` to the build
+record. The runner hashes binaries; it cannot prove their origin or detect
+other tenants. `--exclusive`, `--runner-class` and `--target-sha` are your
+declarations.
 
-First verify CPU and memory delegation, including cgroup cleanup, timeout and
-OOM. Require the delegated tests to run without skips:
+Check CPU and memory delegation before sampling. Require **no skips**:
+the tests cover short-lived and concurrent children, cleanup, timeouts and
+OOM. The guest canary also needs working bubblewrap and user namespaces.
 
 ```sh
 systemd-run --user --wait --pipe --quiet --same-dir \
   --setenv="PATH=$PATH" --setenv="JAVA_HOME=$JAVA_HOME" \
   -p 'Delegate=cpu memory' -p DelegateSubgroup=runner \
-  python3 -m unittest discover -s benchmark
+  python3 -B -m unittest discover -s benchmark -v
 ```
 
-Run one suite at a time. Replace `lab-a` with the runner class. `--size`
-defaults to `small`. For Smithplates add `--suite smithplates`. Use
-`--bridge-classes` as in smoke. `--time-only` and `--smithplates-run` are
-smoke options.
+Replace `lab-a` with the actual runner class. Run one suite at a time.
+Add `--suite smithplates` or the chosen bridge option as needed.
+`--time-only` and `--smithplates-run` do not apply.
 
 ```sh
 systemd-run --user --wait --pipe --quiet --same-dir \
   --setenv="PATH=$PATH" --setenv="JAVA_HOME=$JAVA_HOME" \
   -p 'Delegate=cpu memory' -p DelegateSubgroup=runner \
   python3 benchmark/full.py --rust-cli "$cli" --graal-home "$graal_home" \
-    --target-sha "$(git -C "$target_repo" rev-parse HEAD)" \
-    --exclusive --runner-class lab-a --size all --seed 31
+    --target-sha "$target_sha" --exclusive --runner-class lab-a --size all --seed 31
 ```
 
-Each case runs the same pinned preflight as smoke, then two warm-up rounds
-and all 24 permutations of the four hosts once each. The shuffle uses the
-seed, size and case. Processes run one at a time in fresh directories with
-primed filesystem caches. No cache flush or persistent JVM. Warm-ups use
-the same checks and accounting for diagnostics and never enter statistics.
+[Full](full.py) prints a fresh `target/benchmark/full-*/` before sampling.
+After each case's preflight it times two diagnostic warm-up rounds, then
+runs all 24 orders of the four hosts once each. The seed, size and case
+determine the shuffle. Processes run sequentially with primed filesystem
+caches, no flush and no persistent JVM. This measures startup too, not
+steady-state JIT performance.
 
-The monotonic interval starts before launching the CLI and ends when the
-leader has exited and the delegated cgroup is empty. It includes the launch
-gate, assembly, generator descendants, serialization and writes. Setup,
-compilation, artifact checks and reporting are outside it. Each invocation
-gets a new leaf and a 120 s timeout. `memory.peak` includes concurrent
-charges for descendants, file cache and kernel memory. It measures neither
-RSS nor heap. Already cached pages may be charged elsewhere. `cpu.stat`
-reports leaf CPU time and throttling; limits on ancestors can throttle work
-without incrementing the leaf counters.
+[Measurement](measure.py) starts a monotonic clock before launch. The child
+enters a fresh delegated leaf before `exec`; the harness stays outside.
+Success requires the leader to exit and the leaf to empty within 120 seconds.
+Timeout kills the group. The interval includes the launch gate, discovery,
+assembly, transforms, descendants, serialization and writes. It excludes
+fixture setup, tool builds, verification, reporting and HTTP requests.
+
+- `memory.peak` measures concurrent cgroup charges, including descendant,
+  file-cache and kernel memory. It is neither RSS nor heap. Cached pages
+  may remain charged elsewhere.
+- `cpu.stat` records leaf CPU time and throttling. Ancestor limits can
+  throttle the run without incrementing leaf counters.
 
 ### Replay and interpretation
 
-The runner prints a fresh `target/benchmark/full-*/` directory before
-sampling. Keep its two raw files together. Replay with the same suite and
-Python version. No JVM, cgroup, network or target checkout is needed:
+Keep both schema 1 raw files together. `environment.json` records revisions,
+run ID, tools, locks, image, bridge, inputs, policy and runner limits from
+the delegated parent upwards. `samples.jsonl` binds each record to the
+environment digest. Inspect `preflight`, `warmup`, `sample` and the final
+identity check (`finish`) in order. A timed success needs the scheduled
+host, one-based round and position, elapsed ns, peak bytes, CPU counters,
+memory events and matching artifact count, normalized bytes and SHA-256.
+
+Use the recorded suite commit and Python version. Set `run_directory` to
+the printed directory or a clean copy containing only the two raw files.
+Replay needs no JVM, cgroup, network or target checkout:
 
 ```sh
-python3 benchmark/report.py "$run_directory"
+python3 -B benchmark/report.py "$run_directory"
 ```
 
-Schema 1:
+[Replay](report.py) removes its own previous reports **even if inputs are
+missing**. It refuses unrelated files with the same names. Keep notes
+separate. Check `summary.json` and the rendered `README.md`, `time.svg` and
+`memory.svg`. Only `complete` yields comparisons. Invalid environments,
+incompatible records, missing rounds, a failed warm-up or sample, or changed
+final identity stop comparison and return nonzero.
 
-- `environment.json` identifies the run, revisions, tools, dependency locks,
-  native image, bridge, inputs, runner and policy. Limits start at the
-  delegated parent and proceed up the hierarchy.
-- `samples.jsonl` binds each record to the environment digest. A case starts
-  with `preflight`, followed by `warmup` and `sample` records in execution
-  order. Each identifies a one-based pair (round), position, host and status.
-  Success requires elapsed ns, peak bytes, CPU counters, memory events and
-  verified artifact count, normalized bytes and SHA-256. Failures retain
-  available evidence; they are never retried or trimmed. `verification_exit`
-  and `verification_timeout` identify a failed compiler or type checker
-  after successful generation. `finish` records the final identity check.
-- Replay replaces its generated `summary.json`, `README.md`, `time.svg` and
-  `memory.svg`. It removes those reports if either raw input is missing.
-  Keep notes under separate filenames.
-  Only `complete` runs show comparisons. Failed, interrupted or incompatible
-  runs exit nonzero. Invalid environments are rejected. Never pool runs or
-  compare different suite, runner, fixture, tool or bridge configurations.
+Inspect the first failure before rerunning. `verification_exit` and
+`verification_timeout` mean a checker failed after generation. Keep available
+failure evidence; never retry individual samples, trim outliers or pool runs.
+Do not compare across suite, fixture, tool, bridge or runner changes.
 
-Counts cover successful measured invocations, with failures shown separately.
-Quantiles use linear interpolation at `(n - 1) × p`; IQR is Q3 minus Q1.
-For wall time and peak memory separately, divide Rust by each comparator
-in the same round, then take the median of the 24 ratios. Values below one
-favor Rust. The 95% interval uses the 2.5th and 97.5th percentiles of 2,000
-bootstrap medians. Each draw resamples 24 paired rounds with replacement
-using the recorded seed. Intervals describe within-run variation; they
-cannot account for system drift or predict a different machine.
+Counts exclude warm-ups and failures. Read failures separately. Wall time
+shows median, IQR (Q3 − Q1) and p95 in ms; peak shows median and maximum
+in MiB. Quantiles interpolate at `(n − 1) × p`.
+
+For each metric, divide Rust by the comparator **in the same round** and
+take the median of 24 ratios. A ratio below 1 favors Rust. Do not divide or
+subtract host medians to estimate component costs. The seeded bootstrap
+resamples 24 paired rounds with replacement 2,000 times. The 2.5th and
+97.5th percentiles of those medians describe within-run variation, not
+system drift or performance on another machine.

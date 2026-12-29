@@ -1,31 +1,33 @@
 # Trait syntax comparison
 
-For `@documentation("ok") string S` and `apply S @documentation(false)`,
-pinned Java reports one `Model` error in either order. Rust also reports
-the type error at `@documentation(false)`, even when the conflict prevents
-that value from entering the model.
+Start with the fixture for the stage that changed:
 
-For `@mixin structure M {}` and
-`apply M @mixin(localTraits:["smithy.api#documentation"])`, the same Java
-pin reports one `Model` conflict in either order. Rust also reports that
-`documentation` was not applied directly to `M`, including when another
-entry in `localTraits` is unresolved.
+| Check | Inputs | Compare |
+| --- | --- | --- |
+| [Annotation syntax](#verify-annotations-and-comments) | `annotations.smithy`, `duplicate.smithy`, `dangling.smithy` | Trait nodes, duplicate keys and comment spans |
+| [Trait values](#trait-values) | `schema.smithy`, `errors.smithy` | Merged lists, severity, node path and contributing application |
+| [Declared conflicts](#declared-conflicts) | `conflicts.smithy` | Target IDs, directed pairs and application sites |
 
-With `@mixin(localTraits:[Missing])` on a structure member, Java `4a9450b`
-reports `TraitTarget` and two findings for `Missing`. Rust reports placement
-and resolution once each. Adding `"smithy.api#mixin"` to that list on a
-root structure produces no missing-marker error in either implementation.
-Both reject `[Missing]` as an enum or intEnum wire and as a string default
-independently of the unresolved element. Rust also keeps a provable conflict
-with a competing integer assignment; Java reports `EnumShape` and the
-unresolved element.
+From the workspace root, run the [syntax and conflict tests](../../tests/integration/traits.rs)
+and [schema tests](../../tests/schema.rs):
 
-Original Smithy 2.0 examples checked against
-[Java `4a9450b`](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlTraitParser.java).
-Assemble each file separately with `Model.assembler().addUnparsedModel(name,
-contents).assemble()`. Inspect `getValidationEvents()` and, for `annotations.smithy`,
-project `getAllTraits()` on `example.traits` shapes with `Node.printJson(t.toNode())`.
-No events; omitting namespace prefixes:
+```sh
+cargo test --locked -p integration-tests --test integration traits::
+cargo test --locked -p integration-tests --test schema
+```
+
+For the original Smithy 2.0 comparisons, run Java from this directory
+with JDK 25 and the [pinned Java classpath](../../../rusty-smithy-interpreter/prelude/README.md#verify-or-regenerate)
+for [Java `4a9450b`](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlTraitParser.java).
+Assemble each file **separately**. The additional probes below record
+differences from the pin, not a requirement to match every Java diagnostic.
+
+## Verify annotations and comments
+
+Use `Model.assembler().addUnparsedModel(name, contents).assemble()`.
+Inspect `getValidationEvents()`. For `annotations.smithy`, project
+`getAllTraits()` on `example.traits` shapes with `Node.printJson(t.toNode())`.
+Expect no events and these values, omitting namespace prefixes:
 
 ```text
 Record       documentation "Café\n\n  details"
@@ -37,30 +39,39 @@ Record$name  length        {"min":1,"max":20}
 Record$name  deprecated    {}
 ```
 
-Rust tests the corresponding syntax before merging or inferring `{}`.
-Java reports duplicate `min` at 4:17 in `duplicate.smithy`; Rust highlights
-the same quoted key. `dangling.smithy` produces two Java
-`Model.BadDocumentationComment` warnings at 5:5 and 8:1. Rust highlights
-the groups at 5:5 and 7:1 rather than EOF.
+Rust checks syntax **before** merging or inferring `{}`. Keep the same
+header for the comment probes. Rust follows [immediate placement](https://smithy.io/2.0/spec/idl.html#documentation-comment).
 
-With the same header, Java joins `/// first\n\n/// second\nstring A`
-as `"first\nsecond"`. Rust follows [immediate placement](https://smithy.io/2.0/spec/idl.html#documentation-comment):
-warn on `first`, attach `second`. For `string A /// inline\nstring B`,
-Java warns; Rust preserves the raw inline token without treating it as documentation.
+| Input | Java | Rust |
+| --- | --- | --- |
+| `duplicate.smithy` | Duplicate `min` at 4:17 | Same quoted key |
+| `dangling.smithy` | Two `Model.BadDocumentationComment` warnings, 5:5 and 8:1 | Groups at 5:5 and 7:1, not EOF |
+| `/// first\n\n/// second\nstring A` | Joins as `"first\nsecond"` | Warns on `first`, attaches `second` |
+| `string A /// inline\nstring B` | Warns | Keeps the raw inline token, not documentation |
 
-With `@trait document t` and `string A` declared, Java rejects
-`@t(x:Ab:false) string S` at the second colon and accepts `@t(x:A b:false) string S`.
-Rust follows the [TraitStructure ABNF](https://smithy.io/2.0/spec/idl.html#grammar-token-smithy-TraitStructure),
-which permits adjacent pairs. After keyword and exponent precedence, Rust splits
-an ID before an adjacent key only at a unique boundary in the final identifier.
-`Abc:` needs an explicit separator because both `A bc:` and `Ab c:` are valid.
+### Check adjacent tokens
 
-An empty string can also touch a quoted key. Rust prefers complete text
-blocks. If the enclosing statement fails, Rust retries ambiguous delimiters
-as empty strings, with a shared limit of 64 retries per statement. If
-later syntax fails, Rust can revisit up to 64 earlier choices because
-block contents may resemble complete statements.
-This also applies to tagged strings. Java requires separation in this example:
+- **Key pairs.** Declare `@trait document t` and `string A`. Java rejects
+  `@t(x:Ab:false) string S` at the second colon but accepts
+  `@t(x:A b:false) string S`. The [TraitStructure ABNF](https://smithy.io/2.0/spec/idl.html#grammar-token-smithy-TraitStructure)
+  permits adjacency. After keyword and exponent precedence, Rust splits
+  only at a unique boundary in the final identifier. Separate `Abc:`
+  explicitly: both `A bc:` and `Ab c:` work.
+- **Trait IDs.** `TraitStatements = *(Trait [WS])` permits adjacent tokens,
+  but both parsers consume the whole [trait ID](https://smithy.io/2.0/spec/model.html#shape-id-abnf).
+  `@tstring S` fails at `S`; `structure S { @ta: String }` fails at `:`.
+  Both accept spaced forms or delimiters: `@t()string S` and
+  `structure S { @t()a: String }`.
+- **Object keys.** [IDL object keys](https://smithy.io/2.0/spec/idl.html#node-values)
+  must be unique. Java reports `Model` at the second key in shorthand
+  and nested trait objects. Rust also rejects duplicates in constructed
+  syntax trees and links the first key's span. Equal values in separate
+  applications can still coalesce.
+
+### Distinguish empty strings from text blocks
+
+An empty string may touch a quoted key, including after a tag. Try this
+case without a separator, then add a space after `#re""`:
 
 ```smithy
 apply S @example#data(value:#re"""
@@ -69,26 +80,30 @@ foo
 """)
 ```
 
-With a space after `#re""`, both read `{"value":"","\nnext":"foo\n"}`.
+Java requires separation here. With the space, both read
+`{"value":"","\nnext":"foo\n"}`. Rust prefers complete text blocks.
+If the statement fails, Rust retries ambiguous delimiters as empty strings
+with a shared limit of 64 retries per statement. Later syntax failures can
+reopen up to 64 earlier choices because block contents can resemble statements.
 
-`NodeArray` allows adjacent values. Rust reads `[#re"""next"]` as two
-strings, `""` and `"next"`. Pinned Java reports an unterminated block
-unless the strings are separated. Both reject `[#re"""foo"""]` because
-paired triple quotes require a newline after the opener. Rust also rejects
-`[#re"""status="200" done"""]` rather than silently producing five values.
-Separate adjacent values with whitespace to avoid delimiter ambiguity.
+`NodeArray` also allows adjacency. Use whitespace to disambiguate:
 
-`TraitStatements = *(Trait [WS])` permits adjacency at a token boundary.
-Rust and pinned Java consume the whole [trait ID](https://smithy.io/2.0/spec/model.html#shape-id-abnf):
-`@tstring S` and `structure S { @ta: String }` fail at `S` and `:`.
-Both accept the spaced forms and the delimited forms `@t()string S` and
-`structure S { @t()a: String }`.
+- `[#re"""next"]`: Rust reads `""` and `"next"`. Java reports an unterminated
+  block unless separated.
+- `[#re"""foo"""]`: both reject paired triple quotes without a newline
+  after the opener.
+- `[#re"""status="200" done"""]`: Rust rejects this rather than producing
+  five values.
 
 ## Trait values
 
-Run `java Schema.java schema.smithy errors.smithy` here with the
-[pinned Java classpath](../../../rusty-smithy-interpreter/prelude/README.md#verify-or-regenerate).
-Smithy 2.0, Java `4a9450b`, JDK 25:
+Run the schema probe here:
+
+```sh
+java Schema.java schema.smithy errors.smithy
+```
+
+Recorded output (Smithy 2.0, Java `4a9450b`, JDK 25):
 
 ```text
 schema.smithy: ok
@@ -99,19 +114,30 @@ ERROR TraitValue.UnknownMember.example.schema#Choice.other example.schema#Unknow
 WARNING TraitValue.UnknownMember.example.schema#note.extra example.schema#Warning
 ```
 
-`schema.smithy` satisfies `@length(min: 2)` only after merging both lists.
-`errors.smithy` checks omitted `@externalDocumentation` (zero entries),
-a missing required field and unknown fields. Rust reports the application
-span and a node path, including the contributing `apply` for merged elements.
+`schema.smithy` meets `@length(min: 2)` only after merging both lists.
+In `errors.smithy`, check omitted `@externalDocumentation` (zero entries),
+the missing required field and the unknown fields. The unknown union
+member is an error; the extra structure field is a warning.
 
-Rust assembly checks trait schemas before resource bindings. For a bound
-`id` member with `@resourceIdentifier(42)`, it reports the expected string
-at the annotation. Interchange checks bindings first: `from_json_ast`,
-`to_json_ast` and `to_idl` return `invalid resource field id` for that member.
+For Rust, check the application span and node path, including the contributing
+`apply` for merged elements. `$.a.b` descends two fields; `$["a.b"]` names
+one literal key. For a bound `id` with `@resourceIdentifier(42)`, assembly
+checks schemas first and expects a string at the annotation. Interchange
+checks bindings first: `from_json_ast`, `to_json_ast` and `to_idl` return
+`invalid resource field id`. The [protocol index pass](../protocol-index)
+owns `idx` type and range diagnostics.
 
-Additional probes against
+For a mismatch, compare the [node mapping](#compare-node-values),
+[patterns](#check-patterns), [references](#check-idref-selectors),
+[timestamps](#check-timestamps), [numeric bounds](#check-numbers-and-bounds)
+or [enum wires](#check-enum-membership). If an input is incomplete or
+disputed, [isolate the independent checks](#isolate-independent-diagnostics).
+
+### Compare node values
+
+Use `$version: "2.0"` and `namespace example.weather` for these
 [NodeValidationVisitor](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/validation/NodeValidationVisitor.java)
-with `$version: "2.0"` and `namespace example.weather`:
+probes.
 
 | Definition and application on `string S` | Java | Rust |
 | --- | --- | --- |
@@ -128,258 +154,263 @@ with `$version: "2.0"` and `namespace example.weather`:
 | `@trait @uniqueItems list t { member: Timestamp }` / `@t(["2020-01-01T00:00:00.1234567891Z", "2020-01-01T00:00:00.1234567892Z"])` | Reject fractional precision | Accept distinct instants |
 | `@trait @pattern("^.$") string t` / `@t("🌷")` | Match one code point | Flagless ECMAScript needs two UTF-16 code units |
 
-Rust follows the [aggregate rules](https://smithy.io/2.0/spec/aggregate-types.html),
-[length units](https://smithy.io/2.0/spec/constraint-traits.html#length-trait)
-and [integer bounds](https://smithy.io/2.0/spec/simple-types.html#long), plus
+Check Rust against the [aggregate rules](https://smithy.io/2.0/spec/aggregate-types.html),
+[length units](https://smithy.io/2.0/spec/constraint-traits.html#length-trait),
+[integer bounds](https://smithy.io/2.0/spec/simple-types.html#long),
 [member precedence](https://smithy.io/2.0/spec/model.html#scope-of-member-traits),
 [trait node mappings](https://smithy.io/2.0/spec/model.html#trait-node-values)
 and [value equality](https://smithy.io/2.0/spec/constraint-traits.html#value-equality).
-Blob defaults retain Java-compatible warning behavior.
+Blob defaults retain Java-compatible warnings.
 
-Both accept `@t(v:null)` for `@trait union t { v: Document }` and reject it
-when `v` targets `String`. [Document](https://smithy.io/2.0/spec/simple-types.html#document)
-includes null. Rust requires exactly one union alternative; Java also accepts
-an empty object. Both reject null for a required structure member targeting
-`Document`.
+- **Null:** both accept `@t(v:null)` for `@trait union t { v: Document }`
+  because [Document](https://smithy.io/2.0/spec/simple-types.html#document)
+  includes null. Both reject it when `v` targets `String` and reject null for a required
+  structure member targeting `Document`. Only Java accepts an empty union object.
+- **Discriminator:** both accept `@discriminated union U { a: V }` with
+  `structure V {}` and infer `__type`. Java warns about the unstable trait.
+- **Duplicates:** both reject identical repeated `@uniqueItems` or `@auth` entries.
 
-Both accept `@discriminated union U { a: V }` with `structure V {}` and
-resolve the omitted discriminator to `__type`; Java emits an unstable-trait
-warning. Both reject `@range(max:1)` on a float trait applied with `"Infinity"`
-or `"NaN"`, a pattern mismatch, and repeated identical `@uniqueItems` or `@auth`
-entries. Both accept `@pattern("^foo\\-bar$")` on `"foo-bar"` and reject
-`length` or `range` without either bound. Java applies both member and target
-patterns; Rust uses the member pattern when supplied and compiles each flagless
-ECMAScript pattern once per validation pass.
+### Check patterns
+
+Both reject mismatches and accept `@pattern("^foo\\-bar$")` on `"foo-bar"`.
+Java applies member and target patterns. Rust prefers the member pattern
+and compiles each flagless ECMAScript pattern once per validation pass.
+
+Use the [pinned tagged-literal fixture](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/test/resources/software/amazon/smithy/model/loader/valid/2.1/tagged-literals.smithy)
+for `@pattern(#re "a\"b")`. Both models store the backslash and quote.
+Java accepts it with a `PatternTrait` warning. Rust interprets the escaped
+quote literally only during matching, without a portability warning.
+The schema tests use the equivalent 2.0 quoted pattern to check validation
+and interchange separately from tag decoding.
+
+### Check idRef selectors
 
 Both reject malformed absolute `idRef` values and missing shapes when
-`failWhenMissing` is true. Rust checks effective member precedence, absolute
-root and member IDs, existence and selector membership. Existing references
-must match even when missing references are allowed.
+`failWhenMissing` is true. In Rust check member precedence, absolute root
+and member IDs, existence and selector membership. Existing references
+must match even if missing references are allowed.
 
-With `@trait @idRef(selector:"integer") string t`, pinned Java reports
-`TraitValue` on `@t(String) string S` but accepts `@t("example.schema#Missing")`.
-`@idRef(selector:"integer") @default("smithy.api#String") string T` produces
-`DefaultTrait`. Rust diagnoses both through the same constraint check.
-`@idRef(selector:"???")` produces Java `Model` at the selector string;
-Rust reports the invalid selector once at `@idRef`, not at each application.
+- With `@trait @idRef(selector:"integer") string t`, Java reports `TraitValue`
+  on `@t(String) string S` but accepts `@t("example.schema#Missing")`.
+  `@idRef(selector:"integer") @default("smithy.api#String") string T` gives
+  `DefaultTrait`. Rust uses one constraint check for both failures.
+- `@idRef(selector:"???")`: Java reports `Model` at the selector string.
+  Rust reports once at `@idRef`, not per application.
+- Declare `@mixin structure Base {}` and `structure Root with [Base] {}`.
+  Both accept `Root` under `@idRef(selector:"structure <-[mixin]- structure")`
+  as a trait value and as an absolute ID in a string default. In both,
+  `set` matches neither ordinary lists nor lists with `@uniqueItems`.
 
-For `@mixin structure Base {}` and `structure Root with [Base] {}`, both
-implementations accept `Root` under `@idRef(selector:"structure <-[mixin]- structure")`
-as a trait value and as an absolute ID in a string default.
-Like Java, `set` matches neither lists nor lists with `@uniqueItems`.
+### Check timestamps
 
-Both accept `2016-12-31T23:59:60Z` and the following second as distinct list
-items. Both reject a leap second outside the final UTC minute in ordinary trait
-values. Java accepts `2020-01-01T23:59:60Z` in both ordinary trait values and
-defaults. Rust checks recorded UTC insertions for ordinary traits and tagged
-literals per [RFC 3339 §5.7](https://www.rfc-editor.org/rfc/rfc3339#section-5.7).
-Rust also rejects unrecorded leap seconds in defaults. Defaults require
-uppercase `Z` and at most nine fractional digits.
+- **Range:** Java accepts `0000-01-01T00:00:00Z`,
+  `9999-12-31T23:59:59.9991Z` and epoch `253402300800`. Rust enforces the
+  inclusive [timestamp range](https://smithy.io/2.0/spec/simple-types.html#timestamp)
+  `0001-01-01T00:00:00Z` through `9999-12-31T23:59:59.999Z` in either
+  representation without rounding.
+- **Zone:** Rust accepts lowercase `z` per [RFC 3339 §5.6](https://www.rfc-editor.org/rfc/rfc3339#section-5.6)
+  and treats it as `Z` for equality. Java rejects it. Trait timestamps
+  still reject numeric UTC offsets.
+- **Leap seconds:** both distinguish `2016-12-31T23:59:60Z` from the next
+  second in a list and reject leap seconds outside the final UTC minute
+  in ordinary trait values. Java accepts `2020-01-01T23:59:60Z` in ordinary
+  values and defaults. Rust checks recorded UTC insertions for ordinary
+  traits and tagged literals per [RFC 3339 §5.7](https://www.rfc-editor.org/rfc/rfc3339#section-5.7).
+  Rust defaults also reject unrecorded insertions and require uppercase
+  `Z` and at most nine fractional digits.
 
-Both reject negative lengths, reversed bounds, and fractional bounds on
-integer shapes. Rust also rejects bounds outside the numeric target's range,
-including resolved member targets, as required by the [range trait](https://smithy.io/2.0/spec/constraint-traits.html#range-trait).
-Java accepts `@range(max:256)` on `Byte`, including a member targeting `Byte`,
-and bounds that overflow `float`, `double` or `intEnum`. Java rejects quoted
-arbitrary-precision bounds; Rust accepts them under the big-number node mapping.
-With `@range(min:false,max:1)` and `@t("NaN")` on a `double` trait, or
-`@length(min:false,max:1)` and `@t("wide")` on a `string` trait, Java reports
-one model error on the definition. Rust reports the invalid `$.min` at the
-constraint annotation and skips the dependent comparison.
-With `@range(min:Missing,max:128)` on `byte` or `@length(min:Missing,max:-1)`
-on `string`, pinned Java reports the unresolved ID and fails to construct the
-trait from a string. Rust reports the unresolved ID and invalid maximum at
-the definition, deferring comparisons at applications.
+### Check numbers and bounds
 
-With `@range(min:2)` and `apply t @range(min:1)` on an integer trait,
-pinned Java reports only the conflict in either order. Rust also checks
-independent payload types, deferring comparisons against the disputed range.
-Adding `apply t @range(min:2)` to the partial byte range above gives Java's
-unresolved ID, construction error and conflict in both orders. Rust reports
-the unresolved ID, conflict and byte overflow; `@t(1)` adds no minimum error.
+Check constructed nodes against the [IDL number grammar](https://smithy.io/2.0/spec/idl.html#grammar-token-smithy-Number).
+Rust reports a conflict if invalid spelling would coalesce with a valid
+application. Java rejects textual `1e` before merging but accepts `@t(01)`
+for an integer trait. Rust rejects the leading zero. Both accept `-0`,
+padded exponents such as `-1.25E+0002` and `"NaN"` as a double trait value.
+Floating-point special values are string nodes.
 
-For `@trait enum t { @enumValue("x") X }`, `apply t$X @enumValue("y")`
-and `@t("y") string S`, Java and Rust report only the conflict in either
-order. Rust still rejects `@t(false)`. With `@trait structure t { @required a: String }`,
-`apply t$a @required(false)` and `@t string S`, Java reports only the
-conflict. Rust also diagnoses the malformed marker in either order. Neither
-reports a missing `a`.
+- Both reject `length` or `range` without either bound, negative lengths,
+  reversed bounds and fractional bounds on integer shapes. Both reject
+  `"Infinity"` or `"NaN"` on a float trait with `@range(max:1)`.
+- Check the [range trait](https://smithy.io/2.0/spec/constraint-traits.html#range-trait)
+  against the numeric target, including resolved member targets. Java
+  accepts `@range(max:256)` on `Byte` or a member targeting `Byte`, and
+  bounds overflowing `float`, `double` or `intEnum`. Rust rejects them.
+  Java rejects quoted arbitrary-precision bounds; Rust accepts them under
+  the big-number node mapping.
 
-With `@t("x")` on two shapes and `@trait @length(max:-1) string t`, pinned
-Java instead reports `TraitValue` on both applications. Reversed length
-bounds behave likewise. With `@t(1)` and `@range(min:2,max:1)` on `integer t`
-or `@range(min:128)` on `byte t`, Java reports `TraitValue.Target.InvalidRange`
-twice. Rust reports the invalid definition once to avoid cascading errors
-(#38). Valid bounds still apply to each use, and node types are checked independently.
+### Check enum membership
 
-Both enforce legacy [`@enum`](https://smithy.io/2.0/spec/constraint-traits.html#enum-trait)
-membership by wire value. In the merged list, wires and names must be unique,
-and either every entry has a name or none does. Rust points at the application
-contributing the duplicate or unnamed entry; Java reports `EnumTrait` on the
-shape. Lowercase ASCII and leading underscores are valid; Java warns about
-these names and all-unnamed lists. Rust rejects trailing newlines per the
-ASCII name grammar; Java accepts them with a warning.
-Rust uses the effective member definition in the schema pass; Java rejects
-a member annotation with `TraitTarget` and checks the target's wire values.
-With `@enum([{value:"x"}])` on `M$v` and
-`apply M$v @enum([{value:"y",documentation:Missing}])`, Java also reports
-`SyntacticShapeIdTarget`. Rust reports the unresolved ID and defers membership
-against the partial list through mixins. An unresolved winning annotation still
-masks earlier parents and target fallback. A complete override restores the check.
+- Both enforce `intEnum` range. Put `@range(min:1)` on a member targeting
+  an `intEnum` with `@range(min:2)`. Rust accepts `1` if the enum declares
+  it; Java rejects it.
+- [String enums](https://smithy.io/2.0/spec/simple-types.html#enum-is-a-specialization-of-string)
+  must satisfy wire membership and effective `length`, `pattern` and `idRef`.
+  Java accepts declared wires that violate those constraints.
+- For legacy [`@enum`](https://smithy.io/2.0/spec/constraint-traits.html#enum-trait),
+  both check wire membership. In the merged list require unique wires and
+  names, with all entries named or none. Rust points to the application
+  contributing the duplicate or unnamed entry. Java reports `EnumTrait`
+  on the shape. Lowercase ASCII and leading underscores are valid; Java
+  warns on those names and all-unnamed lists. Rust rejects trailing newlines
+  under the ASCII name grammar; Java accepts them with a warning.
 
-For `@trait union t with [Missing] { a: String }` and `@t(v:"y") string S`,
-both report only the missing mixin. The same holds for a structure.
-For `@length(max:1)` on a list trait, `@t(["x"]) string S` followed by
-`apply S @t(["y"])` exceeds the limit. Java points at the first annotation;
-Rust points at the application contributing the first excess item.
-The same applies when some or all list applications fail to resolve: both count
-`[Missing]`, `["a"]`, and `["b"]` as three items. Rust points at the `["a"]`
-application when `[Missing]` comes first.
-Both still check resolved siblings: `[Missing, 42]` fails both the maximum
-and the string type check at index 1, including when the list is nested in
-a structure. Rust leaves unresolved elements unvalidated and uses the first
-application to order findings, even when the first excess is in a later apply.
-Both skip the target's length check when a member has `@length(max:Missing)`.
-Java also reports an error constructing the member constraint from a string;
-Rust reports the unresolved ID without treating it as a string.
+For member `@enum`, Java reports `TraitTarget` and checks the target's
+wires. Rust uses the effective member definition. Try `@enum([{value:"x"}])`
+on `M$v` with `apply M$v @enum([{value:"y",documentation:Missing}])`.
+Java adds `SyntacticShapeIdTarget`. Rust reports the unresolved ID and
+defers membership through mixins. The winning incomplete annotation still
+masks earlier parents and target fallback. A complete override restores validation.
 
-With `@trait structure t { a: String b: Integer }`, both report a conflict
-between `@t(a:Missing,b:false)` and `apply S @t(a:"ok",b:1)` on `S`.
-Rust also checks the type of `b` in either order. Both report conflicting
-maxima for `@range(min:Missing,max:5)` and `@range(min:Missing,max:1)`;
-Java also tries to construct a numeric minimum from a string. Both reject
-the number in `@trait(conflicts:[Missing,42])` alongside the unresolved ID.
-Rust checks settled paths without making the failed marker effective.
+## Isolate independent diagnostics
 
-In either order, pinned Java reports a conflict for `@trait` and
-`apply t @trait(false)` on `structure t {}`, or `@t("ok")` and
-`apply S @t(false)` for `@trait string t`. For `@trait @length(max:1)
-list t { member: String }` with `@t([Missing,42])` and `apply S @t(false)`,
-Java also reports the unresolved ID. Rust checks both conflicting values
-in all three cases, including the list maximum and the type at `$[1]`.
+Separate checks that need a disputed value from those that can still
+run. Compare [constraint definitions](#count-constraint-errors),
+[merged elements](#locate-merged-list-errors), [conflicting applications](#reverse-the-application-order)
+and [inherited values](#vary-the-mixin-order).
 
-With `@mixin @range(min:1) integer M`, `@trait integer t with [M, Missing]`,
-and `@t(-1) string S`, both report the missing mixin and skip the range
-check. Java still reports only the missing mixin if `M` follows `Missing`
-or `t` declares its own range. Rust checks the settled constraint in those cases.
-An unresolved `@mixin(localTraits:[Missing])` on a second parent also defers
-the range check in Rust, for roots and members. Pinned Java reports the
-unresolved ID and an invalid `localTraits` entry.
-If the marker instead excludes `range` and that direct annotation has an
-unresolved bound, Rust still excludes it and enforces the earlier parent's
-range. Java reports the unresolved ID and fails to construct `@range`.
+### Count constraint errors
 
-For `@trait list t with [Missing] { member: String }` applied as `@t([null,42])`,
-pinned Java reports only the missing mixin. Rust defers the null error and
-reports the wrong type at index 1. Rust does the same for lists and maps with
-unresolved `@sparse(Missing)`; Java reports the unresolved ID and fails to
-construct `@sparse` from a string.
+Use two applications to distinguish definition errors from per-use errors
+(#38). Rust reports an invalid definition once, checks node types
+independently and applies valid bounds at every use.
 
-Both enforce range on `intEnum` trait nodes. For
-`@range(min:1)` on a member targeting an `intEnum` with `@range(min:2)`,
-Rust accepts the member value `1` when declared by the enum; Java rejects it.
+| Probe | Java | Rust |
+| --- | --- | --- |
+| `@t("x")` on two shapes with `@trait @length(max:-1) string t` or reversed length bounds | `TraitValue` on both uses | One definition error |
+| Two uses of `@t(1)` with `@range(min:2,max:1)` on `integer t` or `@range(min:128)` on `byte t` | `TraitValue.Target.InvalidRange` twice | One definition error |
+| `@range(min:false,max:1)` and `@t("NaN")` on `double`, or `@length(min:false,max:1)` and `@t("wide")` on `string` | One model error on the definition | Invalid `$.min` at the annotation; skip dependent comparison |
+| `@range(min:Missing,max:128)` on `byte` or `@length(min:Missing,max:-1)` on `string` | Unresolved ID; fails to construct trait from a string | Unresolved ID and invalid maximum at definition; defer comparisons at uses |
+| Add `apply t @range(min:2)` to that partial byte range, either order | Unresolved ID, construction error and conflict | Unresolved ID, conflict and byte overflow; `@t(1)` adds no minimum error |
+| `@range(min:2)` and `apply t @range(min:1)` on an integer trait, either order | Only the conflict | Also check independent payload types; defer disputed comparisons |
 
-[String enums](https://smithy.io/2.0/spec/simple-types.html#enum-is-a-specialization-of-string)
-must satisfy wire membership and effective `length`, `pattern`, and `idRef`
-value checks. Java accepts declared enum wire values that violate those checks.
+### Locate merged list errors
 
-Java accepts `0000-01-01T00:00:00Z`, `9999-12-31T23:59:59.9991Z`, and epoch
-`253402300800` as trait timestamps. Rust enforces the inclusive
-[timestamp range](https://smithy.io/2.0/spec/simple-types.html#timestamp)
-from `0001-01-01T00:00:00Z` through `9999-12-31T23:59:59.999Z` in both
-representations, without rounding. Rust accepts lowercase `z`
-per [RFC 3339 §5.6](https://www.rfc-editor.org/rfc/rfc3339#section-5.6) and
-treats it as `Z` for equality. Java rejects it. Trait timestamps still reject
-numeric UTC offsets.
+1. With `@length(max:1)` on a list trait, follow `@t(["x"]) string S`
+   with `apply S @t(["y"])`. Java points to the first annotation. Rust
+   points to the first excess item's application but orders findings by
+   the first application.
+2. Repeat with some or all applications unresolved. Both count `[Missing]`,
+   `["a"]` and `["b"]` as three items. With `[Missing]` first, Rust points
+   to `["a"]`. Rust skips unresolved elements but both check resolved siblings:
+   `[Missing, 42]` fails the maximum and the string check at index 1,
+   even in a nested structure.
+3. Put `@length(max:Missing)` on a member. Both skip the target length
+   check. Java also fails to construct the member constraint from a string.
+   Rust reports the unresolved ID without treating it as a string.
 
-Constructed numeric trait nodes must follow the [IDL number grammar](https://smithy.io/2.0/spec/idl.html#grammar-token-smithy-Number).
-Rust reports a conflict if an invalid spelling would otherwise coalesce with
-a valid application. Java rejects textual `1e` before merging.
-Java accepts `@t(01)` for an integer trait; Rust rejects the leading zero.
-Both accept `-0`, padded exponents such as `-1.25E+0002`, and `"NaN"` as a
-double trait value. A floating-point special value is a string node.
-Rust renders literal diagnostic keys with bracket quoting: `$.a.b` descends
-through two fields; `$["a.b"]` names one field.
+### Reverse the application order
 
-[IDL object keys](https://smithy.io/2.0/spec/idl.html#node-values) must be
-unique. Pinned Java rejects duplicate keys in textual shorthand and nested
-trait objects with `Model` at the second key. Rust also rejects duplicates
-when assembling a constructed syntax tree and relates the first key's span.
-Equal values in separate applications can still coalesce.
+| Probe | Java | Rust |
+| --- | --- | --- |
+| `@documentation("ok") string S` and `apply S @documentation(false)` | One `Model` error either way | Also type error at `@documentation(false)`, even if excluded from the model |
+| `@mixin structure M {}` and `apply M @mixin(localTraits:["smithy.api#documentation"])` | One `Model` conflict either way | Also reports `documentation` not applied directly to `M`, even with another unresolved `localTraits` entry |
+| `@trait enum t { @enumValue("x") X }`, `apply t$X @enumValue("y")` and `@t("y") string S` | Only the conflict either way | Same; still rejects `@t(false)` |
+| `@trait structure t { @required a: String }`, `apply t$a @required(false)` and `@t string S` | Only the conflict | Also diagnoses malformed marker either way. Neither reports a missing `a`. |
+| `@trait structure t { a: String b: Integer }`, `@t(a:Missing,b:false)` and `apply S @t(a:"ok",b:1)` on `S` | Conflict | Also checks `b`'s type either way |
+| `@trait` and `apply t @trait(false)` on `structure t {}`, or `@t("ok")` and `apply S @t(false)` for `@trait string t` | Conflict either way | Checks both conflicting values |
+| `@trait @length(max:1) list t { member: String }`, `@t([Missing,42])` and `apply S @t(false)` | Conflict and unresolved ID either way | Checks both values, including list maximum and type at `$[1]` |
 
-The [pinned tagged-literal fixture](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/test/resources/software/amazon/smithy/model/loader/valid/2.1/tagged-literals.smithy)
-uses `@pattern(#re "a\"b")`. Java accepts it with a `PatternTrait` warning.
-Both models store the backslash and quote. Rust treats the escaped quote as
-a literal quote only during matching, without a portability warning.
-The [schema tests](../../tests/schema.rs) use the equivalent 2.0 quoted
-pattern to exercise validation and interchange separately from tag decoding.
+Check these partial values separately:
 
-With the same probe header, `@mixin structure Fields { @required label: String }`,
-`@trait structure note with [Fields] {}` and `@note service Api { version: "1" }`
-produce a missing `label` error. Moving `@trait` to `Fields` gives the same
-result. `@note(label: "hi")` passes.
+- Both report conflicting maxima for `@range(min:Missing,max:5)` and
+  `@range(min:Missing,max:1)`. Java also tries to build a numeric minimum
+  from a string. Both reject the number in `@trait(conflicts:[Missing,42])`
+  alongside the unresolved ID. Rust checks known paths without activating
+  the failed marker.
+- For `@mixin(localTraits:[Missing])` on a structure member, Java reports
+  `TraitTarget` and two findings for `Missing`. Rust reports placement and
+  resolution once each. Add `"smithy.api#mixin"` to that list on a root
+  structure: neither reports a missing marker.
+- Both reject `[Missing]` as an enum or intEnum wire or a string default
+  independently of the unresolved element. With a competing integer
+  assignment Rust keeps a provable conflict; Java reports `EnumShape`
+  and the unresolved element.
 
-With `@required $label` on `note`, Java also rejects the missing value
-when `label: String` comes from a `Fields` mixin or an identifier on
-`resource R` bound by `for R`. Both report `TraitValue` on `Api`.
+### Vary the mixin order
 
-For `@trait string note`, `@note(1) @mixin service Base {}` and
-`service Api with [Base] { version: "1" }`, Java reports the same invalid
-value at the same position on both services. Rust reports the application
-once on `Base`. The [protocol index pass](../protocol-index) owns `idx`
-type and range diagnostics.
+- **Unknown members:** `@trait union t with [Missing] { a: String }` and
+  `@t(v:"y") string S` give only the missing mixin in both implementations.
+  Repeat with a structure for the same result.
+- **Range:** with `@mixin @range(min:1) integer M`,
+  `@trait integer t with [M, Missing]` and `@t(-1) string S`, both report
+  the missing mixin and skip range validation. Move `M` after `Missing`
+  or give `t` its own range. Java still reports only the missing mixin;
+  Rust checks the now-known constraint.
+- **Local traits:** unresolved `@mixin(localTraits:[Missing])` on a second
+  parent defers Rust range checks for roots and members. Java reports the
+  unresolved ID and invalid `localTraits` entry. Exclude `range` instead
+  and give the direct annotation an unresolved bound. Rust still excludes
+  it and checks the earlier parent's range. Java reports the unresolved ID
+  and fails to construct `@range`.
+- **Sparsity:** apply `@trait list t with [Missing] { member: String }`
+  as `@t([null,42])`. Java reports only the missing mixin. Rust defers the
+  null error but reports the wrong type at index 1. For lists and maps with
+  unresolved `@sparse(Missing)`, Rust does the same; Java reports the
+  unresolved ID and fails to construct `@sparse` from a string.
+
+### Trace inherited applications
+
+Use the [same probe header](#compare-node-values). Declare
+`@mixin structure Fields { @required label: String }` and
+`@trait structure note with [Fields] {}`.
+
+- `@note service Api { version: "1" }` lacks `label`, even after moving
+  `@trait` to `Fields`. `@note(label: "hi")` passes.
+- Put `@required $label` on `note`. Whether `label: String` comes from
+  `Fields` or an identifier on `resource R` bound by `for R`, both report
+  `TraitValue` on `Api` for the missing value.
+- With `@trait string note`, `@note(1) @mixin service Base {}` and
+  `service Api with [Base] { version: "1" }`, Java reports the same invalid
+  value at the same position on both services. Rust reports it once on `Base`.
 
 ## Declared conflicts
 
-`../assembly/Diagnostics.java conflicts.smithy` against the same pin reports
-`ERROR TraitConflict` at 13:16, 16:23 and 19:28. Java anchors the target.
-Rust reports one finding per target in absolute ID order, with sorted
-directed pairs and the later application linked to the earlier one. For
-`conflicts: [a, b]` on `a` and `@a @b` on a target, both retain the self-pair
-and the distinct pair. Java anchors the target; Rust uses the first sorted
-pair with distinct sites and falls back to the self-pair when it stands alone.
+Run the diagnostic probe here with the same Java pin:
 
-For `@trait(conflicts: [enumValue]) structure custom {}` and
-`enum E { @custom A }`, pinned Java reports `TraitConflict` at `A`.
-Rust links `@custom` to `A`, including the original mixin member name
-when the value is inferred on an inherited member.
-With an incompatible `@mixin structure Bad {}` in the parent list, Java
-(`4a9450b5`) reports only `Model`. Rust reports `MixinKind` and retains
-the conflict for a local `A` or one supplied by a valid sibling mixin.
-An unresolved assignment or possible inherited override blocks inference.
-Java reports model errors for either ordering of a missing mixin and a valid
-enum mixin. Rust retains the inferred conflict for `[Missing, Base]`, where
-`Base` settles the value, and suppresses it for `[Base, Missing]`. Both let
-a later mixin's inferred value override an earlier explicit value.
-If a later mixin lacks the member, Rust keeps the conflict when its ancestor
-was rejected for kind or privacy. An unresolved ancestor reached through
-eligible mixins can still block inference. Java reports model errors for
-the rejected-kind and unresolved-ancestor examples. Both retain the conflict
-when the inaccessible ancestor has an unresolved `@mixin(localTraits: ...)`.
-Java also reports model errors when an enum mixes in prelude `String`. Rust
-keeps the invalid edge diagnostic and the settled conflict: a known prelude
-shape cannot supply an enum member. An unknown `smithy.api` ID still leaves
-the member uncertain, and a local enum mixin named `String` takes precedence.
+```sh
+java ../assembly/Diagnostics.java conflicts.smithy
+```
 
-With `@custom @values(["valid"]) string S` and `apply S @values([Missing])`,
-Java reports the unresolved reference and a `TraitConflict` at `S`. Rust
-reports the conflict at `@values(["valid"])`, linked to `@custom`, and checks
-the combined list evidence once.
+Expect `ERROR TraitConflict` at 13:16, 16:23 and 19:28. Java anchors the
+target. Rust emits one finding per target in absolute ID order, sorts
+directed pairs and links the later application to the earlier one.
+With `conflicts: [a, b]` on `a` and `@a @b` on a target, both keep the
+self-pair and the distinct pair. Rust uses the first sorted pair with
+distinct sites, falling back to the self-pair only when it stands alone.
 
-Both retain known conflicts when a syntactic ID in `conflicts` is missing
-and report the missing reference. Rust omits pairs involving an application
-rejected because the trait definition is a mixin; Java also reports the conflict.
+### Determine whether enumValue can be inferred
 
-With mixins `A { x: String }` and `B { x: Integer }`, `structure Child with
-[A B] {}` followed by `apply Child$x { @required @recommended }` produces
-only `Model` in pinned Java and only `MixinConflict` in Rust. With
-`structure Child with [A] { x: Integer }`, Java still reports only `Model`;
-Rust also checks the applied traits on the retained `String` member. Both
-report the trait conflict with `structure Child with [A] {}`.
+Use `@trait(conflicts: [enumValue]) structure custom {}` and
+`enum E { @custom A }`. Java reports `TraitConflict` at `A`. Rust links
+`@custom` to `A`, using the original mixin member name for inherited
+inference. An unresolved assignment or possible inherited override blocks
+inference. Both let a later inferred value override an earlier explicit one.
 
-For an inline operation shape that inherits its own IO marker from a mixin,
-Java reports only `Model` if the inherited marker is a string. Rust also
-reports an invalid operation target if the opposite marker is present.
-It retains the inline role as the site for a custom conflict with the
-synthesized marker. Both report an unknown-member warning on the mixin
-if the inherited marker is an object with an unknown field.
+| Change | Java `4a9450b5` | Rust |
+| --- | --- | --- |
+| Add incompatible `@mixin structure Bad {}` as a parent | Only `Model` | `MixinKind` and conflict for local `A` or `A` from a valid sibling |
+| Reverse missing and valid enum parents | Model errors both ways | Keep conflict for `[Missing, Base]` because `Base` settles the value; suppress for `[Base, Missing]` |
+| Later mixin lacks the member | Model errors for rejected-kind and unresolved-ancestor cases | Keep conflict for ancestor rejected by kind or privacy. An unresolved ancestor through eligible mixins can block inference. |
+| Inaccessible ancestor with unresolved `@mixin(localTraits: ...)` | Keep conflict | Keep conflict |
+| Mix in prelude `String` | Model errors | Invalid edge and conflict: a known prelude shape cannot supply an enum member. Unknown `smithy.api` IDs leave uncertainty; a local enum mixin called `String` wins. |
+
+### Check surviving conflict sites
+
+- **Partial list:** for `@custom @values(["valid"]) string S` and
+  `apply S @values([Missing])`, Java reports the unresolved reference and
+  `TraitConflict` at `S`. Rust links `@values(["valid"])` to `@custom`
+  and checks the combined list evidence once.
+- **Missing conflict ID:** both retain known conflicts and report a missing
+  syntactic ID in `conflicts`. Rust omits pairs involving an application
+  rejected because its trait definition is a mixin; Java also reports the conflict.
+- **Disputed member:** use mixins `A { x: String }` and `B { x: Integer }`.
+  Follow `structure Child with [A B] {}` with `apply Child$x { @required @recommended }`.
+  Java reports only `Model`, Rust only `MixinConflict`. Change the child to
+  `structure Child with [A] { x: Integer }`. Java still reports only `Model`;
+  Rust also checks the applied traits on the retained `String` member.
+  With `structure Child with [A] {}`, both report the trait conflict.
+- **Inline I/O:** inherit the inline shape's own marker from a mixin.
+  For a string marker Java reports only `Model`. Rust also reports an
+  invalid operation target if the opposite marker is present and uses
+  the inline role for a custom conflict with the synthesized marker.
+  For an object marker with an unknown field, both warn on the mixin.

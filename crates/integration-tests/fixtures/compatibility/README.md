@@ -1,106 +1,111 @@
-# Mixed Smithy 2.0 and 2.1 service
+# Round-trip a mixed Smithy 2.0 and 2.1 service
 
-See the [grammar coverage matrix](grammar.md) for positive examples,
-near misses and limits.
+Run the [assembly checks](../assembly/README.md) from this directory with
+JDK 25, Bash, curl and Cargo on Linux:
 
-Run `bash ../assembly/check.sh` here. [Pinned Java](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a)
-assembles `api.smithy`, `types.smithy` and `../protocol-index/indexed.smithy`
-in both orders. `model.json` is its unmodified JSON AST. The service uses
-tagged metadata, nonascending member indexes and an inline list shared
-between the request map and response. `searchFilters` precedes `query`
-so sorting by either member name or index changes the expected order.
-`1. $query` takes `Label` from
-the imported 2.0 resource `Query`; the resolved JSON stores the explicit
-target and index. `Catalog` inherits its version from the imported 2.0
-service mixin `Base`. Both writers must retain the mixin reference and
-write the version only on `Base`.
+```sh
+bash ../assembly/check.sh
+```
 
-Both implementations read the original inputs in both orders. Rust emits
-explicit Smithy 2.0 declarations by default. `to_idl_with_version` with
-`Version::V2_1` and Java both write 2.1 inline syntax. Each hop
-reloads both formats without rewriting headers and compares the full model
-after matching the generated map and list by their incoming edges.
+Rust and [pinned Java](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a)
+read `api.smithy`, `types.smithy` and `../protocol-index/indexed.smithy`
+in both orders. Use the [grammar coverage matrix](grammar.md) to isolate
+a production, near miss or limit.
 
-Java preserves authored trait object key order (`min`, `max`), whereas
-Rust sorts those keys (`max`, `min`). When Java starts, first compare its
-output with `model.json`. Then require byte-identical repeated output from
-each writer over four alternating hops, separately for JSON and IDL.
+## Verify the service and writer output
+
+1. When Java starts the exchange, compare its first JSON AST with the
+   unmodified `model.json`. Check tagged metadata and nonascending indexes.
+   `searchFilters` precedes `query`; sorting by name or index changes that
+   order. `1. $query` takes `Label` from the imported 2.0 resource `Query`.
+   Resolved JSON records both target and index explicitly.
+2. Match the generated map and list by incoming edges before comparing full
+   models. The request map and response share one inline list. `Catalog`
+   inherits its version from the imported 2.0 service mixin `Base`. Both
+   writers must keep the mixin reference and write the version only on `Base`.
+3. Reload each output without changing headers over four alternating hops
+   per format (JSON and IDL).
+   Rust defaults to explicit 2.0 declarations. Java and `to_idl_with_version`
+   with `Version::V2_1` write inline 2.1 syntax. Require byte-identical
+   repeated output **per writer**: Java retains trait object key order
+   (`min`, `max`); Rust sorts it (`max`, `min`).
 
 ## Collection names and validation
 
-JSON retains generated IDs. Compare independently assembled inline targets
-by structure, not generated suffix. Java flattens dots to underscores in
-namespace tokens and rejects collisions. Rust escapes dots and underscores
-separately, so `a.b#Name` and `a_b#Name` remain distinct. The 2.1 writer
-checks both [Java's naming rules](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/LoaderUtils.java#L182-L241)
-and Rust's before removing a declaration. Unknown names stay explicit.
-For each loader that would change IDs, the writer validates the predicted
-model and checks that a second write would inline the same collections.
-A collision, failed validation or unstable rewrite keeps all collections
-explicit so nested and shared targets stay together.
+JSON retains generated IDs. For independently assembled inline targets,
+compare structure, not suffixes. Java replaces namespace dots with underscores
+and rejects collisions. Rust escapes dots and underscores separately, keeping
+`a.b#Name` distinct from `a_b#Name`.
 
-`renameShapes` rewrites matching shape and member IDs in JSON keys and
-string values. The writer checks metadata (including top-level keys),
-trait applications and service versions for both loaders' spellings.
-`preserves_metadata_lookup_by_collection_id` looks up metadata using the
-reloaded list or map target from the Java fixture.
+If the 2.1 writer leaves a declaration explicit, check these conditions:
 
-When the model contains a service, the writer checks each new Rust or Java
-name against all declarations, service aliases and other generated names
-across namespaces, ignoring case. This can keep unrelated collections
-explicit. Without services, the check uses full shape IDs.
+- **Name and stability.** The writer checks [Java's naming rules](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/LoaderUtils.java#L182-L241)
+  and Rust's. Unknown names stay explicit. For each loader that would change
+  IDs, the predicted model must validate and a second write must inline the
+  same collections. A collision, failed validation or unstable rewrite keeps
+  all collections explicit, including nested and shared targets.
+- **References.** `renameShapes` rewrites matching shape and member IDs in
+  JSON keys and string values. Check metadata (including top-level keys),
+  trait applications and service versions for both loaders' spellings.
+  `preserves_metadata_lookup_by_collection_id` uses the Java fixture's
+  reloaded list or map target to look up metadata.
+- **Service names.** Without services, compare full shape IDs. With a service,
+  check each new Rust or Java name against declarations, service aliases and
+  other generated names across namespaces, ignoring case. Even unrelated
+  collections may stay explicit.
 
-Java service closures follow mixin edges and can reject lists Rust considers
-compatible. In `live_service_list_names`, Java `4a9450b` gives both lists
-of `Label` the name `_SyntheticListOf_Label`. Renaming `b#Label` disambiguates
-the elements only. Rust compares their `@range` minima `0.0` and `-0.0` as
-equal. Java reports two `Service` errors for the inline lists and accepts
-the explicit declarations.
+In `live_service_list_names`, Java `4a9450b` follows mixin edges in service
+closures and names both lists of `Label` `_SyntheticListOf_Label`. Renaming
+`b#Label` disambiguates only the elements. Rust considers the lists compatible
+because their `@range` minima `0.0` and `-0.0` compare equal. Java reports
+two `Service` errors for inline lists but accepts explicit declarations.
 
-Java `4a9450b` runs additional checks that can observe a new name. The 2.1
-writer keeps **all** collections explicit when the model contains:
+### Check when validation prevents inlining
+
+Java `4a9450b` can detect name changes during validation. To preserve IDs
+without running Java or external validators, the 2.1 writer keeps **all**
+collections explicit for:
 
 - Nonempty `shapeClosures`, `validators` or `severityOverrides` arrays.
-  A generated name can change closure membership, collide with a rename,
-  match a validator or trigger an `OperationNameAmbiguity` warning promoted
-  to `DANGER`.
-- Any application of `@metadata`, `@idRef` or `@traitValidators`, even on
-  unrelated shapes. Java can follow a reference to a structure and select
-  a list through its members. Rust checks ordinary trait values and defaults
-  but skips typed metadata, operation examples and custom trait validators.
-- Custom `@trait` selectors with variables, scoped assertions or attribute
-  reads other than trait presence and service version. This includes direct
-  `[id]` and `[id|name]` filters, even when Rust accepts both spellings.
-  The loaders can disagree on synthetic traits,
-  [empty projections](../selectors#variables) and numeric trait text.
-  In `live_validation_list_names`, Java renames the list of `Label` to
-  `_SyntheticListOf_Label`. Its name loses `internal`, leaving both captures
-  empty. Java stops before `(first)` and reports `TraitTarget` on `S$x`;
-  Rust consumes the empty projection and accepts the application.
+  A new name can change closure membership, collide with a rename, match
+  a validator or trigger `OperationNameAmbiguity` promoted to `DANGER`.
+- `@metadata`, `@idRef` or `@traitValidators` anywhere. Java can reach a
+  list through members of a referenced structure. Rust checks ordinary
+  trait values and defaults, not typed metadata, operation examples or
+  custom trait validators.
+- Custom `@trait` selectors using variables, scoped assertions or attributes
+  beyond trait presence and service version. Even `[id]` and `[id|name]`
+  block inlining when Rust accepts both spellings. Loaders can disagree on
+  synthetic traits, [empty projections](../selectors#variables) and numeric
+  trait text.
 
-For example, [Java's prelude](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/Prelude.java#L80-L86)
-adds `@box` to `Integer`. Rust's selector graph omits it. In
-`live_validation_list_names`, `member:not(> list [id|name *= 'ListOf'] >
-member > [trait|box])` accepts the explicit Rust list in both loaders.
-Inlining generates `_SyntheticListOf__Integer` in Java, which then rejects
-`ns#S$items` with `TraitTarget`. The qualified trait ID has the same effect.
+Compare two examples from `live_validation_list_names`:
 
-This fallback preserves IDs without running Java or external validators.
+1. Java renames the list of `Label` to `_SyntheticListOf_Label`. Losing
+   `internal` empties both captures. Java stops before `(first)` and reports
+   `TraitTarget` on `S$x`; Rust consumes the empty projection and accepts
+   the application.
+2. Try `member:not(> list [id|name *= 'ListOf'] > member > [trait|box])`.
+   Both loaders accept the explicit Rust list. After inlining, Java generates
+   `_SyntheticListOf__Integer` and rejects `ns#S$items` with `TraitTarget`,
+   even with the qualified trait ID. [Java's prelude](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/Prelude.java#L80-L86)
+   adds `@box` to `Integer`; Rust's selector graph omits it.
+
 Plain metadata and the protocol index selectors still allow inlining:
 `:is(structure, union) :not([trait|mixin]) > member` depends on shape kinds,
 trait presence and relationships, all unchanged by a collection rename.
 
-`many_mixed_version_consumers_share_nested_collections` extends the pinned
-service with 1,024 bare-`2` structures in descending order. Both file orders
-must reuse the request map and its nested list. Rust reloads both formats
-and checks declaration order in the emitted IDL.
+Check sharing at scale with `many_mixed_version_consumers_share_nested_collections`.
+It adds 1,024 bare-`2` structures in descending order. Both input orders must
+reuse the request map and nested list. Rust reloads both formats and checks
+declaration order in emitted IDL.
 
 ## File version selection
 
-`../assembly/check.sh` also runs the twelve named
-[version probes](../../tests/integration/versions.rs). Each uses CRLF after
-a Unicode comment. For each feature, compare the Rust byte range with the
-Java diagnostic location or check both assembled models against the same projection.
+The runner includes twelve named [version probes](../../tests/integration/versions.rs)
+with CRLF after a Unicode comment. On rejection, compare Rust's byte range
+with Java's diagnostic location. On success, compare the same projection
+in both models.
 
 | Header | Pinned Java | Public Rust parser |
 | --- | --- | --- |
@@ -109,39 +114,37 @@ Java diagnostic location or check both assembled models against the same project
 | `2.1` | accepts all three | accepts all three |
 | `2` | accepts all three | selects 2.1; accepts all three |
 
-The probes check tagged bytes (`61` → `YQ==`), the synthetic list's
-resolved element target, and the effective `smithy.protocols#idx` value.
-Only the index probe loads the external protocol definitions.
+Check tagged bytes (`61` → `YQ==`), the synthetic list's resolved element
+target and the effective `smithy.protocols#idx` value. Only the index probe
+loads external protocol definitions.
 
-Six further probes cover both 2.1 spellings with a [late version](../controls)
-and [qualified IDs that look like tags](../tagged). Rust checks the generated
-input shape or the metadata array. Java rejects the control at 1:24, treats
-`hello` as invalid hex, or throws on the incomplete shape ID `demo#`.
+For both 2.1 spellings, six more probes check the generated Rust input shape
+or metadata array. Java rejects the control at 1:24 with a [late version](../controls).
+For [qualified IDs that look like tags](../tagged), Java treats `hello` as
+invalid hex or throws on incomplete `demo#`.
 
 ## Pinned Java loader fixtures
 
-The assembly runner checks the loader fixtures when it downloads Java.
-With precompiled classes, point `SMITHY_LOADER` at the
+The runner checks loader fixtures when it downloads Java. To run them
+separately, set `SMITHY_JAVA_ROOT` to the pinned checkout and point
+`SMITHY_LOADER` at its
 [loader resources](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/test/resources/software/amazon/smithy/model/loader)
-in the pinned Java checkout:
+before running the ignored tests:
 
 ```sh
 export SMITHY_LOADER="$SMITHY_JAVA_ROOT/smithy-model/src/test/resources/software/amazon/smithy/model/loader"
 cargo test --locked -p integration-tests --test integration assembly::upstream_ -- --ignored
 ```
 
-Fifteen cases compare the assembled IDL with adjacent Java JSON and reload
-both Rust formats. The `-use` fixture omits `foo.example#Widget`; the test
-supplies the same string definition to both inputs. Three negative cases
-check the unresolved target and its exact span. Two cases check the protocol
-differences below.
+Treat these as loader comparisons, not a 2.1 conformance suite:
 
-The broader loader corpus is not a 2.1 conformance suite. In particular:
-
-- Java defaults to 1.0 and rejects the unversioned inline input, `@mixin`
-  declaration and resource properties fixtures. Three tests compare each
-  original file with explicit 2.0 in Rust and reload both output formats.
-  Explicit 1.0 and legacy `set` declarations are outside the supported IDL versions.
-- `valid/2/member-indexes.smithy` and `valid/2.1/member-indexes.smithy`
-  declare a minimal `idx` trait. Rust also enforces protocol continuity
-  and range, rejecting the gap and oversized index respectively.
+- Fifteen cases compare assembled IDL with adjacent Java JSON and reload
+  both Rust formats. The `-use` fixture omits `foo.example#Widget`; the test
+  supplies the same string definition to both inputs.
+- Three negative cases check the unresolved target and its exact span.
+- Java defaults to 1.0, rejecting unversioned inline input, `@mixin` and
+  resource properties. Three Rust tests compare each original with explicit
+  2.0 and reload both formats. Rust excludes explicit 1.0 and legacy `set`.
+- Two protocol cases, `valid/2/member-indexes.smithy` and
+  `valid/2.1/member-indexes.smithy`, declare a minimal `idx` trait. Rust
+  enforces continuity and range, rejecting the gap and oversized index respectively.

@@ -1,103 +1,93 @@
 # Benchmark architecture
 
-Deliver three independently testable steps. Keep fixture preparation, execution,
-verification, measurement and publication separate. A ref without a build CLI
-is unsupported; never substitute a different binary.
+Check output parity before timing. Require a complete paired run before
+comparing hosts. Neither check authorizes publication.
 
 ## 1. Matched workloads · [#30](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues/30)
 
-The [smoke suite](README.md) compares the official CLI on OpenJDK and the
-GraalVM JVM, the independently compiled GraalVM Native Image CLI and Rust.
-It establishes a known output for each case. Keep the suite revision,
-input bytes, generator binaries, Java runtimes and settings
-fixed when changing the target Rust revision. Build release binaries ahead
-of time. Record both revisions and exact tool identities.
+**Implemented.** [Smoke](README.md#run-offline) checks one invocation per
+host after preflight. Build the suite and target separately. Reject a ref
+without the CLI. Record both commits and binary identities. When changing
+the target, hold fixtures, suite, generators, JVMs and bridge mode fixed.
 
-- Verify model equivalence before comparing generators. Keep specification
-  generation and the model-only control separate from source generation.
-- Run the standard and Smithplates suites separately. Smithplates uses its own
-  classpath, image and model control. Time Python, Rust and TypeScript HTTP
-  client generation in separate processes on all four hosts. The optional
-  [native plugin](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues/34)
-  adds a fifth smoke measurement per client: Rust runs Smithplates as a native
-  subprocess. Keep that comparison separate from the four-host permutations.
-- Require fresh outputs, successful exits, expected operations and matching
-  artifacts. Compile or type-check every host's code offline. Check timed
-  artifacts against the same reference outside the timed interval.
-- Extend the operation-count sweep with a representative multi-file service,
-  shared types, errors, a transformed projection and compatible 2.1 features.
-  Document unsupported combinations instead of timing failed or skipped work.
+1. Choose [one suite and size](README.md#choose-a-workload). Standard and
+   Scala Smithplates have different classpaths, native images and model
+   controls. Keep model, specification and source generation separate.
+2. [Check the projected model](test_workloads.py) before generator inputs.
+   Verify operations, routes and fields, not just equal file counts. Require
+   successful exits and fresh outputs. Compile or type-check each host's
+   sources offline in preflight. Check the complete reference against
+   [output pins](outputs.json) and every timed tree against that reference.
+3. Compare OpenJDK, GraalVM JVM, Native Image and Rust within one case.
+   Smithplates generates Python, Rust and TypeScript HTTP clients in separate
+   processes. The [optional native subprocess (#34)](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues/34)
+   adds a fifth smoke sample per client, never a fifth paired host.
+
+**Separate evidence.** [Registered Smithplates](REGISTERED.md) uses Rust
+generator sources, a transformed projection, bundled and edited templates,
+and its own resolver fixture. Its six combinations do not extend the
+four-host sample set. The ordinary CI smoke checks correctness only.
+
+**Proposed.** Extend the operation-count sweep with a representative
+multi-file service, shared types, errors, a transformed projection and
+compatible Smithy 2.1 features. Establish a common reference first. List
+unsupported combinations rather than timing failed or skipped work.
 
 ## 2. Measurement and reports · [#31](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues/31)
 
-Use an exclusive Linux runner with fixed CPU, memory and swap limits and
-identical JVM settings. The unit is one fresh CLI process with primed filesystem
-caches. Include startup, discovery, assembly, transforms, bridge JVM launches,
-serialization, child execution and writes. Exclude fixture setup, downloads,
-tool compilation, artifact checks and rendering.
+**Implemented locally.** Use [full paired runs](README.md#full-paired-runs)
+on an exclusive Linux host. Fix affinity, CPU, memory and swap limits.
+Confirm delegation with [measurement tests](test_measure.py), including
+concurrent versus sequential allocations, short-lived children, timeout
+cleanup, OOM and unavailable controllers.
 
-1. Put a gated launcher in a new delegated cgroup v2 leaf before `exec`. Keep
-   the harness outside it. Time with a monotonic clock through the last
-   descendant's exit. Read `memory.peak`, `memory.events` and `cpu.stat` before
-   removing the leaf. Kill the group on timeout. Peak is concurrent charged
-   memory including file cache and kernel memory, not RSS or JVM heap.
-2. Verify timing, concurrent versus sequential allocations, short-lived
-   children, timeout cleanup, OOM and unavailable delegation. Require complete
-   accounting for every published measurement.
-3. For full runs use two untimed warm-up rounds and 24 measured rounds per case.
-   Run each of the 24 host orders once with a recorded shuffle seed. Keep both
-   JVM vendors, versions, compiler selections, launcher digests,
-   Native Image compiler, binary digest and bridge mode in the comparison key.
-   Run sequentially. Capture failures, throttling and outliers; do not trim
-   or silently replace samples.
-4. Record case, pair, order, host, elapsed ns, peak bytes, CPU time, status,
-   file count, bytes and normalized digest. Record toolchain and image pins,
-   generator and fixture digests, sampling policy, kernel, runner class and
-   quotas. Version the schema. Reproduce reports offline from fixed samples.
-5. Show median, IQR and p95 wall ms; median and maximum peak MiB; counts and
-   failures. Compute separate paired Rust/OpenJDK, Rust/GraalVM JVM and
-   Rust/Native Image ratios within each round. Report their medians and seeded
-   paired bootstrap 95% intervals. Below 1 means less time or memory. Suppress ratios on failed
-   or incomplete comparisons. Do not infer generator time by subtracting medians.
+Audit these records before accepting a comparison:
+
+- **Environment:** check runner class, kernel, limits, fixtures and generator
+  digests. Match JVM vendors, versions, compiler flags and launcher hashes,
+  Native Image compiler and binary hash, and bridge mode.
+- **Schedule:** expect two timed diagnostic warm-ups, then all 24 orders per
+  case. Run sequentially with fresh processes and primed filesystem caches.
+  Keep the seed, pair, position, host, status, failures, throttling and outliers.
+- **Accounting:** the [launcher](measure.py) enters a new cgroup v2 leaf
+  before `exec`. Include startup through the last descendant's exit, not
+  preparation or checking. Require elapsed ns, peak bytes, CPU counters,
+  memory events, verified file count, normalized bytes and digest. Reject
+  changed final identity. Never trim or replace samples.
+
+[Replay offline](README.md#replay-and-interpretation) before interpreting
+results. Check counts and failures, median/IQR/p95 wall ms and median/max
+peak MiB. Only a complete comparison yields paired Rust/OpenJDK,
+Rust/GraalVM JVM and Rust/Native Image ratios. Read their medians and
+seeded bootstrap 95% intervals separately for time and memory. Below 1
+favors Rust. Subtracting medians does not isolate generator cost.
+
+**Open comparison.** A large-workload JVM claim still needs matching
+work, files and diagnostics. See [historical observations and limits](REGISTERED.md#evidence-and-the-10-target)
+before choosing a baseline.
 
 ## 3. Forgejo automation · [#32](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues/32)
 
-Add `.forgejo/workflows/benchmark.yml` separately from
-[release CI](../.forgejo/workflows/ci.yml). Dispatch trusted workflow code
-from `main` with `target_ref` (branch, tag or full SHA, default `main`) and
-`profile` (smoke/full). Run full on every non-deletion tag push. Resolve
-the request once, reject ambiguous or missing refs, and peel the exact event
-object for tags. Record both ref and commit. Do not create a release to test
-the workflow; use synthetic events or a disposable repository.
+**Deferred.** The [template](benchmark.yml) is not a live workflow. Do not
+install it or test with a release tag. The [operations runbook](OPERATIONS.md)
+lists the missing approvals and deployment checks.
 
-Run the trusted suite against an isolated target checkout without write
-credentials, shared writable caches or host Docker access. Verify delegated
-runner capacity, protected workflow/tag provenance and branch permissions
-before rollout. Use bounded execution and serialize full measurements.
+Test selection, handoff and publication with synthetic guest data and
+disposable local Git repositories. Run from the workspace root:
 
-In a separate trusted job, validate bounded data, render escaped Markdown and
-static SVG with accessible tables, and push automatically to Forgejo's
-`benchmark-results` branch. Never run code from target artifacts. Keep
-secrets, logs, generated source and caches out of results.
-
-```text
-README.md
-runs/<target-sha>/<run-id>-<attempt>/
-  README.md
-  environment.json
-  samples.jsonl
-  summary.json
-  time.svg
-  memory.svg
+```sh
+(cd benchmark && python3 -B -m unittest test_selection test_workflow test_publish)
 ```
 
-Link the index from `main`. Link each report to its commit, workflow run,
-inputs and reproduction instructions. Advance the latest full tag pointer
-only on success. Compare historical results only for matching runner, suite,
-toolchain, fixture and measurement identities. Append immutably: identical
-retries are no-ops, differing collisions fail. On conflict, fetch, rebuild the
-index and retry a fast-forward push. Read back the published report.
-Test concurrent publication, target isolation, reruns and recursion prevention.
+These tests cannot prove all-tag coverage. Forgejo can skip discovery before
+a runner sees a job. Require trusted admission for both jobs and exclusive,
+bounded measurements in a disposable offline guest without write credentials,
+host Docker access or shared writable caches.
+
+Only the separate writer may render escaped Markdown, accessible tables and
+static SVGs from validated data. Require immutable reports, fast-forward
+retries and read-back. Only a successful full tag run may advance the latest
+pointer. Link the index from `main` only after activation.
 
 References: [Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html),
 [Smithy run plugin](https://smithy.io/2.0/guides/smithy-build-json.html#run-plugin),

@@ -1,35 +1,47 @@
 # Generate a Python client with a prebuilt plugin
 
-This walkthrough uses a **disposable, preloaded catalog** on Linux x86-64
-with glibc. `example/tools:v1.0.0` is a test release. The package provides
-the `smithplates` plugin and five Smithy model files. No live registration
-or public release is assumed.
+Generate a Catalog client that exposes `ReadItem` but not `ReadSecret`.
+You'll use a local test catalog, `fixture=example/catalog@db`, and a
+synthetic release, `example/tools:v1.0.0`. Neither needs to exist on GitHub.
+For your own catalog, use the [release guide](plugins.md#run-a-reviewed-github-plugin).
 
-Start with a trusted [installed CLI](../CONTRIBUTING.md#install-the-staged-linux-cli)
-on `PATH`. For this example you also need the prebuilt
-[fixture](../crates/rusty-smithy-cli/examples/staged-release-fixture/README.md)
-on `PATH` and the staged [Smithplates distribution](../CONTRIBUTING.md#check-installed-plugins).
-In a new shell, set `DIST` to the absolute path of the distribution's
-`rust/target/dist` directory. Create a private cache outside the checkout:
+## Prepare a private cache
+
+Use Linux x86-64 with glibc and a trusted build from the checkout containing
+these docs. Put the [staged CLI](../CONTRIBUTING.md#install-the-staged-linux-cli)
+on `PATH`. Check its archive against the trusted `.sha256` file **before**
+extracting it. A matching checksum detects changed bytes; it doesn't identify
+the publisher.
+
+If you have a preloaded cache, skip the setup block only if you also have
+the fixture helper's JSON report for that cache and an independently trusted
+copy of the matching Smithplates distribution. You'll need its
+`rusty-smithy.json` manifest and the SHA-256 hashes of the manifest and assets.
+Insert `--cache-dir /absolute/path/to/cache` immediately after `rusty-smithy`
+in every command below.
+
+Otherwise, put the prebuilt [fixture helper](../crates/rusty-smithy-cli/examples/staged-release-fixture/README.md)
+on `PATH`. In a new shell, set `DIST` to the absolute path of your trusted
+[Smithplates distribution](../CONTRIBUTING.md#check-installed-plugins)
+(`rust/target/dist`). Create a disposable cache outside the project:
 
 ```sh
-XDG_CACHE_HOME=$(mktemp -d /var/tmp/smithy-example.XXXXXXXX)
+XDG_CACHE_HOME=$(mktemp -d /var/tmp/smithy-example.XXXXXXXX) || exit 1
 export XDG_CACHE_HOME
 staged-release-fixture --cache-dir "$XDG_CACHE_HOME/rusty-smithy" online --dist "$DIST"
 ```
 
-The fixture serves local files even in `online` mode. Keep using this shell
-so the CLI reads the same cache. If you already have a preloaded cache,
-skip setup and put `--cache-dir /absolute/path/to/cache` immediately after
-`rusty-smithy` in each command. For a real catalog, substitute its trusted
-identity and a reviewed coordinate. Omit `--offline` during discovery and
-the first download.
+The helper's `online` mode serves local files without network requests.
+Check its JSON report for `fixture=example/catalog@db`. Stay in this shell
+so discovery, edits and builds use the same cache.
 
 ## Choose a provider
 
-Save the [Catalog model](../crates/rusty-smithy-smithplates/examples/catalog/model.smithy)
-as `model.smithy` in a new directory. In that directory save this
-`smithy-build.json`:
+In a new project directory, save the [Catalog model](../crates/rusty-smithy-smithplates/examples/catalog/model.smithy)
+as `model.smithy`. Save this as `smithy-build.json` beside it. The `public`
+projection drops the operation and table tagged `internal`. In
+`smithplates::python`, `smithplates` names the provider and `python` names
+its output directory.
 
 ```json
 {
@@ -57,39 +69,47 @@ as `model.smithy` in a new directory. In that directory save this
 }
 ```
 
+From that directory, check which release supplies the provider:
+
 ```console
 $ rusty-smithy plugin -c smithy-build.json --offline search smithplates --language python --platform x86_64-unknown-linux-gnu
 $ rusty-smithy plugin -c smithy-build.json --offline info example/tools
 ```
 
-Check the publisher, version, target, hashes and advisories. The part before
-`::` is the plugin ID in the release manifest. The part after it names the
-output directory. This projection excludes the internal operation and table.
+Look for `example/tools:v1.0.0`, `compatible CLI; supported platform` and
+`Plugin: smithplates (smithy-run-v1)`. Check the authors, target, manifest
+and asset hashes against your distribution. Stop if they differ or the
+release is withdrawn. Discovery only reads metadata.
 
 ## Add an exact release
 
-Trust a registry only after checking its repository and branch independently.
-Preview the dependency and lock changes:
+Check the registry ID, repository and ref against the fixture report, not
+just the project's configuration. Authorize that registry for a preview:
 
 ```console
 $ rusty-smithy plugin -c smithy-build.json --offline add example/tools:v1.0.0 --trust-registry fixture=example/catalog@db
 ```
 
-Review the destination, provider, model and executable hashes. Set
-`APPROVED_EDIT` to the 64-character digest from the preview. Apply it:
+The preview leaves the project untouched. On stderr, check the destination
+`smithy-build.json`, registry commit, provider, five model files and host
+executable, including sizes and SHA-256 hashes. If you accept the edit,
+assign the 64 hexadecimal characters on stdout to the shell variable
+`APPROVED_EDIT`. Repeat with that approval:
 
 ```console
 $ rusty-smithy plugin -c smithy-build.json --offline add example/tools:v1.0.0 --trust-registry fixture=example/catalog@db --approve-edit "$APPROVED_EDIT"
 ```
 
-Check that `github.dependencies` now contains `example/tools:v1.0.0`.
-Review and commit `smithy-build.json` and `rusty-smithy.lock` together.
+Check for `example/tools:v1.0.0` in both `github.dependencies` and the
+`packages` map in `rusty-smithy.lock`. Keep the two files together in
+version control, not the cache or approvals. This edit doesn't authorize
+the executable. For an interrupted edit, [recover the pair](reference.md#edit-github-dependencies)
+before continuing.
 
 ## Verify and run
 
-`fetch --locked` verifies the cached files against the lock. `validate`
-checks the sources and automatically imported models. Neither command
-starts a generator.
+Verify the locked files, validate Catalog with the five imported models,
+then request an execution digest. None of these commands runs the provider.
 
 ```console
 $ rusty-smithy fetch --offline --locked --trust-registry fixture=example/catalog@db
@@ -97,56 +117,67 @@ $ rusty-smithy validate --trust-registry fixture=example/catalog@db
 $ rusty-smithy plan --trust-registry fixture=example/catalog@db --projection public
 ```
 
-Check the settings and `public` projection in `smithy-build.json`. Review
-the provenance and executable hashes that `plan` prints to standard error.
-Plugins run with your privileges. After approval, set `APPROVED_PLAN` to the
-64-character digest on standard output. In CI keep the approved value in
-protected configuration outside the checkout. Never pipe a plan directly
-into a build.
+**The next command runs code with your privileges.** `--offline` restricts
+dependency resolution, not the provider's network or file access. Review
+the model, `public` projection and Python settings yourself. Compare the
+registry commit and executable hash on `plan`'s stderr with the edit you
+approved. Only then set `APPROVED_PLAN` to the 64-character digest on
+stdout. Never pipe `plan` into `build`; in CI supply approval from protected
+configuration outside the checkout.
 
 ```console
 $ rusty-smithy build --locked --offline --trust-registry fixture=example/catalog@db --projection public --approve-plan "$APPROVED_PLAN"
 ```
 
-Open `output/public/python/src/example/catalog/client/items_client.py`.
-You can regenerate it with the same command without Rust, Java or Python
-installed. Running the resulting client requires Python and its dependencies.
-Offline builds cannot learn of new withdrawals. See
+In `output/public/python/src/example/catalog/client/items_client.py`,
+look for `async def read_item(`. Confirm there's no `internal_client.py`
+in the same directory. Smithplates groups operations by tag, so `ReadSecret`
+would appear there without the `public` filter.
+
+You don't need Rust, Java or Python to regenerate the client with these
+prebuilt tools. To run the client, install Python and its dependencies.
+Offline checks reject known withdrawals but can't see new ones. See
 [cache and withdrawal checks](reference.md#github-release-consumer).
 
 ## Edit a checked template
 
-Verify the matching Smithplates source archive and copy its
-`generator/templates` directory to `pages` beside `model.smithy`.
-Inside the `python` object, alongside `http`, set
-`"enableExternalTemplates": true` and `"templateSourcesDirectory": "pages"`.
-Run `plan` again, review it and replace `APPROVED_PLAN` with the new digest.
-Review template contents and model edits separately. The plan records the
-settings, including the path.
-
-Append `# Generated model: {{ class }}` on its own line in
-`pages/py_models/structure.py`. Rebuild and look for
-`# Generated model: Item` in the generated `item.py`. An unknown field
-fails template checking even in a branch that never renders.
-Authenticated or signed operations require unmodified bundled HTTP sources.
+1. Verify the matching `smithplates-*-src.tar.gz` against its trusted
+   `.sha256` file. Copy the archive's `generator/templates` directory to
+   `pages` beside `model.smithy`, so `pages/py_models/structure.py` exists.
+2. In `smithplates::python` → `python`, add `"enableExternalTemplates": true`
+   and `"templateSourcesDirectory": "pages"` alongside `http`. These settings
+   invalidate your old approval. Repeat the `plan` command, review the change
+   and replace `APPROVED_PLAN` with the new digest.
+3. Append `# Generated model: {{ class }}` on its own line in
+   `pages/py_models/structure.py`. Review the file before repeating `build`:
+   the plan covers the configured path, not the template or model contents.
+4. Find `item.py` under `output/public/python/src` and check for
+   `# Generated model: Item`. An unknown template field fails checking even
+   in an unused branch. For authenticated or signed operations, keep the
+   bundled HTTP sources unchanged.
 
 ## Remove the dependency
 
-Delete `smithplates::python` and its settings from the projection, leaving
-`"plugins": {}`. Preview the removal by repository name:
+Removing the release also removes Catalog's trait imports. Keep a copy of
+the working config and lock if you want to return to this example. Remove
+the projection's `smithplates::python` entry, leaving `"plugins": {}`.
+Preview by repository name, without a tag:
 
 ```console
 $ rusty-smithy plugin -c smithy-build.json --offline remove example/tools --trust-registry fixture=example/catalog@db
 ```
 
-Review the removal. Set `APPROVED_EDIT` to the **new** digest before applying:
+Check that the preview removes only `example/tools:v1.0.0`. Replace
+`APPROVED_EDIT` with this preview's digest, not the addition's digest:
 
 ```console
 $ rusty-smithy plugin -c smithy-build.json --offline remove example/tools --trust-registry fixture=example/catalog@db --approve-edit "$APPROVED_EDIT"
 ```
 
-The example model still uses Smithplates traits. Restore the dependency or
-provide those models separately before validating it again.
-If you created the disposable cache above, remove the temporary directory
-printed by `echo "$XDG_CACHE_HOME"` after checking its path. Exit the shell
-to restore your usual cache settings.
+Confirm the coordinate is absent from the configuration and the lock's
+`packages` map is empty. Restore the pair or supply the trait models as
+local imports before validating Catalog again.
+
+If you created a disposable cache, inspect `echo "$XDG_CACHE_HOME"` and
+remove only the temporary `smithy-example` directory you created. Exit the
+shell to restore your normal cache settings.
