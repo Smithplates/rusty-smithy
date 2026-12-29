@@ -1,26 +1,31 @@
-# Smithy 2.0 service and resource relationships
+# Check Smithy 2.0 service and resource relationships
 
-Generated `model.json` and `idl/` independently with
+Reproduce the independent `model.json` and `idl/` references with
 [Java `4a9450b`](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model).
-From this directory with the compiled pin and model resources on `CP`:
+Set `CP` to the compiled classes and model resources. Run here with
+unused output paths `first` and `second`:
 
 ```sh
 java -cp "$CP" ../assembly/Interchange.java first api.smithy types.smithy
 java -cp "$CP" ../assembly/Interchange.java second types.smithy api.smithy
 diff -ru first second
+cmp model.json first/model.json
+diff -ru idl first/idl
 ```
 
-Both orders produced identical output. `Store` reaches `GetItem` through
-`Catalog` and `Item`. `Ping` and `GetItem` return distinct `Result` shapes.
-The contextual rename disambiguates them. `Unavailable` is both a shared
-error and an explicit operation error. `Search` is collection-bound.
+Both orders produced identical output. Offline tests compare compact JSON
+bytes and reload Java and Rust IDL with unchanged headers. Run
+`bash ../assembly/check.sh` to send Rust IDL through Java as well.
 
-Offline tests compare compact JSON byte for byte and reload Java and Rust
-IDL with their original headers.
-`../assembly/check.sh` also sends Rust IDL through Java.
+Trace `Store` → `Catalog` → `Item` → `GetItem`. The contextual rename
+distinguishes `GetItem`'s `Result` from `Ping`'s. Check that `Unavailable`
+is both shared and explicitly bound to an operation, and that `Search`
+binds to the collection.
 
-Additional Java probes used `$version: "2.0"` and `namespace example.weather`
-on separate lines before each body:
+## Probe invalid relationships
+
+Put `$version: "2.0"` and `namespace example.weather` on separate lines
+before each body.
 
 | Body | Java | Rust |
 | --- | --- | --- |
@@ -47,29 +52,29 @@ on separate lines before each body:
 | `service S { operations: [Missing] }` | `SyntacticShapeIdTarget` and `Target.UnresolvedShape` | One unknown-target error |
 | `service S { bogus: true }` | Model accepted | Reject unknown fields to avoid lossy interchange |
 
-For [closure name conflicts](https://smithy.io/2.0/spec/service-types.html#shape-types-allowed-to-conflict-in-a-closure),
-the pin accepts same-kind `enum` or `intEnum` shapes with equal shape traits,
-even when member names or values differ. It rejects different kinds and
-different shape traits. For `double` defaults, `1.0` and `1.00` agree;
-`1.0` and `1.01` conflict. Rust follows these results.
+## Check closure names and property usage
 
-Rust sorts resolved field maps by key, preserves explicit empty service
-versions through mixin inheritance, and omits advisory diagnostics. Pinned
-Java treats empty service versions as unset. The
+For [closure name conflicts](https://smithy.io/2.0/spec/service-types.html#shape-types-allowed-to-conflict-in-a-closure),
+both accept same-kind `enum` or `intEnum` shapes with equal shape traits,
+even if member names or values differ. Different kinds or shape traits
+conflict. For `double` defaults, `1.0` and `1.00` agree; `1.0` and `1.01` conflict.
+
+Rust sorts resolved field maps by key and omits advisories. An explicit
+empty service version survives mixin inheritance in Rust but counts as unset
+in Java. The
 [mixin specification](https://smithy.io/2.0/spec/mixins.html#mixins-on-shapes-with-non-member-properties)
-keeps defined scalars. Pinned Java also accepts a collection operation
-that names an undeclared identifier. Rust rejects it as required by the
+keeps defined scalars. Java accepts a collection operation naming an
+undeclared identifier. Rust rejects it under the
 [`resourceIdentifier` trait](https://smithy.io/2.0/spec/resource-traits.html#resourceidentifier-trait).
 
-Resource state checks cover direct, renamed, nested and list-element
-properties. A collection `@nestedProperties` marker targeting a plain
-structure suppresses inference and binds no properties; Java warns.
-Custom lifecycle association traits and general trait selector validation
-are outside this increment.
+Check direct, renamed, nested and list-element properties. On a collection,
+`@nestedProperties` targeting a plain structure prevents inference and binds
+no properties; Java warns. These probes exclude custom lifecycle association
+traits and general trait selector validation.
 
 ## Entity mixins
 
-From `mixins/`, with the same pinned `CP`:
+From `mixins/`, use the same `CP` and fresh output paths:
 
 ```sh
 java -cp "$CP" ../../assembly/Interchange.java first base.smithy store.smithy
@@ -78,16 +83,18 @@ diff -ru first second
 diff -ru expected first
 ```
 
-Java preserves `with` and JSON `mixins`. Compare effective models after
-expansion. `Store` inherits `Base` through `Regional`, combines `Local`'s
-operations and errors, and uses `RegionalReply` to avoid a closure collision.
-`Item` and `Cart` inherit `Tagged`'s tags. The live check reloads Rust IDL
-with Java. Four alternating hops per format preserve the explicit `Sell`
-binding on `Store` without restating the inherited `Ping` or `Item` bindings.
+Java retains `with` and JSON `mixins`. Compare the expanded models:
 
-With the same 2.0 probe header, `@mixin resource R { identifiers: {k: String} }`
-fails Java's `Model` check. A `collectionOperations` binding alone fails
-`ResourceIdentifierBinding` because resource mixins cannot define identifiers.
-Rust rejects both directly as `MixinResource`. Java reports `Target` for
-`@mixin resource R {}` followed by `service S { resources: [R] }`; Rust
-reports `MixinTarget` at the reference.
+- `Store` inherits `Base` through `Regional`, adds `Local`'s operations and
+  errors, and uses `RegionalReply` to avoid a closure collision.
+- `Item` and `Cart` inherit `Tagged`'s tags.
+- The live check reloads Rust IDL in Java. After four alternating hops per
+  format, `Store` still declares `Sell` without restating `Ping` or `Item`.
+
+Reuse the 2.0 probe header. Resource mixins cannot define identifiers:
+
+- `@mixin resource R { identifiers: {k: String} }` fails Java's `Model`
+  check. A lone `collectionOperations` binding fails `ResourceIdentifierBinding`.
+  Rust rejects both as `MixinResource`.
+- For `@mixin resource R {}` then `service S { resources: [R] }`, Java
+  reports `Target`; Rust marks the reference with `MixinTarget`.

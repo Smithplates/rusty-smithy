@@ -1,7 +1,7 @@
-# Inline collections, Smithy 2.1
+# Compare Smithy 2.1 inline collection targets
 
-Run from this directory with JDK 25 and [Java `4a9450b`](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a)
-compiled under `$root/classes`:
+Run each projection here with JDK 25 and [Java `4a9450b`](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a)
+compiled under `$root/classes`. The last two Java inputs test rejection.
 
 ```sh
 cp="$root/classes:$root/smithy-model/src/main/resources"
@@ -12,11 +12,14 @@ java -cp "$cp" Projection.java mixins.smithy
 java -cp "$cp" Projection.java service.smithy operation.smithy
 java -cp "$cp" Projection.java depth.smithy
 java -cp "$cp" Projection.java key.smithy
+cargo test --locked -p integration-tests --test integration inline::
 ```
 
-Both orders produce 13 shapes, five marked `smithy.api#synthetic`.
-`matches_java_graph_in_both_orders` compares the projection by following
-member edges instead of hard-coding generated suffixes:
+## Trace shared targets
+
+Expect 13 shapes in either file order, five marked `smithy.api#synthetic`.
+Follow member edges as in `matches_java_graph_in_both_orders`; generated
+suffixes need not match.
 
 - `Record.names`, `Choice.names`, `Rows.member`, `Table.value` and
   `Other.names` share a list of `example.types#Name`.
@@ -25,12 +28,14 @@ member edges instead of hard-coding generated suffixes:
 - `Other.local` resolves to a list of `example.data#Name`. `Directory.entries`
   uses `example.types#Name` but generates its list in `example.types`.
 
-`operation.smithy` adds a string enum key and inline I/O. Java accepts the
-empty collection defaults and explicit enum default. `ReadInput.names` and
-the value of `ReadOutput.groups` share one synthetic string list.
+## Verify defaults and service names
 
-`mixins.smithy` exercises an inherited enum value and transitive collection
-defaults. Java and `mixed_io_matches_java` agree on effective order and defaults:
+In `operation.smithy`, check the string enum key and inline I/O.
+`ReadInput.names` and the value of `ReadOutput.groups` share one synthetic
+string list. Java accepts empty collection defaults and the explicit enum default.
+
+For the inherited enum value and transitive collection defaults in
+`mixins.smithy`, compare Java with `mixed_io_matches_java` in this order:
 
 - `FetchInput`: `names = []`, `key = "first"`, `groups = {}`, `limit = 5`.
 - `FetchOutput`: `names = null`, `key = "first"`, `count = 0`.
@@ -38,31 +43,29 @@ defaults. Java and `mixed_io_matches_java` agree on effective order and defaults
 The elided `$groups` retains its map default. `$names = null` keeps its
 inherited slot and shares the list used by `groups`.
 
-`service.smithy` reaches `example.io#Key` through `Store`, `Entry`, `Browse`,
-its generated output and a synthetic map of lists. Java accepts the empty
-map default and contextual rename. Removing the `rename` line produces
-`Service` errors on both `Key` declarations. Rust reports one closure
-collision naming both IDs.
+In `service.smithy`, trace `Store` → `Entry` → `Browse` → generated output
+→ synthetic map of lists → `example.io#Key`. Java accepts the empty map
+default and contextual rename. Remove `rename` in a copy: Java reports
+`Service` on both `Key` declarations; Rust names both IDs in one closure collision.
 
-Java reports `Model` at `depth.smithy:3:38` (fourth opener) and `Target`
-at `key.smithy:3:27` (map opener). Rust's parser rejects the fourth
-opener; assembly locates invalid keys at the key target itself.
-Named and inline maps report only the resolution error for an operation
-used as a key, following `5b79eca`. A bad key with a known collection or
-non-string data type still gets a key diagnostic when a different target
-fails to resolve.
-In missing-operation selector recovery, a rejected inline leaf excludes
-the containing member target from positive matches even if another leaf
-is unresolved. A collection with only unresolved leaf failures remains
-possible.
-For `field: [Missing] = ["x"]`, both report only the unresolved leaf. With
-`list L { member: Missing }` and `field: L = ["x"]`, Rust also checks the
-default because `L` resolves. Java reports only the unresolved leaf.
-Java's `SyntheticShapeValidator` warns on the reserved prefix. Rust documents
-the recommendation and errors on actual collisions, with both source ranges.
-Generated shapes and members are outside Rust's `apply` lookup, so attempts
-fail with `UnknownApplyTarget`.
+## Check rejections and recovery
 
-Integration tests parse inline collections under explicit 2.1 and bare 2,
-and reject them under 2.0 or an omitted version. Edited ASTs exercise
-assembly diagnostics for excessive depth, nested elision and member IDs.
+- **Depth and keys.** Java reports `Model` at `depth.smithy:3:38` (fourth
+  opener) and `Target` at `key.smithy:3:27` (map opener). Rust rejects the
+  fourth opener during parsing and marks the key target during assembly.
+  Since `5b79eca`, an operation key gives only a resolution error in named
+  and inline maps. A known collection or non-string data key still gets a
+  key diagnostic if another target fails to resolve.
+- **Missing-operation selectors.** A rejected inline leaf rules out a positive
+  match on the containing member target even with another unresolved leaf.
+  Unresolved leaves alone leave the collection a possible match.
+- **Defaults.** For `field: [Missing] = ["x"]`, both report only the unresolved
+  leaf. With `list L { member: Missing }` and `field: L = ["x"]`, Java still
+  reports only the leaf; Rust checks the default too because `L` resolves.
+- **Generated IDs.** Java's `SyntheticShapeValidator` warns on the reserved
+  prefix. Rust documents the recommendation but reports only actual collisions,
+  with both ranges. Rust excludes generated shapes and members from `apply`
+  lookup (`UnknownApplyTarget`).
+- **Syntax.** Tests accept explicit 2.1 and bare 2, not 2.0 or an omitted
+  version. Edited ASTs test assembly errors for excessive depth, nested
+  elision and member IDs.

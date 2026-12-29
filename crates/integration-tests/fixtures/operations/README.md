@@ -1,39 +1,48 @@
-# Smithy 2.0 operations
+# Check Smithy 2.0 operation inputs, outputs and errors
 
-Generated `model.json` and `idl/` with [Java `4a9450b`](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlModelLoader.java#L1213-L1310).
-From this directory, use the compiled pin and model resources on `CP`:
+Reproduce `model.json` and `idl/` with [Java `4a9450b`](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlModelLoader.java#L1213-L1310).
+Set `CP` to the compiled classes and model resources. Run here with
+unused output paths `first` and `second`:
 
 ```sh
 java -cp "$CP" ../assembly/Interchange.java first api.smithy types.smithy
 java -cp "$CP" ../assembly/Interchange.java second types.smithy api.smithy
 cmp first/model.json second/model.json
+cmp model.json first/model.json
+diff -ru idl first/idl
 ```
 
-Both orders produced identical JSON. `Read` uses custom suffixes and an
-imported enum-keyed map and list of unions. The other file applies `@required` to a generated
-member and uses default suffixes for `Write`. Named I/O has no implicit
-traits. `Empty` has two Unit targets. Both deduplicate error IDs. Java sorts
-them on output. Rust writers emit locally declared errors, including explicit
-restatements. For compatible repeated declarations, Rust replays the last
-declaration's explicit bindings, reordering local errors when needed to
-reproduce the first declaration's effective order. Reload takes the first
-occurrence across mixins in `with` order, then local errors. In the pinned Java
-probe, reversing compatible declarations with `errors: [A B]` and
-`errors: [B C A]` over a mixin with `errors: [C]` changed whether the serialized
-local list included `C`.
+Both orders produced identical JSON. Offline tests compare compact JSON
+byte for byte, accounting for error order, and reload both writers' IDL
+without changing headers. Java writes 2.1 and can inline default-named I/O.
+Rust writes explicit named references.
 
-Java `4a9450b` accepts a consumer of `@mixin operation Base { errors: [Old] }`
-with named input and output structures or explicit `Unit`. Its JSON retains
-the consumer's I/O targets and emits only its declared errors. Rust also
-preserves I/O changes made on the resolved consumer through mixin replay and
-both writers.
+- In `api.smithy`, check `Read`'s custom suffixes, imported enum-keyed map
+  and list of unions. Named I/O gets no implicit traits. `Empty` has two `Unit` targets.
+- In `types.smithy`, check `@required` on a generated member and default
+  suffixes on `Write`.
 
-The offline tests compare compact JSON byte for byte and reload both writers'
-IDL without rewriting headers. Java emits 2.1 headers and can inline
-default-named I/O. Rust emits explicit named references.
+## Check error order and mixin replay
 
-Additional probes used `$version: "2.0"` and `namespace example.weather` on
-separate lines, then the indicated body:
+Both deduplicate error IDs. Java sorts them on output. Rust emits local
+errors, including explicit restatements. On reload, the first occurrence
+wins across mixins in `with` order, then local errors.
+
+Reverse compatible declarations with `errors: [A B]` and `errors: [B C A]`
+over a mixin with `errors: [C]`. In Java the order changed whether the
+serialized local list included `C`. Rust replays the last declaration's
+explicit bindings and reorders local errors as needed to preserve the first
+declaration's effective order.
+
+Give a consumer of `@mixin operation Base { errors: [Old] }` named input and
+output structures or explicit `Unit`. Java accepts both, retains the I/O
+targets in JSON and writes only the consumer's declared errors. Rust preserves
+edits to the resolved consumer's I/O through mixin replay and both writers.
+
+## Probe invalid operations
+
+Put `$version: "2.0"` and `namespace example.weather` on separate lines
+before each body.
 
 | Body | Java result | Rust |
 | --- | --- | --- |
