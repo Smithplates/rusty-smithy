@@ -115,14 +115,21 @@ and hashes. **Other targets' hashes are declarations, not verified bytes.**
 - Only use `ReleaseTrust::UnregisteredExplicit` with specific permission
   for that coordinate, never as a fallback. An unreviewed publisher could
   replace both the files and the expected digests.
-- Declare prerequisites explicitly in `dependencies`. Resolve or replay
-  every release, then call `validate_release_set(releases.iter().map(|r| &r.pin))`
-  across registries. It checks duplicate names and IDs, exact tags and
-  cycles without fetching or sorting dependencies. Obtain separate consent
-  before execution.
 - For private access use a read-only token via `GitHub::new(Some(token))`.
   Keep it out of config, locks and logs. Disable `ureq` and `ureq_proto`
   wire tracing, which can expose tokens and signed URLs.
+- Declare prerequisites explicitly in `dependencies`. Check all releases
+  across registries before importing models or registering providers:
+  - **Model validation without executables:**
+    [Verify cached models and metadata](#validate-cached-models-without-executables)
+    for every pin, including releases with no models. Collect the verified
+    pins in `pins: Vec<ReleasePin>` and call `validate_release_set(&pins)?`.
+  - **Generation:** Resolve or replay every release for the exact host,
+    then call `validate_release_set(releases.iter().map(|r| &r.pin))?`.
+    Obtain separate consent before execution.
+
+`validate_release_set` checks duplicate repository names and IDs, exact
+prerequisite tags and cycles without fetching or sorting dependencies.
 
 ## Evidence and limits
 
@@ -161,31 +168,38 @@ an ARM64 host can import models from an x86-64-only generator package.
 Always check the original manifest, even when the model list is empty.
 
 ```rust
-# #[cfg(target_os = "linux")]
-# mod linux {
-use rusty_smithy_build_github::{ReleasePin, ReleaseRequest};
-use rusty_smithy_dependency_cache::{Blob, Cache, Materialized};
+#[cfg(target_os = "linux")]
+pub mod linux {
+    use rusty_smithy_build_github::{ReleasePin, ReleaseRequest};
+    use rusty_smithy_dependency_cache::{Blob, Cache, Materialized};
 
-fn models(
-    cache: &Cache,
-    pin: &ReleasePin,
-    request: ReleaseRequest<'_>,
-) -> Result<Vec<Materialized>, Box<dyn std::error::Error>> {
-    let assets = pin.required_models(request)?;
-    let (size, digest) = pin.metadata.content();
-    let metadata = cache.open_verified(Blob { size, sha256: digest.parse()? })?;
-    pin.validate_metadata(std::io::read_to_string(metadata)?.as_bytes())?;
-    let mut imports = Vec::new();
-    for asset in assets {
-        let blob = Blob { size: asset.size, sha256: asset.sha256.parse()? };
-        imports.push(cache.materialize(blob, &asset.asset, false)?);
+    pub fn models(
+        cache: &Cache,
+        pin: &ReleasePin,
+        request: ReleaseRequest<'_>,
+    ) -> Result<Vec<Materialized>, Box<dyn std::error::Error>> {
+        let assets = pin.required_models(request)?;
+        let (size, digest) = pin.metadata.content();
+        let metadata = cache.open_verified(Blob {
+            size,
+            sha256: digest.parse()?,
+        })?;
+        pin.validate_metadata(std::io::read_to_string(metadata)?.as_bytes())?;
+        let mut imports = Vec::new();
+        for asset in assets {
+            let blob = Blob {
+                size: asset.size,
+                sha256: asset.sha256.parse()?,
+            };
+            imports.push(cache.materialize(blob, &asset.asset, false)?);
+        }
+        Ok(imports)
     }
-    Ok(imports)
 }
-# }
 ```
 
-Add each returned guard's `path()` as an import, not a project source.
+Call `linux::models` for each pin. After the [release set check](#trust)
+passes, add each guard's `path()` as an import, not a project source.
 Retain the guards through assembly. These copies are not executable.
 Generation still needs verified assets for the exact host and separate
 execution approval.

@@ -8,12 +8,10 @@ The [registered smoke](REGISTERED.md) in ordinary CI is a separate check.
 
 ## Activation blockers
 
-At the last inspection, both repository runner and branch-protection API
-listings returned `[]`. The results branch was absent. Ordinary CI does not
-establish exclusive capacity or publication rights. No operator has verified
-a prepared guest, live workflow, manual full run, test tag or production
-read-back here. The proposed [results index](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/src/branch/benchmark-results/README.md)
-is a destination, not evidence.
+The earlier repository inspection found empty runner and branch-protection
+API listings and no results branch. That observation does not establish
+current capacity or publication rights. The guest, workflow, manual full
+run, tag discovery and remote read-back still need verification.
 
 Forgejo v17.0.3 discovers tag workflows **in the tagged commit's tree**.
 It also checks the commit message for skip strings before discovery. A
@@ -37,10 +35,17 @@ advance the tag baseline.
 
 ## Implementation
 
-These are the local code paths and their expected behavior, not live
-Forgejo results. [Selection tests](test_selection.py), [guest tests](test_guest.py),
-[handoff tests](test_workflow.py) and [publication tests](test_publish.py)
-exercise individual boundaries.
+From the workspace root, check [selection](test_selection.py),
+[handoff](test_workflow.py) and [publication](test_publish.py) with synthetic
+guest data and disposable local Git repositories:
+
+```sh
+(cd benchmark && python3 -B -m unittest test_selection test_workflow test_publish)
+```
+
+These tests cover the local implementation below. They cannot prove
+[Forgejo Actions](https://forgejo.org/docs/latest/user/actions/reference/)
+discovery, runner admission or [guest isolation](test_guest.py).
 
 | Request reaching the template | Selection and eligibility |
 | --- | --- |
@@ -74,7 +79,8 @@ objects, bare SHAs that do not directly identify commits, and targets without
    and require `rusty-smithy X.Y.Z`. Manual smoke needs positive times and
    peaks for all hosts. Full needs the exact schedule, successful checks,
    accounting, output pins and final identity. The installed suite renders
-   reports; the writer never executes target code or accepts guest Markdown.
+   escaped Markdown, tables and static SVGs. The writer never executes
+   target code or accepts guest Markdown.
 5. **Append and verify.** [Publication](publish.py) uses bare Git, without a
    checkout. On the `benchmark-results` branch, the root `README.md` indexes
    `runs/<target-sha>/<run-id>-<attempt>/`. Each report has `README.md`,
@@ -162,6 +168,7 @@ Block rollout if any control is missing:
 - **Production remains blocked:** installation via reviewed PR, activation
   and measurements need explicit approval. Acceptance would require both
   jobs, the linked report, workflow, index and latest pointer to agree.
+  Link the `benchmark-results` index from `main` only after activation.
   A real tag needs separate release approval.
 
 ## Reproduce and recover

@@ -131,10 +131,10 @@ and session. Separate CLI invocations don't share this cache.
 
 ## Next steps
 
-- Keep `build-demo/` to [register a Rust plugin](plugins.md) and write
-  your own artifact. The stock CLI can't load a Rust implementation by
-  name from your config.
+- Keep `build-demo/` to [register a native Rust provider](providers.md#register-a-native-rust-provider)
+  and write your own artifact. The stock CLI can't load a Rust implementation
+  by name from your config.
 - `BuildConfig::load` rejects GitHub and Maven dependencies. Check the
-  [build reference](reference.md) before adding dependency resolution
+  [Rust loaders](dependencies.md#rust-loaders) before adding dependency resolution
   to your application.
 - To work entirely in memory, [parse and exchange Smithy models](model.md).

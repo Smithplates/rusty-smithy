@@ -11,6 +11,9 @@ Already have a trusted `rusty-smithy` executable? Put it on `PATH`, check
 You can run that example offline with a POSIX shell. You don't need Rust,
 Java or a separate plugin.
 
+[Developer guides](docs/README.md) · [CLI reference](docs/reference.md) ·
+[Build settings](docs/build-config.md) · [Troubleshooting](docs/troubleshooting.md)
+
 ## Install from source
 
 Use current stable Rust with Cargo, a C compiler and a native linker.
@@ -83,14 +86,11 @@ Under `build/smithy/source/`, the default `source` projection also writes
 
 ## Next steps
 
-- [Use the weather model in a plugin](docs/plugins.md). The stock CLI can
-  run a `run::` command, load Java providers from an explicit classpath or,
-  on Linux, run approved GitHub release plugins. To register your own Rust
-  provider, link it into your application.
-- [Generate a Python client with a prebuilt plugin](docs/github-plugins.md).
-  Try discovery, review and offline builds with a local test catalog.
-- [Resolve references across files in Rust](docs/model.md) or
-  [embed a build and verify its output](docs/embedded.md).
-- [Look up CLI flags, dependencies and output paths](docs/reference.md)
-  or [check Smithy support and Java differences](docs/semantics.md).
-- [Contribute](CONTRIBUTING.md) or [report an issue on Forgejo](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues).
+- **Keep working on Weather.** [Build a second projection](docs/build.md)
+  or [pass the model to a command](docs/plugins.md#run-a-subprocess).
+- **Generate code.** [Use a prebuilt plugin](docs/plugin-install.md) or
+  [generate a Python client and SQLite repository in Rust](crates/rusty-smithy-smithplates/README.md#run-the-example).
+- **Work in Rust.** [Resolve references across files](docs/model.md)
+  or [run a build in your application](docs/embedded.md).
+
+[Contribute](CONTRIBUTING.md) · [Report an issue](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues)

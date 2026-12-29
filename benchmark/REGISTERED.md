@@ -7,47 +7,41 @@ support. The fixture serves local bytes. It measures neither GitHub latency
 nor live release availability.
 
 **Ordinary CI checks parity and cache behavior, not speed.** The
-[Forgejo benchmark workflow](OPERATIONS.md) remains inactive. The historical
-validation below does not establish a 10× speedup.
+[Forgejo benchmark workflow](OPERATIONS.md) remains inactive. These six
+Rust combinations are independent of the [four-host Scala comparison](README.md#choose-a-workload).
+Neither establishes the [10× target](#evidence-and-the-10-target).
 
 ## Run the smoke or full comparison
 
 ### Reproduce the CI check
 
-Start at a clean workspace root on native x86-64 GNU/Linux. Use trusted
-sources, the workspace Rust toolchain, Git, Python 3.11+ with `venv`, GNU
-packaging tools and binutils. The [packager](../scripts/package-linux-cli.sh)
-uses `chroot` and, for non-root users, `unshare --map-root-user`. Allow
-network access for dependency and source preparation. Use writable
-`/var/tmp` outside any Git checkout for disposable consumer projects.
-
-```sh
-bash scripts/package-linux-cli.sh
-python3 -m venv target/registered-ci
-target/registered-ci/bin/python -m pip install 'jsonschema==4.26.0'
-PYTHON="$PWD/target/registered-ci/bin/python" bash benchmark/smoke-smithplates-registered.sh
-```
-
+From a clean, trusted checkout on native x86-64 GNU/Linux, run the
+[Linux CLI dry run](../docs/maintainers/releases.md#linux-cli-dry-run),
+then [check installed plugins](../docs/maintainers/releases.md#check-installed-plugins).
 Stop on any error. The [smoke script](smoke-smithplates-registered.sh)
-compares the archived CLI with the release build, then extracts the stock
-binary. It builds debug helpers for this check. It does not require cgroups.
+uses the archived release CLI and debug helpers. It needs network access
+for preparation, but no cgroup delegation.
 
 The [stager](stage-smithplates.sh) requires the same Git source and revision
 for `smithplates` and `smithplates-traits` in the [linked host manifest](../crates/rusty-smithy-smithplates/Cargo.toml).
-The pin here is `f72a554fa5ed57ab21ae1e649582dbcdb310b97a`. It fetches that
-commit, checks HEAD and stages a release executable, five model assets and
-the upstream manifest under `Smithplates/rust/target/dist`. For staging
-alone, set `PYTHON` as above and run `bash benchmark/stage-smithplates.sh "$checkout"`
-with a **new** checkout path.
+It fetches `f72a554fa5ed57ab21ae1e649582dbcdb310b97a`, checks HEAD and
+stages a release executable, five model assets and the upstream manifest
+under `Smithplates/rust/target/dist`.
 
 Expect two printed paths under one `target/smithplates-registered.*/`:
 
 - `installed.json` covers the [installed CLI walkthrough](../docs/github-plugins.md)
-  and offline replay. Smoke does not request `installed_plugins.py --full`
-  (sandboxed template and Petstore checks).
+  and offline replay, not the [full installed check](../docs/maintainers/releases.md#run-the-full-installed-check).
 - `report.json` must have `smoke: true`, one measured round at one operation,
   six generation combinations and cold, warm and offline resolver observations.
   No timing threshold applies. Do not use smoke times as a baseline.
+
+For staging alone, set `checkout` to a **new** path and use the same
+virtual environment. This does not produce the two reports.
+
+```sh
+PYTHON="$PWD/target/registered-ci/bin/python" bash benchmark/stage-smithplates.sh "$checkout"
+```
 
 ### Collect a delegated comparison
 
@@ -78,7 +72,10 @@ cargo build --release --locked --target "$host" -p rusty-smithy-benchmark --bin 
 Build scratch may stay under `target`. Measurement scratch must sit outside
 Git checkouts so the CLI can keep private cache and staging data outside the
 consumer project. The [runner](smithplates_registered.py) defaults to six
-rounds and accepts positive multiples of six. Use 24 for the planned comparison:
+rounds and accepts positive multiples of six. For
+[#60](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues/60), use 24
+rounds and build the linked provider and staged executable from the same
+merged Smithplates commit:
 
 ```sh
 report=$(mktemp "$PWD/target/registered-smithplates.XXXXXXXX")
@@ -174,11 +171,10 @@ response bodies. Warm made 14 catalog requests and reused both manifests,
 five models and two executables. Offline made none. Resolver medians were
 570 ms cold, 249 ms warm and 158 ms offline in that fixture build.
 
-[#60](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues/60) tracks
-the 24-round comparison with the linked provider and executable at the same
-merged Smithplates commit.
-The large-workload 10× target needs an applicable JVM baseline with the same
-work, files and diagnostics. Neither observation below qualifies:
+Even a complete [24-round Rust comparison](#collect-a-delegated-comparison)
+cannot establish a 10× speedup over the JVM. That requires a large-workload
+JVM baseline with the same work, files and diagnostics. Neither historical
+comparison qualifies:
 
 - The [paired Scala control](README.md#full-paired-runs) uses Smithy 1.71.0
   and Smithplates 0.12.0, including bridge and GraalVM paths. Historical
