@@ -53,7 +53,7 @@ Java still reported `ERROR` on `example#ReadInput`:
 
 Use [Smithplates `b57f0857`](https://github.com/Jacoby6000/Smithplates/tree/b57f08574181b5063244de5bc3b02d215492b0d9/templates)
 with its `rust/traits/models` imports. Validate each model separately in
-namespace `example`. Follow the [temporary-copy procedure](../../../../CONTRIBUTING.md#http-request-payloads)
+namespace `example`. Follow the [temporary-copy procedure](../../../../docs/maintainers/fixtures.md#http-request-payloads)
 to keep historical inputs unchanged.
 
 1. Validate `http-fastapi-websocket-api` and `http-fetch-websocket-api`

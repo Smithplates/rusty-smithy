@@ -5,12 +5,14 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
+INTERNAL = re.compile(r"\bAGENTS\.md\b|\.(?:agents|cursor|opencode|ai-doc-reference)/", re.I)
 FENCE = re.compile(r"^```([^\n]*)\n(.*?)^```[ \t]*$", re.MULTILINE | re.DOTALL)
 INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
 DESTINATION = r"(?:<([^>\n]*)>|((?!<)(?:[^\s()]|\([^\s()]*\))+))"
@@ -76,11 +78,15 @@ def check_links():
     paths = {Path(os.fsdecode(p)) for p in files.split(b"\0") if p}
     directories = {parent for path in paths for parent in path.parents}
     targets = paths | directories
-    pages = {
-        path: FENCE.sub(blank_code, path.read_text())
-        for path in paths
-        if path.suffix == ".md"
-    }
+    pages = {}
+    for path in paths:
+        if path.suffix != ".md" or not path.is_file():
+            continue
+        text = path.read_text()
+        if path.name != "AGENTS.md" and ".agents" not in path.parts:
+            if match := INTERNAL.search(unquote(text)):
+                raise SystemExit(f"{path}: developer docs reference internal instructions: {match[0]}")
+        pages[path] = FENCE.sub(blank_code, text)
     headings = {path: anchors(text.splitlines()) for path, text in pages.items()}
 
     def valid(page, url):
@@ -192,9 +198,17 @@ def check_examples(tmp):
     except (OSError, KeyError, ValueError, TypeError) as error:
         raise SystemExit(f"README.md: unexpected build output: {error}") from error
 
-    plugins = "docs/plugins.md"
-    plugin, config, provider, verify = blocks(plugins, "sh", "sh", "rust", "sh")
-    run(plugins, plugin, project)
+    # Each continuation starts at the end of the README.
+    strict = shutil.copytree(project, tmp / "strict-weather", ignore=shutil.ignore_patterns("build"))
+    run("docs/build.md", blocks("docs/build.md", "sh")[0], strict)
+    for projection, required in (("source", False), ("strict", True)):
+        model = strict / "build/smithy" / projection / "model/model.json"
+        city = json.loads(model.read_text())["shapes"]["example.weather#Forecast"]["members"]["city"]
+        if ("smithy.api#required" in city.get("traits", {})) != required:
+            raise SystemExit(f"docs/build.md: unexpected city traits in {projection}")
+
+    run("docs/troubleshooting.md", "\n".join(blocks("docs/troubleshooting.md", "sh", "sh")), project)
+    run("docs/plugins.md", blocks("docs/plugins.md", "sh")[0], project)
 
     (tmp / "rusty-smithy").symlink_to(ROOT, target_is_directory=True)
     for page in ("docs/model.md", "docs/embedded.md"):
@@ -207,8 +221,10 @@ def check_examples(tmp):
             + command,
             tmp,
         )
+    providers = "docs/providers.md"
+    config, provider, verify = blocks(providers, "sh", "rust", "sh")
     run(
-        plugins,
+        providers,
         config + f"printf %s {shlex.quote(provider)} > src/main.rs\n" + verify,
         tmp / "build-demo",
     )

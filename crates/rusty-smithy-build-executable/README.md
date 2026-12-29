@@ -3,7 +3,7 @@
 Use `rusty-smithy-build-executable` when your Rust host already has a
 verified generator on disk. It sends the projected Smithy model to a child
 process and publishes the files the child writes. For the stock CLI, use
-the [GitHub plugin workflow](../../docs/github-plugins.md) for a registered
+the [GitHub plugin workflow](../../docs/plugin-install.md) for a registered
 release or the built-in [run plugin](../../docs/plugins.md#run-a-subprocess)
 for an explicit command. They have different configuration and trust checks.
 

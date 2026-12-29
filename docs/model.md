@@ -166,7 +166,7 @@ here and a 2.1 header in **both** documents.
 
 The writer groups shapes by namespace and spells out the full target
 instead of preserving the import. Compare models rather than source text.
-See [interchange rules](semantics.md#interchange) for collections that
+See [interchange rules](interchange.md#when-collections-stay-named) for collections that
 must stay named and generated IDs that can change on reload.
 
 ## Next steps

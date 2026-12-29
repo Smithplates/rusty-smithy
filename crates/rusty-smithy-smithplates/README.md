@@ -6,7 +6,7 @@ process. The [manifest](Cargo.toml) pins both the generator and its five
 trait models to [Smithplates `f72a554f`](https://github.com/Jacoby6000/Smithplates/tree/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/rust).
 
 The stock CLI does **not** include this linked provider. To run a prebuilt
-executable instead, follow the [registered plugin example](../../docs/github-plugins.md)
+executable instead, follow the [registered plugin guide](../../docs/plugin-install.md)
 or use the [stdin interface](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/docs/usage/rust-run.md).
 
 ## Run the example
@@ -179,7 +179,7 @@ excludes scheduling waits but still depends on clock speed and shared resources.
 
 ## Check the Smithplates fixtures
 
-Use the [fixture checks](../../CONTRIBUTING.md#smithplates-fixtures) for
+Use the [fixture checks](../../docs/maintainers/fixtures.md#smithplates-fixtures) for
 the 55 historical Scala v0.12.1 cases and three additional SQL cases.
 Both hosts should produce 32 matching outputs, reject 25 invalid models
 without output and report one path collision. The second pass also checks

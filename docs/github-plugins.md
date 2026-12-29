@@ -1,14 +1,19 @@
-# Generate a Python client with a prebuilt plugin
+# Simulate a GitHub plugin install with a local catalog
 
-Generate a Catalog client that exposes `ReadItem` but not `ReadSecret`.
-You'll use a local test catalog, `fixture=example/catalog@db`, and a
-synthetic release, `example/tools:v1.0.0`. Neither needs to exist on GitHub.
-For your own catalog, use the [release guide](plugins.md#run-a-reviewed-github-plugin).
+Practice discovery, dependency edits and execution approval without
+contacting GitHub. The catalog `fixture=example/catalog@db` and release
+`example/tools:v1.0.0` are synthetic. The **generator is real**: you'll run
+a staged Smithplates executable to produce a Python client that exposes
+`ReadItem` but not `ReadSecret`.
+
+To use your own registry, [install a reviewed GitHub plugin](plugin-install.md).
+To generate the client and a SQLite repository directly from a Rust
+checkout, [run the Catalog example](../crates/rusty-smithy-smithplates/README.md#run-the-example).
 
 ## Prepare a private cache
 
-Use Linux x86-64 with glibc and a trusted build from the checkout containing
-these docs. Put the [staged CLI](../CONTRIBUTING.md#install-the-staged-linux-cli)
+Use Linux x86-64 with glibc, procfs and a trusted build from the checkout
+containing these docs. Put the [staged CLI](maintainers/releases.md#install-the-staged-linux-cli)
 on `PATH`. Check its archive against the trusted `.sha256` file **before**
 extracting it. A matching checksum detects changed bytes; it doesn't identify
 the publisher.
@@ -22,7 +27,7 @@ in every command below.
 
 Otherwise, put the prebuilt [fixture helper](../crates/rusty-smithy-cli/examples/staged-release-fixture/README.md)
 on `PATH`. In a new shell, set `DIST` to the absolute path of your trusted
-[Smithplates distribution](../CONTRIBUTING.md#check-installed-plugins)
+[Smithplates distribution](maintainers/releases.md#check-installed-plugins)
 (`rust/target/dist`). Create a disposable cache outside the project:
 
 ```sh
@@ -73,6 +78,9 @@ From that directory, check which release supplies the provider:
 
 ```console
 $ rusty-smithy plugin -c smithy-build.json --offline search smithplates --language python --platform x86_64-unknown-linux-gnu
+```
+
+```console
 $ rusty-smithy plugin -c smithy-build.json --offline info example/tools
 ```
 
@@ -103,7 +111,7 @@ $ rusty-smithy plugin -c smithy-build.json --offline add example/tools:v1.0.0 --
 Check for `example/tools:v1.0.0` in both `github.dependencies` and the
 `packages` map in `rusty-smithy.lock`. Keep the two files together in
 version control, not the cache or approvals. This edit doesn't authorize
-the executable. For an interrupted edit, [recover the pair](reference.md#edit-github-dependencies)
+the executable. For an interrupted edit, [recover the pair](github-releases.md#edit-github-dependencies)
 before continuing.
 
 ## Verify and run
@@ -113,7 +121,13 @@ then request an execution digest. None of these commands runs the provider.
 
 ```console
 $ rusty-smithy fetch --offline --locked --trust-registry fixture=example/catalog@db
+```
+
+```console
 $ rusty-smithy validate --trust-registry fixture=example/catalog@db
+```
+
+```console
 $ rusty-smithy plan --trust-registry fixture=example/catalog@db --projection public
 ```
 
@@ -137,7 +151,7 @@ would appear there without the `public` filter.
 You don't need Rust, Java or Python to regenerate the client with these
 prebuilt tools. To run the client, install Python and its dependencies.
 Offline checks reject known withdrawals but can't see new ones. See
-[cache and withdrawal checks](reference.md#github-release-consumer).
+[cache and withdrawal checks](github-releases.md).
 
 ## Edit a checked template
 

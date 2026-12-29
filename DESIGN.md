@@ -15,7 +15,7 @@ information to prove it.
 | Combine declarations | [Mixins](crates/rusty-smithy-interpreter/src/mixins.rs), [bindings](crates/rusty-smithy-interpreter/src/binding.rs), [reconciliation](crates/rusty-smithy-interpreter/src/reconcile.rs) | [Composition tests](crates/integration-tests/tests/mixins.rs), [repeated definitions](crates/integration-tests/fixtures/reconcile/README.md) |
 | Change a diagnostic | [Validation passes](#validation-passes), [diagnostic types](crates/rusty-smithy-interpreter/src/diagnostic.rs) | [Diagnostic cases](crates/integration-tests/tests/integration/diagnostics.rs), [Java differences](docs/semantics.md#diagnostics) |
 | Change a wire format | [JSON](crates/rusty-smithy-serialization/src/json.rs), [IDL](crates/rusty-smithy-serialization/src/idl.rs) | [Alternating exchanges](crates/integration-tests/fixtures/compatibility/README.md), [snapshot tests](crates/integration-tests/tests/integration/snapshots.rs) |
-| Change what runs or gets written | [Build and provider boundaries](#build-and-provider-boundaries) | [CLI tests](crates/rusty-smithy-cli/tests/), [installed checks](CONTRIBUTING.md#check-installed-plugins) |
+| Change what runs or gets written | [Build and provider boundaries](#build-and-provider-boundaries) | [CLI tests](crates/rusty-smithy-cli/tests/), [installed checks](docs/maintainers/releases.md#check-installed-plugins) |
 
 ### One document
 
@@ -26,11 +26,14 @@ tokens separately from attached text. [Version discovery and block retries](docs
 must not let one document use two grammars.
 
 `rusty-smithy-ast::Document` owns ordered statements, members and object
-entries. Keep bare IDs distinct from strings and numeric lexemes intact.
-Store half-open byte ranges; pair documents with source names at assembly.
-There is no formatting tree or symbol table. Keep repeated declarations
-for assembly, but reject a repeated aggregate member at its second name,
-as in [Java's member parser](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlModelLoader.java#L746-L820).
+entries, not a formatting tree or symbol table. `effective_version` selects
+the grammar; `StatementKind::Version` retains the decoded spelling and span.
+`operation_input_suffix()` and `operation_output_suffix()` read file-local
+controls. Bare IDs remain distinct from strings and numbers retain their
+lexemes. Assembly pairs half-open byte ranges with source names.
+
+Keep repeated declarations for assembly, but reject a repeated aggregate
+member at its second name, as in [Java's member parser](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlModelLoader.java#L746-L820).
 
 ### One model
 
@@ -39,7 +42,9 @@ operation I/O, before resolving any file's references. For `city: City`,
 choose the file import, same-namespace declaration across files or visible
 prelude entry, in that order. Check existence **after** choosing. A missing
 import must not silently redirect the member. Absolute IDs bypass selection.
-Metadata has a separate [lookup scope](docs/semantics.md#metadata-and-node-values).
+[Metadata](crates/rusty-smithy-interpreter/src/metadata.rs) has a separate
+[lookup scope](docs/semantics.md#metadata-and-node-values). `Model::traits`
+indexes applications by absolute shape or member ID, then absolute trait ID.
 
 The [offline prelude](crates/rusty-smithy-interpreter/prelude/README.md)
 contains public data, trait schemas and private dependencies. A private
@@ -66,11 +71,12 @@ Resolve the dependencies in this order:
 2. Revisit inherited names and marker dependencies together. Losing privacy
    can restore a name. Switch to removals only after a repeated state or
    more changes than an acyclic dependency path can explain.
-3. Resolve resource fields in their declaring file. For `$name`, compare
-   identifier and property targets by absolute ID. If neither supplies a
-   target, use the inherited slot. A resource target must agree with that
-   slot just like an explicit target. Keep local traits and defaults on
-   the consuming member. `for` does not imply containment.
+3. Resolve resource fields in their declaring file. `Shape::resource` retains
+   the clause and ID spans; `Target::Elided` spans `$` and the name.
+   For `$name`, compare identifier and property targets by absolute ID.
+   If neither supplies a target, use the inherited slot. A resource target
+   must agree with that slot just like an explicit target. Keep local traits
+   and defaults on the consuming member. `for` does not imply containment.
 4. Expand parents before consumers in `with` order. First occurrence fixes
    member position; all targets for that slot must agree. Later parent
    traits win, then local traits. Exclude `mixin` and listed `localTraits`
@@ -82,7 +88,7 @@ Keep the authored `with` list in syntax and the direct edges in `Model`
 for selectors. Effective values alone cannot distinguish a local restatement
 from an inherited value. Record local service bindings and operation errors
 for replay. Rebuild errors in first-seen order across parents, then locals;
-read I/O from the current operation. See [replay and visitor contracts](docs/semantics.md#constructing-and-visiting-models).
+read I/O from the current operation. See [replay and visitor contracts](docs/interchange.md#constructing-and-visiting-models).
 
 ## Validation passes
 
@@ -108,24 +114,22 @@ which rules apply.
   Test both complete and broken edges against the [selector probes](crates/integration-tests/fixtures/selectors/README.md).
 - Report metadata after selectors. Only run [HTTP checks](crates/rusty-smithy-interpreter/src/http.rs)
   when critical checks pass. Suppression and severity rules need resolved
-  metadata. Test both assembly and [projection changes](CONTRIBUTING.md#http-request-payloads).
+  metadata. Test both assembly and [projection changes](docs/maintainers/fixtures.md#http-request-payloads).
+
+On multicore hosts, collecting assembly with at least 512 shapes can run
+one [selector probe](crates/rusty-smithy-interpreter/src/selector.rs)
+alongside aggregate and relationship checks. Only success without recovery
+can replace ordered validation. Diagnostics stay on the caller thread.
+Failure to spawn falls back to serial execution.
 
 ## Interchange and reuse
 
-`rusty-smithy-serialization` owns wire formats. `Model::visit` lends
-effective definitions without copying the model. Writers use
-`visit_introduced_bindings` for local relationships and apply their own
-[ordering and version rules](docs/semantics.md#interchange).
-
-`from_json_ast` decodes a standalone model directly, without inventing
-imports or source positions. The [build loader](crates/rusty-smithy-build/src/loader.rs)
-instead uses [`json_ast_to_idl`](crates/rusty-smithy-serialization/src/json/decode.rs)
-for joint assembly: another input can define a referenced shape, trait or
-mixin. Test both paths when changing application order or required targets.
-
-Only an [immutable snapshot](docs/semantics.md#validation-reuse) can share
-validation across encoders. A decoded projection can be inspectable but
-invalid. Never treat successful decoding as permission to generate.
+`rusty-smithy-serialization` owns [JSON and IDL](docs/interchange.md#json-ast-and-idl).
+Test both standalone decoding and joint assembly through the [build loader](crates/rusty-smithy-build/src/loader.rs)
+when changing application order or required targets. Only an
+[immutable snapshot](docs/interchange.md#validation-reuse) can share
+validation across JSON encoders. Decoding a projection does not prove
+that it is valid for generation.
 
 ## Build and provider boundaries
 
@@ -147,8 +151,8 @@ Keep adapters outside the core: [Java SPI](crates/rusty-smithy-build-jvm/src/lib
 uses a supplied classpath, [linked Smithplates](crates/rusty-smithy-smithplates/README.md)
 requires a custom host, and the [executable adapter](crates/rusty-smithy-build-executable/src/lib.rs)
 expects an already verified, approved provider. `run::` executes a configured
-command. These all run with caller privileges. See the [build reference](docs/reference.md)
-and [provider examples](docs/plugins.md).
+command. These all run with caller privileges. See the [build settings](docs/build-config.md),
+[CLI reference](docs/reference.md) and [provider examples](docs/providers.md).
 
 ## Java loader design references
 
@@ -156,7 +160,25 @@ and [provider examples](docs/plugins.md).
 defers operations. Rust exposes owned unresolved syntax instead of callbacks.
 [ModelAssembler](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/ModelAssembler.java#L601-L645)
 and [LoadOperationProcessor](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/LoadOperationProcessor.java#L129-L205)
-separate loading and resolution. Compare observable output using the
-[assembly fixtures](crates/integration-tests/fixtures/assembly/README.md),
-not internal Java data structures. The [historical plan](PLAN.md) records
-the original comparison criteria.
+separate loading and resolution.
+
+## Compatibility checks
+
+The [pinned Java loader](docs/semantics.md#versions-and-controls) is a
+behavioral reference. Rust `5e73537` rejected explicit 2.1 and read bare
+`2` as 2.0. The [version probes](crates/integration-tests/tests/integration/versions.rs)
+now check both spellings together, with explicit 2.0 and omission as
+separate controls.
+
+- Pair each [grammar case](crates/integration-tests/fixtures/compatibility/grammar.md)
+  with a near miss. Check syntax spans and the resolved value or diagnostic.
+  Include multibyte text, CRLF, large numbers and deeply malformed input.
+- Reverse file order. Check repeated declarations, recursive data versus
+  cyclic mixins, and locations on generated and inherited shapes. A
+  [metadata conflict](crates/integration-tests/tests/integration/metadata.rs)
+  must identify both values. Array concatenation order is a Rust guarantee,
+  not a cross-loader requirement.
+- Use [checked-in results](crates/integration-tests/tests/integration/assembly.rs)
+  offline. A changed target, missing definition, reordered member or
+  unexpected diagnostic must fail the comparison. The [live Java check](docs/maintainers/fixtures.md#live-java-comparison)
+  also tests [alternating writer outputs](docs/interchange.md#comparing-rust-and-java-output).

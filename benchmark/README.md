@@ -1,18 +1,18 @@
 # Smithy generation benchmarks
 
 Compare the cost of producing **the same files** on four hosts. Each invocation
-starts a new CLI, builds the `source` projection and writes one artifact.
-Compare hosts within a row, not different generators or output languages.
+starts a new CLI, builds the `source` projection and writes one output tree.
+Compare hosts within one suite, size and generator.
 
 | Goal | Procedure | What a pass means |
 | --- | --- | --- |
 | Check a local build | [Prepare](#prepare-once), then [run smoke](#run-offline) | Each host reproduced the reference once. No speedup claim. |
 | Compare time and memory | [Full paired runs](#full-paired-runs) | A complete run yields 24 paired observations per case. |
 | Audit an existing comparison | [Replay](#replay-and-interpretation) | The raw records support the report. No CLI required. |
-| Check the packaged CLI and Rust Smithplates | [Registered measurements](REGISTERED.md) | Separate fixture, pins and cache rules. |
+| Check the packaged CLI and Rust Smithplates | [Registered measurements](REGISTERED.md) | Separate comparison of three paths and two template variants. Never pool with the four hosts. |
 
-[Forgejo publication](OPERATIONS.md) remains inactive. See the
-[benchmark plan](PLAN.md) for coverage and open work.
+The [Forgejo workflow is deferred](OPERATIONS.md#activation-blockers).
+Neither a local comparison nor the registered CI smoke publishes results.
 
 ## Choose a workload
 
@@ -46,6 +46,11 @@ per operation. Each `restJson1` GET has a required path label, a required
 Smithplates adds `@tags(["items"])` and spells out
 `@httpService(serialization: "json")` because the Java trait provider inserts
 that default. This sweep varies operation count, not service complexity.
+It does not establish performance for shared types, modeled errors,
+transformed projections or Smithy 2.1 features. A broader comparison needs
+a common reference first. Record unsupported cases rather than timing
+skipped or failed work. The [large-workload JVM comparison](REGISTERED.md#evidence-and-the-10-target)
+still lacks matching files and diagnostics.
 
 ## Prepare once
 
@@ -57,7 +62,8 @@ Preparation needs network access. Use a separate, clean target checkout with
 
 Adjust the paths. Keep these variables in the same shell. OpenJDK 21 is an
 example; prefer matching JDK versions for comparisons. Record both Git SHAs,
-the compiler versions and the target binary hash with your build record.
+compiler versions and binary hashes. When changing the target, hold the
+suite, fixtures, generators, JVMs and bridge mode fixed.
 
 ```sh
 export JAVA_HOME=/usr/lib/jvm/java-21-openjdk
@@ -89,7 +95,8 @@ python3 benchmark/native_image.py --graal-home "$graal_home"
 model, build, OpenAPI and protocol libraries use **1.71.0**. TypeScript and
 AWS TypeScript providers use **0.31.1**, with codegen dependencies from
 **1.58.0**. Each artifact appears once. These released binaries have a
-separate pin from [IDL conformance](../PLAN.md). The [npm lock](package-lock.json)
+separate pin from the [IDL loader comparison](../docs/semantics.md#versions-and-controls).
+The [npm lock](package-lock.json)
 supplies the compiler and client dependencies for offline checks.
 
 ### Smithplates preparation
@@ -188,7 +195,8 @@ runtime plugin loading.
 
 ## Run offline
 
-Use cgroup v2 and a systemd user manager with `DelegateSubgroup`. The manager
+Use [cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) and a
+systemd user manager with `DelegateSubgroup`. The manager
 may have a different `PATH`. Forward it and `JAVA_HOME` explicitly. Check
 that the service finds the baseline OpenJDK for both Smithy and Rust's bridge:
 
@@ -243,10 +251,11 @@ and `smoke.json` (inputs, tools, artifact identities and one sample per host).
 
 ### What gates a sample
 
-1. For each size, verify the model first. Preflight runs each host in a fresh
-   directory. For stdin generators, `--capture` must reproduce the verified
-   projection. Measured invocations omit that extra write.
-2. Check each host's operations and compile or type-check its sources offline.
+1. For each size, [verify the model](test_workloads.py) first. Preflight runs
+   each host in a fresh directory. Check operations, routes and fields.
+   For stdin generators, `--capture` must reproduce the verified projection.
+   Measured invocations omit that extra write.
+2. Require successful exits and run each row's offline checks on every host.
    Compare all paths and bytes. Only model and OpenAPI JSON ignore whitespace
    and object key order; duplicate keys fail. Reject empty, stray or symlinked
    artifacts. The reference must also match [outputs.json](outputs.json):
@@ -266,8 +275,9 @@ other tenants. `--exclusive`, `--runner-class` and `--target-sha` are your
 declarations.
 
 Check CPU and memory delegation before sampling. Require **no skips**:
-the tests cover short-lived and concurrent children, cleanup, timeouts and
-OOM. The guest canary also needs working bubblewrap and user namespaces.
+the [measurement tests](test_measure.py) cover short-lived children,
+concurrent versus sequential allocations, missing controllers, cleanup,
+timeouts and OOM. The guest canary needs bubblewrap and user namespaces.
 
 ```sh
 systemd-run --user --wait --pipe --quiet --same-dir \
@@ -342,9 +352,10 @@ Counts exclude warm-ups and failures. Read failures separately. Wall time
 shows median, IQR (Q3 − Q1) and p95 in ms; peak shows median and maximum
 in MiB. Quantiles interpolate at `(n − 1) × p`.
 
-For each metric, divide Rust by the comparator **in the same round** and
-take the median of 24 ratios. A ratio below 1 favors Rust. Do not divide or
-subtract host medians to estimate component costs. The seeded bootstrap
+For time and peak memory separately, divide Rust by each comparator
+(OpenJDK, GraalVM JVM, Native Image) **in the same round** and take the
+median of 24 ratios. A ratio below 1 favors Rust. Do not divide or subtract
+host medians to estimate component costs. The seeded bootstrap
 resamples 24 paired rounds with replacement 2,000 times. The 2.5th and
 97.5th percentiles of those medians describe within-run variation, not
 system drift or performance on another machine.
