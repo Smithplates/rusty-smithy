@@ -32,6 +32,9 @@ Use trusted templates and a Smithplates checkout at the shared
 Follow the [upstream parity guide](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/docs/contributing/rust-parity.md)
 to assemble 58 projections under `rust/target/fixtures` and compare 1,083
 tracked files against Scala v0.12.1 with the reviewed exceptions.
+The original 55 fixtures cover 1,050 files and one path collision.
+`java/sql-entities`, `python/sql-migration-engine` and `python/sql-uuid`
+add 33 files.
 
 Set `SP` to the absolute checkout path. These checks execute generated
 Python clients in a `uv` environment:

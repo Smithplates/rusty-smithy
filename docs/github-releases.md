@@ -220,8 +220,13 @@ against independent evidence. Follow the adapter examples:
 
 1. [Browse a registry](../crates/rusty-smithy-build-github/README.md#browse-a-registry)
    or [replay cached registry snapshots on Linux](../crates/rusty-smithy-build-github/README.md#offline-replay-on-linux).
-2. [Verify each release](../crates/rusty-smithy-build-github/README.md#verify-a-release)
-   or [replay the original files](../crates/rusty-smithy-build-github/README.md#evidence-and-limits).
-   [Check the complete release set](../crates/rusty-smithy-build-github/README.md#trust) across all registries.
-3. [Validate cached models without executables](../crates/rusty-smithy-build-github/README.md#validate-cached-models-without-executables)
-   or, with separate execution approval, [register a verified executable](../crates/rusty-smithy-build-executable/README.md#register-a-local-executable).
+2. Choose a workflow for all releases:
+   - **Model validation on Linux:** [Validate cached models without executables](../crates/rusty-smithy-build-github/README.md#validate-cached-models-without-executables)
+     with `required_models`. Check each original manifest even if it lists no models.
+   - **Generation:** [Verify each release](../crates/rusty-smithy-build-github/README.md#verify-a-release)
+     or [replay the original files](../crates/rusty-smithy-build-github/README.md#evidence-and-limits)
+     for the exact host target.
+3. In both workflows, [check the complete release set](../crates/rusty-smithy-build-github/README.md#trust)
+   across all registries with `validate_release_set` before importing models
+   or registering providers. For generation, obtain separate execution
+   approval before you [register a verified executable](../crates/rusty-smithy-build-executable/README.md#register-a-local-executable).

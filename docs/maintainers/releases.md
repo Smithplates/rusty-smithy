@@ -34,11 +34,14 @@ archive with its `.sha256` in `target/dist/`. The [packager](../../scripts/packa
 Use CI's `rust:1-bookworm` builder for the Debian 12 baseline (glibc 2.36,
 `/lib64/ld-linux-x86-64.so.2`, `libc.so.6`, `libgcc_s.so.1`). Record the
 compiler, glibc, highest `GLIBC_*` symbol and `ldd` results. A local build
-on glibc 2.44 required `GLIBC_2.39` despite passing on its build host.
+with Rust 1.100.1 and glibc 2.44 passed on its host but required `GLIBC_2.39`.
 
 [PR #63](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/pulls/63)
-verified Linux amd64. Other targets need native startup and a matching
-recorder before claiming support. A cross-build alone isn't evidence.
+verified Linux amd64. The repository runner query returned `[]` on
+2026-12-27. The unverified targets were `aarch64-unknown-linux-gnu`,
+`aarch64-apple-darwin`, `x86_64-apple-darwin` and `x86_64-pc-windows-msvc`.
+Require native startup and a matching recorder before claiming support.
+A cross-build alone isn't evidence.
 
 ## Install the staged Linux CLI
 

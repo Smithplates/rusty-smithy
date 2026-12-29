@@ -12,7 +12,11 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
-INTERNAL = re.compile(r"\bAGENTS\.md\b|\.(?:agents|cursor|opencode|ai-doc-reference)/", re.I)
+INTERNAL = re.compile(
+    r"(?<![\w.-])(?:AGENTS\.md\b|"
+    r"""\.(?:agents|cursor|opencode|ai-doc-reference)(?=$|[/#?\s)>'"`]))""",
+    re.I,
+)
 FENCE = re.compile(r"^```([^\n]*)\n(.*?)^```[ \t]*$", re.MULTILINE | re.DOTALL)
 INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
 DESTINATION = r"(?:<([^>\n]*)>|((?!<)(?:[^\s()]|\([^\s()]*\))+))"
@@ -71,6 +75,21 @@ def anchors(lines):
     return names
 
 
+def internal_reference(text):
+    """Match internal paths at directory boundaries, including bare link targets.
+
+    >>> internal_reference("[Instructions](.agents)")
+    '.agents'
+    >>> internal_reference("[Guide](../%2Eagents/skills)")
+    '.agents'
+    >>> internal_reference("[Guide](<../.cursor>)")
+    '.cursor'
+    >>> internal_reference("[File](.agents.md) [Site](app.agents/) [Guide](.agents-guide)")
+    """
+    if match := INTERNAL.search(unquote(text)):
+        return match[0]
+
+
 def check_links():
     files = subprocess.check_output(
         ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"]
@@ -84,8 +103,8 @@ def check_links():
             continue
         text = path.read_text()
         if path.name != "AGENTS.md" and ".agents" not in path.parts:
-            if match := INTERNAL.search(unquote(text)):
-                raise SystemExit(f"{path}: developer docs reference internal instructions: {match[0]}")
+            if reference := internal_reference(text):
+                raise SystemExit(f"{path}: developer docs reference internal instructions: {reference}")
         pages[path] = FENCE.sub(blank_code, text)
     headings = {path: anchors(text.splitlines()) for path, text in pages.items()}
 
