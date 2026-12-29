@@ -1,39 +1,45 @@
 # rusty-smithy
 
-Validate [Smithy](https://smithy.io/2.0/spec/idl.html) models and build
-projections from the command line or your Rust application. The first build
-below turns a Smithy file into a JSON model with the built-in plugins.
-You need neither Java nor a separate generator.
+![A hammer and a glowing billet on an anvil in a mountain forge.](docs/art/rusty-smithy.png)
+
+Turn [Smithy](https://smithy.io/2.0/spec/idl.html) files into a validated
+JSON model from your shell or Rust application. You write `city: String`.
+Your generator gets the full target, `smithy.api#String`.
+
+Already have a trusted `rusty-smithy` executable? Put it on `PATH`, check
+`rusty-smithy --version` and [build your first model](#build-your-first-model).
+You can run that example offline with a POSIX shell. You don't need Rust,
+Java or a separate plugin.
 
 ## Install from source
 
-Use Git, a POSIX shell, a native linker and current stable Rust with Cargo
-(tested with Rust 1.100.1). Allow Cargo to fetch dependencies and put its
-install directory, usually `$HOME/.cargo/bin`, on `PATH`.
+Use current stable Rust with Cargo, a C compiler and a native linker.
+Allow Cargo to fetch uncached dependencies and put its install directory
+(usually `$HOME/.cargo/bin`) on `PATH`.
 
-Keep this README open on Forgejo or in your documentation checkout. The
-revision tested here predates `docs/`, `CONTRIBUTING.md` and the documentation
-checker. From an empty directory outside that checkout, make a separate
-clone of the [repository](https://git.jacoby6000.com/JayKobe6k/rusty-smithy):
+Start at the root of the trusted `rusty-smithy/` checkout containing this
+README. If you need a copy, clone the [repository](https://git.jacoby6000.com/JayKobe6k/rusty-smithy)
+with Git and review the source before installing.
 
 ```sh
-git clone https://git.jacoby6000.com/JayKobe6k/rusty-smithy.git
-cd rusty-smithy
-git checkout --detach c21ad01f0bdf1eb3e8479971028d5953db49d021
 cargo install --locked --path crates/rusty-smithy-cli
 rusty-smithy --version
 ```
 
-For an optional allocator, add `--features mimalloc` to `cargo install`.
-It needs a C compiler and can trade higher peak memory for shorter builds.
-To stage and test a local Linux archive, see the
-[Linux CLI dry run](CONTRIBUTING.md#linux-cli-dry-run).
+If your shell can't find `rusty-smithy`, check `PATH` against the install
+location Cargo printed.
 
 ## Build your first model
 
-From the checkout, create a new project beside it. Run the block in order.
-The model uses Smithy IDL 2.0. The separate `version` in `smithy-build.json`
-selects the build configuration format.
+**Build only trusted projects.** A build can run commands and providers
+with your permissions. `--offline` limits dependency resolution; it doesn't
+sandbox those programs. `validate` checks the base model without running
+plugins. Limit validation time for untrusted models: `@pattern` has no match
+timeout.
+
+Start in `rusty-smithy/` or any directory where you can create `../weather/`.
+Check that `../weather/` doesn't already exist. `$version` selects Smithy
+IDL 2.0; `version` in `smithy-build.json` selects the build config format.
 
 ```sh
 mkdir ../weather
@@ -56,48 +62,35 @@ cat > smithy-build.json <<'JSON'
 JSON
 
 rusty-smithy validate
-rusty-smithy build
-grep -F '"example.weather#Forecast"' build/smithy/source/model/model.json
+rusty-smithy build --offline
+cat build/smithy/source/model/model.json
 ```
 
-`validate` checks the model without running plugins. Both commands can
-succeed silently. Look for `"example.weather#Forecast"` in the `shapes`
-object of `build/smithy/source/model/model.json`. Its `city` member now
-targets `smithy.api#String`. The `source` projection also contains build
-details in `build-info/` and copies of the inputs in `sources/`.
+Both CLI commands can succeed silently. In the JSON that `cat` prints,
+look for this entry under `shapes`:
 
-**Build only trusted projects.** A build can run commands and load providers
-with your permissions. For untrusted models, limit validation time:
-`@pattern` uses a backtracking engine without a match timeout.
+```json
+{
+  "example.weather#Forecast": {
+    "type": "structure",
+    "members": { "city": { "target": "smithy.api#String" } }
+  }
+}
+```
 
-## Dependency storage
-
-Use [CLI discovery](docs/reference.md#browse-github-plugins) to browse reviewed
-GitHub releases. On Linux, [fetch and run a reviewed plugin](docs/plugins.md#run-a-reviewed-github-plugin)
-with trusted catalog metadata, a project lock and a separate execution approval.
-These commands require a checkout containing GitHub plugin support; the pinned
-quickstart above predates them.
-
-Rust hosts can [verify and cache releases](docs/reference.md#github-release-verification-and-offline-replay)
-and [validate cached models without a host executable](docs/reference.md#validate-cached-models).
+Under `build/smithy/source/`, the default `source` projection also writes
+`sources/weather.smithy` and `build-info/smithy-build-info.json`.
 
 ## Next steps
 
-- [Parse and assemble multiple files in Rust](docs/model.md) or
-  [run a build in your application](docs/embedded.md).
-- [Look up CLI flags and build settings](docs/reference.md), check
-  [GitHub and Maven dependency support](docs/reference.md#dependency-requests) or
-  [choose and run a plugin](docs/plugins.md).
-- In a Rust host, [register a verified local executable](docs/plugins.md#register-a-local-executable)
-  with the [`smithy-run-v1` adapter](crates/rusty-smithy-build-executable).
-  The stock CLI supports [explicit `run::` commands](docs/plugins.md#run-a-subprocess).
-- Check [current Smithy support and Java differences](docs/semantics.md),
-  [architecture](DESIGN.md) and the [historical delivery plan](PLAN.md).
-- [Contribute](CONTRIBUTING.md), including [local checks](CONTRIBUTING.md#checks),
-  [code search](CONTRIBUTING.md#local-code-search) and [releases](CONTRIBUTING.md#forgejo-releases).
-  Return to the root of the checkout containing this README.
-  Run `python3 scripts/check-docs.py` there to check
-  the examples and links. CI runs the same check on the commit under test.
-
-Open [issues](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues)
-and pull requests on Forgejo. GitHub mirrors branches and tags.
+- [Use the weather model in a plugin](docs/plugins.md). The stock CLI can
+  run a `run::` command, load Java providers from an explicit classpath or,
+  on Linux, run approved GitHub release plugins. To register your own Rust
+  provider, link it into your application.
+- [Generate a Python client with a prebuilt plugin](docs/github-plugins.md).
+  Try discovery, review and offline builds with a local test catalog.
+- [Resolve references across files in Rust](docs/model.md) or
+  [embed a build and verify its output](docs/embedded.md).
+- [Look up CLI flags, dependencies and output paths](docs/reference.md)
+  or [check Smithy support and Java differences](docs/semantics.md).
+- [Contribute](CONTRIBUTING.md) or [report an issue on Forgejo](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues).
