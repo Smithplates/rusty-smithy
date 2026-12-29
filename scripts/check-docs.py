@@ -14,7 +14,7 @@ from urllib.parse import unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 INTERNAL = re.compile(
     r"(?<![\w.-])(?:AGENTS\.md\b|"
-    r"""\.(?:agents|cursor|opencode|ai-doc-reference)(?=$|[/#?\s)>'"`]))""",
+    r"\.(?:agents|cursor|opencode|ai-doc-reference)(?![\w-]|\.\w))",
     re.I,
 )
 FENCE = re.compile(r"^```([^\n]*)\n(.*?)^```[ \t]*$", re.MULTILINE | re.DOTALL)
@@ -84,6 +84,10 @@ def internal_reference(text):
     '.agents'
     >>> internal_reference("[Guide](<../.cursor>)")
     '.cursor'
+    >>> internal_reference("Follow the instructions in .agents.")
+    '.agents'
+    >>> internal_reference("See **.agents** for the procedure.")
+    '.agents'
     >>> internal_reference("[File](.agents.md) [Site](app.agents/) [Guide](.agents-guide)")
     """
     if match := INTERNAL.search(unquote(text)):
