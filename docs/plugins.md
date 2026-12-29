@@ -1,7 +1,15 @@
 # Choose and run a build plugin
 
-Use a trusted checkout containing these docs and its
-[installed CLI](../README.md#install-from-source). Choose by what you have:
+For CLI examples, put a trusted `rusty-smithy` executable on `PATH` or
+[install from source](../README.md#install-from-source). The subprocess
+example also needs the [Weather project](../README.md#build-your-first-model)
+and `/bin/sh`.
+
+Register local executables and native providers in a Rust host, not the CLI.
+The native example uses Rust, Cargo and the checkout from the
+[embedded tutorial](embedded.md).
+
+Choose by what you have:
 
 | You have | Use |
 | --- | --- |

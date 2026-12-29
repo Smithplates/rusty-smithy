@@ -13,7 +13,10 @@ on `PATH`. Check its archive against the trusted `.sha256` file **before**
 extracting it. A matching checksum detects changed bytes; it doesn't identify
 the publisher.
 
-If you already have this fixture's preloaded cache, skip the setup block.
+If you have a preloaded cache, skip the setup block only if you also have
+the fixture helper's JSON report for that cache and an independently trusted
+copy of the matching Smithplates distribution. You'll need its
+`rusty-smithy.json` manifest and the SHA-256 hashes of the manifest and assets.
 Insert `--cache-dir /absolute/path/to/cache` immediately after `rusty-smithy`
 in every command below.
 
@@ -127,7 +130,10 @@ $ rusty-smithy build --locked --offline --trust-registry fixture=example/catalog
 ```
 
 In `output/public/python/src/example/catalog/client/items_client.py`,
-look for `async def read_item(` and confirm there's no `read_secret`.
+look for `async def read_item(`. Confirm there's no `internal_client.py`
+in the same directory. Smithplates groups operations by tag, so `ReadSecret`
+would appear there without the `public` filter.
+
 You don't need Rust, Java or Python to regenerate the client with these
 prebuilt tools. To run the client, install Python and its dependencies.
 Offline checks reject known withdrawals but can't see new ones. See
