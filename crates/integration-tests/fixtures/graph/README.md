@@ -1,16 +1,31 @@
 # Recursive service validation (Smithy 2.0)
 
-`Tree → Read → ReadInput → Node → Branch` reaches `Branch$label`.
-`Node$next` and `Branch$parent` are optional, so both cycles can terminate.
-The [selector](https://smithy.io/2.0/spec/selectors.html) keeps the member
-whose target is a string. Its `@rank(5)` is at the inclusive upper bound.
+Check the [valid service](#verify-the-service-and-round-trips) first. Then
+[change one edge or trait](#compare-single-edits) and compare diagnostics.
+If a broken operation changes a selector result, distinguish three checks:
 
-Java `4a9450b5a32d46e16cec876c0c1c0ec0948d593a` accepted `service.smithy`
-without events. [Rust tests](../../tests/integration/graph.rs) compare the
-assembled model with Java's `model.json` and round-trip Rust JSON and IDL.
-Java writes `range` keys `min,max`; Rust writes `max,min`.
+- [Can assembly retry with a concrete operation?](#assembly-recovery-for-a-broken-service-operation)
+- [What does an unresolved operation prove?](#check-the-declared-operation-role)
+- [Which paths count?](#check-relationship-eligibility) Check
+  [resource fields](#check-resource-bindings), [shared owners](#trace-shared-owners)
+  and [reverse traversal](#follow-reverse-paths).
 
-From this directory with JDK 25 and the [pinned classpath](../../../rusty-smithy-interpreter/prelude/README.md#verify-or-regenerate):
+## Verify the service and round trips
+
+From the workspace root, run the [Rust tests](../../tests/integration/graph.rs):
+
+```sh
+cargo test --locked -p integration-tests --test integration graph::
+```
+
+Compare **assembled models**, not serialized key order. Rust loads Java's
+`model.json` and round-trips JSON and IDL. Java writes `range` keys
+`min,max`; Rust writes `max,min`.
+
+For the Java snapshot and event checks, use JDK 25 and the
+[pinned classpath](../../../rusty-smithy-interpreter/prelude/README.md#verify-or-regenerate)
+(`CLASSPATH` must include the compiled classes and model resources).
+Run here:
 
 ```sh
 work=$(mktemp -d)
@@ -21,9 +36,21 @@ sed 's/\[Read\]/[Missing]/' service.smithy > "$work/sole.smithy"
 java ../protocol-index/Events.java "$work/empty.smithy" service.smithy "$work/sole.smithy"
 ```
 
-The empty definitions file lets `Events.java` assemble each input independently.
-Repeat with these single edits to `service.smithy`. Java events are `ERROR`
-unless noted. Shape IDs omit `example.graph#`.
+Expect a silent `cmp`. The empty definitions file lets `Events.java`
+assemble each input separately. Java `4a9450b5a32d46e16cec876c0c1c0ec0948d593a`
+accepted `service.smithy` without events and rejected the
+[sole missing operation](#assembly-recovery-for-a-broken-service-operation).
+
+If the baseline fails, trace `Tree → Read → ReadInput → Node → Branch`
+to `Branch$label`. Both cycles can terminate because `Node$next` and
+`Branch$parent` are optional. The [selector](https://smithy.io/2.0/spec/selectors.html)
+keeps the string-targeting member. Its `@rank(5)` equals the inclusive maximum.
+
+## Compare single edits
+
+Start each case from `service.smithy`. Make just the indicated edit in a
+scratch copy and pass it in place of `"$work/sole.smithy"` to `Events.java`.
+Java events are `ERROR` unless noted. IDs omit `example.graph#`.
 
 | Edit | Java event, shape and location | Rust |
 | --- | --- | --- |
@@ -40,242 +67,230 @@ unless noted. Shape IDs omit `example.graph#`.
 
 ## Assembly recovery for a broken service operation
 
-Replacing `[Read]` with `[Missing]` produces the same Java relationship
-events as `[Read, Missing]`, with the `DANGER` at 10:18. Rust reports only
-`UnknownTarget`. `[ReadOutput]` produces Java `Target` on Tree 8:1 and Rust
-`InvalidRelationship`. Both edits previously caused a second Rust error on
-`@rank(5)` because the service could no longer reach `Branch`.
+Replace `[Read]` with **one** broken binding. Neither case should repeat
+the former Rust error on `@rank(5)` when the service loses access to `Branch`.
 
-A declared unresolved operation satisfies
-`service:test(-[operation]-> operation)` and defeats its negation even
-when other errors block concrete repair. The placeholder cannot supply
-an operation's input or output. A target that needs the declared service
-operation must still match without invalid entity, operation, or aggregate member
-relationships. For a selector from `Api` through `Read` to a marked integer
-map key, pinned Java reports `TraitTarget` after the map key is changed to
-`String` and the missing operation is defined.
-Illegal `Unit` targets on structure, list, or map members and relationships
-declared on a resource mixin also cannot supply this evidence. A union's
-`Unit` target remains valid, and enum members have no target edge.
-Targets that match without declared service operations keep their original
-result, even for another application of the same selector.
-Probing excluded edges under negation does not change the choices for an
-unresolved error's `@error` value.
-Excluded edges can still defeat negation during evidence checks. For
-`service:is(:test(-[operation]-> operation):test(-[resource]-> string), :not(-[operation]-> operation))`,
-an unresolved operation and a string in `resources` cannot make either
-alternative valid. After both relationships are corrected, pinned Java
-reports `TraitTarget` on `@mark`; Rust reports `InvalidTraitTarget` before
-and after correction.
-Pinned Java reports only the unresolved references and syntactic ID
-events with `Api.operations: [Missing]`, whether `Other` is absent,
-references `Absent`, or shares `Missing`. Java accepts the positive
-selector with a valid binding and reports `TraitTarget` with `operations: []`.
-After both operations are defined, Java reports `TraitTarget` on `Api`
-for the negated selector.
-When multiple operation references share a missing ID, their placeholder
-retains every owner. A resource operation also listed by a service cannot
-match `operation:not(<-[operation]- service)` during recovery.
-
-Assembly retries selectors against a concrete operation only when the broken direct service
-operation is the sole non-selector `Error` or `Danger`, including deferred
-graph and metadata findings.
-The binding must have exactly one authored reference, including across
-repeated service declarations, and be absent from inherited operation sets
-and mixin consumers. The service must have no other
-effective operation, and exactly one operation
-must be an eligible target. Assembly copies the model, replaces the invalid
-edge and checks the corrected model's service, resource and operation
-relationships, protocol indexes, defaults and trait values, including service closure checks.
-The same selector validation runs on both graphs with separate predicate and
-`:root` caches. If any previously matching application fails on the corrected
-graph, assembly keeps all original selector errors. Otherwise it drops errors
-only for applications that now match and reports the remaining errors in their
-original order. The relationship error still prevents publication. Public
-`validate_trait_selectors` uses the original bindings.
-
-Append `@trait(selector: "service:test(") structure broken {}` to the
-`[Missing]` case. Pinned Java reports `DANGER SyntacticShapeIdTarget` at
-10:18 and `Model` on `broken` at 46:18. With `[Read]` only `Model` remains.
-Rust reports `UnknownTarget` and `InvalidTraitSelector` (offset 13).
-The unchanged syntax error does not invalidate the repair of `@rank(5)`.
-
-When `b#Api` inherits `a#Base.operations: [Hidden]` and `a#Hidden` is private,
-Rust reports `PrivateTarget` and retains `InvalidTraitTarget` on `b#Read`
-for a selector requiring `Api` but excluding `Base`. Editing `Base` to bind
-`b#Read` binds both services. Pinned Java reports only `TraitTarget` on
-`b#Read` before and after that edit.
+| Replacement | Java | Rust |
+| --- | --- | --- |
+| `[Missing]` | Same events as `[Read, Missing]`, but `DANGER` at 10:18 | Only `UnknownTarget` |
+| `[ReadOutput]` | `Target` on Tree 8:1 | Only `InvalidRelationship` |
 
 [Java stops after correctness errors](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/ModelValidator.java#L294-L302).
-Rust continues. With `[Read, Missing]` **and** `label: Integer`, Java reports
-only the relationship events; Rust also catches the independent selector
-error. With `[Missing]` and any one of `label: Integer`, `root: String` or
-an additional `operation Other {}`, Java still reports only the relationship
-events. Rust retains `InvalidTraitTarget`: the first two edits still fail
-after replacement and the third makes the replacement ambiguous.
+Rust continues. Recovery can remove a secondary selector error, **never**
+the relationship error. Assembly still withholds the model. Public
+`validate_trait_selectors` always uses the original bindings.
 
-With `Api.operations: [Missing]` and `Read.input: Text`, where `Text` is a
-string, `service -[operation]-> operation -[input]-> string` cannot justify
-`@mark` on `Text`: replacing `Missing` with `Read` would still leave an invalid
-input. Likewise, a string in `Api.resources` cannot justify `@mark` through
-`service:test(-[operation]-> operation) -[resource]-> string`. Pinned Java
-reports `Target` for the wrong-kind edge along with the unresolved-operation
-events in both cases. Rust also reports `InvalidTraitTarget` on `@mark`.
+### Decide whether a concrete retry is valid
 
-With `@mark service Api { resources: [Text] }` and `string Text`,
-`service:test(-[resource]-> *)` matches independently of `Other.operations:
-[Absent]`. Adding `Other` adds only unresolved-reference events in Java
-and `UnknownTarget` in Rust. Both retain the resource error.
+1. Count non-selector `Error` and `Danger` findings, including deferred
+   graph and metadata findings. The broken direct service operation must
+   be the only one.
+2. Count authored references across repeated service declarations. Require
+   exactly one. The binding must be absent from inherited operation sets
+   and mixin consumers. The service must have no other effective operation
+   and exactly one operation must qualify as a replacement.
+3. Replace the invalid edge in a copy. Check service, resource and operation
+   relationships, service closures, protocol indexes, defaults and trait values.
+4. Compare the same selector validation on both graphs with separate
+   predicate and `:root` caches. If any previous match fails, keep **all**
+   original selector errors. Otherwise drop only errors for new matches,
+   preserving the order of the rest.
 
-With `Api.operations: [Missing, Read]`, `Other.operations: [Absent]` and
-`Read.input: Text`, the selector `service:test(-[operation]-> operation[id|name = Missing])
--[operation]-> operation -[input]-> string` relies on both a placeholder
-and invalid input. Java reports the relationship events; Rust also rejects
-`@mark` on `Text`. Define both missing operations and retarget the input to
-`structure Request {}`: Java reports `TraitTarget` on `Text` and Rust reports
-`InvalidTraitTarget`. The same holds for `output`.
+### Test the retry boundaries
 
-An integer map key cannot justify a match through `map > member[id|member = key]
-> integer`. An invalid or unresolved member target also cannot justify a match
-through `structure:test(> member:not(> *))` merely because the member has no
-resolved edge. With the broken operation binding and either member error, Rust
-keeps `InvalidTraitTarget` alongside both underlying errors. Pinned Java
-reports only relationship events for those broken models and reports
-`TraitTarget` once the operation and member references are fixed.
+- **Independent failure.** With `[Read, Missing]` and `label: Integer`,
+  Java reports only relationship events. Rust also finds the selector
+  error. Try `[Missing]` with `label: Integer`, `root: String` or an extra
+  `operation Other {}`. Java again reports just relationship events.
+  Rust keeps `InvalidTraitTarget`: the first two edits still fail after
+  replacement; the third makes the choice ambiguous.
+- **Malformed selector.** Append `@trait(selector: "service:test(") structure broken {}`
+  to the `[Missing]` case. Java reports `DANGER SyntacticShapeIdTarget`
+  at 10:18 and `Model` on `broken` at 46:18. Restore `[Read]` and only
+  `Model` remains. Rust reports `UnknownTarget` and `InvalidTraitSelector`
+  (offset 13). The unchanged syntax error allows recovery of `@rank(5)`.
+- **Inherited binding.** Let `b#Api` inherit `a#Base.operations: [Hidden]`
+  with private `a#Hidden`. For a selector requiring `Api` but excluding
+  `Base`, Rust reports `PrivateTarget` and keeps `InvalidTraitTarget` on
+  `b#Read`. Binding `Base` to `b#Read` binds both services. Java reports
+  only `TraitTarget` on `b#Read` before and after the edit.
+- **Lost match.** On `Read`, `operation:test(<-[operation]- service)`
+  requires a service binding; `operation:not(<-[operation]- service)`
+  forbids one. Java reports `TraitTarget` on the first with `operations: []`
+  and the second with `[Read]`. With `[Missing]`, Java stops at relationship
+  events. Rust keeps `InvalidTraitTarget` on the first application.
+- **Indexes.** On an `@indexed` service with `Read.input: Request`, changing
+  `[Missing]` to `[Read]` makes `Request` match `service ~> structure` but
+  brings unindexed `value` into the closure. With `[Read]`, Rust reports
+  `MissingIndex` there; Java with the [protocol validator](../protocol-index)
+  reports `IndexedTrait`. With `[Missing]`, Rust keeps `InvalidTraitTarget`
+  and `UnknownTarget`. Add `@idx(1)` to `value` and the replacement becomes
+  valid, leaving only `UnknownTarget` on `Missing`.
 
-A rejected member target cannot supply a typed placeholder to a
-service-operation-dependent match, including a private user shape
-reported as `PrivateTarget`. A genuinely unresolved member retains its
-possible target kinds. Resource operation bindings must satisfy their
-identifier, property, and lifecycle trait requirements. A child resource
-must retain its parent's identifiers. Binding checks identify invalid edges
-before diagnostics are grouped, and excluded edges remain visible under
-negation.
-
-An invalid resource field cannot supply an elided member endpoint during
-recovery. A lone unresolved supplier retains its identity and role even
-when the other field is rejected. A rejected `for` target or an elision
-with no supplier cannot support a match. An unresolved resource binding
-or an eligible inherited target can still supply the field. A later
-case-conflicting member cannot support a positive path; eligible siblings
-still support paths to the same target. Pinned Java `4a9450b5` reports
-only relationship events while an operation is missing.
-With that operation defined, it reports `ShapeIdConflict` for the member
-collision and `TraitTarget` for a numeric selector on a repaired string elision.
-
-Duplicate or malformed explicit identifier aliases in an input or output
-carrier exclude affected operation bindings during recovery. With `Missing`
-defined, pinned Java reports `ResourceIdentifierBinding` for duplicate aliases,
-`Model` for a numeric alias, and `TraitValue` for an empty alias.
-
-For `properties: { used: T, unused: T }` with only `used` bound, the valid
-field still supports `-[property]-> string`. With `Missing` defined, pinned
-Java reports the unused field for direct and double-negated traversal, and
-reports `TraitTarget` for single negation.
-
-If both fields are unused and `T` is unresolved, the shared placeholder
-cannot support direct or double-negated traversal but still defeats single
-negation. Rust reports `InvalidTraitTarget` for all three selectors during
-recovery. Pinned Java reports unresolved references without `TraitTarget`.
-
-Resource edges rejected by containment validation, including edges that
-close a cycle, cannot support a positive match during recovery. They
-remain visible under negation. Other child edges can still supply evidence.
-For a direct selector through self-containment with `Missing` unresolved,
-pinned Java reports the cycle and unresolved operation. Rust also reports
-`InvalidTraitTarget`.
-
-When a service and a nested resource both bind an operation, the rejected
-owner's operation edges cannot support recovery. They still defeat negation,
-and the accepted owner can support a selector on its own. With `Missing`
-defined, pinned Java reports `SingleOperationBinding` without `TraitTarget`
-for a selector that requires both owners. Rust reports `InvalidTraitTarget`
-for that selector during recovery with `Missing` unresolved.
-
-A rejected operation binding in one service closure does not remove valid
-evidence through a resource shared with another closure. Renaming the
-conflicting service does not change either direct or double-negated matches
-from the other service. With `Missing` defined, pinned Java reports
-`SingleOperationBinding` only in the conflicting closure for both names.
-
-Direct and root-based witnesses from several services can coexist even when
-a third service rejects a binding on a shared resource. Duplicate containment
-likewise affects only the closure with both paths; cycles still invalidate
-their back edges in every closure. Pinned Java reports `SingleOperationBinding`
-or `SingleResourceBinding` in the conflicting service after the unresolved
-operations are defined, without a `TraitTarget` on the valid witnesses.
-
-Traversal through a shared operation keeps the current service's exclusions,
-including on a return to the resource. Reverse resource edges can still
-reach every service that declares them. Reaching another service changes the
-scope for subsequent traversal. With `Missing` defined, pinned Java reports
-the duplicate binding without `TraitTarget` for the detour and for positive
-reverse traversal; Rust rejects the detour during recovery.
-
-An operation or child reached in reverse cannot supply evidence for a service
-that rejects that binding. Another service can still use the same path, and
-negation still sees the rejected binding. When both values of an unresolved
-`@error` lead to the same trait target, recovery compares the final shape IDs
-after following each branch in its own closure. Pinned Java accepts the
-shared target for either concrete error value, reporting the duplicate
-operation binding independently.
-
-A reverse walk checks service scopes only when it reaches a service. A
-predicate and its continuation can choose different services from the same
-prefix; each service checks that prefix against its own exclusions.
-Successive resource forks also check the same path, while another root
-can still reach a shared child. A reverse walk can replace a provisional
-resource scope at each ancestor. The next forward edge pins that scope, and
-a service's scope survives detours until another service is reached.
-
-Resource forks build their rejected bindings on first forward use or when a
-checked reverse path needs them. An operation-only selector leaves unrelated
-forks unbuilt, even when it starts at every shape in the model. Reverse-only
-roots still check the earlier hops against their own exclusions.
-
-Possible reverse traversal records exclusions without enforcing them. If
-nested negation switches back to checked traversal, the destination must
-validate the prefix as well as the new hops. An unrelated fork or service
-can still use the same prefix.
-
-Malformed-model recovery keeps up to four exact histories per traversal
-position for resource forks and, independently, for service exclusions.
-Each budget includes the empty history and has one overflow state.
-Overflow preserves forward traversal and unscoped reverse edges.
-It cannot prove a checked reverse entry for its scope kind
-or establish absence under negation. This limit can discard a valid
-witness in malformed models with many competing paths.
-Pinned Java reports `ResourceCycle` for the fork once `Missing` is defined;
-Rust reports `MultipleBindings` and rejects the dependent trait target
-during recovery.
-
-An owner reached only through a wrong-kind relationship cannot claim an
-operation for selector evidence. Changing the name of that owner does not
-change the eligible path. The diagnostic closure still reports duplicate
-owners reached through the rejected relationship.
-
-With `operations: [Missing]`, `resources: [R]`, and
-`resource R { operations: [Read] }`, the selector
+**Duplicate binding control.** Use `operations: [Missing]`, `resources: [R]`
+and `resource R { operations: [Read] }`. The selector
 `service -[operation]-> operation ~> structure > member:test(> string)`
-requires a direct service binding. Pinned Java reports `Target.UnresolvedShape`
+requires a direct service binding. Java reports `Target.UnresolvedShape`
 and `DANGER SyntacticShapeIdTarget`. Rust reports `UnknownTarget` on `Missing`
-and `InvalidTraitTarget` on `@rank(5)`: replacing `Missing` with `Read` would
-bind `Read` twice (Java reports `SingleOperationBinding` for that replacement).
-The same applies when `R` is nested. If `R` is reachable only through the
-wrong-kind `operations: [R]` edge, replacing that edge introduces no duplicate.
-Java reports `Target`; Rust reports only `InvalidRelationship` on `R`.
+and `InvalidTraitTarget` on `@rank(5)`. Substituting `Read` would bind it
+twice (Java `SingleOperationBinding`), even for nested `R`. If only a
+wrong-kind `operations: [R]` edge reaches `R`, replacing it creates no
+duplicate. Java reports `Target`; Rust reports only `InvalidRelationship` on `R`.
 
-On `Read`, `operation:test(<-[operation]- service)` requires a service
-binding and `operation:not(<-[operation]- service)` forbids one. Pinned Java
-reports `TraitTarget` on the first application with `operations: []` and on
-the second with `[Read]`. With `[Missing]`, Java stops after the relationship
-events; Rust also retains `InvalidTraitTarget` on the first application.
+## Check the declared operation role
 
-For an `@indexed` service and `Read.input: Request`, replacing `[Missing]`
-with `[Read]` makes `Request` match `service ~> structure` but brings its
-unindexed `value` member into the service closure. Rust reports `MissingIndex`
-on that member with `[Read]`; pinned Java with the
-[protocol validator](../protocol-index) reports `IndexedTrait`. With
-`[Missing]`, Rust keeps `InvalidTraitTarget` alongside `UnknownTarget`.
-Adding `@idx(1)` to `value` makes the replacement valid and leaves only
-`UnknownTarget` on `Missing`.
+Even when other errors prevent a concrete retry, an unresolved declared
+operation satisfies `service:test(-[operation]-> operation)` and defeats
+its negation. The placeholder proves the role, **not** an input or output.
+
+- Try `Api.operations: [Missing]` with `Other` absent, referencing `Absent`
+  or sharing `Missing`. Java reports only unresolved references and syntactic
+  ID events. Java accepts the positive selector with a valid binding and
+  reports `TraitTarget` with `operations: []`. Define both operations and
+  Java reports `TraitTarget` on `Api` for the negated selector.
+- Keep every owner of a shared missing ID. A resource operation also listed
+  by a service cannot match `operation:not(<-[operation]- service)`.
+- Preserve independent matches, even for another application of the same
+  selector. With `@mark service Api { resources: [Text] }` and `string Text`,
+  `service:test(-[resource]-> *)` matches independently of
+  `Other.operations: [Absent]`. Adding `Other` adds only unresolved-reference
+  events in Java and `UnknownTarget` in Rust. Both retain the resource error.
+
+## Check relationship eligibility
+
+For a match that needs the declared service operation, discard invalid
+entity, operation and aggregate member relationships as positive evidence.
+They can still defeat negation. Probing them under negation does not change
+the possible values of an unresolved `@error`.
+
+### Probe wrong-kind edges and negation
+
+- With `Api.operations: [Missing]` and `Read.input: Text` targeting a string,
+  `service -[operation]-> operation -[input]-> string` cannot justify `@mark`
+  on `Text`. Substituting `Read` leaves an invalid input. A string in
+  `Api.resources` likewise cannot justify `@mark` through
+  `service:test(-[operation]-> operation) -[resource]-> string`. Java reports
+  `Target` for the wrong-kind edge and unresolved-operation events in both
+  cases. Rust adds `InvalidTraitTarget` on `@mark`.
+- With `Api.operations: [Missing, Read]`, `Other.operations: [Absent]` and
+  `Read.input: Text`, `service:test(-[operation]-> operation[id|name = Missing]) -[operation]-> operation -[input]-> string`
+  needs both a placeholder and invalid input. Java reports relationship
+  events; Rust also rejects `@mark` on `Text`. Define both missing operations
+  and retarget the input to `structure Request {}`. Java reports `TraitTarget`
+  on `Text`; Rust reports `InvalidTraitTarget`. Repeat for `output`.
+- For `service:is(:test(-[operation]-> operation):test(-[resource]-> string), :not(-[operation]-> operation))`,
+  an unresolved operation and a string in `resources` satisfy neither branch.
+  Correct both relationships and Java reports `TraitTarget` on `@mark`.
+  Rust reports `InvalidTraitTarget` before and after correction.
+
+### Probe member targets
+
+- An integer map key cannot support `map > member[id|member = key] > integer`.
+  For a path from `Api` through `Read` to a marked integer key, Java reports
+  `TraitTarget` after changing the key to `String` and defining the missing
+  operation.
+- A missing resolved edge on an invalid or unresolved member cannot by
+  itself satisfy `structure:test(> member:not(> *))`. With the broken
+  operation and either member error, Rust keeps `InvalidTraitTarget` and
+  both underlying errors. Java reports only relationship events until the
+  operation and member references are fixed, then `TraitTarget`.
+- Reject typed placeholders for rejected targets, including a private user
+  shape with `PrivateTarget`. Genuinely unresolved members retain possible
+  target kinds. Illegal `Unit` targets on structure, list or map members and
+  relationships on resource mixins do not count. A union may target `Unit`;
+  enum members have no target edge.
+
+## Check resource bindings
+
+Identify invalid edges before grouping diagnostics. Check identifiers,
+properties and lifecycle traits on operation bindings. Child resources
+must retain parent identifiers. Rejected edges remain visible to negation.
+
+### Elision and aliases
+
+- Exclude invalid fields, rejected `for` targets and elisions without a
+  supplier. A lone unresolved supplier keeps its identity and role even if
+  the other field fails. An unresolved resource binding or eligible inherited
+  target can still supply the field.
+- Exclude the later case-conflicting member from positive paths, not
+  eligible siblings reaching the same target. Java `4a9450b5` reports only
+  relationship events while the operation is missing. Define it to see
+  `ShapeIdConflict` for the collision and `TraitTarget` for a numeric
+  selector on a repaired string elision.
+- Duplicate or malformed explicit identifier aliases in input or output
+  carriers exclude affected bindings. With `Missing` defined, Java reports
+  `ResourceIdentifierBinding` for duplicates, `Model` for a numeric alias
+  and `TraitValue` for an empty one.
+
+### Properties and containment
+
+| Case | Check during recovery | Java control |
+| --- | --- | --- |
+| `properties: { used: T, unused: T }`, only `used` bound | The valid field supports `-[property]-> string`. | Define `Missing`: unused field for direct and double-negated traversal; `TraitTarget` for single negation. |
+| Both fields unused, `T` unresolved | The shared placeholder supports neither direct nor double-negated traversal but defeats single negation. Rust reports `InvalidTraitTarget` for all three. | Unresolved references without `TraitTarget`. |
+| Rejected containment, including cycle-closing edges | Reject positive matches but retain edges under negation. Other children can still qualify. Rust adds `InvalidTraitTarget` for direct self-containment. | With `Missing` unresolved, cycle and unresolved operation for direct self-containment. |
+
+## Trace shared owners
+
+Check exclusions **per service closure**. For the following controls,
+compare Rust recovery with `Missing` unresolved against Java after defining
+the missing operations.
+
+- **Service and nested resource bind the same operation.** Only the
+  accepted owner supports a positive match. Rejected edges still defeat
+  negation. A selector requiring both gives Rust `InvalidTraitTarget`;
+  Java reports `SingleOperationBinding` without `TraitTarget`.
+- **Shared resource.** Renaming the conflicting service leaves direct and
+  double-negated matches from another service intact. Java reports
+  `SingleOperationBinding` only in the conflicting closure for both names.
+- **Several roots.** Direct and `:root` paths from several services can
+  coexist even if a third rejects a shared resource's binding. Duplicate
+  containment affects only the closure with both paths. Cycle back edges
+  fail in every closure. Java reports `SingleOperationBinding` or
+  `SingleResourceBinding` in the conflicting service without `TraitTarget`
+  on the valid paths.
+- **Detour through a shared operation.** Keep the current service's
+  exclusions on return to the resource. Reverse edges can reach every
+  declaring service; reaching another service changes the scope. Java
+  reports the duplicate binding without `TraitTarget` for the detour and
+  positive reverse traversal. Rust rejects the detour during recovery.
+
+An owner reachable only through a wrong-kind relationship cannot claim
+an operation for a selector. Renaming it leaves the eligible path intact.
+The diagnostic closure still reports duplicate owners reached that way.
+
+## Follow reverse paths
+
+1. Check a reverse path against a service's exclusions when it reaches
+   that service. An operation or child cannot support a service rejecting
+   its binding. Another service may use the path; negation still sees the
+   rejected binding. A predicate and its continuation may choose different
+   services, each checking the same prefix.
+2. At successive resource forks, check the same path. Another root can
+   still reach a shared child. Each ancestor can replace the provisional
+   resource scope until the next forward edge fixes it. Service scope
+   survives detours until another service is reached.
+3. For possible reverse paths, record exclusions without enforcing them.
+   If nested negation resumes checked traversal, validate the prefix and
+   new hops at the destination. Unrelated forks and services may still
+   use the prefix.
+4. If both values of an unresolved `@error` reach a common trait target,
+   follow each branch in its own closure and compare final shape IDs.
+   Java accepts the shared target for either concrete error value and
+   reports the duplicate operation binding independently.
+
+### Check traversal limits
+
+Resource forks build rejected bindings on first forward use or on demand
+for a checked reverse path. Even an operation-only selector starting at every
+shape leaves unrelated forks unbuilt. Reverse-only roots still check earlier
+hops against their own exclusions.
+
+On malformed models, keep **up to four exact histories per traversal position**
+for resource forks and independently for service exclusions. Each budget
+includes the empty history and has one additional overflow state. Overflow
+preserves forward traversal and unscoped reverse edges. It cannot prove
+checked reverse entry for that scope kind or absence under negation. Many
+competing paths can therefore hide a valid match. For the fork, Java reports
+`ResourceCycle` once `Missing` is defined. During recovery Rust reports
+`MultipleBindings` and rejects the dependent trait target.
