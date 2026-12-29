@@ -1,145 +1,49 @@
 # Choose and run a build plugin
 
-The built-in and native walkthroughs apply to `c21ad01f`. Start with the [CLI installation](../README.md#install-from-source)
-and [weather project](../README.md#build-your-first-model).
+Use a trusted checkout containing these docs and its
+[installed CLI](../README.md#install-from-source). Choose by what you have:
 
-| If you need… | Use |
+| You have | Use |
 | --- | --- |
-| Plugin publishers, capabilities, targets or release history | [Browse GitHub plugins](#browse-github-plugins) |
-| A verified release plugin in the stock Linux CLI | [Run a reviewed GitHub plugin](#run-a-reviewed-github-plugin) |
-| A JSON model, original sources, build diagnostics or member nullability | [Built-in artifacts](#use-built-in-artifacts) |
-| A command configured with `run::name` in the stock CLI | [A subprocess](#run-a-subprocess) |
-| A verified local `smithy-run-v1` executable in a Rust host | [The executable adapter](#register-a-local-executable) |
-| Direct access to Rust model types and file manifests | [A native provider](#register-a-native-rust-provider) |
-| An existing Java SPI plugin or transformer | [The JVM adapter](#use-java-providers) |
+| A model and no generator | [Built-in artifacts](#use-built-in-artifacts) |
+| A command that reads a Smithy JSON model on stdin | [Run a subprocess](#run-a-subprocess) |
+| A package name or a language in mind | [Browse GitHub plugins](#browse-github-plugins) |
+| A reviewed release for your Linux target | [Run a reviewed GitHub plugin](#run-a-reviewed-github-plugin) |
+| A verified local `smithy-run-v1` binary and your own Rust host | [Register a local executable](#register-a-local-executable) |
+| A Rust implementation that needs direct model access | [Register a native Rust provider](#register-a-native-rust-provider) |
+| A Java SPI plugin or transformer | [Use Java providers](#use-java-providers) |
 
-**Build only trusted projects.** Commands, linked Rust providers and Java
-providers run with your privileges, without a sandbox. Java discovery
-executes constructors even before plugin selection. Maven can download
-executable code. Use `validate` to check local base inputs without running
-plugins. Native builds need no JVM.
-
-## Browse GitHub plugins
-
-Use `rusty-smithy plugin search TERM` to find packages by repository,
-plugin name, author or description. Then use `rusty-smithy plugin info OWNER/REPO`
-to inspect targets, hashes and release advisories. Browsing reads metadata;
-it does not require build consent, download payloads or run providers.
-See the [discovery reference](reference.md#browse-github-plugins).
-
-## Run a reviewed GitHub plugin
-
-For a prebuilt CLI, follow the [offline Python client walkthrough](github-plugins.md)
-with a disposable catalog.
-
-From the checkout containing this guide, run
-`cargo build --locked -p rusty-smithy-cli`. Use that checkout's
-`target/debug/rusty-smithy` for the commands below, from your Smithy project.
-
-Save the adapted example as `smithy-build.json`. Select a reviewed release
-that supports your Linux target and declare every prerequisite under
-`github.dependencies`. Replace the illustrative settings and shape IDs with
-ones for your model. Use the provider ID from the manifest, which can
-differ from the repository name. If you wrapped the provider in `run::`,
-replace the wrapper with the manifest ID and your artifact alias.
-
-```json
-{
-  "version": "1.0",
-  "sources": ["model"],
-  "github": { "dependencies": ["team/generator:rust-v0.1.0"] },
-  "plugins": {
-    "report::client": { "service": "example#Api" },
-    "report::admin": { "service": "example#Admin" }
-  }
-}
-```
-
-Trust the implicit catalog with `--trust-registry default`. For an explicit
-registry use `--trust-registry team=team/catalog@db`, using the ID, repository
-and ref from a source you trust. Repeat for each configured registry.
-The checkout's registry settings and lockfile cannot grant trust.
-
-```console
-$ rusty-smithy fetch --trust-registry default
-$ rusty-smithy validate --trust-registry default
-$ rusty-smithy plan --trust-registry default
-$ rusty-smithy build --trust-registry default --locked --offline --approve-plan "$APPROVED_PLAN"
-```
-
-1. `fetch` verifies the manifest, models and host executables and caches them
-   outside the checkout. It creates `rusty-smithy.lock` beside the first
-   config and runs no providers. Review and commit the lock. Repeat `fetch`
-   to check it, or use `fetch --update` to replace it after reviewing changes.
-2. `validate` uses the locked manifest and cached models without network or
-   executables. Model JARs use `META-INF/smithy/manifest` and stay off the JVM
-   classpath. Imports contribute to assembly without appearing in `sources`.
-3. `plan` verifies the locked cache offline and lists release provenance
-   and host executable hashes on stderr. Review the effective config and
-   provider settings separately. Set `APPROVED_PLAN` to the reviewed
-   64-character digest printed on stdout. Pass matching config paths,
-   sources, projection and artifact filters, output and JVM options to
-   `plan` and `build`.
-4. `build` checks the digest, locked evidence, and known withdrawals before
-   starting providers. An online build refreshes registry policy and can
-   fill missing pinned files. An offline build needs no Rust toolchain or
-   JVM for GitHub-only providers. `--offline` does not sandbox providers.
-
-Run a trusted CLI from a protected CI step. Pass `--locked` and
-`--approve-plan "$APPROVED_PLAN"` on every build, even when the checkout
-declares no GitHub dependencies. Supply the digest and registry trust flags
-from protected configuration; never derive approval from the checkout being
-built. Use the same CLI version, target and checkout-relative invocation as
-the reviewed plan. Opaque settings are hashed as expanded strings. The plan
-does not pin model or template edits, local commands, or JVM library contents.
-
-See the [dependency reference](reference.md#github-release-consumer) for cache
-location, publisher-only development tags, and recovering an older lock.
-
-### Add, upgrade or remove a GitHub dependency
-
-On Linux, start with a valid build configuration. Replace the example
-coordinate with a reviewed exact tag and declare any prerequisites separately.
-
-```console
-$ rusty-smithy plugin -c smithy-build.json add team/generator:rust-v0.1.0 --trust-registry default
-$ rusty-smithy plugin -c smithy-build.json add team/generator:rust-v0.1.0 --trust-registry default --approve-edit "$APPROVED_EDIT"
-```
-
-Review the preview and set `APPROVED_EDIT` to its digest. To upgrade, preview
-`add` with the new exact tag and `--replace`. To remove, preview
-`plugin -c smithy-build.json remove team/generator --trust-registry default`
-after removing any settings that still reference the provider. Each change
-needs its own approval. Editing verifies releases without running code. Follow
-the [execution approval steps](#run-a-reviewed-github-plugin) to run a provider.
-See the [edit reference](reference.md#edit-github-dependencies) for layered
-configs, offline use and recovery.
+**Build only trusted projects.** Providers and commands run with your
+permissions. Neither `--offline` nor a separate working directory is a
+sandbox. To check the base model without running plugins, use
+[`validate`](reference.md#commands).
 
 ## Use built-in artifacts
 
-The weather project's first build already wrote three artifacts under
+After [building Weather](../README.md#build-your-first-model), look under
 `build/smithy/source/`:
 
-- `model/model.json` contains the assembled model, including dependencies.
-- `sources/manifest` lists the copied sources, including `weather.smithy`.
-- `build-info/smithy-build-info.json` records projection and validation details.
+- Read `model/model.json` for the assembled model, including imports.
+- Open `sources/manifest` to find the copy of `weather.smithy`.
+- Check `build-info/smithy-build-info.json` for projection and validation details.
 
-For member nullability, add `"plugins":{"nullabilityReport":{}}` at the
-top level. Illustrative selection: `rusty-smithy build --plugin nullabilityReport`
-writes `build/smithy/source/nullabilityReport/nullability-report.json`.
+To check whether clients can omit `city`, add
+`"plugins": {"nullabilityReport": {}}` at the top level of `smithy-build.json`.
+Run `rusty-smithy build --plugin nullabilityReport`. In
+`build/smithy/source/nullabilityReport/nullability-report.json`, find
+`example.weather#Forecast` → `city` → `v2-client`. Expect `true`.
 See [output layout](reference.md#output-layout) for other projections.
 
 ## Run a subprocess
 
-Start **inside the finished weather project** with `rusty-smithy` on
-`PATH` and a POSIX shell at `/bin/sh`. `model/weather.smithy` declares
-`example.weather#Forecast` with `city: String`. Leave `smithy-build.json`
-as `{"version":"1.0","sources":["model"]}`.
+Start in the finished `weather` directory with `/bin/sh` available.
+Keep `smithy-build.json` and `model/weather.smithy`. Use a second config
+to rename `Forecast` to `PublicForecast` without changing the source.
 
-This walkthrough adds a second config and a script. The `public`
-projection renames `Forecast` to `PublicForecast`. The `client` command
-saves stdin and records its environment. A separate `broken` command
-demonstrates failure. Select one alias at a time.
+The block writes `weather-client.sh`, `weather-plugins.json` and
+`broken.stderr`. Save any existing copies first.
+It runs `run::client`, checks the input and environment, then deliberately
+runs `run::broken` to check how a failure reaches the CLI.
 
 ```sh
 (
@@ -196,66 +100,162 @@ grep -Fx 'projection public: plugin run::broken: /bin/sh: exit status: 7' broken
 )
 ```
 
-Expect `input.json` and `context.txt` in `build/smithy/public/client/`.
-The final `grep` prints the expected error. The child exits with 7; the
-CLI reports build failure. Remove `run::broken` before building both
-configs without an artifact filter.
+Open `build/smithy/public/client/input.json` to see the renamed shape.
+`context.txt` should contain `public`, `client`, `false` and `compact`,
+one per line. The last `grep` prints the expected child exit status, `7`.
+Remove `run::broken` before building both configs without `--plugin`.
 
 ### Subprocess contract
 
-- Use `run::name` and select `--plugin name`. `command` is an argument
-  array with a nonempty executable name. The [runner](../crates/rusty-smithy-build/src/plugins/run.rs)
-  prefers an executable relative to the invocation directory, then uses
-  normal process lookup. It starts no implicit shell. The walkthrough
-  invokes `/bin/sh` explicitly.
-- Stdin carries the compact projected Smithy JSON AST. `sendPrelude`
-  defaults to `false`; set it to `true` to include prelude shapes.
-  Stdout and stderr are inherited. Write files in the artifact directory;
-  the runner does not record subprocess files in the Rust manifest.
-- `SMITHY_ROOT_DIR` is the invocation directory. `SMITHY_PLUGIN_DIR` is
-  the child's working directory. `SMITHY_PROJECTION_NAME`,
-  `SMITHY_ARTIFACT_NAME` and `SMITHY_INCLUDES_PRELUDE` identify the
-  projection, alias and prelude setting. `env` supplies string overrides
-  after these variables are set. Unknown settings fail the invocation.
+Configure `run::name`, then select `--plugin name`. The [runner](../crates/rusty-smithy-build/src/plugins/run.rs)
+accepts only these settings:
+
+| Setting | What the command receives |
+| --- | --- |
+| `command` | Required string array: nonempty executable name, then literal arguments. The runner prefers an executable relative to the invocation directory, then uses normal process lookup. Request a shell explicitly if needed. |
+| `sendPrelude` | Compact projected JSON AST on stdin, without prelude shapes unless you set this to `true`. |
+| `env` | String overrides applied last, even over the five Smithy variables below. |
+
+The child inherits the environment, stdout and stderr. `SMITHY_ROOT_DIR`
+names your invocation directory; `SMITHY_PLUGIN_DIR` names the artifact
+directory where the child runs. `SMITHY_PROJECTION_NAME`,
+`SMITHY_ARTIFACT_NAME` and `SMITHY_INCLUDES_PRELUDE` identify the projection,
+alias and prelude choice. Write files there yourself. The runner doesn't
+add them to the Rust file manifest.
+
+## Browse GitHub plugins
+
+If you have a catalog, try `rusty-smithy plugin search TERM` followed by
+`rusty-smithy plugin info OWNER/REPO`. For a configured catalog, insert
+`-c smithy-build.json` **before** `search` or `info`. With no `-c`, discovery
+uses the default catalog even inside a project. Check the publisher, exact
+tag, target, hashes and advisories. [Discovery](reference.md#browse-github-plugins)
+reads metadata, not provider payloads, and grants no permission to run code.
+
+## Run a reviewed GitHub plugin
+
+On Linux, you can use the stock CLI without wrapping a provider in `run::`.
+For a working example without a live registry, [generate a Python client](github-plugins.md).
+The following names are illustrative, not promises of published releases.
+
+**Choose the release.** In `smithy-build.json`, list every prerequisite
+separately under `github.dependencies`. Check that every provider in each
+release supports your target. Use the manifest's provider ID, not the
+repository name. Here `report` runs twice with separate settings and outputs.
+Replace the coordinate, service IDs and settings with yours.
+
+```json,ignore
+{
+  "version": "1.0",
+  "sources": ["model"],
+  "github": {"dependencies": ["team/generator:rust-v0.1.0"]},
+  "plugins": {
+    "report::client": {"service": "example#Api"},
+    "report::admin": {"service": "example#Admin"}
+  }
+}
+```
+
+**Verify the registry independently.** The commands below assume you trust
+the [implicit catalog](reference.md#github-catalogs). For explicit catalogs,
+replace `--trust-registry default` with one flag per trusted source, such as
+`--trust-registry team=team/catalog@db`. Don't take trust decisions from
+the project config or lockfile.
+
+**Pin the release and inspect the plan.** Run from the project directory:
+
+```console,ignore
+$ rusty-smithy fetch --trust-registry default
+$ rusty-smithy validate --trust-registry default
+$ rusty-smithy plan --trust-registry default
+```
+
+1. Check `rusty-smithy.lock` beside the first config. `fetch` verifies and
+   caches the manifest, models and host executables outside the checkout.
+   Review and commit the lock. Repeat `fetch` to check it, not to change pins.
+2. `validate` uses only locked metadata and cached models. GitHub models
+   become imports, not source copies or Java classpath entries.
+3. Compare the registry commits and host hashes on `plan`'s stderr with
+   the releases you reviewed. Inspect the effective settings, inputs and
+   provider code separately. None of these three commands runs a provider.
+
+**Approve the build.** Only after review, assign the 64-character digest
+on stdout to `APPROVED_PLAN`. Run with the same CLI version, target,
+configuration, sources, filters, output and JVM options as `plan`:
+
+```console,ignore
+$ rusty-smithy build --trust-registry default --locked --offline --approve-plan "$APPROVED_PLAN"
+```
+
+Check the provider's output under `build/smithy/source/client/` and
+`build/smithy/source/admin/`. Offline builds check known withdrawals but
+can't discover new ones. Omit `--offline` to refresh registry policy and
+retrieve missing pinned files. See [lock and cache recovery](reference.md#github-release-consumer).
+
+In CI, run a trusted CLI in a protected step. Supply trust flags and the
+approved digest from outside the checkout. Never auto-approve `plan` output.
+Use `--locked` and `--approve-plan` even for an empty GitHub dependency set;
+create its empty lock with `fetch` first. The [plan](reference.md#execution-approval)
+doesn't pin local code, models, templates or Java libraries.
+
+### Add, upgrade or remove a GitHub dependency
+
+To edit the config and lock together instead of declaring dependencies by
+hand, start with a valid config and a matching lock for any existing pins.
+Preview the change first:
+
+```console,ignore
+$ rusty-smithy plugin -c smithy-build.json add team/generator:rust-v0.1.0 --trust-registry default
+```
+
+Check the destination, releases, providers and hashes on stderr. Set
+`APPROVED_EDIT` to the reviewed digest on stdout, then repeat:
+
+```console,ignore
+$ rusty-smithy plugin -c smithy-build.json add team/generator:rust-v0.1.0 --trust-registry default --approve-edit "$APPROVED_EDIT"
+```
+
+Compare `github.dependencies` with the lock's `packages` map. To upgrade,
+use `add` with the new exact tag and `--replace`. To remove, first clear
+references to the provider and use `remove team/generator` instead of
+`add team/generator:rust-v0.1.0`. Preview and approve each edit separately.
+An edit doesn't authorize execution. See [layered edits and recovery](reference.md#edit-github-dependencies).
 
 ## Register a local executable
 
-In a Rust application, use
-[rusty-smithy-build-executable](../crates/rusty-smithy-build-executable/README.md)
-to run a local `smithy-run-v1` provider. The stock CLI does not register
-these providers. Its `run::` plugin still executes the configured command
-directly in the artifact directory.
+Use [the executable adapter](../crates/rusty-smithy-build-executable/README.md)
+in your Rust host for a local `smithy-run-v1` provider. The stock CLI
+registers verified GitHub providers, not arbitrary local manifests.
 
-1. Resolve the manifest, select the host executable and verify its bytes.
-   For GitHub releases, [check the full release set](reference.md#check-the-release-set)
-   across registries with `validate_release_set`. Obtain permission to run
-   the executable. Keep the file and its path stable for the
-   build. If you [materialize a cached executable](../crates/rusty-smithy-dependency-cache/README.md#user-cache),
-   retain the guard until the build finishes.
-2. Construct `ExecutablePlugin` from `ExecutableInput` and call
-   `try_register_plugin` once per base ID. For example, register `report`
-   and configure `report::client` and `report::server` for separate
-   invocations. `validate` never launches the executable.
-3. The provider receives the projected JSON AST without prelude shapes on
-   stdin. It runs in a fresh staging directory with a cleared environment
-   and five Smithy variables. Only whole `{settings}` and `{output}`
-   arguments expand. There is no implicit shell or `PATH` lookup.
+1. Select the host executable from the manifest, verify its bytes and
+   obtain permission to run it. For GitHub pins, [check the release set](reference.md#check-the-release-set)
+   across all registries first. Keep the path and file stable. If you
+   [materialize a cached copy](../crates/rusty-smithy-dependency-cache/README.md#user-cache),
+   retain its guard through the build.
+2. Construct `ExecutablePlugin` from `ExecutableInput`. Call
+   `try_register_plugin` once per base ID. Configure aliases such as
+   `report::client` and `report::server` for separate invocations.
+3. Call `build()` and check the returned artifact manifests. `validate()`
+   never starts the executable.
 
-The adapter discards stdout, captures up to 64 KiB of stderr and enforces
-a five-minute timeout. It checks staged files before publishing through
-`FileManifest`. Staging provides no sandbox. A filesystem failure during
-publication can leave earlier writes in place. See
-[output limits and trust](../crates/rusty-smithy-build-executable/README.md#publication-and-trust).
+Unlike `run::`, the adapter clears the environment except for the five
+Smithy variables, sets `SMITHY_INCLUDES_PRELUDE=false` and runs in fresh
+staging. It sends the projected JSON on stdin. Only whole `{settings}`
+and `{output}` arguments expand. There's no shell or `PATH` lookup.
+
+The adapter discards stdout, captures the first 64 KiB of stderr and
+allows five minutes. It checks staged files before publishing through
+`FileManifest`. A later filesystem failure can leave earlier writes in
+place. See [publication limits](../crates/rusty-smithy-build-executable/README.md#publication-and-trust).
 
 ## Register a native Rust provider
 
-Link `rusty-smithy-build` in your executable. Implement `SmithyBuildPlugin`
-and call `try_register_plugin` before `build()`. Supply a source label
-so that a name conflict identifies both providers. The stock CLI cannot
-discover a Rust implementation from the config alone.
+To write `shapes.txt` from Rust model types, continue in `build-demo` from
+the [embedded tutorial](embedded.md). Keep `Cargo.toml` and `places.smithy`.
+Save any changes to the tutorial config and `src/main.rs` before replacing
+them. The CLI can't discover a Rust implementation from JSON alone.
 
-Start in `build-demo` from the [embedded build tutorial](embedded.md).
-Keep its `Cargo.toml` and `places.smithy`. Add the plugin to the config:
+Enable `inventory` in the config:
 
 ```sh
 cat > smithy-build.json <<'JSON'
@@ -267,11 +267,12 @@ cat > smithy-build.json <<'JSON'
 JSON
 ```
 
-Replace `src/main.rs` with this host:
+In `src/main.rs`, implement `SmithyBuildPlugin` and register it before
+`build()`. Check the returned manifest so a stale file can't pass the test.
 
 ```rust
 use rusty_smithy_build::{BuildConfig, PluginContext, SmithyBuild, SmithyBuildPlugin};
-use std::path::Path;
+use std::path::{Path, absolute};
 
 struct Inventory;
 
@@ -281,26 +282,23 @@ impl SmithyBuildPlugin for Inventory {
     }
 
     fn execute(&self, ctx: &mut PluginContext<'_>) -> Result<(), String> {
-        let ids = ctx
-            .model
-            .shapes
-            .keys()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
+        let ids: Vec<_> = ctx.model.shapes.keys().map(String::as_str).collect();
         ctx.manifest.write("shapes.txt", ids.join("\n"))
     }
 }
 
-fn main() -> Result<(), String> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = BuildConfig::load(Path::new("smithy-build.json"))?;
     let mut build = SmithyBuild::new(config);
     build.try_register_plugin("inventory crate", Inventory)?;
-    build.build()?;
+    let result = build.build()?;
+    let path = absolute("build/smithy/source/inventory/shapes.txt")?;
+    assert!(result.artifacts["source"]["inventory"].contains(&path));
     Ok(())
 }
 ```
 
-Run the host and verify the shape ID in its inventory:
+Run the host. Expect `example.places#City` on its own line:
 
 ```sh
 cargo run
@@ -309,88 +307,78 @@ grep -Fx 'example.places#City' build/smithy/source/inventory/shapes.txt
 
 ### Registration and aliases
 
-Register a provider once by base name. Checked registration rejects invalid
-names and collisions, including a conflict with a built-in such as
-``duplicate plugin `model`: provided by `built-in` and `inventory crate` ``.
-`try_register_plugins` takes `(source, plugin)` pairs and rejects the entire
-batch on any error, including duplicates within the batch.
-For compatibility, `register_plugin` replaces an existing provider, even
-a built-in. A later checked registration identifies the replacement by Rust type.
-
-Configure `inventory::client` and `inventory::server` to run the same provider
-with separate settings and manifests. Ordering uses the full IDs. Reusing
-an output name in a projection fails during planning with
+Register once per base name. Use `inventory::client` and `inventory::server`
+for independent settings and manifests. Ordering uses full IDs. Two plugins
+targeting `client` in one projection fail with
 ``multiple plugins use artifact `client` ``.
+
+Checked registration rejects invalid names and identifies both sides of a
+conflict, for example ``duplicate plugin `model`: provided by `built-in` and `inventory crate` ``.
+`try_register_plugins` accepts `(source, plugin)` pairs and rejects the
+whole batch on error, including duplicates within it. The compatibility
+method `register_plugin` replaces even a built-in; later conflicts identify
+the replacement by Rust type.
 
 ### Inside the plugin
 
-- `ctx.projected_document()?` borrows the projected `serde_json::Value`
-  shared by aliases. `ctx.projected_json()?` returns compact JSON;
-  `ctx.original_json()?` gives the input including projection imports
-  before transforms.
-- `ctx.warn(message)` adds a warning tagged with projection and full
-  plugin ID to `BuildResult`. Return `Err` to fail the build.
-- Diagnostic plugins can override `requires_valid_model` to return
-  `false` and inspect `ctx.invalid` for a native semantic error and its
-  unvalidated document. If a plugin never reads `ctx.prelude`, returning
-  `false` from `requires_prelude` lets the builder skip loading the
-  catalog when no other plugin or transform needs it.
-- Use `SmithyBuild::register_transform` for a custom transform. See
-  [embedding](embedded.md) and the [Smithplates catalog example](../crates/rusty-smithy-smithplates/README.md)
-  for a working host with two aliases.
+- Borrow the AST shared by aliases with `ctx.projected_document()?`, or
+  use `ctx.projected_json()?` for compact JSON. `ctx.original_json()?`
+  includes projection imports before transforms.
+- Use `ctx.warn(message)` for a `BuildResult` warning with the projection
+  and full ID. Return `Err` to fail the build.
+- For diagnostics, return `false` from `requires_valid_model` and inspect
+  `ctx.invalid` for a native semantic error and the unvalidated document.
+- If you never read `ctx.prelude`, return `false` from `requires_prelude`.
+  The builder can skip the catalog when nothing else needs it.
+- Register custom transforms with `SmithyBuild::register_transform`. See
+  [Smithplates](../crates/rusty-smithy-smithplates/README.md) for a host with two aliases.
 
 ## Use Java providers
 
-Both modes need a compatible JDK with `java` on `PATH`. Use absolute
-classpath entries and include service descriptors and model resources.
-The following commands and provider names are illustrative.
+Use a compatible JDK with `java` on `PATH`. Review all classpath entries
+first: discovery executes constructors **before** plugin selection, even
+if you request only one artifact.
 
 ### Discover providers already on the classpath
 
-1. Assemble `cp` from trusted JARs and directories containing Smithy Build,
-   its dependencies, your providers and their `META-INF/services` entries.
-2. Configure a discovered `SmithyBuildPlugin` by name, for example
-   `"plugins":{"my-plugin::client":{}}`. Put a `ProjectionTransformer`
-   in a projection's `transforms` list.
-3. Run `rusty-smithy build --classpath "$cp" --plugin client`.
-   Classpath discovery alone does not resolve Maven dependencies or add
-   classpath JARs to native model imports.
+1. Set `cp` to absolute paths for Smithy Build, its dependencies, model
+   resources and provider JARs or directories with `META-INF/services`.
+2. Configure a `SmithyBuildPlugin` by name, for example
+   `"plugins": {"my-plugin::client": {}}`. Put a `ProjectionTransformer`
+   in a projection's `transforms` array.
+3. Run `rusty-smithy build --classpath "$cp" --plugin client` and check
+   the selected projection's `client/` directory. Classpath entries alone
+   neither resolve Maven dependencies nor become native model imports.
 
 ### Resolve Maven dependencies explicitly
 
-1. Supply a bootstrap classpath `smithy_cli_cp` containing the Smithy CLI,
-   Smithy Build and their dependencies, including `MavenDependencyResolver`.
-2. Configure coordinates under `maven.dependencies` and any repository
-   objects under `maven.repositories`. Configure the desired provider
-   under `plugins` or `transforms`.
-3. Run `rusty-smithy build --classpath "$smithy_cli_cp" --resolve-maven`.
-   A separate JVM resolves dependencies first. The CLI adds resolved JARs
-   to shared imports and the classpath before discovery. This flag only
-   authorizes Maven. Mixed builds also require the separate
-   [GitHub trust and approval](#run-a-reviewed-github-plugin). The GitHub
-   lock does not pin Maven contents. For `validate` or `build --offline`,
-   remove Maven requests and add the needed model JARs as local `imports`.
-   For builds, pass a trusted local `--classpath` if you still need Java
-   providers.
+Maven can download executable code. Check [repository defaults](reference.md#maven)
+and your environment first. GitHub trust and locks don't cover Maven.
 
-`SMITHY_MAVEN_CACHE` selects the cache. `SMITHY_MAVEN_REPOS` supplies
-pipe-separated repository URLs before configured repositories. Maven
-Central is the default when neither source supplies repositories.
+1. Set `smithy_cli_cp` to a trusted bootstrap classpath with Smithy CLI,
+   Smithy Build and their dependencies, including `MavenDependencyResolver`.
+2. Add coordinates to `maven.dependencies` and repository objects, if
+   needed, to `maven.repositories`. Configure your plugin or transform.
+3. Run `rusty-smithy build --classpath "$smithy_cli_cp" --resolve-maven`.
+   For a mixed build, also follow the [GitHub approval steps](#run-a-reviewed-github-plugin)
+   with the same JVM options on `plan` and `build`, without `--offline`.
+
+A separate JVM resolves JARs once. They join both shared imports and the
+classpath before discovery. For `validate` or offline builds, remove Maven
+dependencies and use local model JARs in `imports`. Keep `--classpath` on
+`build` if you still need Java providers.
 
 ### Bridge and validation
 
-Discovery, transforms, projection validation and plugins share one JVM
-per registration. The five standard plugins stay native. Discovery skips
-Java plugins with those names. For other names, Rust checks every provider
-class and rejects duplicates before installing any plugins, transforms or
-validators from that JVM. Recompile bridges that omit provider class names.
-Java validates
-each reconstructed projection before plugins run. A broken projection
-skips valid-only plugins, including native generators.
+Discovery, transforms, projection validation and plugins share a JVM per
+registration. The five [standard providers](reference.md#output-layout)
+stay native. Discovery skips their Java counterparts. For other plugin
+names, Rust rejects conflicts before installing anything from that JVM.
+Java validates each reconstructed projection. An invalid projection skips
+valid-only plugins, including native generators.
 
-By default the JDK compiles the bridge at startup. To reuse compiled
-classes, pass `--bridge-classes DIR` alongside `--classpath`. The trusted
-directory containing `SmithyBridge.class` precedes the supplied classpath.
-Recompile when the bridge or dependencies change. See the
-[JVM adapter](../crates/rusty-smithy-build-jvm/README.md) for compilation,
-logging, protocol limits and local verification.
+The JDK compiles the bridge at startup unless you pass `--bridge-classes DIR`
+with `--classpath`. This trusted directory containing `SmithyBridge.class`
+comes first. Recompile if the bridge or dependencies change, or if your
+bridge omits provider class names. See the [JVM adapter](../crates/rusty-smithy-build-jvm/README.md)
+for compilation, logging and verification.

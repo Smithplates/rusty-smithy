@@ -1,123 +1,135 @@
 # rusty-smithy-build-jvm
 
-Add this crate and `rusty-smithy-build` as path dependencies. Supply an
-already resolved, trusted Java classpath containing Smithy Build, its
-dependencies, and plugin providers with their `META-INF/services` resources.
-Discovery executes provider constructors with the caller's privileges.
-Use absolute paths and a JDK on `PATH` compatible with the classpath.
+Run Java Smithy build plugins and projection transformers from the stock
+CLI or an embedded Rust build. If you only need the native plugins, omit
+`--classpath` and skip the JDK.
+
+**Discovery runs Java constructors with your permissions**, even before
+you select a plugin to run. Review the JARs, service registrations and
+dependencies first. Use a compatible JDK on `PATH` and set `cp` to a
+classpath of absolute paths containing Smithy Build, your providers, their
+dependencies and `META-INF/services` resources.
+
+## Run a Java plugin
+
+In a project with `smithy-build.json`, add the provider's advertised name
+under `plugins`. For example, `"my-plugin::client": {}` runs `my-plugin`
+with empty settings and names its artifact `client`.
+
+```sh
+rusty-smithy build --classpath "$cp"
+```
+
+Check the provider's expected files in `build/smithy/source/client/` for
+the default projection and output directory. `model`, `sources`, `build-info`,
+`nullabilityReport` and `run` stay native. For other names Rust rejects
+duplicate plugins before installing any registrations from this JVM. Use
+the reported class names to remove the conflict. Smithy Java `4a9450b`
+instead takes the first match.
+
+### Resolve Maven dependencies
+
+For a config with `maven.dependencies`, set `smithy_cli_cp` to a trusted
+classpath that also includes Smithy CLI and its dependencies:
+
+```sh
+rusty-smithy build --classpath "$smithy_cli_cp" --resolve-maven
+```
+
+This can **download and execute code**. A separate JVM invokes
+`MavenDependencyResolver` first. Rust adds the resolved JARs both as
+model imports and to the discovery classpath. The GitHub lock does not
+pin them. `validate` and offline builds cannot resolve Maven dependencies;
+use local imports for models instead.
+
+`SMITHY_MAVEN_CACHE` selects the cache. `SMITHY_MAVEN_REPOS` supplies
+pipe-separated URLs before configured repositories. Maven Central is the
+default if neither source supplies repositories and the variable is unset.
+
+## Embed the bridge
+
+Add this crate and `rusty-smithy-build` as path dependencies. For a local
+configuration without unresolved dependencies, combine classpath entries
+with `std::env::join_paths` and pass the result to `generate`:
 
 ```rust
 use rusty_smithy_build::{BuildConfig, SmithyBuild};
 use std::{ffi::OsStr, path::Path};
 
 fn generate(classpath: &OsStr) -> Result<(), String> {
-    let mut build = SmithyBuild::new(BuildConfig::load(Path::new("smithy-build.json"))?);
+    let config = BuildConfig::load(Path::new("smithy-build.json"))?;
+    let mut build = SmithyBuild::new(config);
     rusty_smithy_build_jvm::register(&mut build, classpath)?;
-    build.build()?;
+    for warning in build.build()?.warnings {
+        eprintln!("{warning}");
+    }
     Ok(())
 }
 ```
 
-Use `std::env::join_paths` to combine local JARs and directories. Configure
-providers by name under `plugins`, e.g. `"my-plugin::client": {}`. Java
-`ProjectionTransformer` providers can also queue additional projections.
-`model`, `sources`, `build-info`, `nullabilityReport`, and `run` stay native.
-Discovery skips Java providers with those names. For other names the bridge
-reports every provider class. Smithy Java `4a9450b` selects the first match;
-Rust rejects conflicts before installing any plugins, transforms or validators
-from this JVM. For example, two classes advertising `client` produce
-``duplicate plugin `client`: provided by `Java a.Client` and `Java b.Client` ``.
-Recompile older bridge classes that omit the provider class from discovery.
-
-```sh
-rusty-smithy build --classpath "$cp"
-rusty-smithy build --classpath "$smithy_cli_cp" --resolve-maven
-```
-
-Only the second command enables Maven resolution. Supply the Smithy CLI,
-Build and their dependencies on the classpath. The adapter calls Java's
-`MavenDependencyResolver`, adds resolved JARs to imports and discovers
-providers on the combined classpath. **This can download and execute code.**
-Use `SMITHY_MAVEN_CACHE` for the cache and `SMITHY_MAVEN_REPOS` for
-pipe-separated repository URLs. Maven Central is the default when neither
-the environment nor the configuration specifies repositories.
-
-Discovery, transformations and plugin calls share one JVM per registration.
-The default launches a temporary Java source file once. To avoid compiling it
-on each CLI start, compile the matching bridge from the workspace root:
+By default `java` compiles a temporary source file once per registration.
+To reuse compiled classes across starts, set `project` to your project's
+absolute directory and compile from the workspace root:
 
 ```sh
 javac -proc:none -cp "$cp" -d target/bridge \
   crates/rusty-smithy-build-jvm/src/SmithyBridge.java
-rusty-smithy build --classpath "$cp" --bridge-classes target/bridge
+bridge="$PWD/target/bridge"
+(cd "$project" && rusty-smithy build --classpath "$cp" --bridge-classes "$bridge")
 ```
 
-Use the same JDK and Smithy dependencies when compiling and running. Rebuild
-when the bridge or dependencies change. For embedded builds use
-`register_with_classes(&mut build, classpath, Some(directory))`. The class
-directory is trusted code and precedes the supplied classpath. Maven resolution
-runs separately before registration because it determines the classpath.
+The class directory precedes `cp`; trust it as code. Recompile when the
+JDK, Smithy dependencies or bridge changes.
+In Rust call `register_with_classes(&mut build, classpath, Some(directory))`.
 
 ### Logging
 
-Smithy CLI 1.71.0 sets the root Java Util Logging (JUL) logger and its handlers
-to `WARNING` after the JVM reads its logging configuration. A stock JDK
-defaults both to `INFO`. Smithy CLI `--quiet` sets `SEVERE` and suppresses
-non-error CLI presentation separately.
+The CLI sets the root Java Util Logging (JUL) logger and its handlers to
+`WARNING` unless the JVM specifies a logging config file, class or manager.
+`register` and `register_with_classes` leave JVM defaults alone. To match
+the CLI use `register_with_logging` with `JavaLogging::SmithyDefault`.
 
 ```sh
 rusty-smithy build --classpath "$cp" --logging FINE
 rusty-smithy build --classpath "$cp" --quiet
 ```
 
-Rust uses `WARNING` for its CLI unless an explicit JUL config file, config
-class, or log manager is configured. For example, set
-`JDK_JAVA_OPTIONS=-Djava.util.logging.config.file=/path/to/logging.properties`.
-An explicit `--logging` or `--quiet` adjusts the root logger and its handlers'
-thresholds while keeping their configured destinations and formatters.
-`--logging` accepts named JUL levels (`OFF`, `SEVERE`, `WARNING`, `INFO`,
-`CONFIG`, `FINE`, `FINER`, `FINEST`, `ALL`) or an integer JUL threshold. A
-`--logging` after `--quiet` overrides `SEVERE` while successful commands
-still hide CLI warnings. Failed assembly can include warnings in the
-[error message](../../docs/reference.md#diagnostics).
-
-The policy applies to discovery, transforms, and plugins in both launch modes.
-It does not filter direct stdout or stderr, separate logging frameworks, or
-provider-installed handlers. Provider stdout still goes to stderr, and build
-errors still surface with `--logging OFF`. Maven resolver diagnostics remain
-captured; failure messages omit repository credentials.
-
-Library APIs `register` and `register_with_classes` honor the JVM's logging
-configuration as-is. To opt in, call
-`register_with_logging(&mut build, classpath, classes, JavaLogging::SmithyDefault)`
-or pass `JavaLogging::Level(500)` for `FINE`.
+`--logging` accepts `OFF`, `SEVERE`, `WARNING`, `INFO`, `CONFIG`, `FINE`,
+`FINER`, `FINEST`, `ALL` or an integer threshold (`FINE` is `500`).
+`--quiet` selects `SEVERE` and hides CLI warnings on success.
+A later `--logging` changes the threshold, not that CLI behavior. Neither
+option filters direct writes, other logging frameworks or provider-installed
+handlers. Even `OFF` leaves build errors visible.
 
 ### Protocol
 
-The child exchanges versioned, length-prefixed UTF-8 JSON with Rust. Discovery
-times out after 60 seconds. Java provider stdout goes to stderr. Send JVM
-diagnostics such as GC logs to stderr or a file; stdout is reserved for the
-protocol. JVM static state can persist across invocations. Plugin errors
-are returned as separate frames; broken connections are never retried. Dropping
-the last registered adapter terminates the child. Manifest entries are passed
-between invocations, not inferred from the filesystem. Java gets the configured
-source roots, but JSON AST reconstruction loses exact file and span information.
-Original source entries use the first root for source classification. Java
-validates each reconstructed projection before plugins run. A broken
-projection skips valid-only plugins, including native plugins. Java providers
-and `build-info` receive the validation events from that check.
-Applications of definitions removed by `removeTraitDefinitions` remain in the
-projected model. Other unresolved traits still fail.
+One JVM handles discovery, transforms, projection validation and plugins
+serially. Static state can persist. Transformers may queue more projections.
+Java receives the source roots, but rebuilding from JSON loses exact file
+and span information. Original source entries use the first root for
+classification. The bridge exchanges manifest entries rather than scanning
+for output.
+
+Java validates reconstructed projections before generation. Broken models
+skip plugins requiring valid input, including native ones. Java plugins and
+`build-info` receive those events. `removeTraitDefinitions` preserves uses
+of deliberately removed traits; other unresolved traits still fail.
 `filterSuppressions` uses the original model's Java validation events.
+
+Discovery has a 60-second timeout. The bridge redirects provider stdout
+to stderr. Send JVM logs to stderr or a file too: stdout carries framed
+replies (`RSB2`, signed length, UTF-8 JSON or an error). Rust never retries
+a broken connection. Dropping the last adapter stops the child.
 
 ## Local verification
 
-Tested against Smithy `4a9450b5a32d46e16cec876c0c1c0ec0948d593a` with JDK 25.
-The opt-in test compiles `fixtures/Probe.java` and registers it in a temporary
-service directory. Supply the Smithy classpath with resources, using absolute paths:
+The reference setup uses JDK 25 and Smithy
+`4a9450b5a32d46e16cec876c0c1c0ec0948d593a`. With the two classpaths above,
+run these opt-in tests from the workspace root. The first compiles and
+registers the [probe](fixtures/Probe.java) in a temporary service directory.
 
 ```sh
-SMITHY_TEST_CLASSPATH="$cp" cargo test -p rusty-smithy-build-jvm -- --include-ignored
-SMITHY_CLI_CP="$smithy_cli_cp" cargo test -p rusty-smithy-cli local_maven -- --ignored
-SMITHY_CLI_CP="$smithy_cli_cp" cargo test -p rusty-smithy-cli java_provider_logging -- --ignored
+SMITHY_TEST_CLASSPATH="$cp" cargo test --locked -p rusty-smithy-build-jvm -- --include-ignored
+SMITHY_CLI_CP="$smithy_cli_cp" cargo test --locked -p rusty-smithy-cli local_maven -- --ignored
+SMITHY_CLI_CP="$smithy_cli_cp" cargo test --locked -p rusty-smithy-cli java_provider_logging -- --ignored
 ```

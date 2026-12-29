@@ -1,37 +1,46 @@
 # Generate a client and repository in process
 
-The `smithplates` provider links the [Rust generator and trait definitions](https://github.com/Jacoby6000/Smithplates/tree/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/rust)
-into your own Rust host. The stock CLI does not register this provider.
-Java Smithy projects use the [stdin command](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/docs/usage/rust-run.md).
+Use `rusty-smithy-smithplates` to link Smithplates into a Rust build host.
+The generator reads the projected model directly, without starting another
+process. The [manifest](Cargo.toml) pins both the generator and its five
+trait models to [Smithplates `f72a554f`](https://github.com/Jacoby6000/Smithplates/tree/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/rust).
+
+The stock CLI does **not** include this linked provider. To run a prebuilt
+executable instead, follow the [registered plugin example](../../docs/github-plugins.md)
+or use the [stdin interface](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/docs/usage/rust-run.md).
 
 ## Run the example
 
-From the workspace root, build with stable Rust and Cargo. The first build
-fetches the pinned Git revision and crates. Only the executable and the two
-[catalog inputs](examples/catalog) are needed at runtime.
+From the workspace root, use stable Rust, Cargo, a native linker and Git.
+Allow the first build to fetch dependencies. With Cargo's default target
+directory:
 
 ```sh
 cargo build --release --locked -p rusty-smithy-smithplates --example catalog
 target/release/examples/catalog crates/rusty-smithy-smithplates/examples/catalog/smithy-build.json
 ```
 
-The [example host](examples/catalog.rs) selects the `public` projection
-and clears global plugins so only the two projection aliases run. The
-projection excludes the `internal` operation and table. Under
-`target/catalog/public/` look for:
+The [host](examples/catalog.rs) clears global plugins, selects `public` and
+runs two aliases on the same [model](examples/catalog/model.smithy).
+Check these files under `target/catalog/public/`:
 
-- `client/src/example/catalog/client/items_client.py` — Python HTTPX client.
-- `storage/db/v1_initial_schema.sql` — SQLite DDL for `items`.
-- `storage/src/example/sqlite/item_repository_aiosqlite.py` — repository.
+- `client/src/example/catalog/client/items_client.py` should define
+  `async def read_item`. There should be no adjacent `internal_client.py`.
+- `storage/db/v1_initial_schema.sql` should create `items`, not `secrets`.
+- `storage/src/example/sqlite/item_repository_aiosqlite.py` implements the
+  SQLite repository.
 
-Each alias is a separate Python project. Put that alias's `src/` on
-`PYTHONPATH`. Both settings use an empty `rootNamespace` to match the
-`example` package directly under `src/`.
+The missing operation and table confirm the `internal` tag filter ran.
+Generation needs only the built host and the two catalog input files.
+To use the Python output, install its dependencies and put the selected
+alias's `src/` on `PYTHONPATH`. Each alias is a separate project.
 
 ## Register the provider
 
-Add path dependencies on `rusty-smithy-build` and `rusty-smithy-smithplates`
-to your host. Load a trusted build configuration and register the provider:
+Add `rusty-smithy-build` and `rusty-smithy-smithplates` as path dependencies.
+Use a trusted config. Put the language settings directly under each
+`smithplates::alias`, as in the [catalog configuration](examples/catalog/smithy-build.json).
+For that configuration the host can select `public` like this:
 
 ```rust
 use rusty_smithy_build::{BuildConfig, SmithyBuild};
@@ -42,61 +51,53 @@ fn main() -> Result<(), String> {
     let mut config = BuildConfig::load(Path::new("smithy-build.json"))?;
     let _traits = import_traits(&mut config).map_err(|e| e.to_string())?;
     let mut host = SmithyBuild::new(config);
+    host.projection = Some("public".into());
     host.try_register_plugin("rusty-smithy-smithplates", Smithplates)?;
     let result = host.build()?;
     for warning in result.warnings {
         eprintln!("{warning}");
     }
+    println!("{:?}", result.artifacts["public"]["client"]);
     Ok(())
 }
 ```
 
-`import_traits` stages the five embedded IDLs as imports. Keep its directory
-alive through the last `build()` call, including calls in a reused session.
-Skip it if your configuration already imports them. Put the unwrapped
-[language settings](examples/catalog/smithy-build.json) under each
-`smithplates::alias`. External templates resolve from the invocation directory.
+`import_traits` writes the embedded IDLs to a temporary directory and adds
+it to the base imports. Keep `_traits` alive through the last build, even
+when reusing a session. Skip this step if you already import those models.
+Review external templates and resolve their paths from the invocation
+directory, not the config file.
 
-Aliases borrow the same projected AST. The host's transform and validation
-steps can use JSON internally. The plugin receives the checked model directly
-without a JSON string or subprocess. Invalid projections skip the provider.
-Each invocation plans and renders every file before writing relative paths
-through its own `FileManifest`. `result.artifacts["public"]["client"]` holds
-absolute paths under `outputDirectory/public/client/`. A rendering error writes
-nothing for that alias. A filesystem error can leave earlier files in place:
-the manifest replaces individual files atomically. Use a fresh directory for
-each build when removing shapes or changing output paths.
+Invalid projections skip this provider. Each alias renders before writing,
+so a rendering error writes nothing for that alias. `FileManifest` replaces
+individual files atomically, not the whole output tree. A write failure can
+leave partial results, and removed shapes can leave old files. Use a fresh
+output directory when checking changes.
 
 ## Compare against stdin
 
-Use Python 3.11+, Linux with cgroup v2 and a matching
-[Smithplates executable](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/docs/usage/rust-install.md).
-From the workspace root, after building the release example:
+On Linux with Python 3.11+, set `SP` to the absolute path of a trusted
+Smithplates checkout at the pin above and `SMITHPLATES` to the path of its matching
+[executable](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/docs/usage/rust-install.md).
+After building the example, run from the workspace root:
 
 ```sh
-systemd-run --user --wait --pipe --quiet --same-dir \
-  --setenv="PATH=$PATH" -p Delegate=memory -p DelegateSubgroup=runner \
-  python3 benchmark/smithplates_adapter.py --host target/release/examples/catalog \
-  --smithplates /absolute/path/to/smithplates --samples 5 --workload combined
+python3 benchmark/smithplates_adapter.py --host target/release/examples/catalog \
+  --smithplates "$SMITHPLATES" --workload catalog --samples 5 --time-only
 ```
 
-For timing alone, run the `python3` command directly with `--time-only`.
-The [script](../../benchmark/smithplates_adapter.py) starts the same host
-in fresh directories with an empty `PATH`, alternating order. The stdin
-configuration replaces each provider with `run::` and the corresponding
-settings file. Timing includes startup, trait staging, assembly, filtering,
-generation and writes. The script compares every relative path and byte
-outside the timed interval. Memory is the cgroup peak including children.
+The [comparison](../../benchmark/smithplates_adapter.py) runs the same host
+in fresh directories, replacing the linked aliases with `run::` commands
+for stdin. It checks relative paths and bytes outside the timed interval.
+Times include startup, trait imports, assembly, transforms, generation and
+writes. Drop `--time-only` in a delegated cgroup v2 memory subtree to
+measure peak memory including children.
 
-Choose `catalog` (the default example), `http` (FastAPI and HTTPX), `sql`
-(24 repositories, 96 tables and 384 CRUD operations for both SQLite and
-PostgreSQL), or `combined`. For `http` and `combined`, `--operations` sets
-the HTTP operation count from 1 to 1,000. The default is 300.
+### Historical provider and stdin comparison
 
-Median milliseconds over five runs per mode on Linux x86-64, Core Ultra 9
-285H, Rust 1.100.1, `taskset -c 4` before `python3`. Both the linked provider
-and the stdin binary used the indicated Smithplates revision. All input and
-output hashes matched between revisions and modes.
+Each column reports median milliseconds over five runs on Linux x86-64,
+Core Ultra 9 285H, Rust 1.100.1, pinned with `taskset -c 4`. Each host used
+the revision in its column. All input and output hashes matched.
 
 | Workload | Files | Provider `689ccbb8` | Provider `3c48370e` | Stdin `689ccbb8` | Stdin `3c48370e` |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -106,40 +107,34 @@ output hashes matched between revisions and modes.
 | SQL | 176 | 218 | 131 | 229 | 137 |
 | Combined 300 | 800 | 921 | 265 | 959 | 281 |
 
-At 1,000 operations, median peak memory was 72.7 MiB in process and 89.9 MiB
-over stdin on `3c48370e`. Revisions ran in separate batches alongside other
-builds. Small timing differences, including the catalog slowdown, need more
-samples on an idle machine.
+At 1,000 operations on `3c48370e`, median peak memory reached 72.7 MiB
+in process and 89.9 MiB over stdin. Separate batches ran alongside other
+builds. Recheck small differences such as the catalog slowdown on an idle host.
 
 ## Compare bundled and runtime Python templates
 
-Set `PAGES` to the matching source archive's `generator/templates` or the
-checkout's `rust/generator/templates`. For example:
-
 ```sh
-PAGES=/path/to/Smithplates/rust/generator/templates
-systemd-run --user --wait --pipe --quiet --same-dir \
-  --setenv="PATH=$PATH" -p Delegate=memory -p DelegateSubgroup=runner \
-  taskset -c 4 python3 benchmark/smithplates_adapter.py \
-  --host target/release/examples/catalog --smithplates /absolute/path/to/smithplates \
-  --template-sources "$PAGES" --workload combined --samples 16
+python3 benchmark/smithplates_adapter.py --host target/release/examples/catalog \
+  --smithplates "$SMITHPLATES" --workload combined --samples 16 --time-only \
+  --template-sources "$SP/rust/generator/templates"
 ```
 
-The script runs the native provider and stdin with each source mode.
-For runtime sources it sets `python.enableExternalTemplates` and
-[`python.templateSourcesDirectory`](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/docs/usage/rust-custom-templates.md#edit-renderer-sources)
-per alias. The generator checks and interprets the Python pages and fragments
-in process. DDL, static deck files, typed view construction and repository
-assembly stay the same. No compiler runs during generation.
+This checks that disposable edits reach both hosts, then compares bundled
+and [runtime templates](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/docs/usage/rust-custom-templates.md#edit-renderer-sources)
+for HTTP and SQL. After two warmup rounds the script records four modes.
+Check the input revisions separately: matching output hashes establish
+parity for that workload only. For a source archive, use `generator/templates`
+under its extracted root. For peak memory, omit `--time-only` and prefix
+the Python command with `systemd-run --user --wait --pipe --quiet --same-dir
+--setenv="PATH=$PATH" -p Delegate=memory -p DelegateSubgroup=runner taskset -c 4`
+on a machine with CPU 4 available.
 
-Before timing, disposable edits must reach both hosts for each selected
-alias. The script discards two warmup rounds, then balances order in groups
-of four. Every sample must be silent, exit successfully and match all
-output paths and bytes. The report includes binary, input, template and
-output hashes. Each ratio is the median of within-round ratios.
+### Historical template comparison on Smithplates `b57f0857`
 
-Median milliseconds on the same CPU with Smithplates `b57f0857`.
-The catalog used 48 measured rounds; each other workload used 16.
+Both template comparisons below used the same CPU as the provider comparison.
+Each table shows median wall milliseconds over 48 measured catalog rounds and
+16 rounds per other workload. Each ratio is the median of the runtime time
+divided by the bundled time within each round.
 
 | Workload | Provider bundled | Provider runtime | Ratio | Stdin bundled | Stdin runtime | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -149,20 +144,18 @@ The catalog used 48 measured rounds; each other workload used 16.
 | SQL | 133.28 | 147.60 | 1.17× | 133.44 | 154.12 | 1.13× |
 | Combined 300 | 262.03 | 291.55 | 1.10× | 288.36 | 313.49 | 1.07× |
 
-At 1,000 operations, median peak memory went from 62.4 to 63.2 MiB
-in process and 78.7 to 79.5 MiB over stdin. A separate 12-round run
-measured 1.05× and 1.04× on this workload. Other jobs ran concurrently.
-Small differences varied with load, especially on the catalog. All five
-input and output hashes matched the earlier bundled runs.
+At 1,000 operations, median peak memory rose from 62.4 to 63.2 MiB in
+process and 78.7 to 79.5 MiB over stdin. A separate 12-round run gave
+ratios of 1.05× and 1.04×. Load from other jobs particularly affected
+the catalog. Input and output hashes matched the earlier bundled runs
+for all five workloads.
 
 ### Historical paired rerun on Smithplates `119be658`
 
-Rust host `95fae4bdf1df9d87f0ef40aac165d9223291bcb9`, Smithplates
+Host `95fae4bdf1df9d87f0ef40aac165d9223291bcb9` used Smithplates
 `119be6587f55234e02433ea1d69fa3dafc8bcd3e` for the linked generator,
-traits, release CLI and supplied pages. Same CPU, Rust 1.100.1, CPU 4,
-workspace disk for temporary files. Median wall milliseconds over 48
-catalog rounds and 16 per other workload. Ratios are runtime / bundled
-within each round. All four modes matched byte for byte on every run.
+traits, CLI and pages. Rust 1.100.1, CPU 4, workspace disk for temporary
+files. All four modes matched byte for byte on every run.
 
 | Workload | Provider bundled | Provider runtime | Ratio | Stdin bundled | Stdin runtime | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -172,24 +165,25 @@ within each round. All four modes matched byte for byte on every run.
 | SQL | 172.51 | 186.36 | 1.21× | 170.39 | 179.82 | 1.06× |
 | Combined 300 | 362.77 | 380.96 | 1.09× | 346.83 | 454.07 | 1.22× |
 
-At 1,000 operations, median peak memory was 62.7/62.6 MiB in process
-and 79.9/80.2 MiB over stdin (bundled/runtime). CPU affinity did not
-reserve the core. During each workload the runner's cgroup spent 17–27%
-of elapsed time waiting for CPU (`cpu.pressure` `some`). The middle half
-of paired HTTP 1,000 ratios spanned 0.85–1.02 in process and 0.80–1.15
-over stdin. These runs verify output parity under load. Repeat on an idle
-host before drawing timing conclusions.
+At 1,000 operations, median peak memory was 62.7/62.6 MiB in process and
+79.9/80.2 MiB over stdin (bundled/runtime). The runner spent 17–27% of
+each workload waiting for CPU (`cpu.pressure` `some`). The middle half
+of HTTP 1,000 paired ratios spanned 0.85–1.02 in process and 0.80–1.15
+over stdin. Repeat on an idle host before drawing timing conclusions.
 
-A separate 24-round combined run measured child CPU time by taking the
-change in `getrusage(RUSAGE_CHILDREN)` user plus system time around each
-`invoke` call. Median CPU milliseconds were 267/299 in process and 290/321
-over stdin. Paired CPU ratios were 1.10× and 1.11×; wall ratios were 1.04×
-and 1.09×. CPU time excludes scheduling waits but still depends on clock
-speed and shared resources.
+A separate 24-round combined run measured the change in user plus system
+time from `getrusage(RUSAGE_CHILDREN)` around each `invoke`. Median CPU
+milliseconds were 267/299 in process and 290/321 over stdin. Paired CPU
+ratios were 1.10× and 1.11×; wall ratios were 1.04× and 1.09×. CPU time
+excludes scheduling waits but still depends on clock speed and shared resources.
 
 ## Check the Smithplates fixtures
 
-See [Smithplates fixtures](../../CONTRIBUTING.md#smithplates-fixtures)
-for the 55 historical Scala v0.12.1 fixtures and three additional SQL
-fixtures. Both hosts use bundled Java JPA templates. The second run also
-checks runtime sources for Python, TypeScript and Rust.
+Use the [fixture checks](../../CONTRIBUTING.md#smithplates-fixtures) for
+the 55 historical Scala v0.12.1 cases and three additional SQL cases.
+Both hosts should produce 32 matching outputs, reject 25 invalid models
+without output and report one path collision. The second pass also checks
+runtime Python, TypeScript and Rust templates; Java JPA stays bundled.
+The [registered CLI smoke test](../../benchmark/REGISTERED.md) checks a
+smaller workload in CI. It does not publish benchmark results or enforce
+a timing threshold.

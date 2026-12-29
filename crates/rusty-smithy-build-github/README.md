@@ -1,22 +1,32 @@
 # GitHub catalogs and release verification
 
-`resolve` checks one GitHub release and returns bytes. It never installs,
-loads or runs them. `catalog` only reads registry metadata.
+Use `rusty-smithy-build-github` in a Rust host to answer two questions:
+which releases did a registry review, and do a publisher's files match
+that review? `catalog` reads metadata only. `resolve` downloads and checks
+one release for one host. Neither installs or executes plugins.
+
+Add this crate and `rusty-smithy-build-config` as path dependencies. Online
+calls need HTTPS access to GitHub. For project locks and execution approval
+from the Linux CLI, use `rusty-smithy fetch`, `plan` and `build` instead.
 
 ## Browse a registry
 
-Use the merged `GitHubConfig`. Omitted `github.repositories` selects ID
-`default`, `Jacoby6000/rusty-smithy-plugin-registry`, branch `db`. An
-explicit list replaces that default. `[]` disables registry queries.
+Inspect the merged `GitHubConfig` before querying it. A project can choose
+its own registry. Without `github.repositories` the resolver uses
+`default=Jacoby6000/rusty-smithy-plugin-registry@db`. Explicit lists append
+across configs and replace that default. An empty combined list disables
+queries. For example, this fragment selects a single registry:
 
 ```json
 {"github":{"repositories":[{"id":"team","repository":"Example/Registry","ref":"review/db"}]}}
 ```
 
-Bare refs name branches. Use `refs/heads/...`, `refs/tags/...` or a full
-40-digit commit SHA for an explicit selection. Registry IDs, refs and tags
-are case-sensitive. Repository lookup ignores ASCII case. Review configured
-registries and refs before trusting them. A project can choose its own catalog.
+Bare refs are branches. You can also specify `refs/heads/...`,
+`refs/tags/...` or a full 40-digit commit SHA. Registry IDs, refs and
+tags are case-sensitive; repository names ignore ASCII case.
+
+The example lists indexed versions and reads one publisher's full package
+record if present. `example/tools` is a fixture name, not a live release.
 
 ```rust
 use rusty_smithy_build_config::GitHubConfig;
@@ -37,40 +47,40 @@ fn browse(config: &GitHubConfig) -> Result<(), String> {
 }
 ```
 
-Each query resolves one commit per registry. It checks GitHub's canonical
-name and numeric ID, walks Git trees and verifies regular blobs up to 8 MiB
-each. It checks the list against every search row, including withdrawn
-versions. `package` reads the full history on demand and checks every
-projected field. A missing name returns `None`. A listed but missing file
-is an error. If multiple registries claim a name or numeric ID, pass
-`Some("team")` to select one. `repository_by_id` can locate a renamed
-package. Review its full release evidence before changing coordinates.
+`Catalog::online` resolves one commit per registry, checks repository
+identity, verifies regular Git blobs and compares the name and search
+indexes, including withdrawals. `package` checks the full history against
+the index on demand. An unlisted name returns `None`; a listed but missing
+record is an error. If names or numeric IDs overlap, select a registry
+with `Some("team")`. Use `repository_by_id` to investigate a rename,
+then review the evidence before changing coordinates.
 
 ### Offline replay on Linux
 
-Open `catalog::CatalogCache::new(path)` in a dedicated private directory
-outside the checkout. Use trusted parents and a trusted temporary directory.
-The cache requires Linux procfs, advisory locks and atomic rename.
+Create `catalog::CatalogCache::new(path)` outside the checkout, in a
+dedicated private directory. Use trusted parents and temporary storage
+with procfs, advisory locks and atomic rename.
 
-- `cache.refresh(config, &github)` resolves each ref again. It publishes
-  each registry's latest pointer after checking both indexes. Errors never
-  select a stale fallback. A new commit must retain all previously observed
-  withdrawals by repository ID and tag, even after a rename. This check
-  needs the prior cached indexes. `package` records only requested histories.
-- `cache.offline(config)` replays the latest selected commits.
-  `cache.pinned(config, &source)` reopens one historical commit without
-  moving the pointer. Neither accepts a transport. Check `is_offline()`
-  and display the commit: cached policy may be stale.
-- Both paths require private receipts for the exact source and file paths.
-  They recheck byte counts, SHA-256 and index agreement. A project lock or
-  a cached blob alone cannot establish provenance. The cache trusts the
-  local user. Keep its receipts separate from the project lock and consent.
-
-For locked builds check the latest known withdrawal status as well as the
-original evidence. Historical replay cannot detect later withdrawals.
-Treat missing metadata as unknown. Never infer approval from discovery.
+1. Call `cache.refresh(config, &github)`, then `package` for each history
+   you will need offline. Refresh selects each commit only after both
+   indexes agree. It rejects lost withdrawals by repository ID and tag,
+   even after a rename, provided the previous indexes are still cached.
+   Errors do not silently select older data.
+2. Use `cache.offline(config)` for the latest selections or
+   `cache.pinned(config, &source)` for one historical commit without
+   changing the selection. Both recheck sizes, SHA-256 and index agreement
+   against private receipts for the exact source and paths. Neither uses
+   a transport. A project lock or blob alone is not a receipt.
+3. Show the commit and `is_offline()` status. Compare the original review
+   with the latest known policy, even for a locked build. Missing evidence
+   is not approval. Offline data cannot reveal later withdrawals.
 
 ## Verify a release
+
+Pass the full record's `raw` bytes and the exact host triple, including
+ABI. This example uses the v1 contract fixture's tag and assumes no
+prerequisites. For a live request, select a reviewed, published release
+and replace the repository and tag. A Git tag alone or a draft won't work.
 
 ```rust
 use rusty_smithy_build_github::{
@@ -91,26 +101,28 @@ fn fetch(record: &[u8], host: &str) -> Result<VerifiedRelease, String> {
 }
 ```
 
+Check `VerifiedRelease.downloads` for the original `rusty-smithy.json`,
+all models and each distinct host executable. Every plugin must support
+that host. `pin` records the repository and release IDs, tag, publication
+time, metadata source, manifest and all advertised asset identities, sizes
+and hashes. **Other targets' hashes are declarations, not verified bytes.**
+
 ## Trust
 
-- Read the full package record from a registry commit you trust. Keep that
-  source and commit alongside the pin. Parsing checks the entire history;
-  the caller authenticates its source. A search result cannot supply review.
-  Report deprecated advisories to users. Withdrawn releases fail resolution.
-- Use `ReleaseTrust::UnregisteredExplicit` only for an explicit opt-in to
-  publisher-controlled bytes for this coordinate. A publisher could replace
-  both the files and their digests. Never select this mode on registry error.
-- For a private repository pass a read-only token to `GitHub::new(Some(token))`.
-  Private access establishes no review. Keep tokens out of configuration,
-  lockfiles and logs. Disable `ureq` and `ureq_proto` wire tracing.
-- Pass the exact host target triple and separately declared prerequisites.
-  Each plugin needs a host executable. The resolver checks dependency
-  coordinates against those declarations. After resolving or replaying every
-  declared release, call `validate_release_set(releases.iter().map(|r| &r.pin))`
-  across all registries. It checks repository names (ignoring ASCII case),
-  repository, release and asset IDs, exact prerequisite tags and cycles.
-  It preserves declaration order and never fetches missing prerequisites.
-  Require separate consent before any execution.
+- Authenticate the registry and commit independently. Keep `record.source`
+  beside the pin. `parse_package` checks history, not its origin. A search
+  row is not a review. Show deprecation advisories; withdrawn releases fail.
+- Only use `ReleaseTrust::UnregisteredExplicit` with specific permission
+  for that coordinate, never as a fallback. An unreviewed publisher could
+  replace both the files and the expected digests.
+- Declare prerequisites explicitly in `dependencies`. Resolve or replay
+  every release, then call `validate_release_set(releases.iter().map(|r| &r.pin))`
+  across registries. It checks duplicate names and IDs, exact tags and
+  cycles without fetching or sorting dependencies. Obtain separate consent
+  before execution.
+- For private access use a read-only token via `GitHub::new(Some(token))`.
+  Keep it out of config, locks and logs. Disable `ureq` and `ureq_proto`
+  wire tracing, which can expose tokens and signed URLs.
 
 ## Evidence and limits
 
@@ -120,37 +132,33 @@ size and expected digest. `downloads` holds the original `rusty-smithy.json`,
 all models and each distinct host executable. Other targets retain their
 declared hashes until fetched and verified on that host.
 
-The resolver checks the paginated release inventory, Git tag object and
-peeled commit before and after downloading. It rejects a short page with
-forward or ambiguous pagination links. Only an absent metadata upload
-permits reading a regular root blob from the
-peeled tag. The resolver verifies GitHub's SHA-1 object ID over the Git blob
-header and original bytes. Pins and replay use SHA-256 for both metadata
-sources. A broken upload fails. Manifest JSON has no comments, environment
-substitution or duplicate keys.
+The resolver compares the paginated asset inventory, tag object and peeled
+commit before and after download. Only an **absent** metadata upload allows
+the regular root blob at that commit; a broken upload fails. It verifies
+the Git blob ID and uses SHA-256 for pins from either source. Manifests
+must be JSON without comments, duplicate keys or environment expansion.
 
-Limits: 8 MiB per API JSON response or package record, 256 KiB for metadata,
-1,000 release assets, 256 MiB per selected payload and 512 MiB of payloads
-per call. The HTTPS transport allows two retries for transient failures and
-two redirects with a 60-second timeout per request. HTTP 403, 429 and
-non-200 responses carrying `Retry-After` stop the operation immediately.
-Only binary downloads may redirect to
-`release-assets.githubusercontent.com` or `objects.githubusercontent.com`.
-Only `api.github.com` receives the bearer token.
+Limits are 8 MiB per API JSON response or package record, 256 KiB for
+metadata, 1,000 release assets, 256 MiB per selected payload and 512 MiB
+of payloads per call. HTTPS allows 60 seconds per request, two transient
+retries and two redirects. HTTP 403, 429 and non-200 responses with
+`Retry-After` stop the request. Only `api.github.com` gets the token.
+Only binary downloads can redirect to `release-assets.githubusercontent.com`
+or `objects.githubusercontent.com`.
 
-For offline replay, use `pin.metadata.content()` and `pin.required_assets(request)`
-to retrieve original files by digest. Supply the exact filename map to
-`pin.replay(request, downloads)`. It rechecks policy, original bytes and parsed
-metadata without network access. An offline snapshot cannot detect subsequent
-withdrawals. Project-controlled pins never authorize code.
+For offline generation, retrieve the original files by size and digest
+from `pin.metadata.content()` and `pin.required_assets(request)`. Pass
+the exact filename-to-bytes map to `pin.replay(request, downloads)`.
+Replay rechecks policy, metadata and bytes against the request without
+network access. It cannot authorize a project-supplied pin.
 
 ### Validate cached models without executables
 
-After checking the project lock, trusted snapshot, latest known policy and
-declared prerequisites, a Linux host can import just the models. For example,
-a package with an x86-64 generator can supply model imports on ARM64. Check
-the original metadata even for a package with no models. Keep the returned
-guards alive while loading their `path()` values as imports.
+On Linux add `rusty-smithy-dependency-cache` as a path dependency. After
+checking the lock, review, latest known policy and prerequisites, use
+`required_models` to validate on a different architecture. For example,
+an ARM64 host can import models from an x86-64-only generator package.
+Always check the original manifest, even when the model list is empty.
 
 ```rust
 # #[cfg(target_os = "linux")]
@@ -177,14 +185,16 @@ fn models(
 # }
 ```
 
-For generation, select executable assets for the exact host target and
-check execution consent separately.
+Add each returned guard's `path()` as an import, not a project source.
+Retain the guards through assembly. These copies are not executable.
+Generation still needs verified assets for the exact host and separate
+execution approval.
 
 ## Contract fixtures
 
-The [v1 contract](https://github.com/Jacoby6000/rusty-smithy-plugin-registry/tree/e80954ce8aa51b2dfc8636f82498badb5398a29c)
-defines the schemas and semantic checks. `fixtures/` preserves its
-`examples/package.json` and `examples/rusty-smithy.json` byte for byte.
-`fixtures/catalog/` contains test-only output from
+`fixtures/` copies `examples/package.json` and `examples/rusty-smithy.json`
+byte for byte from the [v1 registry contract](https://github.com/Jacoby6000/rusty-smithy-plugin-registry/tree/e80954ce8aa51b2dfc8636f82498badb5398a29c).
+`fixtures/catalog/` exercises two publishers and a withdrawal using
 [`indexes.generate`](https://github.com/Jacoby6000/rusty-smithy-plugin-registry/blob/e80954ce8aa51b2dfc8636f82498badb5398a29c/indexes.py)
-using `fixtures.package` and `next_release` with two publishers and a withdrawal.
+with `fixtures.package` and `next_release`. These files are test inputs,
+not trusted registry receipts.
