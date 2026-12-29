@@ -40,6 +40,19 @@ CLI. **Every provider in the release must support your target**, even if
 you select just one. A search hit alone doesn't establish that. Discovery
 reads metadata, not executable payloads, and grants no permission to run.
 
+Use JSON to see the arguments and ordering constraints omitted from the
+text report:
+
+```console,ignore
+$ rusty-smithy plugin -c smithy-build.json info "$REPO" --platform "$TARGET" --json
+```
+
+In `releases`, find the entry whose `release.tag` matches your chosen tag.
+For each provider in `release.manifest.plugins`, check `name`, `protocol`,
+the executable in `targets` for your platform and the ordered `args`.
+Review any `before` and `after` lists. They set the order relative to
+other configured plugins by full ID. Repeat for each prerequisite release.
+
 ## Add an exact release
 
 Verify the [registry identity and ref](github-releases.md#github-catalogs)

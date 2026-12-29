@@ -215,45 +215,13 @@ now stale, and preview again before any further change.
 
 ## GitHub release verification and offline replay
 
-In a Rust host, use the [release APIs](../crates/rusty-smithy-build-github/README.md#verify-a-release)
-and [dependency cache](../crates/rusty-smithy-dependency-cache/README.md)
-instead of treating the project lock as authority.
+In a Rust host, check the [project lock](../crates/rusty-smithy-dependency-cache/README.md#project-lock)
+against independent evidence. Follow the adapter examples:
 
-### Browse from Rust
-
-Pass `requests.github` and a transport to [`Catalog::online`](../crates/rusty-smithy-build-github/README.md#browse-a-registry).
-Use `snapshots()` for release rows and `package()` for a full record.
-Confirm the source and commit before trusting it. On Linux,
-[`CatalogCache`](../crates/rusty-smithy-build-github/README.md#offline-replay-on-linux)
-supports `refresh`, `offline` for the latest cached snapshots and `pinned`
-for a historical source without moving the latest pointer.
-
-### Check the release set
-
-For each declaration, supply a `ReleaseRequest` with the host target,
-declared prerequisites and `ReleaseTrust::Reviewed` from the exact tag's
-record. Reserve `ReleaseTrust::UnregisteredExplicit` for explicit publisher
-consent, never a registry failure. Keep the registry source and commit.
-
-- **Online:** `resolve` verifies one release and returns a pin and original
-  files without installing or executing them.
-- **Offline:** Check the lock against project inputs, trusted receipts and
-  latest known policy. Use `ReleasePin::required_assets` for the host.
-  Pass the request and original files keyed by filename, including
-  `rusty-smithy.json`, to `ReleasePin::replay`.
-
-After resolution or replay, call [`validate_release_set`](../crates/rusty-smithy-build-github/src/release_set.rs)
-across **all registries**. It rejects duplicate repository names ignoring
-ASCII case, repeated repository, release or asset IDs, missing prerequisites,
-tag mismatches and cycles. It doesn't fetch or reorder dependencies.
-Stop on error. Store only validated pins and verified bytes. Obtain separate
-execution consent before [registering executables](providers.md#register-a-local-executable).
-
-### Validate cached models
-
-Check the lock, receipts, latest known policy and complete set even for
-packages without models. `ReleasePin::required_models` returns metadata
-without requiring a host executable. Check the original manifest with
-`validate_metadata` even if the list is empty. Materialize each verified
-model with execution disabled and retain its guard through assembly.
-See the [Linux example](../crates/rusty-smithy-build-github/README.md#validate-cached-models-without-executables).
+1. [Browse a registry](../crates/rusty-smithy-build-github/README.md#browse-a-registry)
+   or [replay cached registry snapshots on Linux](../crates/rusty-smithy-build-github/README.md#offline-replay-on-linux).
+2. [Verify each release](../crates/rusty-smithy-build-github/README.md#verify-a-release)
+   or [replay the original files](../crates/rusty-smithy-build-github/README.md#evidence-and-limits).
+   [Check the complete release set](../crates/rusty-smithy-build-github/README.md#trust) across all registries.
+3. [Validate cached models without executables](../crates/rusty-smithy-build-github/README.md#validate-cached-models-without-executables)
+   or, with separate execution approval, [register a verified executable](../crates/rusty-smithy-build-executable/README.md#register-a-local-executable).

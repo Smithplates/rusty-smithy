@@ -172,5 +172,5 @@ must stay named and generated IDs that can change on reload.
 ## Next steps
 
 [Run a build from Rust](embedded.md) to read sources from a configuration
-file and write the JSON model to disk. Then [add a plugin](plugins.md)
-or [look up build settings](reference.md).
+file and write the JSON model to disk. Then [register a native Rust provider](providers.md#register-a-native-rust-provider)
+or [look up build settings](build-config.md).

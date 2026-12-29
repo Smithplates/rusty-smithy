@@ -64,6 +64,8 @@ was available.
   [release evidence and policy](github-releases.md) before selecting a replacement.
 - **Execution plan changed:** compare the checkout, paths, environment,
   filters and lock. Review the next digest independently before approving it.
-- **Maven resolution requested offline:** `--offline` cannot resolve Maven
-  dependencies. Use a [trusted explicit classpath](plugins.md#use-java-providers)
-  with the required JARs, or resolve dependencies in a connected environment.
+- **Maven resolution requested offline:** `build --offline` rejects nonempty
+  `maven.dependencies` even with a warm cache. Remove those requests from
+  all input configs and list local model JARs in `imports`. For Java
+  providers, also pass a [trusted local `--classpath`](plugins.md#use-java-providers).
+  The classpath alone doesn't import models.

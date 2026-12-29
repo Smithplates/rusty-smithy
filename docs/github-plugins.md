@@ -28,7 +28,10 @@ in every command below.
 Otherwise, put the prebuilt [fixture helper](../crates/rusty-smithy-cli/examples/staged-release-fixture/README.md)
 on `PATH`. In a new shell, set `DIST` to the absolute path of your trusted
 [Smithplates distribution](maintainers/releases.md#check-installed-plugins)
-(`rust/target/dist`). Create a disposable cache outside the project:
+(`rust/target/dist`). The smoke test's staged files suffice for client
+generation. Only the [optional template exercise](#edit-a-checked-template)
+needs the [full distribution with source pages](maintainers/releases.md#run-the-full-installed-check).
+Create a disposable cache outside the project:
 
 ```sh
 XDG_CACHE_HOME=$(mktemp -d /var/tmp/smithy-example.XXXXXXXX) || exit 1
@@ -154,6 +157,9 @@ Offline checks reject known withdrawals but can't see new ones. See
 [cache and withdrawal checks](github-releases.md).
 
 ## Edit a checked template
+
+**Optional.** If you don't have the matching source archive, skip to
+[Remove the dependency](#remove-the-dependency).
 
 1. Verify the matching `smithplates-*-src.tar.gz` against its trusted
    `.sha256` file. Copy the archive's `generator/templates` directory to

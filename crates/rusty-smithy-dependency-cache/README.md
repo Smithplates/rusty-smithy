@@ -67,35 +67,36 @@ with mode `0700`. Use `Cache::open` if a missing cache should fail.
 `put_verified` stages a stream privately and publishes it by digest only
 after the exact size and SHA-256 match.
 
-This example uses `tempfile` and a one-blob pin for the three bytes `abc`.
-It creates the lock and cache separately, then checks both without a
-network client. In a real build, supply the size and digest from verified
-release evidence, not from the stream you are checking.
+Add `tempfile = "3"` to your dependencies for this Linux example. It pins
+the three bytes `abc`, creates the lock and cache separately, then checks
+both without a network client. In a real build, supply the size and digest
+from verified release evidence, not from the stream you are checking.
 
 ```rust
 use rusty_smithy_dependency_cache::{Blob, Cache, Lock};
 
-# fn main() -> std::io::Result<()> {
-let project = tempfile::tempdir()?;
-let user = tempfile::tempdir()?;
-let cache = Cache::new(user.path().join("objects"))?;
-let blob = Blob {
-    sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        .parse().unwrap(),
-    size: 3,
-};
-let expected = Lock {
-    schema_version: 1,
-    packages: [("example/models:v1".to_owned(), blob)].into(),
-};
-expected.write(project.path(), None)?;
-cache.put_verified(blob, &b"abc"[..])?;
+fn main() -> std::io::Result<()> {
+    let project = tempfile::tempdir()?;
+    let user = tempfile::tempdir()?;
+    let cache = Cache::new(user.path().join("objects"))?;
+    let blob = Blob {
+        sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            .parse()
+            .unwrap(),
+        size: 3,
+    };
+    let expected = Lock {
+        schema_version: 1,
+        packages: [("example/models:v1".to_owned(), blob)].into(),
+    };
+    expected.write(project.path(), None)?;
+    cache.put_verified(blob, &b"abc"[..])?;
 
-expected.require_locked(project.path())?;
-let snapshot = cache.open_verified(expected.packages["example/models:v1"])?;
-assert_eq!(std::io::read_to_string(snapshot)?, "abc");
-# Ok(())
-# }
+    expected.require_locked(project.path())?;
+    let snapshot = cache.open_verified(expected.packages["example/models:v1"])?;
+    assert_eq!(std::io::read_to_string(snapshot)?, "abc");
+    Ok(())
+}
 ```
 
 `open_verified` returns a rewound anonymous snapshot after rechecking the

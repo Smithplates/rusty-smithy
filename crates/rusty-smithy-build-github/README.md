@@ -161,31 +161,37 @@ an ARM64 host can import models from an x86-64-only generator package.
 Always check the original manifest, even when the model list is empty.
 
 ```rust
-# #[cfg(target_os = "linux")]
-# mod linux {
-use rusty_smithy_build_github::{ReleasePin, ReleaseRequest};
-use rusty_smithy_dependency_cache::{Blob, Cache, Materialized};
+#[cfg(target_os = "linux")]
+pub mod linux {
+    use rusty_smithy_build_github::{ReleasePin, ReleaseRequest};
+    use rusty_smithy_dependency_cache::{Blob, Cache, Materialized};
 
-fn models(
-    cache: &Cache,
-    pin: &ReleasePin,
-    request: ReleaseRequest<'_>,
-) -> Result<Vec<Materialized>, Box<dyn std::error::Error>> {
-    let assets = pin.required_models(request)?;
-    let (size, digest) = pin.metadata.content();
-    let metadata = cache.open_verified(Blob { size, sha256: digest.parse()? })?;
-    pin.validate_metadata(std::io::read_to_string(metadata)?.as_bytes())?;
-    let mut imports = Vec::new();
-    for asset in assets {
-        let blob = Blob { size: asset.size, sha256: asset.sha256.parse()? };
-        imports.push(cache.materialize(blob, &asset.asset, false)?);
+    pub fn models(
+        cache: &Cache,
+        pin: &ReleasePin,
+        request: ReleaseRequest<'_>,
+    ) -> Result<Vec<Materialized>, Box<dyn std::error::Error>> {
+        let assets = pin.required_models(request)?;
+        let (size, digest) = pin.metadata.content();
+        let metadata = cache.open_verified(Blob {
+            size,
+            sha256: digest.parse()?,
+        })?;
+        pin.validate_metadata(std::io::read_to_string(metadata)?.as_bytes())?;
+        let mut imports = Vec::new();
+        for asset in assets {
+            let blob = Blob {
+                size: asset.size,
+                sha256: asset.sha256.parse()?,
+            };
+            imports.push(cache.materialize(blob, &asset.asset, false)?);
+        }
+        Ok(imports)
     }
-    Ok(imports)
 }
-# }
 ```
 
-Add each returned guard's `path()` as an import, not a project source.
+Call `linux::models` and add each guard's `path()` as an import, not a project source.
 Retain the guards through assembly. These copies are not executable.
 Generation still needs verified assets for the exact host and separate
 execution approval.
