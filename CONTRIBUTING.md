@@ -1,23 +1,70 @@
 # Contributing to rusty-smithy
 
-Read [AGENTS.md](AGENTS.md) for the contribution workflow and
-[DESIGN.md](DESIGN.md) for crate responsibilities.
-The [generation benchmarks](benchmark/README.md) compare OpenJDK, the GraalVM
-JVM, GraalVM Native Image and Rust. They include Smithplates HTTP client
-generation for Python, Rust and TypeScript. The Forgejo benchmark template
-is inactive. See [Forgejo setup and results index](benchmark/OPERATIONS.md)
-for rollout requirements and the status of #32.
+Pick one [Forgejo issue](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues)
+and identify the smallest example that shows what should change. Follow
+[AGENTS.md](AGENTS.md): start a branch in a sibling worktree from current
+`origin/main`. Use Forgejo (`origin`), not the GitHub mirror.
+
+Run commands from the root of a trusted checkout. On Linux, use Git, a
+POSIX shell, a C compiler and linker, Python 3.11+ and [stable Rust with
+rustfmt and Clippy](rust-toolchain.toml). Cargo needs access to uncached
+dependencies, including the Smithplates Git pin. The [Unix provider tests](crates/integration-tests/tests/executable.rs)
+run a [fixture](crates/integration-tests/fixtures/executable/example-tools.py)
+with `/usr/bin/python3`.
+
+## Start with a focused test
+
+For example, if `1.` produces the wrong error location, start with the
+[lexer](crates/rusty-smithy-parser/src/lexer.rs) and run:
+
+```sh
+cargo test --locked -p integration-tests --test integration lexical::incomplete_decimal_stops_at_the_dot
+```
+
+Expect one passing [case](crates/integration-tests/tests/integration/lexical.rs).
+Rust points at the dot; [Java points at the number](crates/integration-tests/fixtures/assembly/README.md#lexical-cases).
+The lexer keeps the dot separate for member indexes such as `1. name: String`.
+
+| Change | Start here | Check first |
+| --- | --- | --- |
+| IDL token or grammar rule | [Grammar matrix](crates/integration-tests/fixtures/compatibility/grammar.md) | `cargo test --locked -p rusty-smithy-parser` |
+| Lookup across files | [Resolution tests](crates/integration-tests/tests/integration/resolution.rs) | `cargo test --locked -p integration-tests --test integration resolution::` |
+| Selector or recovery rule | [Java observations](crates/integration-tests/fixtures/selectors/README.md) | `cargo test --locked -p integration-tests --test integration selectors::` |
+| JSON or IDL output | [Exchange fixtures](crates/integration-tests/fixtures/assembly/README.md) | `cargo test --locked -p integration-tests --test integration assembly::` |
+| Projection or plugin | [Build engine](crates/rusty-smithy-build/src/lib.rs) | `cargo test --locked -p rusty-smithy-build` |
+| GitHub release consumer | [CLI tests](crates/rusty-smithy-cli/tests/github_consumer.rs) | `cargo test --locked -p rusty-smithy-cli --test github_consumer` |
+| Walkthrough or Markdown link | [Documentation runner](scripts/check-docs.py) | `python3 scripts/check-docs.py` |
+
+Check that Cargo ran the intended cases, not zero tests. Use `-- --list`
+to see their names. Before adding code, [search for existing behavior](#local-code-search)
+and check the [crate boundaries](DESIGN.md).
+
+For a Smithy rule, cite the production, version and [known differences](docs/semantics.md).
+Pair a passing case with a near miss. Assert the resolved value or the
+diagnostic kind, severity and span. Use named `#[test_case(...; "label")]`
+examples, unit tests at the end of their module and [public API tests](crates/integration-tests/tests/)
+for cross-crate behavior. Follow the [Rust conventions](.agents/skills/rust-change/SKILL.md).
+
+Ordinary tests use checked-in Java results. For a live comparison use
+Linux, Bash, curl and JDK 25. The [runner](crates/integration-tests/fixtures/assembly/check.sh)
+downloads and compiles the [IDL reference revision](PLAN.md#historical-baseline),
+compares fixtures and runs the ignored version and interchange tests:
+
+```sh
+bash crates/integration-tests/fixtures/assembly/check.sh
+```
+
+Use `--regenerate` only to update fixtures. Inspect the diff.
+Record the pin, input order, Java result and reason for any Rust
+difference. For a precompiled reference, see [classpath setup](crates/integration-tests/fixtures/assembly/README.md)
+and [loader resources](crates/integration-tests/fixtures/compatibility/README.md).
 
 ## Checks
 
-Use current stable Rust with rustfmt and Clippy, a C compiler, Git,
-Python 3.11+ and a POSIX shell on Linux. The Unix
-[executable provider tests](crates/integration-tests/tests/executable.rs)
-require `/usr/bin/python3` for their [fixture](crates/integration-tests/fixtures/executable/example-tools.py).
-From the workspace root:
+Fetch the target branch so `origin/main` is current. Format Rust changes
+with `cargo fmt --all`, then run:
 
 ```sh
-cargo fmt --all
 cargo fmt --all --check
 cargo xtask code-search duplicates --base origin/main --threshold 1 --ignore-matches ignore-matches.txt --fail-on-match
 cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
@@ -26,38 +73,108 @@ cargo test --locked --workspace --all-features --doc
 python3 scripts/check-docs.py
 ```
 
-The [documentation check](scripts/check-docs.py) builds the checkout's
-CLI, runs the [first build](README.md#build-your-first-model) and
-[subprocess and Rust plugin examples](docs/plugins.md), and runs the [model](docs/model.md)
-and [embedded build](docs/embedded.md) tutorials in temporary projects.
-It checks relative Markdown links, including reference definitions,
-heading anchors and source line ranges, without contacting linked sites.
-Use inline links or explicit `[text][label]` references and `#`-style
-headings. Enclose destinations containing spaces or nested parentheses
-in angle brackets. The checker handles one level of parentheses in bare
-destinations.
+Fix warnings at their source. [CI](.forgejo/workflows/ci.yml) also rejects
+a mismatched release tag, [tests the Linux package](#linux-cli-dry-run)
+and [checks registered Smithplates generation](#check-installed-plugins).
+These steps need a native builder and additional tools.
 
-Keep each walkthrough's fenced blocks in execution order. The runner
-selects pages and requires the listed fence languages. For each Rust
-tutorial it runs the setup commands, writes the `toml` and `rust` blocks
-to `Cargo.toml` and `src/main.rs`, then runs the final commands.
-Mark illustrative fragments with `,ignore`. Installation, release,
-benchmark and optional provider instructions require separate environments
-and run outside this check. Run examples only from a trusted checkout.
+Link the issue in the Forgejo PR. Include the example, observed result,
+checks run and any checks skipped. Explain intentional duplicate exceptions.
+Merge through Forgejo only after green CI and an [independent review](.agents/skills/review-feature/SKILL.md)
+on the exact head. Repeat review after fixes.
+
+### Documentation checks
+
+The [runner](scripts/check-docs.py) checks relative links, reference definitions,
+heading anchors and line ranges without visiting external sites. Use `#`-style
+headings and inline or explicit reference links. Enclose destinations with
+spaces or nested parentheses in angle brackets.
+
+It builds this checkout's CLI and runs the [first build](README.md#build-your-first-model),
+[plugin examples](docs/plugins.md), [model tutorial](docs/model.md) and
+[embedded build](docs/embedded.md) in temporary directories. Keep the
+expected `sh`, `toml` and `rust` fences in execution order. For Rust
+tutorials it writes the manifest and `src/main.rs` between setup and run
+commands. Use `,ignore` for illustrations. Installation, packaging, optional
+providers and benchmarks need separate checks.
+
+## Local code search
+
+Use [xtask](crates/xtask/src/main.rs) to find reusable code, then compare
+callers, inputs, errors, spans and side effects. Similarity alone does not
+establish the same contract.
+
+```sh
+cargo xtask code-search find "validate a Smithy identifier" --exclude-tests
+cargo xtask code-search semantic-similarity --symbol Extractor::record --module xtask::extract
+cargo xtask code-search duplicates --delta origin/main..HEAD --format json
+cargo xtask code-search semantic-similarity --delta HEAD~1..HEAD --threshold 0.75
+```
+
+`duplicates` normalizes tokens without a model. It ignores formatting and
+comments, numbers identifiers by first use and keeps keywords, delimiters,
+operators and literal spelling. Score 1 means identical normalized tokens,
+even if types or calls differ. Near matches use Dice similarity of token
+triples. `--fail-on-match` prints matches and exits 3 if any qualify.
+
+`find` searches the working tree by description or snippet.
+`semantic-similarity` compares functions. Both use [uv](https://docs.astral.sh/uv/)
+for local CPU inference. The first run downloads Python dependencies and
+about 164 MB of [checksum-verified Jina assets](https://huggingface.co/jinaai/jina-embeddings-v2-base-code/tree/516f4baf13dec4ddddda8631e019b5737c8bc250).
+Queries and source stay local. Inputs stop at 32,768 characters, then 512
+tokens. Assets and vectors use `$XDG_CACHE_HOME/rusty-smithy` (default
+`~/.cache/rusty-smithy`). Run `cargo test -p xtask -- --ignored` for the
+real-model retrieval check. Ordinary tests need neither the model nor `uv`.
+
+### Choose what to compare
+
+Both comparisons default to all functions. Revision filters restrict the
+queries, **not** the candidates: a new copy can match an unchanged helper.
+
+- `--base REV`: merge base of `HEAD` and `REV` to working tree, including
+  staged, unstaged and nonignored untracked changes.
+- `--delta A..B`: compare those commits directly, excluding index and
+  working tree. CI uses PR base to tested merge, previous to new `main`
+  tip, or first parent to `HEAD` for tags, manual runs and zero bases.
+- `--symbol NAME`: select one bare or qualified name, `Type::method` or
+  printed `path:line:column`. With a revision filter it must have changed.
+
+The scanner reads UTF-8 Rust functions, methods, nested functions and
+tests. It skips symlinks and reports skipped non-UTF-8 paths. It does not
+expand macros. A prior function at the same path can match only once.
+Reordering alone is unchanged; copies, renamed files and unreadable prior
+Rust syntax count as changes. Matching includes attributes, comments and
+whitespace within the span, inline module, simple owner and test scope.
+
+All searches accept:
+
+| Option | Effect |
+| --- | --- |
+| `--module xtask::extract` | Both sides, including descendants. Conventional source paths and inline modules; package hyphens become underscores. No custom `#[path]` resolution. |
+| `--exclude-tests` | Skip `tests` modules, `integration-tests` and same-file `#[test]` or simple `#[cfg(test)]` scopes. No compound conditions or propagation through `mod support;`. |
+| `--threshold` | Inclusive. Structural 0–1 (default 0.8); cosine −1–1 (default −1). |
+| `--limit` | Neighbors per query before removing mirrored pairs (default 5). |
+| `--format json` | `candidate`, `score` and, for pairs, `source`. Locations include file, one-based line and column from attributes, module and qualified symbol. Default: text. |
+
+Only exact structural matches involving a change block CI. For a justified
+exception, copy the fully qualified symbol, one per line, to
+[ignore-matches.txt](ignore-matches.txt). `--ignore-matches FILE` removes
+it from both sides before ranking. Ambiguous names and unreadable files
+fail. Blank lines, repeats and stale names have no effect. Remove stale entries.
 
 ## Smithplates fixtures
 
-Use a trusted Smithplates checkout at the revision pinned for both `smithplates`
-and `smithplates-traits` in the [provider manifest](crates/rusty-smithy-smithplates/Cargo.toml).
-Follow its [parity guide](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/docs/contributing/rust-parity.md)
-to audit the Scala v0.12.1 references, assemble all 58 projections and
-compare the CLI against 1,083 tracked files with the reviewed exceptions.
-The 55 historical fixtures account for 1,050 files and one expected path
-collision. Three new fixtures add 33 files: `java/sql-entities`,
-`python/sql-migration-engine` and `python/sql-uuid`.
+Use trusted templates and a checkout at the shared `smithplates` and
+`smithplates-traits` [pin](crates/rusty-smithy-smithplates/Cargo.toml).
+Follow the [upstream parity guide](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/docs/contributing/rust-parity.md)
+to assemble all 58 projections in `rust/target/fixtures` and compare
+1,083 tracked files against Scala v0.12.1 with the reviewed exceptions.
+The 55 historical fixtures cover 1,050 files and a path collision.
+`java/sql-entities`, `python/sql-migration-engine` and `python/sql-uuid`
+add 33 files.
 
-From this workspace, set `SP` to the absolute checkout path. These checks
-execute generated Python clients. Use trusted templates and `uv`:
+Set `SP` to the absolute checkout path. These checks run generated Python
+clients in a `uv` environment:
 
 ```sh
 SP=/path/to/Smithplates
@@ -77,218 +194,111 @@ check_fixtures
 check_fixtures --template-sources "$SP/rust/generator/templates"
 ```
 
-The [fixture checker](benchmark/smithplates_fixtures.py) verifies both
-dependency pins and runs generators with an empty `PATH`. For both the
-native provider and stdin, expect **32 matching outputs, 25 validation
-failures without output and one path collision**. Successful generation,
-including validated counterparts and probes, requires empty stdout and exactly
-the expected warnings for each host. The checker verifies failure diagnostic
-targets and counts, including the two [HTTP 302 operations](docs/semantics.md#http-response-codes).
-Preassembled replay covers all 58 cases, including rejected IDLs.
+The [checker](benchmark/smithplates_fixtures.py) verifies the pins and runs
+generators with an empty `PATH`. For linked and stdin hosts expect **32
+matches, 25 validation failures without output and one path collision**.
+Preassembled replay covers all 58 projections, even models rejected as
+IDL. Check diagnostic targets and counts, including [302 responses](docs/semantics.md#http-response-codes)
+on `GetAssetContent` and `GetProjectAssetContent`.
+Success requires empty stdout and exactly the expected warnings.
 
-Both hosts check Java JPA with bundled templates on each run. Java does
-not accept `templateSourcesDirectory`. For Python, TypeScript and Rust,
-the second run compares runtime output and diagnostics with the bundled
-results. Each language must also render a disposable page edit for a
-public client and reject it for an authenticated client without writing files.
-`--check-queries` runs [timestamp tests](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/rust/generator/tests/query_timestamps.py)
-for sync and async HTTPX and HTTPX2 clients from both hosts. Mock requests
-check repeated timestamp order, member format precedence, target formats
-and defaults. To skip the transport tests, omit `--check-queries` and use
-Python 3.11+ in place of the virtual environment.
-
-To compare the 25 validated counterparts separately, run
-`scripts/rust-java/smoke.py --variants` in the trusted Smithplates checkout
-with Smithy CLI 1.71.0 and `SMITHPLATES_BIN` set to the same executable.
-Require a successful exit and `25 PASS` before using the printed report
-directory. Failed API checks can leave generated files in the report.
-Pass `--java-variants "$REPORT"` to `check_fixtures`. Each original
-invalid model must still fail validation.
+- Both runs use bundled Java JPA templates. Java rejects `templateSourcesDirectory`.
+  For Python, TypeScript and Rust the second run compares runtime files and
+  diagnostics, renders a temporary page edit for a public client and rejects
+  it without output for an authenticated client.
+- `--check-queries` runs [timestamp probes](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/rust/generator/tests/query_timestamps.py)
+  on sync and async HTTPX and HTTPX2 clients. Mock requests check ordering,
+  member overrides, target formats and defaults. To skip them, drop the flag
+  and use Python 3.11+ instead of the virtual environment.
+- For validated counterparts, run `scripts/rust-java/smoke.py --variants`
+  in Smithplates with Smithy CLI 1.71.0 and `SMITHPLATES_BIN` pointing to
+  the same executable. Require exit 0 and `25 PASS`: failed API checks can
+  leave files behind. Set `REPORT` to the printed directory and run
+  `check_fixtures --java-variants "$REPORT"`. The originals must still fail.
 
 ### Compare a registered generator
 
 On Linux x86-64, prepare a [disposable catalog](crates/rusty-smithy-cli/examples/staged-release-fixture/README.md)
-with `example/tools:v1.0.0`. Add `--registered "$CLI" "$CACHE"` to the
-fixture checker. Use the extracted stock CLI, that catalog cache and
-the staged executable from the same release for `--smithplates`.
-A separate local build can have a different checksum.
+for `example/tools:v1.0.0`. Use its cache as `CACHE`, the extracted stock
+CLI as `CLI` and the **same staged executable** for `--smithplates` in
+the function above. A separate build can have a different hash. Run
+`check_fixtures --registered "$CLI" "$CACHE"`.
 
-The checker creates a fresh project lock with `fetch --offline`. It
-compares the reviewed generator hash and model hashes with the supplied
-executable and checkout. It then approves the `generated` alias for that
-test project and runs `build --locked --offline`. Use only trusted test
-inputs. It checks the registration notices before checking generator warnings.
-This automatic approval is specific to the disposable catalog.
+The [registered check](benchmark/registered.py) creates a project lock
+with `fetch --offline`, compares executable and model hashes, checks `plan`
+for the `generated` alias and passes its digest to `build --locked --offline`.
+It verifies registration notices before generator warnings. Use automatic
+approval only for this trusted disposable fixture.
 
 ### HTTP request payloads
 
-Run the [request](crates/integration-tests/tests/integration/http_method.rs)
-and [response](crates/integration-tests/tests/integration/http_response.rs)
-controls and the projection tests from the workspace root:
+Check [requests](crates/integration-tests/tests/integration/http_method.rs),
+[responses](crates/integration-tests/tests/integration/http_response.rs)
+and transformed models:
 
 ```sh
 cargo test --locked -p integration-tests --test integration http_
 cargo test --locked -p rusty-smithy-build http
 ```
 
-For the [WebSocket comparison](crates/integration-tests/fixtures/http-method/README.md#smithplates-websockets),
-use temporary copies of `smithy/smithy-files.smithy` from
+For the [historical WebSocket comparison](crates/integration-tests/fixtures/http-method/README.md#smithplates-websockets),
+use Smithplates `b57f0857`, not the current provider pin.
+Copy `smithy/smithy-files.smithy` from each of
 `templates/python/tests/http-fastapi-websocket-api` and
-`templates/typescript/tests/http-fetch-websocket-api` in `$SP`.
-Validate each file separately with `$SP/rust/traits/models` as an import.
-The original union targets trigger four errors per file before payload checks.
+`templates/typescript/tests/http-fetch-websocket-api` in Smithplates.
+Validate separately with `rust/traits/models` from that checkout as an import.
 
-In each copy, replace `input: ClientMessage` with
-`input := { @httpPayload message: ClientMessage }` and each
-`output: ServerMessage` with `output := { @httpPayload message: ServerMessage }`.
-Expect [payload diagnostics](docs/semantics.md#http-request-payloads) on
-`ChatStream` and `SendRoomMessage`. Suppress the exact event on those two
-operations and validate again. Both models should pass.
-
-## Local code search
-
-From the workspace root:
-
-```sh
-cargo xtask code-search find "validate a Smithy identifier" --exclude-tests
-cargo xtask code-search semantic-similarity --symbol Extractor::record --module xtask::extract
-cargo xtask code-search duplicates --delta origin/main..HEAD --format json
-cargo xtask code-search semantic-similarity --delta HEAD~1..HEAD --threshold 0.75
-```
-
-`duplicates` compares Rust token structure without a model. It ignores
-formatting and comments, numbers identifiers in first-use order, and preserves
-keywords, delimiters, operators and literal spelling. A score of 1 means
-identical normalized tokens. Near matches use the Dice similarity of token
-triples. Renamed types and calls can look identical even when behavior differs.
-
-`semantic-similarity` compares functions using code embeddings. `find` embeds
-a description or snippet to search the working tree. The two embedding
-commands require [uv](https://docs.astral.sh/uv/) for local CPU inference.
-
-Both comparison modes scan all functions by default. Narrow the query sources:
-
-- `--delta A..B` compares the two commits directly, without checking them out.
-  Only functions added or changed in B are queries. Candidates include unchanged
-  functions in B, so a new copy of an old helper is discoverable. Deleted
-  functions, the working tree and the index are excluded.
-- `--base REV` instead compares the working tree to the merge base of `HEAD`
-  and `REV`. This includes staged, unstaged and nonignored untracked changes.
-- `--symbol NAME` selects one function. Combine with either revision option
-  to query it only if it changed. Use a unique bare name, `Type::method`,
-  a qualified symbol or the printed `path:line:column`.
-
-All three commands accept:
-
-- `--module xtask::extract`: limit both sources and candidates to a module
-  and its descendants. Names follow `crates/<package>/src`, conventional
-  Rust file paths and inline modules. Package hyphens become underscores.
-  These are search labels; custom `#[path]` mappings are not resolved.
-- `--exclude-tests`: skip modules named `tests`, `crates/integration-tests`
-  and functions under `#[test]` or simple `#[cfg(test)]` attributes in the
-  same file (file, inline module, trait, impl or function). No compound `cfg`
-  evaluation. `#[cfg(test)] mod support;` does not exclude `support.rs`.
-- `--threshold`: inclusive minimum score. Structural scores range from 0 to 1
-  (default cutoff 0.8). Cosine scores range from -1 to 1 (default no cutoff).
-- `--limit`: neighbors per query before mirrored pairs are removed (default 5).
-- `--format text|json`: JSON returns `candidate`, `score` and, for pairs,
-  `source`. Locations include file, one-based start line and column including attributes, module
-  and qualified symbol.
-
-The scanner reads UTF-8 Rust
-sources, including methods, nested functions and tests. It skips symlinks,
-reports and skips non-UTF-8 paths, and does not expand macros.
-
-For change detection, each function matches at most one identical function
-at the same file path in the earlier snapshot. The comparison includes attributes,
-comments and whitespace within the function span, inline module, simple
-owner name and test scope. Reordering functions is unchanged; extra copies
-count as changed. All functions in
-new, renamed or untracked files count as changed, as do those whose previous
-file was binary, non-UTF-8 or unparseable.
-
-CI checks new and changed functions, including tests, against every function
-in the tested revision. Existing pairs outside the diff do not block CI.
-PRs compare the base branch tip to the tested merge result. Pushes to `main`
-compare the previous tip to the new one. Tags check the tagged commit
-against its first parent.
-Near matches and embedding scores are advisory. Check contracts before reusing code.
-`duplicates --fail-on-match` prints results and exits with status 3 if any
-meet the selected threshold. Searches without this flag remain advisory.
-
-For an intentional exception, copy one fully qualified symbol from the output
-into [ignore-matches.txt](ignore-matches.txt), for example `xtask::extract::Extractor::record`.
-Use one name per line. `--ignore-matches FILE` excludes a function with
-that exact name from both sides before ranking. If a name matches multiple
-functions, the command reports the ambiguous name and fails. Blank lines,
-repeated names and stale entries have no effect. An unreadable file is an error.
-
-The first embedding search downloads Python dependencies and about 164 MB of pinned,
-checksum-verified [Jina model assets](https://huggingface.co/jinaai/jina-embeddings-v2-base-code/tree/516f4baf13dec4ddddda8631e019b5737c8bc250).
-Source and queries stay local. Each input is capped at 32,768 characters
-then 512 tokens. Model files and vectors are cached by revision and content
-under `$XDG_CACHE_HOME/rusty-smithy` (default `~/.cache/rusty-smithy`).
-Ordinary workspace tests require neither uv nor model downloads.
-Run `cargo test -p xtask -- --ignored` for the real-model retrieval check.
+1. Expect four invalid operation targets per file, before payload checks.
+2. In the copies only, replace `input: ClientMessage` with
+   `input := { @httpPayload message: ClientMessage }` and each
+   `output: ServerMessage` with `output := { @httpPayload message: ServerMessage }`.
+   Expect [payload events](docs/semantics.md#http-request-payloads) on
+   `ChatStream` and `SendRoomMessage`.
+3. Suppress that exact event on those two operations. Both models should pass.
 
 ## Linux CLI dry run
 
-From the workspace root on x86-64 GNU/Linux, build and check the stock CLI:
+Use native `x86_64-unknown-linux-gnu`, Bash, GNU coreutils and tar, gzip,
+binutils, `ldd` and `cmp` in addition to the [workspace tools](#contributing-to-rusty-smithy).
+Use a disposable container with `chroot` permission or a regular user with
+`unshare` and unprivileged user namespaces.
 
 ```sh
 bash scripts/package-linux-cli.sh
 ```
 
-The builder needs the workspace Rust toolchain, Bash, Python 3.11+, GNU
-coreutils and tar, gzip, binutils, `ldd` and `cmp`. Run in a disposable
-container with `chroot` permission or as a regular user with `unshare`
-and unprivileged user namespaces. The script builds with default features
-and `--release --locked`. An optional tag argument must match
-`scripts/release-tag.py`.
+The [packager](scripts/package-linux-cli.sh) checks the host and optional
+tag, builds the default CLI with `--release --locked`, verifies the checksum
+and rejects a damaged copy. It tests the extracted CLI and a `dd` recorder
+under `/installed tools/` and `/plugin tools/` in a temporary root without
+the checkout, Java or Rust. Expect `--version`, imported-shape validation
+and the JSON sent to `run::record` to pass before staging in `target/dist/`.
 
-The script checks the native Rust host, verifies the archive checksum and
-rejects a damaged copy. It installs the extracted CLI and a local `dd`
-recorder under `/installed tools/` and `/plugin tools/` in a temporary
-root with only runtime libraries and local fixtures. It checks `--version`,
-validates an imported shape and checks the JSON sent to `run::record`.
-No checkout, Rust tools or Java are needed there.
-
-The packager checks execute permission, ELF class, machine and loader on
-both binaries. It looks for `record-<target>` by exact name. It rejects a
-missing GNU recorder when only the musl name exists, a renamed copy with
-a substituted musl loader, an invalid machine and a missing execute bit.
-Each error names the requested target and leaves no `build/` directory.
-These checks cover local packaging; `run::` still executes the configured
-command.
+The script checks execute bits, ELF class, machine and loader. For
+`record-<target>` it rejects a musl-only filename, substituted musl loader,
+wrong machine and missing execute bit. Each failure names the requested
+target and leaves no `build/`. These are packaging checks, not restrictions
+on arbitrary `run::` commands.
 
 ### Native CLI and recorder coverage
 
-| Target | Dry-run evidence or reason deferred |
-| --- | --- |
-| `x86_64-unknown-linux-gnu` | Passed locally with Rust 1.100.1 and glibc 2.44 (`GLIBC_2.39` highest): checksum, isolated startup, all four rejections and generation through both paths with spaces. |
-| `aarch64-unknown-linux-gnu` | Deferred: no verified arm64 Linux runner and recorder pair. |
-| `aarch64-apple-darwin` | Deferred: no verified Apple silicon macOS runner and recorder pair. |
-| `x86_64-apple-darwin` | Deferred: no verified Intel macOS runner and recorder pair. |
-| `x86_64-pc-windows-msvc` | Deferred: no verified x64 Windows runner and MSVC fixture pair. |
+Use CI's `rust:1-bookworm` builder for the Debian 12 baseline (glibc 2.36,
+`/lib64/ld-linux-x86-64.so.2`, `libc.so.6`, `libgcc_s.so.1`). Check the
+logged compiler, glibc, highest `GLIBC_*` symbol and `ldd` results. A local
+pass with Rust 1.100.1 and glibc 2.44 required `GLIBC_2.39`; that archive
+does not establish Debian 12 compatibility.
 
-On 2026-12-27 the repository's `actions/runners` query returned `[]`.
-The [CI job](.forgejo/workflows/ci.yml) uses `docker` with `rust:1-bookworm`;
-[the previous dry run](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/pulls/63)
-verified Linux amd64. Require a native run with a matching executable
-before adding a target. Cross-compilation alone cannot verify startup.
+[PR #63](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/pulls/63)
+verified Linux amd64. The repository runner query returned `[]` on
+2026-12-27. `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`,
+`x86_64-apple-darwin` and `x86_64-pc-windows-msvc` remain unverified.
+Require native startup and a matching recorder, not just a cross-build.
 
 ### Install the staged Linux CLI
 
-The CI target is `x86_64-unknown-linux-gnu` on Debian 12 (glibc 2.36),
-with `/lib64/ld-linux-x86-64.so.2`, `libc.so.6` and `libgcc_s.so.1`.
-Use that builder for the supported baseline. Local builds can require a
-newer glibc. The log shows the compiler, builder glibc, highest referenced
-`GLIBC_*` symbol version and `ldd` output.
-
-Copy the `.tar.gz` and `.tar.gz.sha256` from `target/dist/` to an empty
-directory on the target. Use a trusted source for both files. The checksum
-detects corruption; it cannot authenticate the publisher. For version
-`0.1.0`, run there with a free install path:
+Copy the archive and `.sha256` from `target/dist/` to an empty directory.
+Trust both sources: a checksum detects damage, not publisher identity.
+For version `0.1.0`, use a free install path:
 
 ```sh
 set -eu
@@ -299,25 +309,31 @@ install -Dm755 "$name/rusty-smithy" "$HOME/.local/bin/rusty-smithy"
 "$HOME/.local/bin/rusty-smithy" --version
 ```
 
-Add `$HOME/.local/bin` to `PATH` to use `rusty-smithy` by name. Remove
-the extracted directory and both archive files after installation.
-Uninstall with `rm "$HOME/.local/bin/rusty-smithy"`.
+Add `$HOME/.local/bin` to `PATH`. Remove the extracted directory, archive
+and checksum after checking the version. Uninstall this copy with
+`rm "$HOME/.local/bin/rusty-smithy"`.
 
 ### Check installed plugins
 
-Use trusted local builds. The [installed CLI test](benchmark/installed_plugins.py)
-executes the commands in the [consumer walkthrough](docs/github-plugins.md).
-It supplies approvals only for its disposable project. The test creates a
-new private cache; use a `TMPDIR` outside any Git checkout.
-For separate timings of resolution, startup, planning and generation, see
-[registered Smithplates measurements](benchmark/REGISTERED.md).
+After packaging, reproduce the [registered smoke test](benchmark/REGISTERED.md)
+with network access for preparation, writable `/var/tmp` outside Git and
+Python 3.11+ with `jsonschema==4.26.0` available to `python3`:
 
-After the Linux CLI dry run, set `SP` to a trusted Smithplates checkout at
-the [adapter revision](crates/rusty-smithy-smithplates/Cargo.toml). Follow
-`docs/contributing/rust-distribution.md` in that checkout for the Java,
-Rust and isolation requirements, then run
-`uv run --no-project --with jsonschema==4.26.0 scripts/rust-dist/package.py --verify --manifest`.
-From this workspace run:
+```sh
+bash benchmark/smoke-smithplates-registered.sh
+```
+
+It fetches and stages the pinned generator, compares the packaged CLI with
+the build, runs the [consumer walkthrough](docs/github-plugins.md) and checks
+output parity and cold, warm and offline resolution. Inspect `installed.json`
+and `report.json` at the printed paths. There is no timing threshold.
+
+For a separate [installed CLI check](benchmark/installed_plugins.py), set
+`TMPDIR` outside every Git checkout. Use trusted builds: the test approves
+execution in a disposable project. In the [pinned Smithplates checkout](crates/rusty-smithy-smithplates/Cargo.toml),
+follow `docs/contributing/rust-distribution.md` for Java, Rust and isolation
+requirements. Run `uv run --no-project --with jsonschema==4.26.0 scripts/rust-dist/package.py --verify --manifest`
+there. Back at this workspace root with `SP` set to that absolute path:
 
 ```sh
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
@@ -336,34 +352,48 @@ installed_plugins
 installed_plugins --full "$SP" > target/installed-full.json
 ```
 
-The first run checks archive extraction, offline discovery, dependency
-edits, concurrent project lock creation, validation, approval and replay.
-A [fixture](crates/rusty-smithy-cli/examples/staged-release-fixture/README.md)
-provides the release bytes and counts requests during setup. After the CLI
-run, the fixture resolves both releases offline and checks for zero requests.
-The installed CLI runs with an empty `PATH`. The second run also requires Bubblewrap,
-user namespaces and procfs. It starts four fixture processes against one
-empty cache. It then isolates the CLI from the network, mounts
-the cache read-only and tests corruption and conflicts. It verifies typed
-substitutions and invalid fields in Python, TypeScript and Rust templates,
-then compares Petstore output with a separate stdin run.
-Keep `target/installed-full.json` with the tested revisions. It records
-binary hashes, installer and offline resolver counters, and output digests. Test
-withdrawals separately with the [consumer tests](crates/rusty-smithy-cli/tests/github_consumer.rs).
-No tags or releases are created.
+The [fixture](crates/rusty-smithy-cli/examples/staged-release-fixture/README.md)
+supplies release bytes. Expect extraction, offline discovery, dependency
+edits, concurrent lock creation, validation, approval and replay with an
+empty CLI `PATH`. The fixture must resolve both releases offline with zero
+requests. Test withdrawals separately in the [consumer suite](crates/rusty-smithy-cli/tests/github_consumer.rs).
+
+`--full` also needs Bubblewrap, user namespaces and procfs. It starts four
+fixture processes on one empty cache, isolates the CLI from the network,
+mounts the cache read-only and tests corruption and conflicts. It checks
+typed substitutions and invalid fields for Python, TypeScript and Rust,
+then compares Petstore output with stdin generation. Keep the JSON report
+with the revisions, binary hashes, counters and output digests.
+
+## Benchmarks
+
+For comparable work, follow the [generation benchmark guide](benchmark/README.md)
+for OpenJDK, GraalVM JVM, Native Image and Rust, including Smithplates
+clients. Compare equivalent outputs within a workload. Use paired runs,
+not a single smoke sample, for performance claims. [Registered measurements](benchmark/REGISTERED.md)
+separate resolution, startup, planning and generation.
+
+**[#32](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues/32) remains deferred.**
+The CI smoke check does not publish benchmarks.
+Keep the [template](benchmark/benchmark.yml) outside `.forgejo/workflows`.
+See [rollout blockers and results index](benchmark/OPERATIONS.md). Do not
+push a test tag: it also triggers release CI.
 
 ## Forgejo releases
 
-Update `workspace.package.version` in `Cargo.toml` and regenerate `Cargo.lock`
-in a PR. From a clean checkout of the merged `main`, use Python 3.11+ to
-derive and push the release tag:
+Only tag on an explicit release request. Change `workspace.package.version`
+in [Cargo.toml](Cargo.toml) and refresh [Cargo.lock](Cargo.lock) in one
+reviewed PR. The compiler version is independent. From a clean checkout of
+merged `main`, confirm the commit and that the derived tag is unused. Never
+replace an existing tag.
 
 ```sh
 tag=$(python3 scripts/release-tag.py) && git tag "$tag" && git push origin "refs/tags/$tag"
 ```
 
-CI stages and tests the Linux archive on PRs, manual runs, `main` and tag
-pushes. Only a push of `v<workspace.package.version>` can publish a Forgejo
-release with commit notes after all checks pass. CI does not upload the
-archive or checksum. Public distribution awaits the license and notice
-review in [#62](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues/62).
+[CI](.forgejo/workflows/ci.yml) stages and tests on PRs, manual runs,
+`main` and tag pushes. Only a tag push matching the [manifest version](scripts/release-tag.py)
+can [publish a Forgejo release](scripts/forgejo-release.py) with commit
+notes after all checks pass. The publisher rechecks that the remote tag
+still points to the tested commit. CI uploads neither archive nor checksum.
+Public distribution awaits [license and notice review #62](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues/62).

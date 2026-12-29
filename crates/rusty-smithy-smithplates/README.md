@@ -133,8 +133,8 @@ on a machine with CPU 4 available.
 
 Both template comparisons below used the same CPU as the provider comparison.
 Each table shows median wall milliseconds over 48 measured catalog rounds and
-16 rounds per other workload. Each ratio is the median of the runtime time
-divided by the bundled time within each round.
+16 rounds per other workload. Divide runtime by bundled milliseconds within
+each round, then take the median of those ratios.
 
 | Workload | Provider bundled | Provider runtime | Ratio | Stdin bundled | Stdin runtime | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
