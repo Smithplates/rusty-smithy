@@ -915,6 +915,7 @@ dependencies = [
  "rusty-smithy-build-github",
  "rusty-smithy-build-jvm",
  "rusty-smithy-dependency-cache",
+ "rusty-smithy-serialization",
  "serde",
  "serde_json",
  "sha1",

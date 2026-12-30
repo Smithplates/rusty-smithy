@@ -1,4 +1,4 @@
-//! `smithy-run-v1` inventory of a self-contained projected Smithy 2.0 JSON AST.
+//! `smithy-run-v1` inventory of a projected Smithy 2.0 JSON AST.
 //!
 //! ```sh
 //! cargo build --locked -p rusty-smithy-cli --example rusty-smithy-report
@@ -9,22 +9,23 @@
 //! `model-report.json` contains `shapeCounts` by Smithy type and sorted absolute
 //! shape IDs in `services` and `operations`. Members and trait applications
 //! do not count as shapes. The report includes operations outside services.
-//! Validation uses a temporary input file inside `--output` and runs no plugins.
+//! The report decodes the host projection without requiring removed trait definitions.
 //! Use a fresh output directory; an existing report will cause an error.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf, absolute};
+use std::path::{PathBuf, absolute};
 use std::process::ExitCode;
 
 use clap::Parser;
 use rusty_smithy_build::{
-    BuildConfig, SmithyBuild, check_output_directory_path, check_output_name_collisions,
-    parse_json_value,
+    check_output_directory_path, check_output_name_collisions, parse_json_value,
 };
+use rusty_smithy_serialization::from_projected_json_ast;
 use serde::Serialize;
+use serde_json::{Map, Value};
 use tempfile::NamedTempFile;
 
 const REPORT: &str = "model-report.json";
@@ -49,21 +50,43 @@ struct Inventory {
     operations: Vec<String>,
 }
 
-fn inventory(input: &str, output: &Path) -> Result<Inventory, Box<dyn Error>> {
-    // The validator takes paths. Give it only stdin, never a project configuration.
-    let mut source = tempfile::Builder::new()
-        .suffix(".json")
-        .tempfile_in(output)?;
-    source.write_all(input.as_bytes())?;
-    let build = SmithyBuild::new(BuildConfig {
-        sources: vec![source.path().to_owned()],
-        output_directory: Some(output.join("build")),
-        ..BuildConfig::default()
-    });
-    let validated = build.validate();
-    source.close()?;
-    let (model, _) = validated?;
+fn removed_trait_ids(shapes: &Map<String, Value>) -> BTreeSet<String> {
+    // The host has validated the projection but does not send its removed-trait set.
+    shapes
+        .values()
+        .flat_map(|shape| {
+            let kind = shape["type"].as_str();
+            let members = match kind {
+                Some("structure" | "union" | "enum" | "intEnum") => shape["members"].as_object(),
+                _ => None,
+            };
+            let slots: &[&str] = match kind {
+                Some("list") => &["member"],
+                Some("map") => &["key", "value"],
+                _ => &[],
+            };
+            std::iter::once(shape)
+                .chain(members.into_iter().flat_map(Map::values))
+                .chain(slots.iter().filter_map(move |slot| shape.get(*slot)))
+        })
+        .filter_map(|site| site["traits"].as_object())
+        .flat_map(Map::keys)
+        // The prelude is implicit; its definitions were not removed.
+        .filter(|id| !id.starts_with("smithy.api#") && !shapes.contains_key(*id))
+        .cloned()
+        .collect()
+}
 
+fn inventory(input: &str) -> Result<Inventory, String> {
+    let document = parse_json_value(input)?;
+    let Some(shapes) = document["shapes"]
+        .as_object()
+        .filter(|_| document["smithy"] == "2.0")
+    else {
+        return Err("expected a Smithy 2.0 JSON AST with a shapes object".into());
+    };
+    // Inspect the original text: the decoder still checks for duplicate keys.
+    let model = from_projected_json_ast(input, &removed_trait_ids(shapes))?;
     let mut report = Inventory::default();
     for (id, shape) in model.shapes {
         let kind = shape.keyword();
@@ -82,19 +105,13 @@ fn run(options: &Options, stdin: impl Read) -> Result<(), Box<dyn Error>> {
     if parse_json_value(&settings)? != serde_json::json!({}) {
         return Err("settings must be an empty JSON object".into());
     }
-    let input = io::read_to_string(stdin)?;
-    let model = parse_json_value(&input)?;
-    if model["smithy"] != "2.0" || !model["shapes"].is_object() {
-        return Err("expected a Smithy 2.0 JSON AST with a shapes object".into());
-    }
-    drop(model);
+    let report = inventory(&io::read_to_string(stdin)?)?;
 
     let output = check_output_directory_path(&absolute(&options.output)?)?;
     check_output_name_collisions(&output, |key| (key == REPORT).then_some(REPORT))?;
     if !output.try_exists()? {
         fs::create_dir(&output)?;
     }
-    let report = inventory(&input, &output)?;
     let mut file = NamedTempFile::new_in(&output)?;
     serde_json::to_writer_pretty(&mut file, &report)?;
     file.write_all(b"\n")?;
@@ -112,6 +129,8 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use serde_json::json;
     use test_case::test_case;
@@ -164,13 +183,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn inventories_projection_after_remove_trait_definitions() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = options(dir.path(), "{}");
+        let input = br#"{"smithy":"2.0","shapes":{
+            "example#Text":{"type":"string","traits":{"example#note":"kept"}},
+            "example#Record":{"type":"structure","members":{
+                "text":{"target":"example#Text","traits":{"example#memberNote":"kept"}}
+            }},
+            "example#Record$text":{"type":"apply","traits":{"example#applyNote":"kept"}},
+            "example#Texts":{"type":"list","member":{
+                "target":"example#Text","traits":{"example#listNote":"kept"}
+            }},
+            "example#Lookup":{"type":"map",
+                "key":{"target":"example#Text","traits":{"example#keyNote":"kept"}},
+                "value":{"target":"example#Text","traits":{"example#valueNote":"kept"}}
+            }
+        }}"#;
+        run(&args, &input[..]).unwrap();
+        let report = fs::read_to_string(args.output.join(REPORT)).unwrap();
+        assert_eq!(
+            parse_json_value(&report).unwrap(),
+            json!({
+                "shapeCounts": {"list": 1, "map": 1, "string": 1, "structure": 1},
+                "services": [],
+                "operations": []
+            })
+        );
+    }
+
     #[test_case("{", "EOF"; "malformed JSON")]
     #[test_case(r#"{"smithy":"2.1","shapes":{}}"#, "Smithy 2.0"; "wrong version")]
     #[test_case(r#"{"smithy":"2.0"}"#, "shapes object"; "missing shapes")]
     #[test_case(r#"{"smithy":"2.0","shapes":[]}"#, "shapes object"; "shapes array")]
     #[test_case(r#"{"smithy":"2.0","shapes":{"X":{"type":"string"}}}"#, "expected absolute shape ID"; "relative ID")]
     #[test_case(r#"{"smithy":"2.0","shapes":{"a#X":{"type":"bogus"}}}"#, "unsupported shape type"; "unknown type")]
+    #[test_case(r#"{"smithy":"2.0","shapes":{"a#X":{"type":true}}}"#, "expected a string"; "non-string type")]
     #[test_case(r#"{"smithy":"2.0","shapes":{"a#X":{"type":"string"},"a#X":{"type":"string"}}}"#, "duplicate key"; "duplicate shape")]
+    #[test_case(r#"{"smithy":"2.0","shapes":{"a#X":{"type":"string","traits":[]}}}"#, "JSON object"; "malformed traits")]
+    #[test_case(r#"{"smithy":"2.0","shapes":{"a#X":{"type":"string","traits":{"invalid":"note"}}}}"#, "invalid trait ID"; "malformed trait ID")]
+    #[test_case(r#"{"smithy":"2.0","shapes":{"a#X":{"type":"string","traits":{"smithy.api#String":{}}}}}"#, "invalid trait ID"; "implicit prelude non-trait")]
+    #[test_case(r#"{"smithy":"2.0","shapes":{"a#NotATrait":{"type":"string"},"a#X":{"type":"string","traits":{"a#NotATrait":"note"}}}}"#, "invalid trait ID"; "present non-trait")]
+    #[test_case(r#"{"smithy":"2.0","shapes":{"a#X":{"type":"string","traits":{"a#note":{"text":"one","text":"two"}}}}}"#, "duplicate key"; "duplicate trait node field")]
+    #[test_case(r#"{"smithy":"2.0","shapes":{"a#X":{"type":"list"}}}"#, "missing member a#X$member"; "list without member")]
+    #[test_case(r#"{"smithy":"2.0","shapes":{"a#X":{"type":"operation","input":{"target":null}}}}"#, "expected a string"; "malformed input target")]
     #[test_case(r#"{"smithy":"2.0","shapes":{"a#X":{"type":"operation","input":{"target":"a#Missing"}}}}"#, "a#Missing"; "unresolved input")]
     fn rejects_invalid_models_without_leaving_files(input: &str, reason: &str) {
         let dir = tempfile::tempdir().unwrap();
