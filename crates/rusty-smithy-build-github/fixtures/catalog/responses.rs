@@ -76,8 +76,8 @@ impl CatalogResponses {
         self.json.extend([
             (root.clone(), json!({"full_name":repo,"id":id})),
             (
-                format!("{root}/git/ref/heads/db"),
-                json!({"ref":"refs/heads/db","object":{"type":"commit","sha":commit}}),
+                format!("{root}/git/ref/heads/main"),
+                json!({"ref":"refs/heads/main","object":{"type":"commit","sha":commit}}),
             ),
             (
                 format!("{root}/git/commits/{commit}"),

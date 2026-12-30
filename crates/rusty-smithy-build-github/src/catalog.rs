@@ -80,8 +80,8 @@ fn configured<T>(
 ) -> Result<Vec<T>, String> {
     let default = [GitHubRegistry {
         id: "default".into(),
-        repository: "Jacoby6000/rusty-smithy-plugin-registry".into(),
-        git_ref: "db".into(),
+        repository: "Smithplates/rusty-smithy-plugin-registry".into(),
+        git_ref: GitHubRegistry::DEFAULT_REF.into(),
     }];
     let registries = config.repositories.as_deref().unwrap_or(&default);
     let mut ids = BTreeSet::new();

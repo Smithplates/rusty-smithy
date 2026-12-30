@@ -21,7 +21,7 @@ class RegisteredTests(unittest.TestCase):
         self.source = {
             "id": "fixture",
             "repository": "example/catalog",
-            "gitRef": "db",
+            "gitRef": "main",
             "commit": "c" * 40,
         }
         self.target = {"asset": "generator", "sha256": self.fixture.executable}

@@ -590,7 +590,7 @@ else:
                     id: "fixture".into(),
                     repository: "example/catalog".into(),
                     repository_id: 100,
-                    git_ref: "db".into(),
+                    git_ref: "main".into(),
                     commit: "a".repeat(40),
                 },
                 record: Digest([1; 32]),

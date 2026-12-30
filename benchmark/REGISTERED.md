@@ -103,7 +103,7 @@ Keep the whole JSON with the build record. This is not input to `report.py`.
 
 The [staged release fixture](../crates/rusty-smithy-cli/examples/staged-release-fixture)
 serves Smithplates as `example/tools:v1.0.0` and an independent executable
-as `other/checks:v1.0.0` through `example/catalog@db`. These are synthetic
+as `other/checks:v1.0.0` through `example/catalog@main`. These are synthetic
 coordinates, not the generator version. Each round starts with a new
 application cache, not a flushed OS page cache.
 

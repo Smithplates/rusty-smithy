@@ -19,7 +19,7 @@ list. This example shows the schema, not live packages or a registry:
   "maven": {"dependencies": ["example:model:1.0"]},
   "github": {
     "dependencies": ["owner/repo:v1.2.3", "team/generator:rust-v0.1.0"],
-    "repositories": [{"id": "team", "repository": "team/catalog", "ref": "db"}]
+    "repositories": [{"id": "team", "repository": "team/catalog", "ref": "main"}]
   }
 }
 ```

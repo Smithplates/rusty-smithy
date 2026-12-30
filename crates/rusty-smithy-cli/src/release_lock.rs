@@ -760,7 +760,7 @@ mod tests {
             id: "default".into(),
             repository: "Owner/Catalog".into(),
             repository_id: 42,
-            git_ref: "db".into(),
+            git_ref: "main".into(),
             commit: "1".repeat(40),
         };
         let registry_config = GitHubConfig {
@@ -809,7 +809,7 @@ mod tests {
             id: "default".into(),
             repository: "Owner/Catalog".into(),
             repository_id: 42,
-            git_ref: "db".into(),
+            git_ref: "main".into(),
             commit: "1".repeat(40),
         };
         let latest = Source {

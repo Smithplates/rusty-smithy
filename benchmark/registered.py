@@ -8,7 +8,7 @@ from pathlib import Path
 from native_image import checksum
 
 HOST = "x86_64-unknown-linux-gnu"
-REGISTRY = {"id": "fixture", "repository": "example/catalog", "ref": "db"}
+REGISTRY = {"id": "fixture", "repository": "example/catalog", "ref": "main"}
 COORDINATE = "example/tools:v1.0.0"
 
 

@@ -3,7 +3,7 @@
   "sources": ["model.smithy"],
   "outputDirectory": "out",
   "github": {
-    "repositories": [{"id": "fixture", "repository": "example/catalog", "ref": "db"}],
+    "repositories": [{"id": "fixture", "repository": "example/catalog", "ref": "main"}],
     "dependencies": [
       "Smithplates/Smithplates:v0.1.0",
       "Smithplates/smithplates-cli:v0.1.0",

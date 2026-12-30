@@ -147,11 +147,11 @@ def walkthrough_reviews(generator):
     version = manifest["version"]
     commit = "a" * 40
     discovery = [
-        f"Registry fixture: example/catalog (ID 42, ref db, commit {commit})",
+        f"Registry fixture: example/catalog (ID 42, ref main, commit {commit})",
         f"  Authors: {', '.join(manifest['authors'])}",
         f"  Languages: {', '.join(manifest['languages'])}",
     ]
-    source = f"example/catalog@db ({commit})"
+    source = f"example/catalog@main ({commit})"
     info = [
         *discovery,
         "Repository: https://github.com/example/tools (ID 100)",

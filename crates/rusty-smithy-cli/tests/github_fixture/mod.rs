@@ -14,8 +14,8 @@ mod catalog;
 
 pub(super) use catalog::{COMMIT, COORDINATE, TRUST, blob};
 use catalog::{
-    LIBRARY, LIBRARY_COORDINATE, LIBRARY_MODEL, NEXT_COMMIT, PUBLISHER, REGISTRY, TAG, asset,
-    catalog_responses, package, registry_config, search_row,
+    LIBRARY, LIBRARY_COORDINATE, LIBRARY_MODEL, NEXT_COMMIT, PUBLISHER, REGISTRY, REGISTRY_REF,
+    TAG, asset, catalog_responses, package, registry_config, search_row,
 };
 pub(super) const HOST: &str = "x86_64-unknown-linux-gnu";
 pub(super) const PROJECT_MODEL: &str = r#"$version: "2.0"
@@ -32,7 +32,7 @@ structure Visible {
 string Hidden
 "#;
 
-pub(super) const SECOND_TRUST: &str = "second=other/catalog@db";
+pub(super) const SECOND_TRUST: &str = "second=other/catalog@main";
 pub(super) const CONFIG: &str = "smithy-build.json";
 pub(super) const LOCK: &str = "rusty-smithy.lock";
 pub(super) const RELEASE_MODEL: &[u8] = b"$version: \"2.0\"\nnamespace release\nstring Payload\n";
@@ -168,7 +168,7 @@ impl Project {
             "outputDirectory":"out",
             "github":{
                 "dependencies":[COORDINATE],
-                "repositories":[{"id":"fixture","repository":REGISTRY,"ref":"db"}]
+                "repositories":[{"id":"fixture","repository":REGISTRY,"ref":REGISTRY_REF}]
             },
             "projections":{"public":{
                 "transforms":[{"name":"excludeShapesByTag","args":{"tags":["internal"]}}],
@@ -304,7 +304,10 @@ impl Project {
         );
         let summary = std::str::from_utf8(&output.stderr).unwrap();
         assert!(summary.contains(COORDINATE), "{summary}");
-        assert!(summary.contains(&format!("{REGISTRY}@db")), "{summary}");
+        assert!(
+            summary.contains(&format!("{REGISTRY}@{REGISTRY_REF}")),
+            "{summary}"
+        );
         assert!(
             summary.contains(&blob(executable).sha256.to_string()),
             "{summary}"

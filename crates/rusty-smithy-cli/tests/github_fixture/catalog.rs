@@ -18,14 +18,14 @@ use responses::{CatalogFiles, CatalogResponses};
 
 pub(super) const REGISTRY: &str = "example/catalog";
 pub(super) const REGISTRY_ID: &str = "fixture";
-pub(super) const REGISTRY_REF: &str = "db";
+pub(super) const REGISTRY_REF: &str = "main";
 pub(super) const PUBLISHER: &str = "example/tools";
 pub(super) const LIBRARY: &str = "other/checks";
 pub(super) const LIBRARY_COORDINATE: &str = "other/checks:v1.0.0";
 pub(super) const TAG: &str = "v1.0.0";
 pub(super) const PUBLISHED: &str = "2026-01-02T00:00:00Z";
 pub(super) const LIBRARY_MODEL: &[u8] = b"$version: \"2.0\"\nnamespace library\nstring Shared\n";
-pub(crate) const TRUST: &str = "fixture=example/catalog@db";
+pub(crate) const TRUST: &str = "fixture=example/catalog@main";
 pub(crate) const COORDINATE: &str = "example/tools:v1.0.0";
 pub(crate) const COMMIT: &str = responses::FIRST;
 pub(super) const NEXT_COMMIT: &str = responses::SECOND;

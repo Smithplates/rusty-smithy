@@ -16,7 +16,7 @@ From this example directory:
 PROJECT=$(mktemp -d)
 cp model.smithy smithy-build.json "$PROJECT"
 cd "$PROJECT"
-REGISTRY=fixture=example/catalog@db
+REGISTRY=fixture=example/catalog@main
 "$CLI" --cache-dir "$CACHE" plugin -c smithy-build.json --offline search smithplates
 "$CLI" --cache-dir "$CACHE" fetch --offline --trust-registry "$REGISTRY"
 "$CLI" --cache-dir "$CACHE" validate --trust-registry "$REGISTRY"
@@ -57,7 +57,9 @@ Building the generated applications is separate. See the
 3. Select the service and operations to expose. This example opts into an
    HTTP GET and a SQLite primary-key lookup. The application supplies the
    client, base URL and database connection. `@command` binds a separate
-   operation to a nested verb. `@arg` specifies positions, flags or encodings.
+   operation to a nested verb. In `records put sample -d '{"count":2}' -n`,
+   `@arg` binds the positional name, `@option` reads a JSON value for `-d`
+   and `@flag` sets `dryRun` for `-n`.
 4. Fetch changed pins, review the lock and make a fresh plan before building.
    Use a clean output directory when removing targets. Restore the previous
    configuration and lock to roll back.
@@ -84,9 +86,10 @@ Use the [tested dispatcher revision](https://github.com/Smithplates/Smithplates/
 or a compatible build. The synthetic version does not identify its source.
 Set `MODELS` to a flat directory containing the five `smithplates.codegen.*.smithy`
 models from Smithplates, `smithplates.cli.smithy` and `smithplates.capnp.smithy`
-from their core packages. Set `CATALOG` to a checkout of the
-[registry with rehearsal support](https://github.com/Jacoby6000/rusty-smithy-plugin-registry/blob/main/docs/staged.md).
-Use absolute paths.
+from their core packages. Use matching CLI models and providers with `@arg`,
+`@option` and `@flag` support. Set `CATALOG` to a registry checkout that pins
+`rusty-smithy-registry-impl`. Use absolute paths. See the
+[registry staging guide](https://github.com/Smithplates/rusty-smithy-plugin-registry/blob/main/docs/staged.md).
 
 ```sh
 cargo build --locked --release -p rusty-smithy-cli --bin rusty-smithy \
@@ -98,7 +101,7 @@ WORK=$(mktemp -d)
 CACHE="$WORK/cache"
 ROOT="$WORK/catalog"
 python3 examples/registered-providers/stage.py "$ROOT" --bin-dir "$BIN" --models "$MODELS"
-(cd "$CATALOG" && uv run --locked python rehearse.py "$ROOT")
+(cd "$CATALOG" && uv run --locked python -I -m registry_tools.rehearse "$ROOT")
 "$TOOLS/registered-set-fixture" --cache-dir "$CACHE" --root "$ROOT"
 ```
 

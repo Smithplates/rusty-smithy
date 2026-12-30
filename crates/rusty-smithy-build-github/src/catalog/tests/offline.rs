@@ -19,7 +19,7 @@ struct AtRef<'a, F> {
 impl<F: Fn()> Transport for AtRef<'_, F> {
     fn get(&self, url: &str, accept: &str) -> Result<Response, String> {
         // Refresh has already read the previous pointer when it resolves the ref.
-        if url.ends_with("/git/ref/heads/db") {
+        if url.ends_with("/git/ref/heads/main") {
             (self.action)();
         }
         self.git.get(url, accept)
@@ -157,10 +157,10 @@ fn ref_movement_retains_only_authenticated_history() {
     assert_eq!(replay.raw, tools.as_bytes());
 }
 
-#[test_case("default",DEFAULT,"DB",false; "ref case")]
-#[test_case("Default",DEFAULT,"db",false; "id case")]
-#[test_case("default","other/catalog","db",false; "repository change")]
-#[test_case("default",&DEFAULT.to_ascii_lowercase(),"db",true; "repository case")]
+#[test_case("default",DEFAULT,"MAIN",false; "ref case")]
+#[test_case("Default",DEFAULT,"main",false; "id case")]
+#[test_case("default","other/catalog","main",false; "repository change")]
+#[test_case("default",&DEFAULT.to_ascii_lowercase(),"main",true; "repository case")]
 fn cache_scope(id: &str, repo: &str, git_ref: &str, accepted: bool) {
     let (_temp, cache) = cache();
     let source = cache

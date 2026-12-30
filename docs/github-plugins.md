@@ -1,7 +1,7 @@
 # Simulate a GitHub plugin install with a local catalog
 
 Practice discovery, dependency edits and execution approval without
-contacting GitHub. The catalog `fixture=example/catalog@db` and release
+contacting GitHub. The catalog `fixture=example/catalog@main` and release
 `example/tools:v1.0.0` are synthetic. The **generator is real**: you'll run
 a staged Smithplates executable to produce a Python client that exposes
 `ReadItem` but not `ReadSecret`.
@@ -40,7 +40,7 @@ staged-release-fixture --cache-dir "$XDG_CACHE_HOME/rusty-smithy" online --dist 
 ```
 
 The helper's `online` mode serves local files without network requests.
-Check its JSON report for `fixture=example/catalog@db`. Stay in this shell
+Check its JSON report for `fixture=example/catalog@main`. Stay in this shell
 so discovery, edits and builds use the same cache.
 
 ## Choose a provider
@@ -57,7 +57,7 @@ its output directory.
   "sources": ["model.smithy"],
   "outputDirectory": "output",
   "github": {
-    "repositories": [{"id": "fixture", "repository": "example/catalog", "ref": "db"}]
+    "repositories": [{"id": "fixture", "repository": "example/catalog", "ref": "main"}]
   },
   "projections": {
     "public": {
@@ -98,7 +98,7 @@ Check the registry ID, repository and ref against the fixture report, not
 just the project's configuration. Authorize that registry for a preview:
 
 ```console
-$ rusty-smithy plugin -c smithy-build.json --offline add example/tools:v1.0.0 --trust-registry fixture=example/catalog@db
+$ rusty-smithy plugin -c smithy-build.json --offline add example/tools:v1.0.0 --trust-registry fixture=example/catalog@main
 ```
 
 The preview leaves the project untouched. On stderr, check the destination
@@ -108,7 +108,7 @@ assign the 64 hexadecimal characters on stdout to the shell variable
 `APPROVED_EDIT`. Repeat with that approval:
 
 ```console
-$ rusty-smithy plugin -c smithy-build.json --offline add example/tools:v1.0.0 --trust-registry fixture=example/catalog@db --approve-edit "$APPROVED_EDIT"
+$ rusty-smithy plugin -c smithy-build.json --offline add example/tools:v1.0.0 --trust-registry fixture=example/catalog@main --approve-edit "$APPROVED_EDIT"
 ```
 
 Check for `example/tools:v1.0.0` in both `github.dependencies` and the
@@ -123,15 +123,15 @@ Verify the locked files, validate Catalog with the five imported models,
 then request an execution digest. None of these commands runs the provider.
 
 ```console
-$ rusty-smithy fetch --offline --locked --trust-registry fixture=example/catalog@db
+$ rusty-smithy fetch --offline --locked --trust-registry fixture=example/catalog@main
 ```
 
 ```console
-$ rusty-smithy validate --trust-registry fixture=example/catalog@db
+$ rusty-smithy validate --trust-registry fixture=example/catalog@main
 ```
 
 ```console
-$ rusty-smithy plan --trust-registry fixture=example/catalog@db --projection public
+$ rusty-smithy plan --trust-registry fixture=example/catalog@main --projection public
 ```
 
 **The next command runs code with your privileges.** `--offline` restricts
@@ -143,7 +143,7 @@ stdout. Never pipe `plan` into `build`; in CI supply approval from protected
 configuration outside the checkout.
 
 ```console
-$ rusty-smithy build --locked --offline --trust-registry fixture=example/catalog@db --projection public --approve-plan "$APPROVED_PLAN"
+$ rusty-smithy build --locked --offline --trust-registry fixture=example/catalog@main --projection public --approve-plan "$APPROVED_PLAN"
 ```
 
 In `output/public/python/src/example/catalog/client/items_client.py`,
@@ -184,14 +184,14 @@ the projection's `smithplates::python` entry, leaving `"plugins": {}`.
 Preview by repository name, without a tag:
 
 ```console
-$ rusty-smithy plugin -c smithy-build.json --offline remove example/tools --trust-registry fixture=example/catalog@db
+$ rusty-smithy plugin -c smithy-build.json --offline remove example/tools --trust-registry fixture=example/catalog@main
 ```
 
 Check that the preview removes only `example/tools:v1.0.0`. Replace
 `APPROVED_EDIT` with this preview's digest, not the addition's digest:
 
 ```console
-$ rusty-smithy plugin -c smithy-build.json --offline remove example/tools --trust-registry fixture=example/catalog@db --approve-edit "$APPROVED_EDIT"
+$ rusty-smithy plugin -c smithy-build.json --offline remove example/tools --trust-registry fixture=example/catalog@main --approve-edit "$APPROVED_EDIT"
 ```
 
 Confirm the coordinate is absent from the configuration and the lock's
