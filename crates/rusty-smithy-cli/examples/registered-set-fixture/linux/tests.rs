@@ -6,18 +6,37 @@ use test_case::test_case;
 use super::*;
 use crate::catalog::{LIBRARY_MODEL, asset, blob, search_row};
 
+const GENERATOR: &[u8] = b"non-runnable test generator";
 const PROVIDER: &[u8] = b"non-runnable test provider";
 const OTHER_TARGET: &[u8] = &[b'x'; 16 * 1024 + 1];
+const SMITHPLATES: &str = "plugin_db/packages/smithplates/smithplates.json";
 const TOOLS: &str = "plugin_db/packages/smithplates/tools.json";
 
 fn stage(parent: &Path) -> Options {
+    stage_with_tags(parent, DEFAULT_TAG, DEFAULT_TAG)
+}
+
+fn stage_with_tags(parent: &Path, generator_tag: &str, prerequisite_tag: &str) -> Options {
     let root = parent.join("rehearsal");
     let db = root.join("plugin_db");
     fs::create_dir_all(db.join("packages/smithplates")).unwrap();
     let mut rows = Vec::new();
-    for (repo, id, name, bytes) in [
-        ("Smithplates/Core", 301, "Traits.smithy", LIBRARY_MODEL),
-        ("Smithplates/Tools", 517, "generate", PROVIDER),
+    for (repo, id, tag, name, bytes) in [
+        (
+            "Smithplates/Core",
+            301,
+            DEFAULT_TAG,
+            "Traits.smithy",
+            LIBRARY_MODEL,
+        ),
+        (
+            "Smithplates/Smithplates",
+            409,
+            generator_tag,
+            "smithplates",
+            GENERATOR,
+        ),
+        ("Smithplates/Tools", 517, DEFAULT_TAG, "generate", PROVIDER),
     ] {
         let dir = root.join("releases").join(repo);
         fs::create_dir_all(&dir).unwrap();
@@ -32,26 +51,30 @@ fn stage(parent: &Path) -> Options {
         if name.ends_with(".smithy") {
             manifest["models"] = json!([declaration]);
         } else {
-            let other = asset(repo, "generate-mac", id + 9000, OTHER_TARGET);
-            fs::write(dir.join(&other.asset), OTHER_TARGET).unwrap();
-            manifest["dependencies"] = json!([{"repository": "Smithplates/Core", "tag": TAG}]);
+            let mut targets = json!({(crate::HOST): declaration});
+            if name == "generate" {
+                let other = asset(repo, "generate-mac", id + 9000, OTHER_TARGET);
+                fs::write(dir.join(&other.asset), OTHER_TARGET).unwrap();
+                manifest["dependencies"] = json!([
+                    {"repository": "Smithplates/Core", "tag": DEFAULT_TAG},
+                    {"repository": "Smithplates/Smithplates", "tag": prerequisite_tag}
+                ]);
+                targets["aarch64-apple-darwin"] =
+                    json!({"asset": other.asset, "sha256": other.sha256});
+                assets.push(other);
+            }
             manifest["plugins"] = json!([{
-                "name": "generate", "protocol": "smithy-run-v1", "args": [],
-                "targets": {
-                    (crate::HOST): declaration,
-                    "aarch64-apple-darwin": {"asset": other.asset, "sha256": other.sha256}
-                }
+                "name": name, "protocol": "smithy-run-v1", "args": [], "targets": targets
             }]);
-            assets.push(other);
         }
         let raw = serde_json::to_vec_pretty(&manifest).unwrap();
         fs::write(dir.join(METADATA), &raw).unwrap();
         let mut row = search_row(repo, id, &serde_json::from_slice(&raw).unwrap());
-        row.tag = TAG.into();
+        row.tag = tag.into();
         row.published_at = "2026-05-03T12:00:00Z".into();
         let package = json!({
             "schemaVersion": 1, "repository": repo, "repositoryId": id, "releases": [{
-                "tag": TAG, "status": "active", "releaseId": id + 1200, "publishedAt": row.published_at,
+                "tag": tag, "status": "active", "releaseId": id + 1200, "publishedAt": row.published_at,
                 "metadata": asset(repo, METADATA, id + 7000, &raw), "manifest": manifest, "assets": assets
             }]
         });
@@ -59,7 +82,11 @@ fn stage(parent: &Path) -> Options {
         fs::write(path, serde_json::to_vec_pretty(&package).unwrap()).unwrap();
         rows.push(row);
     }
-    fs::write(db.join(LIST), "smithplates/core\nsmithplates/tools\n").unwrap();
+    fs::write(
+        db.join(LIST),
+        "smithplates/core\nsmithplates/smithplates\nsmithplates/tools\n",
+    )
+    .unwrap();
     fs::write(
         db.join(SEARCH),
         json!({"schemaVersion": 1, "releases": rows}).to_string(),
@@ -71,16 +98,21 @@ fn stage(parent: &Path) -> Options {
     }
 }
 
-#[test]
-fn reported_config_replays_exact_reviews_and_host_files_without_the_rehearsal() {
+#[test_case("v0.1.0"; "legacy synthetic releases")]
+#[test_case("rust-v0.1.0"; "rust distribution with exact prerequisite")]
+fn reported_config_replays_exact_reviews_and_host_files_without_the_rehearsal(tag: &str) {
     let temp = tempfile::tempdir().unwrap();
-    let options = stage(temp.path());
+    let options = stage_with_tags(temp.path(), tag, tag);
     let report = options.prepare().unwrap();
     assert_eq!(report["trust_registry"], "fixture=example/catalog@main");
     assert!(report.get("advisories").is_none());
     assert_eq!(
         report["github"]["dependencies"],
-        json!(["Smithplates/Core:v0.1.0", "Smithplates/Tools:v0.1.0"])
+        json!([
+            "Smithplates/Core:v0.1.0",
+            format!("Smithplates/Smithplates:{tag}"),
+            "Smithplates/Tools:v0.1.0"
+        ])
     );
     assert!(!options.root.join("rusty-smithy.lock").exists());
     assert!(!options.cache_dir.join("github/unregistered").exists());
@@ -101,14 +133,27 @@ fn reported_config_replays_exact_reviews_and_host_files_without_the_rehearsal() 
             &[],
         )
         .unwrap();
+    let generator = &lock.packages[&format!("smithplates/smithplates:{tag}")];
+    assert_eq!(generator.pin.tag, tag);
     let tools = &lock.packages["smithplates/tools:v0.1.0"];
+    let prerequisite = &tools.pin.manifest.dependencies.as_ref().unwrap()[1];
+    assert_eq!(prerequisite.repository, generator.pin.repository);
+    assert_eq!(prerequisite.tag, generator.pin.tag);
     let review = tools.review.as_ref().unwrap();
     assert_eq!(review.record, blob(&package).sha256);
     assert_eq!(review.source.repository, "example/catalog");
     assert_eq!(review.source.git_ref, "main");
     assert_eq!(
         &tools.pin,
-        parse_package(&package).unwrap().release(TAG).unwrap().pin()
+        parse_package(&package)
+            .unwrap()
+            .release(DEFAULT_TAG)
+            .unwrap()
+            .pin()
+    );
+    assert_eq!(
+        store.cache.read_verified(blob(GENERATOR), 1024).unwrap(),
+        GENERATOR
     );
     assert_eq!(
         store.cache.read_verified(blob(PROVIDER), 1024).unwrap(),
@@ -172,12 +217,12 @@ fn rejects_symlinks_below_the_rehearsal_root(relative: &str) {
     assert!(!options.cache_dir.exists());
 }
 
-#[test_case("active"; "optional advisory")]
-#[test_case("deprecated"; "deprecation")]
-fn reports_registry_advisories_with_the_exact_release(status: &str) {
+#[test_case("active", "v0.1.0"; "optional advisory")]
+#[test_case("deprecated", "rust-v0.1.0"; "rust distribution deprecation")]
+fn reports_registry_advisories_with_the_exact_release(status: &str, tag: &str) {
     let temp = tempfile::tempdir().unwrap();
-    let options = stage(temp.path());
-    let path = options.root.join(TOOLS);
+    let options = stage_with_tags(temp.path(), tag, tag);
+    let path = options.root.join(SMITHPLATES);
     let mut package: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     package["releases"][0]["status"] = json!(status);
     package["releases"][0]["advisory"] = json!("Use the successor package.");
@@ -189,7 +234,7 @@ fn reports_registry_advisories_with_the_exact_release(status: &str) {
     assert_eq!(
         options.prepare().unwrap()["advisories"],
         json!([{
-            "repository": "Smithplates/Tools", "tag": "v0.1.0",
+            "repository": "Smithplates/Smithplates", "tag": tag,
             "status": status, "advisory": "Use the successor package."
         }])
     );
@@ -224,7 +269,11 @@ fn a_staged_but_unlisted_prerequisite_is_never_added() {
     let temp = tempfile::tempdir().unwrap();
     let options = stage(temp.path());
     let db = options.root.join("plugin_db");
-    fs::write(db.join(LIST), "smithplates/tools\n").unwrap();
+    fs::write(
+        db.join(LIST),
+        "smithplates/smithplates\nsmithplates/tools\n",
+    )
+    .unwrap();
     let mut index: Value = serde_json::from_slice(&fs::read(db.join(SEARCH)).unwrap()).unwrap();
     drop(index["releases"].as_array_mut().unwrap().remove(0));
     fs::write(db.join(SEARCH), index.to_string()).unwrap();
@@ -235,15 +284,32 @@ fn a_staged_but_unlisted_prerequisite_is_never_added() {
     );
 }
 
-#[test_case("tag", json!("v0.2.0"), "expected tag v0.1.0"; "other tag")]
-#[test_case("metadata", json!({"commit":"a".repeat(40),"size":12,"sha256":"b".repeat(64)}),
-    "expected uploaded rusty-smithy.json"; "tagged metadata")]
-fn rejects_other_release_layouts(field: &str, value: Value, reason: &str) {
+#[test_case("rust-v0.1.0", "v0.1.0"; "missing rust prefix")]
+#[test_case("v0.1.0", "rust-v0.1.0"; "unexpected rust prefix")]
+fn rejects_wrong_generator_prerequisite(generator_tag: &str, prerequisite_tag: &str) {
     let temp = tempfile::tempdir().unwrap();
-    let options = stage(temp.path());
-    let path = options.root.join(TOOLS);
+    let options = stage_with_tags(temp.path(), generator_tag, prerequisite_tag);
+    assert_eq!(
+        options.prepare().unwrap_err(),
+        format!(
+            "smithplates/tools:v0.1.0: undeclared prerequisite Smithplates/Smithplates:{prerequisite_tag}"
+        )
+    );
+}
+
+#[test_case(TOOLS, "/tag", json!("v0.2.0"), "expected tag v0.1.0"; "other tag")]
+#[test_case(TOOLS, "/tag", json!("rust-v0.1.0"), "expected tag v0.1.0"; "rust tag on another repository")]
+#[test_case(SMITHPLATES, "/tag", json!("rust-v0.2.0"), "expected tag v0.1.0 or rust-v0.1.0"; "other rust tag")]
+#[test_case(SMITHPLATES, "/manifest/version", json!("0.2.0"), "expected version 0.1.0"; "wrong rust version")]
+#[test_case(TOOLS, "/manifest/version", json!("0.2.0"), "expected version 0.1.0"; "wrong provider version")]
+#[test_case(TOOLS, "/metadata", json!({"commit":"a".repeat(40),"size":12,"sha256":"b".repeat(64)}),
+    "expected uploaded rusty-smithy.json"; "tagged metadata")]
+fn rejects_other_release_layouts(record: &str, field: &str, value: Value, reason: &str) {
+    let temp = tempfile::tempdir().unwrap();
+    let options = stage_with_tags(temp.path(), "rust-v0.1.0", "rust-v0.1.0");
+    let path = options.root.join(record);
     let mut package: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    package["releases"][0][field] = value;
+    *package["releases"][0].pointer_mut(field).unwrap() = value;
     fs::write(path, package.to_string()).unwrap();
     let error = options.prepare().unwrap_err();
     assert!(error.contains(reason), "{error}");

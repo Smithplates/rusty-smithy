@@ -19,7 +19,7 @@ use super::release_lock::{ReleaseLock, ReleaseStore, ResolutionMode, asset_blob}
 
 const LIST: &str = "plugin_list_index.txt";
 const SEARCH: &str = "search-index.json";
-const TAG: &str = "v0.1.0";
+const DEFAULT_TAG: &str = "v0.1.0";
 
 #[derive(Parser)]
 #[command(about = "Warm a private Linux CLI cache from a local Smithplates registry rehearsal")]
@@ -215,8 +215,16 @@ impl Fixture {
             {
                 return Err(format!("{key}: expected matching Smithplates repository"));
             }
-            if pin.tag != TAG || pin.manifest.version != "0.1.0" {
-                return Err(format!("{key}: expected tag {TAG} and version 0.1.0"));
+            let tags: &[&str] = if pin.repository == "Smithplates/Smithplates" {
+                &[DEFAULT_TAG, "rust-v0.1.0"]
+            } else {
+                &[DEFAULT_TAG]
+            };
+            if !tags.contains(&pin.tag.as_str()) {
+                return Err(format!("{key}: expected tag {}", tags.join(" or ")));
+            }
+            if pin.manifest.version != "0.1.0" {
+                return Err(format!("{key}: expected version 0.1.0"));
             }
             if let Some(advisory) = release.advisory() {
                 self.advisories.push(json!({
@@ -302,12 +310,12 @@ impl Fixture {
         let base = self.add_repository(
             &pin.repository,
             pin.repository_id,
-            &format!("tags/{TAG}"),
+            &format!("tags/{}", pin.tag),
             &format!("{:040x}", pin.release_id),
         );
         let release = format!("{base}/releases/{}", pin.release_id);
         drop(self.api.insert(
-            format!("{base}/releases/tags/{TAG}"),
+            format!("{base}/releases/tags/{}", pin.tag),
             json!({
                 "id": pin.release_id, "url": release, "tag_name": pin.tag,
                 "published_at": pin.published_at, "draft": false, "assets": uploads

@@ -19,12 +19,38 @@ releases/Smithplates/Tools/rusty-smithy.json
 releases/Smithplates/Tools/<each declared asset>
 ```
 
-Include every listed repository, with one `v0.1.0` release (version `0.1.0`)
-and uploaded `rusty-smithy.json` per package. Package paths use lowercase;
+Include every listed repository with one release and an uploaded
+`rusty-smithy.json` declaring version `0.1.0`. All packages accept `v0.1.0`.
+Only `Smithplates/Smithplates` also accepts `rust-v0.1.0`. Package paths use lowercase;
 release paths preserve the repository and asset spelling in the package JSON.
 Use regular files and flat asset names. The fixture rejects symlinks in input
 paths below `ROOT`. Keep the directory unchanged during resolution. Every
-prerequisite must have its own entry in the snapshot.
+prerequisite must have its own entry in the snapshot at the exact tag.
+
+## Rehearse the five Smithplates packages
+
+Stage the publisher files under `ROOT/releases/Smithplates/<repo>/` for these pins:
+
+```text
+Smithplates/Smithplates:rust-v0.1.0
+Smithplates/smithplates-capn-proto-core:v0.1.0
+Smithplates/smithplates-capn-proto-rust:v0.1.0
+Smithplates/smithplates-cli:v0.1.0
+Smithplates/smithplates-cli-rust:v0.1.0
+```
+
+Check that any manifest requiring `Smithplates/Smithplates` specifies
+`"tag": "rust-v0.1.0"`. Set `ROOT` to the absolute staging path and `CATALOG`
+to a [registry checkout](https://github.com/Smithplates/rusty-smithy-plugin-registry)
+with `--tag` support. Generate `plugin_db/` before warming the cache:
+
+```sh
+(cd "$CATALOG" && uv run --locked python -I -m registry_tools.rehearse \
+  --tag Smithplates/Smithplates:rust-v0.1.0 "$ROOT")
+```
+
+The [six-package provider example](../../../../examples/registered-providers/README.md#prepare-a-disposable-cache)
+includes the report plugin and uses `v0.1.0` throughout. Omit `--tag` for that rehearsal.
 
 ## Warm the cache
 
