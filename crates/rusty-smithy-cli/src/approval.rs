@@ -1,8 +1,9 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
-use rusty_smithy_build::BuildConfig;
+use rusty_smithy_build::{BuildConfig, concrete_projections, plugin_id_parts};
 use rusty_smithy_build_config::{DependencyRequests, MavenConfig};
+use rusty_smithy_build_executable::ExecutablePlugin;
 use rusty_smithy_build_jvm::JavaLogging;
 use rusty_smithy_dependency_cache::Digest;
 use serde::Serialize;
@@ -107,12 +108,32 @@ fn java_plan<'a>(
     }))
 }
 
+pub(crate) fn provider_sets(
+    config: &BuildConfig,
+    input: &BuildInput,
+) -> Result<Vec<(String, String, serde_json::Value)>, String> {
+    let mut selected = Vec::new();
+    for (projection, _) in concrete_projections(config, input.projection.as_deref()) {
+        for (id, settings) in config.plugins(projection)? {
+            let (plugin, artifact) = plugin_id_parts(&id);
+            if plugin == "smithplates"
+                && input.plugin.as_deref().is_none_or(|name| name == artifact)
+                && let Some(entries) = ExecutablePlugin::smithplates_providers(&settings)
+            {
+                selected.push((projection.clone(), artifact.to_owned(), entries.clone()));
+            }
+        }
+    }
+    Ok(selected)
+}
+
 pub(crate) fn digest(
     input: &BuildInput,
     config: &BuildConfig,
     requests: &DependencyRequests,
     releases: &ReleaseLock,
     logging: JavaLogging,
+    has_providers: bool,
 ) -> Result<Digest, String> {
     let root = env::current_dir().map_err(|e| e.to_string())?;
     let config_files = input
@@ -141,7 +162,12 @@ pub(crate) fn digest(
             .collect()
     });
     let plan = Plan {
-        schema: "rusty-smithy-execution-plan-v1",
+        // An approval made before delegated execution must never authorize it.
+        schema: if has_providers {
+            "rusty-smithy-execution-plan-v2"
+        } else {
+            "rusty-smithy-execution-plan-v1"
+        },
         cli_version: env!("CARGO_PKG_VERSION"),
         target: HOST,
         config_files,

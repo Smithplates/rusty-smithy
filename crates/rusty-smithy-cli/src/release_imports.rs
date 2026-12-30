@@ -4,13 +4,13 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
-use rusty_smithy_build::{BuildConfig, RELEASE_STAGING_PREFIX, SmithyBuild};
+use rusty_smithy_build::{BuildConfig, RELEASE_STAGING_PREFIX, SmithyBuild, is_builtin_plugin};
 use rusty_smithy_build_executable::{ExecutableInput, ExecutablePlugin};
-use rusty_smithy_build_github::ReleasePin;
+use rusty_smithy_build_github::{Plugin, ReleasePin};
 use rusty_smithy_dependency_cache::{Cache, Materialized};
 use tempfile::TempDir;
 
-use super::{HOST, release_lock};
+use super::{BuildInput, HOST, approval, release_lock};
 use release_lock::ReleaseLock;
 
 /// Owns the verified copies used by assembly and generation.
@@ -19,8 +19,15 @@ use release_lock::ReleaseLock;
 pub(crate) struct ReleaseImports {
     models: Vec<Materialized>,
     executables: Vec<Materialized>,
-    plugins: Vec<(String, ExecutablePlugin)>,
+    plugins: Vec<PendingPlugin>,
     staging: TempDir,
+}
+
+#[derive(Debug)]
+struct PendingPlugin {
+    origin: String,
+    provider: ExecutablePlugin,
+    reviewed: bool,
 }
 
 impl ReleaseImports {
@@ -35,12 +42,29 @@ impl ReleaseImports {
 
     /// Register explicit model imports and consume the pending providers, retaining the files.
     pub(crate) fn register(&mut self, build: &mut SmithyBuild) -> Result<(), String> {
-        build.try_register_plugins(std::mem::take(&mut self.plugins))?;
+        let mut plugins = std::mem::take(&mut self.plugins);
+        // An opt-in to run an unregistered release does not admit it to dispatch.
+        ExecutablePlugin::enable_smithplates_providers(
+            plugins
+                .iter_mut()
+                .filter(|plugin| plugin.reviewed)
+                .map(|plugin| &mut plugin.provider),
+        );
+        build.try_register_plugins(
+            plugins
+                .into_iter()
+                .map(|plugin| (plugin.origin, plugin.provider)),
+        )?;
         build.add_imports(self.models.iter().map(|model| model.path().to_owned()));
         Ok(())
     }
 
-    fn prepare_plugins(&mut self, cache: &Cache, pin: &ReleasePin) -> Result<(), String> {
+    fn prepare_plugins(
+        &mut self,
+        cache: &Cache,
+        entry: &release_lock::Entry,
+    ) -> Result<(), String> {
+        let pin = &entry.pin;
         let origin = format!("{}:{}", pin.repository, pin.tag);
         let mut copies = BTreeMap::new();
         for plugin in pin.manifest.plugins.iter().flatten() {
@@ -60,21 +84,111 @@ impl ReleaseImports {
                     self.staging.path(),
                 )?),
             };
-            let provider = ExecutablePlugin::new(ExecutableInput {
-                name: plugin.name.clone(),
-                protocol: plugin.protocol.clone(),
-                args: plugin.args.clone(),
-                before: plugin.before.clone().unwrap_or_default(),
-                after: plugin.after.clone().unwrap_or_default(),
-                executable: copy.path().to_owned(),
-            })
-            .map_err(|error| format!("{origin}: plugin `{}`: {error}", plugin.name))?
-            .with_staging_directory(self.staging.path().to_owned());
-            self.plugins.push((origin.clone(), provider));
+            let provider = ExecutablePlugin::new(executable_input(plugin, copy.path().to_owned()))
+                .map_err(|error| format!("{origin}: plugin `{}`: {error}", plugin.name))?
+                .with_staging_directory(self.staging.path().to_owned());
+            self.plugins.push(PendingPlugin {
+                origin: origin.clone(),
+                provider,
+                reviewed: entry.review.is_some(),
+            });
         }
         self.executables.extend(copies.into_values());
         Ok(())
     }
+}
+
+fn executable_input(plugin: &Plugin, executable: PathBuf) -> ExecutableInput {
+    ExecutableInput {
+        name: plugin.name.clone(),
+        protocol: plugin.protocol.clone(),
+        args: plugin.args.clone(),
+        before: plugin.before.clone().unwrap_or_default(),
+        after: plugin.after.clone().unwrap_or_default(),
+        executable,
+    }
+}
+
+pub(crate) struct SelectedProviders {
+    pub(crate) projection: String,
+    pub(crate) artifact: String,
+    pub(crate) providers: Vec<String>,
+}
+
+pub(crate) fn selected_providers(
+    lock: &ReleaseLock,
+    config: &BuildConfig,
+    input: &BuildInput,
+) -> Result<Vec<SelectedProviders>, String> {
+    let selected = approval::provider_sets(config, input)?;
+    if selected.is_empty() {
+        return Ok(Vec::new());
+    }
+    let definitions = lock
+        .packages
+        .iter()
+        .flat_map(|(origin, entry)| {
+            entry
+                .pin
+                .manifest
+                .plugins
+                .iter()
+                .flatten()
+                .map(move |plugin| (origin, entry.review.is_some(), plugin))
+        })
+        .collect::<Vec<_>>();
+    // A Java plugin may have its own opaque settings. An absent plugin
+    // suppressed by ignoreMissingPlugins won't dispatch either.
+    if !definitions
+        .iter()
+        .any(|(_, _, plugin)| plugin.name == "smithplates")
+        && (input.classpath.is_some() || config.ignore_missing_plugins)
+    {
+        return Ok(Vec::new());
+    }
+
+    let mut installed = BTreeMap::new();
+    for (origin, reviewed, plugin) in definitions {
+        let name = plugin.name.as_str();
+        let previous = if is_builtin_plugin(name) {
+            Some("built-in")
+        } else {
+            installed.get(name).map(|(origin, _, _)| *origin)
+        };
+        if let Some(previous) = previous {
+            return Err(format!(
+                "duplicate plugin `{name}`: provided by `{previous}` and `{origin}`"
+            ));
+        }
+        let command = executable_input(plugin, PathBuf::new());
+        command
+            .validate_command()
+            .map_err(|error| format!("{origin}: plugin `{name}`: {error}"))?;
+        drop(installed.insert(name, (origin.as_str(), reviewed, command)));
+    }
+    let reviewed = |name: &str| {
+        let (_, reviewed, command) = installed.get(name)?;
+        reviewed.then_some(command)
+    };
+    selected
+        .into_iter()
+        .map(|(projection, artifact, entries)| {
+            let providers = ExecutablePlugin::resolve_smithplates_providers(
+                reviewed("smithplates"),
+                reviewed,
+                &entries,
+            )
+            .map_err(|error| format!("projection {projection}: artifact {artifact}: {error}"))?;
+            Ok(SelectedProviders {
+                projection,
+                artifact,
+                providers: providers
+                    .into_iter()
+                    .map(|(command, _)| command.name.clone())
+                    .collect(),
+            })
+        })
+        .collect()
 }
 
 // Resolve existing ancestors and symlinks before `..`. Keep unresolved components
@@ -187,7 +301,7 @@ pub(crate) fn imports(
             )?);
         }
         if !models_only {
-            imports.prepare_plugins(cache, pin)?;
+            imports.prepare_plugins(cache, entry)?;
         }
     }
     Ok(Some(imports))
@@ -219,19 +333,72 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::Path;
 
-    use rusty_smithy_build::BuildConfig;
-    use rusty_smithy_build_github::{AssetEvidence, Metadata};
+    use rusty_smithy_build::{
+        BuildConfig, BuildResult, ProjectionConfig, TransformConfig, parse_json_value,
+    };
+    use rusty_smithy_build_github::{AssetEvidence, Metadata, catalog::Source};
     use rusty_smithy_dependency_cache::Digest;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use sha2::{Digest as _, Sha256};
+    use test_case::test_case;
 
     use super::{
         Cache, HOST, ReleaseImports, ReleasePin, SmithyBuild, imports, materialize, resolve_root,
     };
-    use crate::release_lock::{Entry, asset_blob, empty_lock};
+    use crate::release_lock::{Entry, Review, asset_blob, empty_lock};
 
     const MODEL: &[u8] = b"$version: \"2\"\nnamespace example.models\nstring Label\n";
-    const EXE: &[u8] = b"fixture provider";
+    const EXE: &[u8] = br"#!/usr/bin/python3
+import json, os, sys
+from pathlib import Path
+
+settings, out, root = map(Path, sys.argv[1:])
+name = os.environ['SMITHY_ARTIFACT_NAME']
+with (root / 'started').open('a') as log:
+    print(name, file=log)
+assert Path.cwd() == out == Path(os.environ['SMITHY_PLUGIN_DIR'])
+assert os.environ['SMITHY_PROJECTION_NAME'] == 'public'
+assert os.environ['SMITHY_INCLUDES_PRELUDE'] == 'false'
+model = sys.stdin.buffer.read()
+if name == 'bundle':
+    stage = Path(os.environ['SMITHY_PROVIDER_OUTPUTS'])
+    assert stage.is_absolute() and stage.parent == out.parent.parent
+    assert stage != out.parent and stage.stat().st_mode & 0o777 == 0o700
+    assert sorted(p.name for p in stage.iterdir()) == ['alpha', 'zeta']
+    for provider in stage.iterdir():
+        assert not Path((provider / 'scratch').read_text()).exists()
+        assert (provider / 'nested/model').read_bytes() == model
+        assert not (provider / 'empty').exists()
+        (out / provider.name).write_bytes((provider / 'settings').read_bytes())
+    (out / 'binary').write_bytes((stage / 'alpha/binary').read_bytes())
+    (out / 'stage').write_text(str(stage))
+else:
+    assert 'SMITHY_PROVIDER_OUTPUTS' not in os.environ
+    mode = json.loads(settings.read_bytes()).get('mode')
+    if mode == 'empty':
+        sys.exit(0)
+    (out / 'scratch').write_text(str(out))
+    (out / 'empty').mkdir()
+    (out / 'nested').mkdir()
+    (out / 'nested/model').write_bytes(model)
+    (out / 'binary').write_bytes(b'\x00\xff')
+    if mode == 'fail':
+        sys.exit('fixture failure')
+    if mode == 'symlink':
+        (out / 'link').symlink_to(settings)
+    if mode == 'hardlink':
+        os.link(settings, out / 'link')
+    if mode == 'escape':
+        (out.parent / 'other').touch()
+    if mode == 'deep':
+        (out / ('d/' * 129)).mkdir(parents=True)
+    if mode == 'budget':
+        with (out / 'large').open('wb') as file:
+            file.truncate(128 * 1024 * 1024)
+    print('fixture warning', file=sys.stderr)
+(out / 'model').write_bytes(model)
+(out / 'settings').write_bytes(settings.read_bytes())
+";
 
     #[test]
     fn resolves_missing_output_below_a_symlinked_ancestor() {
@@ -371,7 +538,12 @@ mod tests {
             .unwrap();
 
         let mut imports = ReleaseImports::new(tempfile::tempdir_in(temp.path()).unwrap());
-        imports.prepare_plugins(&cache, &pin).unwrap();
+        let entry = Entry {
+            position: 0,
+            review: None,
+            pin,
+        };
+        imports.prepare_plugins(&cache, &entry).unwrap();
         assert_eq!(imports.executables.len(), 1);
         assert_eq!(imports.plugins.len(), 2);
         let path = imports.executables[0].path().to_owned();
@@ -384,6 +556,193 @@ mod tests {
         );
         drop(imports);
         assert!(!path.exists());
+    }
+
+    fn run_plugins(
+        root: &Path,
+        id: &str,
+        settings: Value,
+        unreviewed: &str,
+    ) -> Result<BuildResult, String> {
+        let cache = Cache::new(root.join("cache")).unwrap();
+        let mut lock = empty_lock();
+        for (position, name) in ["alpha", "smithplates", "zeta"].into_iter().enumerate() {
+            let repository = format!("publisher/{name}");
+            let mut pin = fixture(&repository, "model.smithy", HOST, 10 * position as u64 + 1);
+            let plugin = &mut pin.manifest.plugins.as_mut().unwrap()[0];
+            plugin.name = name.into();
+            plugin.args.push(root.to_str().unwrap().into());
+            if position != 0 {
+                pin.manifest.models = None;
+            }
+            for asset in &pin.assets {
+                let bytes = if asset.asset == "model.smithy" {
+                    MODEL
+                } else {
+                    EXE
+                };
+                cache
+                    .put_verified(asset_blob(asset).unwrap(), bytes)
+                    .unwrap();
+            }
+            let review = (name != unreviewed).then(|| Review {
+                source: Source {
+                    id: "fixture".into(),
+                    repository: "example/catalog".into(),
+                    repository_id: 100,
+                    git_ref: "db".into(),
+                    commit: "a".repeat(40),
+                },
+                record: Digest([1; 32]),
+            });
+            drop(lock.packages.insert(
+                format!("{repository}:{}", pin.tag),
+                Entry {
+                    position,
+                    review,
+                    pin,
+                },
+            ));
+        }
+        let model = root.join("project.smithy");
+        fs::write(&model, "$version: \"2\"\nnamespace project\nblob Hidden\n").unwrap();
+        let projection = ProjectionConfig {
+            transforms: vec![TransformConfig {
+                name: "excludeShapesBySelector".into(),
+                args: json!({"selector": "blob"}),
+            }],
+            plugins: [(id.into(), settings)].into(),
+            ..ProjectionConfig::default()
+        };
+        let config = BuildConfig {
+            sources: vec![model],
+            projections: [("public".into(), projection)].into(),
+            output_directory: Some(root.join("out")),
+            ..BuildConfig::default()
+        };
+        let mut imports = imports(&cache, &lock, &config, vec![root.to_owned()], false)?.unwrap();
+        let mut build = SmithyBuild::new(config);
+        imports.register(&mut build)?;
+        build.build()
+    }
+
+    fn bundle(mode: &str) -> Value {
+        json!({
+            "python": {"existing": true},
+            "providers": {
+                "zeta": {"output": "wire", "settings": {"mode": mode}},
+                "alpha": {"output": "cli", "settings": {"service": "example#Tools"}}
+            }
+        })
+    }
+
+    #[test]
+    fn registered_providers_receive_only_their_settings_and_the_same_projection() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut settings = bundle("success");
+        settings["providers"]["alpha"]["settings"]["limit"] =
+            parse_json_value("123456789012345678901234567890").unwrap();
+        let result = run_plugins(root, "smithplates::bundle", settings.clone(), "").unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("started")).unwrap(),
+            "alpha\nzeta\nbundle\n"
+        );
+        assert_eq!(result.artifacts["public"].len(), 1);
+        let output = root.join("out/public/bundle");
+        let read =
+            |file| parse_json_value(&fs::read_to_string(output.join(file)).unwrap()).unwrap();
+        assert_eq!(read("settings"), settings);
+        assert_eq!(read("alpha"), settings["providers"]["alpha"]["settings"]);
+        assert_eq!(read("zeta"), settings["providers"]["zeta"]["settings"]);
+        assert_eq!(
+            read("model")["shapes"]["example.models#Label"]["type"],
+            "string"
+        );
+        assert!(read("model")["shapes"].get("project#Hidden").is_none());
+        assert_eq!(fs::read(output.join("binary")).unwrap(), [0, 255]);
+        let stage = fs::read_to_string(output.join("stage")).unwrap();
+        assert!(!Path::new(&stage).exists());
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("provider alpha: fixture warning"))
+        );
+    }
+
+    #[test_case("smithplates", "registered smithplates"; "unregistered dispatcher")]
+    #[test_case("zeta", "unregistered provider `zeta`"; "unregistered second provider")]
+    fn checks_the_entire_registered_set_before_starting(unreviewed: &str, expected: &str) {
+        let temp = tempfile::tempdir().unwrap();
+        let error = run_plugins(
+            temp.path(),
+            "smithplates::bundle",
+            bundle("success"),
+            unreviewed,
+        )
+        .unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert!(!temp.path().join("started").exists());
+        assert!(!temp.path().join("out/public/bundle").exists());
+    }
+
+    #[test_case("empty", "no files"; "empty provider")]
+    #[test_case("fail", "fixture failure"; "nonzero exit")]
+    #[test_case("symlink", "link"; "symlink")]
+    #[test_case("hardlink", "link"; "hard link")]
+    #[test_case("escape", "outside staging"; "outside scratch output")]
+    #[test_case("deep", "nesting exceeds 128"; "directory depth")]
+    #[test_case("budget", "128 MiB"; "aggregate byte budget")]
+    fn failed_provider_skips_smithplates_and_preserves_previous_artifacts(
+        mode: &str,
+        expected: &str,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let output = root.join("out/public/bundle");
+        fs::create_dir_all(&output).unwrap();
+        fs::write(output.join("binary"), "previous").unwrap();
+        let error = run_plugins(root, "smithplates::bundle", bundle(mode), "").unwrap_err();
+        assert!(
+            error.contains("provider zeta") && error.contains(expected),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("started")).unwrap(),
+            "alpha\nzeta\n"
+        );
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_to_string(output.join("binary")).unwrap(),
+            "previous"
+        );
+        assert_eq!(fs::read_dir(root.join("out/public")).unwrap().count(), 1);
+    }
+
+    #[test_case("smithplates", &json!({"python":{}}), "smithplates"; "plain smithplates")]
+    #[test_case("alpha", &json!({"providers": "opaque"}), "alpha"; "other plugin settings")]
+    #[test_case("smithplates", &json!({"providers":{"sql":{"templateDirectory":"views"}}}), ""; "legacy providers sql language")]
+    #[test_case("smithplates", &json!({"providers":{"enableExternalTemplates":true,"http":{"server":{"templateDirectory":"views"}}}}), "smithplates"; "legacy providers http language")]
+    fn ordinary_aliases_keep_their_own_settings(name: &str, settings: &Value, unreviewed: &str) {
+        let temp = tempfile::tempdir().unwrap();
+        let result = run_plugins(
+            temp.path(),
+            &format!("{name}::plain"),
+            settings.clone(),
+            unreviewed,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(temp.path().join("started")).unwrap(),
+            "plain\n"
+        );
+        let file = temp.path().join("out/public/plain/settings");
+        assert!(result.artifacts["public"]["plain"].contains(&file));
+        assert_eq!(
+            parse_json_value(&fs::read_to_string(file).unwrap()).unwrap(),
+            *settings
+        );
     }
 
     #[test]

@@ -33,6 +33,125 @@ fn start_fetch(project: &Project, config: &str) -> Child {
 }
 
 #[test]
+fn plan_identifies_delegated_providers_and_binds_their_settings() {
+    let mut project = Project::new(&["smithplates", "report"]);
+    project.config["projections"]["public"]["plugins"] = json!({
+        "smithplates::artifacts": {
+            "providers": {"report": {"output":"cli", "settings": {"service":"example#A"}}}
+        }
+    });
+    project.save();
+    let _lock = project.fetch();
+    let selection = ["--projection", "public", "--plugin", "artifacts"];
+    let plan = project.run("plan", &selection);
+    success(&plan);
+    assert!(
+        String::from_utf8_lossy(&plan.stderr)
+            .contains("projection public: artifact artifacts: provider \"report\"")
+    );
+    let digest = String::from_utf8(plan.stdout).unwrap();
+    project.config["projections"]["public"]["plugins"]["smithplates::artifacts"]["providers"]["report"]
+        ["settings"]["service"] = json!("example#B");
+    project.save();
+    let args = [
+        selection.as_slice(),
+        &["--locked", "--approve-plan", digest.trim()],
+    ]
+    .concat();
+    failure(&project.run("build", &args), "approval");
+    assert!(!project.root.join("started").exists());
+    assert!(!project.root.join("out").exists());
+}
+
+#[test]
+fn plan_reports_only_effective_providers_for_the_selected_projection_and_artifact() {
+    let mut project = Project::new(&["smithplates", "report"]);
+    let settings =
+        |name: &str| json!({"providers": {name: {"output": "inventory", "settings": {}}}});
+    project.config["plugins"]["smithplates::bundle"] = settings("overridden");
+    project.config["projections"]["public"]["plugins"]["smithplates::bundle"] = settings("report");
+    project.config["projections"]["public"]["plugins"]["smithplates::other"] =
+        settings("other-artifact");
+    project.config["projections"]["draft"]["plugins"]["smithplates::bundle"] =
+        settings("other-projection");
+    project.save();
+    let _lock = project.fetch();
+
+    let selection = ["--projection", "public", "--plugin", "bundle"];
+    let plan = project.run("plan", &selection);
+    success(&plan);
+    let summary = String::from_utf8(plan.stderr).unwrap();
+    assert_eq!(
+        summary
+            .lines()
+            .filter(|line| line.starts_with("projection "))
+            .collect::<Vec<_>>(),
+        ["projection public: artifact bundle: provider \"report\""]
+    );
+    project.idle();
+    let digest = String::from_utf8(plan.stdout).unwrap();
+    let args = [
+        selection.as_slice(),
+        &["--locked", "--approve-plan", digest.trim()],
+    ]
+    .concat();
+    success(&project.run("build", &args));
+    assert_eq!(
+        fs::read_to_string(project.root.join("started")).unwrap(),
+        "report\nbundle\n"
+    );
+}
+
+#[test_case(&["smithplates", "report"], &json!({"missing":{"output":"inventory","settings":{}}}), "unknown or unregistered provider `missing`"; "undeclared provider")]
+#[test_case(&["smithplates", "report"], &json!({"report":{"output":"../inventory","settings":{}}}), "providers.report.output must be a portable directory name"; "invalid provider output")]
+#[test_case(&["smithplates", "report"], &json!({}), "providers must be a nonempty object keyed by plugin ID"; "empty provider map")]
+#[test_case(&["report"], &json!({"report":{"output":"inventory","settings":{}}}), "provider dispatch requires a registered smithplates release"; "missing dispatcher")]
+fn plan_rejects_invalid_selected_provider_sets_before_printing_a_digest(
+    installed: &[&str],
+    providers: &Value,
+    diagnostic: &str,
+) {
+    let mut project = Project::new(installed);
+    project.config["projections"]["public"]["plugins"]["smithplates::bundle"] =
+        json!({"providers": providers});
+    project.save();
+    let _lock = project.fetch();
+    let plan = project.run("plan", &["--projection", "public", "--plugin", "bundle"]);
+    failure(&plan, diagnostic);
+    let stderr = String::from_utf8(plan.stderr).unwrap();
+    assert_eq!(
+        stderr,
+        format!("projection public: artifact bundle: {diagnostic}\n")
+    );
+    assert_eq!(plan.stdout, Vec::<u8>::new());
+    project.idle();
+}
+
+#[test_case(&["smithplates", "report"], &json!({"sql":{"templateDirectory":"views"}}), &[]; "legacy providers language")]
+#[test_case(&["report"], &json!({"opaque":null}), &["--classpath", "trusted-java"]; "Java plugin")]
+fn plan_leaves_non_dispatch_provider_settings_opaque(
+    installed: &[&str],
+    providers: &Value,
+    options: &[&str],
+) {
+    let mut project = Project::new(installed);
+    project.config["projections"]["public"]["plugins"]["smithplates::bundle"] =
+        json!({"providers": providers});
+    project.save();
+    let _lock = project.fetch();
+    let args = [
+        &["--projection", "public", "--plugin", "bundle"][..],
+        options,
+    ]
+    .concat();
+    let plan = project.run("plan", &args);
+    success(&plan);
+    let summary = String::from_utf8(plan.stderr).unwrap();
+    assert!(!summary.lines().any(|line| line.starts_with("projection ")));
+    project.idle();
+}
+
+#[test]
 fn cache_under_checkout_is_rejected_before_creating_state() {
     let mut project = Project::new(&["report"]);
     project.cache = project.root.join("private");

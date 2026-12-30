@@ -24,13 +24,23 @@ pub use manifest::{
     is_portable_output_name, output_name_key,
 };
 pub use plugins::is_builtin_plugin;
-pub use registry::{PluginContext, PluginOrder, SmithyBuildPlugin};
+pub use registry::{PluginContext, PluginOrder, SmithyBuildPlugin, plugin_id_parts};
 pub use rusty_smithy_build_config::{BuildConfig, MavenConfig, ProjectionConfig, TransformConfig};
 pub use rusty_smithy_serialization::parse_json_value;
 
 /// Reserved directory name prefix for stock CLI release staging.
 /// Recursive model discovery skips matching directories below explicit input roots.
 pub const RELEASE_STAGING_PREFIX: &str = ".rusty-smithy-release-staging-";
+
+/// Select concrete projections as a build would, without loading their models.
+pub fn concrete_projections<'a>(
+    config: &'a BuildConfig,
+    filter: Option<&'a str>,
+) -> impl Iterator<Item = (&'a String, &'a ProjectionConfig)> {
+    config.projections.iter().filter(move |(name, projection)| {
+        !projection.is_abstract && filter.is_none_or(|selected| selected == *name)
+    })
+}
 
 /// Paths written through plugin manifests, grouped by projection and artifact.
 #[derive(Debug, Default)]
@@ -296,10 +306,7 @@ impl SmithyBuild {
             ..BuildResult::default()
         };
         let mut plans = BTreeMap::new();
-        for (name, projection) in &self.config.projections {
-            if projection.is_abstract || self.projection.as_ref().is_some_and(|p| p != name) {
-                continue;
-            }
+        for (name, projection) in concrete_projections(&self.config, self.projection.as_deref()) {
             manifest::check_name(name)?;
             let plugins = self
                 .registry

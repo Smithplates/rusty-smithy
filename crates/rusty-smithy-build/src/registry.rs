@@ -16,6 +16,12 @@ use crate::{
 
 const SHARED_ARTIFACT: &str = "shared";
 
+/// Resolve a configured plugin ID to its base plugin and artifact names.
+#[must_use]
+pub fn plugin_id_parts(id: &str) -> (&str, &str) {
+    id.split_once("::").unwrap_or((id, id))
+}
+
 /// Optional execution constraints, using full plugin IDs including aliases.
 #[derive(Debug, Default)]
 pub struct PluginOrder<'a> {
@@ -230,7 +236,7 @@ impl Registry {
         let mut artifacts = BTreeSet::new();
         let mut pending = BTreeMap::new();
         for (id, settings) in settings {
-            let (name, artifact) = id.split_once("::").unwrap_or((&id, &id));
+            let (name, artifact) = plugin_id_parts(&id);
             check_name(name)?;
             check_name(artifact)?;
             if !artifacts.insert(artifact.to_owned()) {

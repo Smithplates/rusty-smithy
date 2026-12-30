@@ -302,8 +302,24 @@ pub(crate) fn plan(
         releases.recheck(&requests.github, &config_input.access)?;
         releases.lock
     };
-    let digest = approval::digest(input, &config, &requests, &lock, logging)?;
+    let selected = release_imports::selected_providers(&lock, &config, input)?;
+    let digest = approval::digest(
+        input,
+        &config,
+        &requests,
+        &lock,
+        logging,
+        !selected.is_empty(),
+    )?;
     describe(&lock);
+    for selection in selected {
+        for provider in selection.providers {
+            eprintln!(
+                "projection {}: artifact {}: provider {provider:?}",
+                selection.projection, selection.artifact
+            );
+        }
+    }
     writeln!(io::stdout().lock(), "{digest}").map_err(|e| e.to_string())
 }
 
@@ -339,7 +355,17 @@ pub(crate) fn build_releases(
     } else {
         previous.as_ref().ok_or("missing GitHub lock")?
     };
-    if expected != approval::digest(input, config, requests, candidate, logging)? {
+    let selected = release_imports::selected_providers(candidate, config, input)?;
+    if expected
+        != approval::digest(
+            input,
+            config,
+            requests,
+            candidate,
+            logging,
+            !selected.is_empty(),
+        )?
+    {
         return Err("execution plan changed; new approval required (rusty-smithy plan)".into());
     }
     if github.dependencies.is_empty() {
