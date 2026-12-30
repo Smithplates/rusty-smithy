@@ -99,7 +99,7 @@ The [full check](../../benchmark/installed_plugins.py) requires Bubblewrap,
 user namespaces, procfs and a Smithplates distribution **with source pages**.
 The smoke test's staged assets alone aren't enough. In a trusted checkout
 at the [provider pin](../../crates/rusty-smithy-smithplates/Cargo.toml),
-follow the [distribution prerequisites](https://github.com/Jacoby6000/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/docs/contributing/rust-distribution.md)
+follow the [distribution prerequisites](https://github.com/Smithplates/Smithplates/blob/f72a554fa5ed57ab21ae1e649582dbcdb310b97a/docs/contributing/rust-distribution.md)
 for Java, Rust and isolation. Run there:
 
 ```sh
