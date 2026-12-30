@@ -19,6 +19,7 @@ and [how to declare dependencies](dependencies.md). For a failing build,
 | --- | --- |
 | A generator on `PATH` that accepts JSON | [Configure `run::`](plugins.md#run-a-subprocess) |
 | A GitHub release you want to use on Linux | [Inspect, pin and approve the plugin](plugin-install.md) |
+| Several installed generators for one model | [Combine providers under Smithplates](../examples/registered-providers/README.md) |
 | A Java plugin or transform | [Load Java providers](plugins.md#use-java-providers) |
 | A Rust build host | [Register a provider](providers.md) or [try the Catalog client and repository](../crates/rusty-smithy-smithplates/README.md#run-the-example) |
 

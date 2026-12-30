@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use rusty_smithy_build::BuildConfig;
 use rusty_smithy_build_config::{DependencyRequests, MavenConfig};
+use rusty_smithy_build_executable::ExecutablePlugin;
 use rusty_smithy_build_jvm::JavaLogging;
 use rusty_smithy_dependency_cache::Digest;
 use serde::Serialize;
@@ -107,6 +108,30 @@ fn java_plan<'a>(
     }))
 }
 
+// An approval made before delegated execution existed must never authorize
+// additional processes, even with identical release pins and settings.
+pub(crate) fn provider_sets(
+    config: &BuildConfig,
+) -> impl Iterator<Item = (&str, &serde_json::Value)> {
+    config
+        .plugins
+        .iter()
+        .chain(
+            config
+                .projections
+                .values()
+                .flat_map(|projection| &projection.plugins),
+        )
+        .filter_map(|(id, settings)| {
+            let plugin = id.split_once("::").map_or(id.as_str(), |(base, _)| base);
+            (plugin == "smithplates").then_some(())?;
+            Some((
+                id.as_str(),
+                ExecutablePlugin::smithplates_providers(settings)?,
+            ))
+        })
+}
+
 pub(crate) fn digest(
     input: &BuildInput,
     config: &BuildConfig,
@@ -141,7 +166,11 @@ pub(crate) fn digest(
             .collect()
     });
     let plan = Plan {
-        schema: "rusty-smithy-execution-plan-v1",
+        schema: if provider_sets(config).next().is_some() {
+            "rusty-smithy-execution-plan-v2"
+        } else {
+            "rusty-smithy-execution-plan-v1"
+        },
         cli_version: env!("CARGO_PKG_VERSION"),
         target: HOST,
         config_files,

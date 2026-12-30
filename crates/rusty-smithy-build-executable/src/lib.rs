@@ -3,17 +3,23 @@
 
 mod output;
 mod process;
+mod providers;
+mod publication;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rusty_smithy_build::{PluginContext, PluginOrder, SmithyBuildPlugin, is_portable_output_name};
 use rusty_smithy_build_config::is_name;
 use serde_json::Value;
+use tempfile::TempDir;
+
+use output::{Budget, Files};
 
 /// One resolved provider from a verified release.
 #[derive(Debug)]
@@ -32,11 +38,38 @@ pub struct ExecutableInput {
     pub executable: PathBuf,
 }
 
+impl ExecutableInput {
+    fn accepts_settings(&self) -> bool {
+        self.args.iter().any(|arg| arg == "{settings}")
+    }
+}
+
 /// An executable provider for [`rusty_smithy_build::SmithyBuild::try_register_plugin`].
 #[derive(Debug)]
 pub struct ExecutablePlugin {
-    input: ExecutableInput,
+    input: Arc<ExecutableInput>,
     staging: Option<PathBuf>,
+    providers: Option<BTreeMap<String, Arc<ExecutableInput>>>,
+}
+
+#[derive(Clone, Copy)]
+enum Invocation<'a> {
+    Artifact(Option<&'a Path>),
+    Provider(&'a ExecutableInput, &'a Value),
+}
+
+fn is_plugin_name(name: &str) -> bool {
+    is_name(name) && is_portable_output_name(name)
+}
+
+fn private_directory(parent: &Path) -> std::io::Result<TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.prefix("smithy-").tempdir_in(parent)
 }
 
 impl ExecutablePlugin {
@@ -48,7 +81,6 @@ impl ExecutablePlugin {
         if input.protocol != "smithy-run-v1" {
             return Err("unsupported executable protocol: expected smithy-run-v1".into());
         }
-        let is_plugin_name = |name: &str| is_name(name) && is_portable_output_name(name);
         if !is_plugin_name(&input.name) {
             return Err(format!("invalid executable plugin name `{}`", input.name));
         }
@@ -87,8 +119,9 @@ impl ExecutablePlugin {
             return Err("expected a Windows .exe provider".into());
         }
         Ok(Self {
-            input,
+            input: Arc::new(input),
             staging: None,
+            providers: None,
         })
     }
 
@@ -99,27 +132,59 @@ impl ExecutablePlugin {
         self
     }
 
-    fn invoke(&self, ctx: &mut PluginContext<'_>, private: &Path) -> Result<(), String> {
+    fn scratch(&self) -> Result<TempDir, String> {
+        let parent = self.staging.clone().unwrap_or_else(std::env::temp_dir);
+        parent
+            .canonicalize()
+            .and_then(|path| private_directory(&path))
+            .map_err(|e| e.to_string())
+    }
+
+    fn run(
+        &self,
+        ctx: &mut PluginContext<'_>,
+        invocation: Invocation<'_>,
+        budget: &mut Budget,
+    ) -> Result<Files, String> {
+        let private = self.scratch()?;
+        let result = self.invoke(ctx, private.path(), invocation, budget);
+        let cleanup = private.close();
+        let files = result?;
+        cleanup.map_err(|e| format!("cleaning up provider: {e}"))?;
+        Ok(files)
+    }
+
+    fn invoke(
+        &self,
+        ctx: &mut PluginContext<'_>,
+        private: &Path,
+        invocation: Invocation<'_>,
+        budget: &mut Budget,
+    ) -> Result<Files, String> {
+        let (input, settings, artifact) = match invocation {
+            Invocation::Artifact(_) => (self.input.as_ref(), ctx.settings, ctx.artifact_name),
+            Invocation::Provider(input, settings) => (input, settings, input.name.as_str()),
+        };
         let output = private.join("output");
         fs::create_dir(&output).map_err(|e| e.to_string())?;
-        let settings = if self.input.args.iter().any(|arg| arg == "{settings}") {
+        let settings = if input.accepts_settings() {
             let mut file = tempfile::NamedTempFile::new_in(private).map_err(|e| e.to_string())?;
-            serde_json::to_writer(&mut file, ctx.settings).map_err(|e| e.to_string())?;
+            serde_json::to_writer(&mut file, settings).map_err(|e| e.to_string())?;
             Some(file.into_temp_path())
         } else {
             None
         };
-        let mut command = Command::new(&self.input.executable);
+        let mut command = Command::new(&input.executable);
         let _ = command
             .current_dir(&output)
             .env_clear()
             .env("SMITHY_ROOT_DIR", ctx.root)
             .env("SMITHY_PLUGIN_DIR", &output)
             .env("SMITHY_PROJECTION_NAME", ctx.projection_name)
-            .env("SMITHY_ARTIFACT_NAME", ctx.artifact_name)
+            .env("SMITHY_ARTIFACT_NAME", artifact)
             .env("SMITHY_INCLUDES_PRELUDE", "false")
             .args(
-                self.input
+                input
                     .args
                     .iter()
                     .map(|arg| match (arg.as_str(), &settings) {
@@ -128,6 +193,9 @@ impl ExecutablePlugin {
                         (literal, _) => OsStr::new(literal),
                     }),
             );
+        if let Invocation::Artifact(Some(root)) = invocation {
+            let _ = command.env("SMITHY_PROVIDER_OUTPUTS", root);
+        }
         let diagnostics = process::run(
             command,
             ctx.projected_json()?,
@@ -135,9 +203,17 @@ impl ExecutablePlugin {
             Duration::from_secs(300),
         )?;
         if !diagnostics.is_empty() {
-            ctx.warn(&diagnostics);
+            match invocation {
+                Invocation::Artifact(_) => ctx.warn(&diagnostics),
+                Invocation::Provider(..) => {
+                    ctx.warn(&format!("provider {artifact}: {diagnostics}"));
+                }
+            }
         }
-        output::publish(&output, settings.as_deref(), ctx.manifest)
+        let destination =
+            matches!(invocation, Invocation::Artifact(_)).then_some(ctx.manifest.base_dir());
+        output::collect(&output, settings.as_deref(), destination, budget)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -162,24 +238,10 @@ impl SmithyBuildPlugin for ExecutablePlugin {
     }
 
     fn execute(&self, ctx: &mut PluginContext<'_>) -> Result<(), String> {
-        let mut builder = tempfile::Builder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = builder.permissions(fs::Permissions::from_mode(0o700));
-        }
-        let _ = builder.prefix("smithy-");
-        let private = match &self.staging {
-            Some(directory) => builder.tempdir_in(directory),
-            None => builder.tempdir(),
-        }
-        .map_err(|e| e.to_string())?;
-        let directory = private.path().canonicalize().map_err(|e| e.to_string())?;
-        let result = self.invoke(ctx, &directory);
-        let cleanup = private
-            .close()
-            .map_err(|e| format!("cleaning up provider: {e}"));
-        result.and(cleanup)
+        let providers = self.stage_providers(ctx)?;
+        let artifact = Invocation::Artifact(providers.as_ref().map(TempDir::path));
+        let files = self.run(ctx, artifact, &mut Budget::default())?;
+        publication::publish(ctx.manifest, files, providers)
     }
 }
 

@@ -1,0 +1,50 @@
+{
+  "version": "1.0",
+  "sources": ["model.smithy"],
+  "outputDirectory": "out",
+  "github": {
+    "repositories": [{"id": "fixture", "repository": "example/catalog", "ref": "db"}],
+    "dependencies": [
+      "Smithplates/Smithplates:v0.1.0",
+      "Smithplates/smithplates-cli:v0.1.0",
+      "Smithplates/smithplates-cli-rust:v0.1.0",
+      "Smithplates/smithplates-capn-proto-core:v0.1.0",
+      "Smithplates/smithplates-capn-proto-rust:v0.1.0",
+      "Smithplates/rusty-smithy:v0.1.0"
+    ]
+  },
+  "plugins": {
+    "smithplates": {
+      "python": {
+        "http": {
+          "client": {"httpLibrary": "httpx"},
+          "outputs": [{
+            "services": ["demo#Catalog"],
+            "sourceOutputDir": "python",
+            "testOutputDir": "tests"
+          }]
+        }
+      },
+      "providers": {
+        "smithplates-cli-rust": {
+          "output": "cli",
+          "settings": {
+            "service": "demo#Tools",
+            "derive": [
+              {"operation": "demo#ReadItem", "kind": "http", "path": ["items", "read"]},
+              {"operation": "demo#LoadItem", "kind": "sqlite", "path": ["items", "load"]}
+            ]
+          }
+        },
+        "smithplates-capn-proto-rust": {
+          "output": "wire",
+          "settings": {"root": "demo#Record"}
+        },
+        "rusty-smithy-report": {
+          "output": "inventory",
+          "settings": {}
+        }
+      }
+    }
+  }
+}

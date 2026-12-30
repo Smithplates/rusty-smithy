@@ -304,6 +304,13 @@ pub(crate) fn plan(
     };
     let digest = approval::digest(input, &config, &requests, &lock, logging)?;
     describe(&lock);
+    for (id, settings) in approval::provider_sets(&config) {
+        if let Some(entries) = settings.as_object() {
+            for provider in entries.keys() {
+                eprintln!("{id}: configured provider {provider:?}");
+            }
+        }
+    }
     writeln!(io::stdout().lock(), "{digest}").map_err(|e| e.to_string())
 }
 

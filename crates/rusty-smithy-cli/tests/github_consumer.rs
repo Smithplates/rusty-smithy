@@ -33,6 +33,37 @@ fn start_fetch(project: &Project, config: &str) -> Child {
 }
 
 #[test]
+fn plan_identifies_delegated_providers_and_binds_their_settings() {
+    let mut project = Project::new(&["smithplates", "report"]);
+    project.config["projections"]["public"]["plugins"] = json!({
+        "smithplates::artifacts": {
+            "providers": {"report": {"output":"cli", "settings": {"service":"example#A"}}}
+        }
+    });
+    project.save();
+    let _lock = project.fetch();
+    let selection = ["--projection", "public", "--plugin", "artifacts"];
+    let plan = project.run("plan", &selection);
+    success(&plan);
+    assert!(
+        String::from_utf8_lossy(&plan.stderr)
+            .contains("smithplates::artifacts: configured provider \"report\"")
+    );
+    let digest = String::from_utf8(plan.stdout).unwrap();
+    project.config["projections"]["public"]["plugins"]["smithplates::artifacts"]["providers"]["report"]
+        ["settings"]["service"] = json!("example#B");
+    project.save();
+    let args = [
+        selection.as_slice(),
+        &["--locked", "--approve-plan", digest.trim()],
+    ]
+    .concat();
+    failure(&project.run("build", &args), "approval");
+    assert!(!project.root.join("started").exists());
+    assert!(!project.root.join("out").exists());
+}
+
+#[test]
 fn cache_under_checkout_is_rejected_before_creating_state() {
     let mut project = Project::new(&["report"]);
     project.cache = project.root.join("private");
