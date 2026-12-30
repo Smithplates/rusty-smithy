@@ -58,15 +58,32 @@ impl ExecutablePlugin {
         &'a self,
         value: &'a Value,
     ) -> Result<Vec<(&'a ExecutableInput, &'a Value)>, String> {
-        let providers = self
-            .providers
-            .as_ref()
-            .ok_or("provider dispatch requires a registered smithplates release")?;
+        Self::resolve_smithplates_providers(
+            self.providers.as_ref().map(|_| self.input.as_ref()),
+            |id| self.providers.as_ref()?.get(id).map(Arc::as_ref),
+            value,
+        )
+    }
+
+    /// Validate a selected `providers` block using reviewed release definitions.
+    ///
+    /// Executable paths are unused; definitions can be taken from the verified
+    /// lock before materialization. Return providers in dispatch order.
+    ///
+    /// # Errors
+    /// Rejects unregistered, malformed or incompatible provider requests.
+    pub fn resolve_smithplates_providers<'a, 'b>(
+        dispatcher: Option<&ExecutableInput>,
+        provider: impl Fn(&str) -> Option<&'a ExecutableInput>,
+        value: &'b Value,
+    ) -> Result<Vec<(&'a ExecutableInput, &'b Value)>, String> {
+        let dispatcher =
+            dispatcher.ok_or("provider dispatch requires a registered smithplates release")?;
         let entries = value
             .as_object()
             .filter(|map| !map.is_empty())
             .ok_or("providers must be a nonempty object keyed by plugin ID")?;
-        require_settings(&self.input)?;
+        require_settings(dispatcher)?;
         let mut ids = BTreeSet::new();
         let mut outputs = BTreeSet::new();
         let mut plan = Vec::new();
@@ -94,18 +111,17 @@ impl ExecutablePlugin {
                     "providers.{id} requires only output and a settings object"
                 ));
             }
-            let input = providers
-                .get(id)
-                .ok_or_else(|| format!("unknown or unregistered provider `{id}`"))?;
+            let input =
+                provider(id).ok_or_else(|| format!("unknown or unregistered provider `{id}`"))?;
             if !input.before.is_empty()
                 || !input.after.is_empty()
-                || self.input.before.contains(id)
-                || self.input.after.contains(id)
+                || dispatcher.before.contains(id)
+                || dispatcher.after.contains(id)
             {
                 return Err(format!("unsupported ordering for nested provider `{id}`"));
             }
             require_settings(input)?;
-            plan.push((input.as_ref(), settings));
+            plan.push((input, settings));
         }
         plan.sort_by_key(|(input, _)| &input.name);
         Ok(plan)

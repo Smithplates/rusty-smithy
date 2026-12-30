@@ -4,13 +4,13 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
-use rusty_smithy_build::{BuildConfig, RELEASE_STAGING_PREFIX, SmithyBuild};
+use rusty_smithy_build::{BuildConfig, RELEASE_STAGING_PREFIX, SmithyBuild, is_builtin_plugin};
 use rusty_smithy_build_executable::{ExecutableInput, ExecutablePlugin};
-use rusty_smithy_build_github::ReleasePin;
+use rusty_smithy_build_github::{Plugin, ReleasePin};
 use rusty_smithy_dependency_cache::{Cache, Materialized};
 use tempfile::TempDir;
 
-use super::{HOST, release_lock};
+use super::{BuildInput, HOST, approval, release_lock};
 use release_lock::ReleaseLock;
 
 /// Owns the verified copies used by assembly and generation.
@@ -84,16 +84,9 @@ impl ReleaseImports {
                     self.staging.path(),
                 )?),
             };
-            let provider = ExecutablePlugin::new(ExecutableInput {
-                name: plugin.name.clone(),
-                protocol: plugin.protocol.clone(),
-                args: plugin.args.clone(),
-                before: plugin.before.clone().unwrap_or_default(),
-                after: plugin.after.clone().unwrap_or_default(),
-                executable: copy.path().to_owned(),
-            })
-            .map_err(|error| format!("{origin}: plugin `{}`: {error}", plugin.name))?
-            .with_staging_directory(self.staging.path().to_owned());
+            let provider = ExecutablePlugin::new(executable_input(plugin, copy.path().to_owned()))
+                .map_err(|error| format!("{origin}: plugin `{}`: {error}", plugin.name))?
+                .with_staging_directory(self.staging.path().to_owned());
             self.plugins.push(PendingPlugin {
                 origin: origin.clone(),
                 provider,
@@ -103,6 +96,99 @@ impl ReleaseImports {
         self.executables.extend(copies.into_values());
         Ok(())
     }
+}
+
+fn executable_input(plugin: &Plugin, executable: PathBuf) -> ExecutableInput {
+    ExecutableInput {
+        name: plugin.name.clone(),
+        protocol: plugin.protocol.clone(),
+        args: plugin.args.clone(),
+        before: plugin.before.clone().unwrap_or_default(),
+        after: plugin.after.clone().unwrap_or_default(),
+        executable,
+    }
+}
+
+pub(crate) struct SelectedProviders {
+    pub(crate) projection: String,
+    pub(crate) artifact: String,
+    pub(crate) providers: Vec<String>,
+}
+
+pub(crate) fn selected_providers(
+    lock: &ReleaseLock,
+    config: &BuildConfig,
+    input: &BuildInput,
+) -> Result<Vec<SelectedProviders>, String> {
+    let selected = approval::provider_sets(config, input)?;
+    if selected.is_empty() {
+        return Ok(Vec::new());
+    }
+    let definitions = lock
+        .packages
+        .iter()
+        .flat_map(|(origin, entry)| {
+            entry
+                .pin
+                .manifest
+                .plugins
+                .iter()
+                .flatten()
+                .map(move |plugin| (origin, entry.review.is_some(), plugin))
+        })
+        .collect::<Vec<_>>();
+    // A Java plugin may have its own opaque settings. An absent plugin
+    // suppressed by ignoreMissingPlugins won't dispatch either.
+    if !definitions
+        .iter()
+        .any(|(_, _, plugin)| plugin.name == "smithplates")
+        && (input.classpath.is_some() || config.ignore_missing_plugins)
+    {
+        return Ok(Vec::new());
+    }
+
+    let mut installed = BTreeMap::new();
+    for (origin, reviewed, plugin) in definitions {
+        let name = plugin.name.as_str();
+        let previous = if is_builtin_plugin(name) {
+            Some("built-in")
+        } else {
+            installed.get(name).map(|(origin, _, _)| *origin)
+        };
+        if let Some(previous) = previous {
+            return Err(format!(
+                "duplicate plugin `{name}`: provided by `{previous}` and `{origin}`"
+            ));
+        }
+        let command = executable_input(plugin, PathBuf::new());
+        command
+            .validate_command()
+            .map_err(|error| format!("{origin}: plugin `{name}`: {error}"))?;
+        drop(installed.insert(name, (origin.as_str(), reviewed, command)));
+    }
+    let reviewed = |name: &str| {
+        let (_, reviewed, command) = installed.get(name)?;
+        reviewed.then_some(command)
+    };
+    selected
+        .into_iter()
+        .map(|(projection, artifact, entries)| {
+            let providers = ExecutablePlugin::resolve_smithplates_providers(
+                reviewed("smithplates"),
+                reviewed,
+                &entries,
+            )
+            .map_err(|error| format!("projection {projection}: artifact {artifact}: {error}"))?;
+            Ok(SelectedProviders {
+                projection,
+                artifact,
+                providers: providers
+                    .into_iter()
+                    .map(|(command, _)| command.name.clone())
+                    .collect(),
+            })
+        })
+        .collect()
 }
 
 // Resolve existing ancestors and symlinks before `..`. Keep unresolved components

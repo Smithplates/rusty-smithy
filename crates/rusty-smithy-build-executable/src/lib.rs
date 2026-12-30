@@ -42,6 +42,35 @@ impl ExecutableInput {
     fn accepts_settings(&self) -> bool {
         self.args.iter().any(|arg| arg == "{settings}")
     }
+
+    /// Check the command declaration before looking for a local executable.
+    ///
+    /// # Errors
+    /// Rejects invalid IDs, protocols, ordering or arguments.
+    pub fn validate_command(&self) -> Result<(), String> {
+        if self.protocol != "smithy-run-v1" {
+            return Err("unsupported executable protocol: expected smithy-run-v1".into());
+        }
+        if !is_plugin_name(&self.name) {
+            return Err(format!("invalid executable plugin name `{}`", self.name));
+        }
+        for order in [&self.before, &self.after] {
+            let mut seen = BTreeSet::new();
+            for id in order {
+                if !id.splitn(2, "::").all(is_plugin_name) || !seen.insert(id) {
+                    return Err(format!("invalid or duplicate plugin order ID `{id}`"));
+                }
+            }
+        }
+        for (index, arg) in self.args.iter().enumerate() {
+            if !matches!(arg.as_str(), "{settings}" | "{output}")
+                && (arg.contains(['{', '}']) || arg.chars().any(char::is_control))
+            {
+                return Err(format!("invalid smithy-run-v1 argument at index {index}"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// An executable provider for [`rusty_smithy_build::SmithyBuild::try_register_plugin`].
@@ -78,27 +107,7 @@ impl ExecutablePlugin {
     /// # Errors
     /// Rejects invalid IDs, protocols, arguments and non-file executable paths.
     pub fn new(mut input: ExecutableInput) -> Result<Self, String> {
-        if input.protocol != "smithy-run-v1" {
-            return Err("unsupported executable protocol: expected smithy-run-v1".into());
-        }
-        if !is_plugin_name(&input.name) {
-            return Err(format!("invalid executable plugin name `{}`", input.name));
-        }
-        for order in [&input.before, &input.after] {
-            let mut seen = BTreeSet::new();
-            for id in order {
-                if !id.splitn(2, "::").all(is_plugin_name) || !seen.insert(id) {
-                    return Err(format!("invalid or duplicate plugin order ID `{id}`"));
-                }
-            }
-        }
-        for (index, arg) in input.args.iter().enumerate() {
-            if !matches!(arg.as_str(), "{settings}" | "{output}")
-                && (arg.contains(['{', '}']) || arg.chars().any(char::is_control))
-            {
-                return Err(format!("invalid smithy-run-v1 argument at index {index}"));
-            }
-        }
+        input.validate_command()?;
         input.executable = std::path::absolute(&input.executable).map_err(|e| e.to_string())?;
         if !input
             .executable

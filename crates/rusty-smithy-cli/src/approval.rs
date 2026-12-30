@@ -1,7 +1,7 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
-use rusty_smithy_build::BuildConfig;
+use rusty_smithy_build::{BuildConfig, concrete_projections, plugin_id_parts};
 use rusty_smithy_build_config::{DependencyRequests, MavenConfig};
 use rusty_smithy_build_executable::ExecutablePlugin;
 use rusty_smithy_build_jvm::JavaLogging;
@@ -108,28 +108,23 @@ fn java_plan<'a>(
     }))
 }
 
-// An approval made before delegated execution existed must never authorize
-// additional processes, even with identical release pins and settings.
 pub(crate) fn provider_sets(
     config: &BuildConfig,
-) -> impl Iterator<Item = (&str, &serde_json::Value)> {
-    config
-        .plugins
-        .iter()
-        .chain(
-            config
-                .projections
-                .values()
-                .flat_map(|projection| &projection.plugins),
-        )
-        .filter_map(|(id, settings)| {
-            let plugin = id.split_once("::").map_or(id.as_str(), |(base, _)| base);
-            (plugin == "smithplates").then_some(())?;
-            Some((
-                id.as_str(),
-                ExecutablePlugin::smithplates_providers(settings)?,
-            ))
-        })
+    input: &BuildInput,
+) -> Result<Vec<(String, String, serde_json::Value)>, String> {
+    let mut selected = Vec::new();
+    for (projection, _) in concrete_projections(config, input.projection.as_deref()) {
+        for (id, settings) in config.plugins(projection)? {
+            let (plugin, artifact) = plugin_id_parts(&id);
+            if plugin == "smithplates"
+                && input.plugin.as_deref().is_none_or(|name| name == artifact)
+                && let Some(entries) = ExecutablePlugin::smithplates_providers(&settings)
+            {
+                selected.push((projection.clone(), artifact.to_owned(), entries.clone()));
+            }
+        }
+    }
+    Ok(selected)
 }
 
 pub(crate) fn digest(
@@ -138,6 +133,7 @@ pub(crate) fn digest(
     requests: &DependencyRequests,
     releases: &ReleaseLock,
     logging: JavaLogging,
+    has_providers: bool,
 ) -> Result<Digest, String> {
     let root = env::current_dir().map_err(|e| e.to_string())?;
     let config_files = input
@@ -166,7 +162,8 @@ pub(crate) fn digest(
             .collect()
     });
     let plan = Plan {
-        schema: if provider_sets(config).next().is_some() {
+        // An approval made before delegated execution must never authorize it.
+        schema: if has_providers {
             "rusty-smithy-execution-plan-v2"
         } else {
             "rusty-smithy-execution-plan-v1"
