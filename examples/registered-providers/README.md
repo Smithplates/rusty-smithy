@@ -79,6 +79,9 @@ from a crash. Other plugins have independent manifests.
 These steps are for maintainers testing new executables. Start from the
 workspace root. Set `BIN` to a directory of trusted Linux builds of
 `smithplates`, `smithplates-cli-rust` and `smithplates-capn-proto-rust`.
+The `smithplates` executable must read checked output from `SMITHY_PROVIDER_OUTPUTS`.
+Use the [tested dispatcher revision](https://github.com/Smithplates/Smithplates/tree/9199ecea5b87a859050c8a2f3ed64ef4d4413d1d)
+or a compatible build. The synthetic version does not identify its source.
 Set `MODELS` to a flat directory containing the five `smithplates.codegen.*.smithy`
 models from Smithplates, `smithplates.cli.smithy` and `smithplates.capnp.smithy`
 from their core packages. Set `CATALOG` to a checkout of the
