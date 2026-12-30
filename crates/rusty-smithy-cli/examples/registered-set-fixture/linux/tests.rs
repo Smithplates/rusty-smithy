@@ -76,7 +76,7 @@ fn reported_config_replays_exact_reviews_and_host_files_without_the_rehearsal() 
     let temp = tempfile::tempdir().unwrap();
     let options = stage(temp.path());
     let report = options.prepare().unwrap();
-    assert_eq!(report["trust_registry"], "fixture=example/catalog@db");
+    assert_eq!(report["trust_registry"], "fixture=example/catalog@main");
     assert!(report.get("advisories").is_none());
     assert_eq!(
         report["github"]["dependencies"],
@@ -105,6 +105,7 @@ fn reported_config_replays_exact_reviews_and_host_files_without_the_rehearsal() 
     let review = tools.review.as_ref().unwrap();
     assert_eq!(review.record, blob(&package).sha256);
     assert_eq!(review.source.repository, "example/catalog");
+    assert_eq!(review.source.git_ref, "main");
     assert_eq!(
         &tools.pin,
         parse_package(&package).unwrap().release(TAG).unwrap().pin()

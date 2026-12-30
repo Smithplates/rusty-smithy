@@ -3,7 +3,7 @@
 Warm a disposable Linux CLI cache from a trusted local registry rehearsal.
 The example answers GitHub requests from local files and calls the CLI's
 release resolver. It never contacts GitHub, runs a provider, edits a project
-lock or grants approval. The catalog `fixture=example/catalog@db` and its
+lock or grants approval. The catalog `fixture=example/catalog@main` and its
 Git revisions are synthetic.
 
 ## Inputs
@@ -51,11 +51,11 @@ On success stdout contains one JSON object. Review `advisories` when present:
 each entry gives the repository, tag, status and registry advisory, including
 deprecations. Withdrawn releases fail resolution. Review the `github` object
 and copy it into the consumer's `smithy-build.json`. It lists every exact pin
-in catalog order. Check `trust_registry` against `fixture=example/catalog@db`.
+in catalog order. Check `trust_registry` against `fixture=example/catalog@main`.
 To create the project lock separately, run this from the consumer directory:
 
 ```sh
-rusty-smithy --cache-dir "$CACHE" fetch --offline --trust-registry fixture=example/catalog@db
+rusty-smithy --cache-dir "$CACHE" fetch --offline --trust-registry fixture=example/catalog@main
 ```
 
 Keep using the same cache and offline resolution for the rehearsal.

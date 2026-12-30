@@ -165,6 +165,38 @@ fn cache_under_checkout_is_rejected_before_creating_state() {
 }
 
 #[test]
+fn omitted_registry_ref_requires_main_trust_and_a_fresh_pin() {
+    let mut project = Project::new(&["report"]);
+    project.config["github"]["repositories"] =
+        json!([{"id":"fixture","repository":"example/catalog"}]);
+    project.save();
+    let stale_trust = project
+        .command("fetch")
+        .args(["--trust-registry", "fixture=example/catalog@db"])
+        .output()
+        .unwrap();
+    failure(
+        &stale_trust,
+        "--trust-registry fixture=example/catalog@main",
+    );
+
+    let expected = project.fetch();
+    let current = Lock::<Value>::load(&project.root).unwrap();
+    let mut old = current.clone();
+    let source = &mut old.packages.get_mut(COORDINATE).unwrap()["review"]["source"];
+    assert_eq!(source["gitRef"], "main");
+    source["gitRef"] = json!("db");
+    old.write(&project.root, Some(&current)).unwrap();
+    failure(
+        &project.run("fetch", &["--locked"]),
+        "current registry evidence differs from rusty-smithy.lock",
+    );
+    success(&project.run("fetch", &["--update"]));
+    assert_eq!(fs::read(project.root.join(LOCK)).unwrap(), expected);
+    project.idle();
+}
+
+#[test]
 fn offline_fetch_creates_one_canonical_lock_under_concurrency() {
     let project = Project::new(&["report"]);
     let lock = project.root.join(LOCK);

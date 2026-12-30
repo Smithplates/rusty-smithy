@@ -39,7 +39,7 @@ struct Registry {
 
 const DEFAULT: Registry = Registry {
     id: "default",
-    repository: "Jacoby6000/rusty-smithy-plugin-registry",
+    repository: "Smithplates/rusty-smithy-plugin-registry",
     repository_id: 42,
     commit: FIRST,
     layout: Layout::Original,
@@ -122,7 +122,7 @@ impl Fixture {
                 GitHubRegistry {
                     id: registry.id.into(),
                     repository: registry.repository.into(),
-                    git_ref: "db".into(),
+                    git_ref: "main".into(),
                 }
             })
             .collect();
@@ -193,6 +193,8 @@ fn list_uses_default_cached_indexes_and_preserves_every_release() {
     fixture.warm(&[DEFAULT], &[]);
     let document = read_json(&fixture.run(&["--offline", "--json", "list"]), None);
     assert_eq!(document["registries"][0]["id"], "default");
+    assert_eq!(document["registries"][0]["repository"], DEFAULT.repository);
+    assert_eq!(document["registries"][0]["gitRef"], "main");
     assert_eq!(document["registries"][0]["commit"], FIRST);
     let index: Value = serde_json::from_str(ROWS).unwrap();
     let expected: Vec<_> = index["releases"]
@@ -465,7 +467,7 @@ fn explicit_config_selects_registry_without_resolving_dependencies_or_running_to
     assert_eq!(releases.len(), 1);
     assert_eq!(
         document["registries"],
-        json!([{"id": "Team", "repository": "team/catalog", "repositoryId": 43, "gitRef": "db", "commit": SECOND}])
+        json!([{"id": "Team", "repository": "team/catalog", "repositoryId": 43, "gitRef": "main", "commit": SECOND}])
     );
     assert_eq!(releases[0]["registry"], "Team");
     assert_eq!(releases[0]["release"]["repository"], "Other/Checks");

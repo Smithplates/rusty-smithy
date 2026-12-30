@@ -35,7 +35,7 @@ fn merges_provider_requests_without_resolving_or_serializing_them() {
             "github":{
                 "dependencies":["owner/REPO:v1.2.3","A/B:rust-v0.1.0"],
                 "repositories":[
-                    {"id":"team","repository":"team/catalog","ref":"db"},
+                    {"id":"team","repository":"team/catalog","ref":"main"},
                     {"id":"alpha","repository":"a/catalog","ref":"release/Stable"}
                 ]
             }
@@ -58,7 +58,7 @@ fn merges_provider_requests_without_resolving_or_serializing_them() {
     assert_eq!(registries.len(), 2);
     assert_eq!(registries[0].id, "team");
     assert_eq!(registries[0].repository, "Team/Catalog");
-    assert_eq!(registries[0].git_ref, "db");
+    assert_eq!(registries[0].git_ref, "main");
     assert_eq!(registries[1].id, "alpha");
     assert_eq!(registries[1].git_ref, "release/Stable");
 }
@@ -137,7 +137,7 @@ fn preserves_opaque_duplicates_outside_github() {
 #[test_case(&json!({"dependencies":["a/b:latest"]}), "exact GitHub release tag"; "invalid later file")]
 #[test_case(&json!({"repositories":[{"id":"Team","repository":"a/catalog"}]}), "conflicting GitHub registry IDs"; "case ambiguous registry")]
 #[test_case(&json!({"repositories":[{"id":"team","repository":"b/catalog"}]}), "conflicting GitHub registry IDs"; "different catalog")]
-#[test_case(&json!({"repositories":[{"id":"team","repository":"a/catalog","ref":"DB"}]}), "conflicting GitHub registry IDs"; "different ref")]
+#[test_case(&json!({"repositories":[{"id":"team","repository":"a/catalog","ref":"MAIN"}]}), "conflicting GitHub registry IDs"; "different ref")]
 fn rejects_mixed_requests_before_maven(github: &Value, reason: &str) {
     let dir = tempfile::tempdir().unwrap();
     let first = config_file(

@@ -14,14 +14,14 @@ const BASE: &str = r#"{
   // Do not rewrite Maven credentials, comments or unrelated settings.
   "version": "1.0",
   "maven": {"repositories": [{"url": "https://example.invalid/maven"}]},
-  "github": {"repositories": [{"id":"fixture","repository":"example/catalog","ref":"db"}]},
+  "github": {"repositories": [{"id":"fixture","repository":"example/catalog","ref":"main"}]},
   "plugins": {"run::custom": {"opaque": {"$serde_json::private::Number": 1.000000000000000000000007}, "scope": "${EDIT_TEST_SCOPE}"}}
 }
 "#;
 const LAYER: &str = r#"{
   "version":"1.0",
   "github": {
-    "repositories": [{"id":"second","repository":"other/catalog","ref":"db"}],
+    "repositories": [{"id":"second","repository":"other/catalog","ref":"main"}],
     "dependencies": [
       // owned by this layer
     ]
@@ -106,7 +106,7 @@ fn layered_edits_preserve_text_and_modes_and_do_not_execute() {
     let summary = String::from_utf8_lossy(&preview.stderr);
     for detail in [
         OVERLAY,
-        "example/catalog@db",
+        "example/catalog@main",
         "traits.smithy",
         "report",
         &blob(EXECUTABLE).sha256.to_string(),

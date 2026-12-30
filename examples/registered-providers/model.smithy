@@ -5,6 +5,8 @@ use smithplates.capnp#ordinal
 use smithplates.capnp#schema
 use smithplates.cli#arg
 use smithplates.cli#command
+use smithplates.cli#flag
+use smithplates.cli#option
 use smithplates.codegen.http#httpService
 use smithplates.codegen.sql#DerivedStruct
 use smithplates.codegen.sql#sqlDeriveSelectOne
@@ -28,11 +30,14 @@ structure PutRecordInput {
     @arg(position: 1)
     name: String
 
-    @arg(long: "detail", short: "d", encoding: "json")
+    @option(short: "d", encoding: "json")
     detail: Document
 
-    @arg(long: "payload", encoding: "base64")
+    @option(encoding: "base64")
     payload: Blob
+
+    @flag(short: "n")
+    dryRun: Boolean
 }
 
 structure Receipt {

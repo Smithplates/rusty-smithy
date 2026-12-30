@@ -11,7 +11,7 @@ use crate::{HeaderMap, Response, Status};
 mod responses;
 use responses::{CHECKS, CatalogFiles, CatalogResponses, FIRST, NAMES, ROWS, SECOND, TOOLS};
 
-const DEFAULT: &str = "Jacoby6000/rusty-smithy-plugin-registry";
+const DEFAULT: &str = "Smithplates/rusty-smithy-plugin-registry";
 
 #[derive(Default)]
 struct Git {
@@ -78,6 +78,9 @@ fn default_pins_one_commit_for_both_publishers() {
     assert!(!catalog.is_offline());
     let snapshot = &catalog.snapshots()[0];
     assert_eq!(snapshot.releases.len(), 3);
+    assert_eq!(snapshot.source.id, "default");
+    assert_eq!(snapshot.source.repository, DEFAULT);
+    assert_eq!(snapshot.source.git_ref, "main");
     assert_eq!(snapshot.source.commit, FIRST);
     assert_eq!(snapshot.source.repository_id, 42);
     assert!(
@@ -149,8 +152,8 @@ fn ambiguous_registries_require_selection(renamed: bool) {
     let tools = TOOLS.replace("Example/Tools", canonical);
     git.catalog("team/second", 2, SECOND, names, &rows, &tools);
     let cfg = config(vec![
-        registry("A", "team/catalog", "db"),
-        registry("B", "team/second", "db"),
+        registry("A", "team/catalog", "main"),
+        registry("B", "team/second", "main"),
     ]);
     let catalog = Catalog::online(&cfg, &git).unwrap();
     assert!(
@@ -199,8 +202,8 @@ fn numeric_lookup_rejects_different_ids_for_one_name() {
         &TOOLS.replace(": 100,", ": 101,"),
     );
     let cfg = config(vec![
-        registry("a", DEFAULT, "db"),
-        registry("b", "team/catalog", "db"),
+        registry("a", DEFAULT, "main"),
+        registry("b", "team/catalog", "main"),
     ]);
     let catalog = Catalog::online(&cfg, &git).unwrap();
     assert!(
@@ -257,13 +260,13 @@ fn full_commit_skips_ref_lookup() {
 #[test_case("tree","/tree/1/mode",json!("120000"),"regular"; "symlink")]
 #[test_case("tree","/truncated",json!(true),"incomplete"; "truncated tree")]
 #[test_case("repo","/full_name",json!("new/catalog"),"identity"; "registry rename")]
-#[test_case("ref","/ref",json!("refs/heads/DB"),"unexpected Git ref"; "case mismatch")]
+#[test_case("ref","/ref",json!("refs/heads/MAIN"),"unexpected Git ref"; "case mismatch")]
 fn invalid_snapshot(kind: &str, path: &str, value: Value, message: &str) {
     let mut git = Git::standard();
     let root = format!("https://api.github.com/repos/{DEFAULT}");
     let url = match kind {
         "tree" => format!("{root}/git/trees/{}", "d".repeat(40)),
-        "ref" => format!("{root}/git/ref/heads/db"),
+        "ref" => format!("{root}/git/ref/heads/main"),
         _ => root,
     };
     *git.responses

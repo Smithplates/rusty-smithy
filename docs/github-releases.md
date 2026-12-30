@@ -14,7 +14,7 @@ For a walkthrough, [install a reviewed plugin](plugin-install.md) or
 
 `github.repositories` selects registries, not the [release coordinates](dependencies.md#github).
 Omitting it in **all** inputs selects ID `default`, repository
-`Jacoby6000/rusty-smithy-plugin-registry`, branch `db`. This default
+`Smithplates/rusty-smithy-plugin-registry`, branch `main`. This default
 doesn't guarantee availability. Explicit arrays replace the implicit
 default and append in file order. `[]` adds nothing; an empty combined
 list disables queries. See the [combined config example](dependencies.md#dependency-requests).
@@ -23,11 +23,33 @@ list disables queries. See the [combined config example](dependencies.md#depende
 | --- | --- |
 | `id` | Required, `[A-Za-z0-9][A-Za-z0-9_.-]*`. Repeated identical definitions coalesce. Changing ID case, repository identity or ref for an existing ID fails. |
 | `repository` | Required `OWNER/REPO`. Identity ignores ASCII case. |
-| `ref` | Case-sensitive, default `db`. Bare names select branches. Use `refs/heads/...`, `refs/tags/...` or a full 40-hex-digit commit SHA to be explicit. Up to 255 bytes total; slash-separated components follow the tag character and Git naming rules. |
+| `ref` | Case-sensitive, default `main`. Bare names select branches. Use `refs/heads/...`, `refs/tags/...` or a full 40-hex-digit commit SHA to be explicit. Up to 255 bytes total; slash-separated components follow the tag character and Git naming rules. |
 
 Each registry's indexes and package records come from one immutable commit.
 If multiple registries claim a repository name or numeric ID, disambiguate
 lookups with `--registry ID`. Release resolution rejects ambiguity.
+
+### Migrate existing pins and caches
+
+The built-in catalog moved from `Jacoby6000` to `Smithplates` and now
+publishes on `main`. Reviewed pins and cache receipts bind the registry
+ID, repository and ref. `--locked` cannot reuse pins for the old owner or
+`db` branch against the new source, even at the same commit.
+
+For a live registry:
+
+1. Verify the new source independently. If you configured this catalog
+   explicitly, update its owner and ref. For other registries that still
+   use `db`, set `"ref": "db"` explicitly.
+2. For the implicit catalog, run `rusty-smithy fetch --update --trust-registry default`
+   online. For explicit catalogs, supply `--trust-registry ID=OWNER/REPO@REF`
+   for each, using `@main` when `ref` is omitted. This refreshes the
+   private cache and resolves all GitHub dependencies again.
+3. Review the `rusty-smithy.lock` diff and obtain [fresh plan approval](#execution-approval).
+
+For a [synthetic catalog](github-plugins.md#prepare-a-private-cache), rerun
+the updated fixture helper with a fresh disposable cache. Use a new project
+and keep CLI resolution offline.
 
 ## Browse GitHub plugins
 

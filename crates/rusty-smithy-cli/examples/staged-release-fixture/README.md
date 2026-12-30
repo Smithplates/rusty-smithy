@@ -5,7 +5,7 @@ without contacting GitHub. `online` answers requests from local files;
 `offline` has no transport. Neither mode runs a generator, edits a project,
 writes a project lock or grants execution approval.
 
-The catalog `fixture=example/catalog@db` and both coordinates are **synthetic**.
+The catalog `fixture=example/catalog@main` and both coordinates are **synthetic**.
 They do not establish a public release, registry review or publisher identity.
 
 - `example/tools:v1.0.0` serves the original staged `rusty-smithy.json`,

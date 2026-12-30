@@ -72,8 +72,13 @@ pub struct GitHubRegistry {
     pub id: String,
     /// GitHub `owner/repo` hosting the catalog.
     pub repository: String,
-    /// Case-sensitive Git ref, defaulting to `db`.
+    /// Case-sensitive Git ref, defaulting to [`Self::DEFAULT_REF`].
     pub git_ref: String,
+}
+
+impl GitHubRegistry {
+    /// Branch used by the built-in registry and by entries without a `ref`.
+    pub const DEFAULT_REF: &str = "main";
 }
 
 // Folded identities index the first declaration across all files in one load.
@@ -159,7 +164,7 @@ fn add_registry(
         .ok_or("expected repository owner/repo")?;
     let git_ref = fields
         .get("ref")
-        .map_or(Some("db"), Value::as_str)
+        .map_or(Some(GitHubRegistry::DEFAULT_REF), Value::as_str)
         .filter(|s| is_github_registry_ref(s))
         .ok_or("invalid registry ref")?;
     let index = indices
@@ -390,7 +395,7 @@ mod tests {
     #[test_case(&json!({"repositories":[{"id":"../team","repository":"team/catalog"}]}), "registry id"; "invalid ID")]
     #[test_case(&json!({"repositories":[{"id":"team","repository":"https://secret@github.com/team/catalog"}]}), "owner/repo"; "registry URL")]
     #[test_case(&json!({"repositories":[{"id":"team","repository":"team/catalog","ref":null}]}), "registry ref"; "null ref")]
-    #[test_case(&json!({"repositories":[{"id":"team","repository":"team/catalog","ref":"../db"}]}), "registry ref"; "parent ref")]
+    #[test_case(&json!({"repositories":[{"id":"team","repository":"team/catalog","ref":"../main"}]}), "registry ref"; "parent ref")]
     #[test_case(&json!({"repositories":[{"id":"team","repository":"team/catalog","token":"secret"}]}), "unknown registry field"; "unknown registry field")]
     fn rejects_invalid_settings(input: &Value, reason: &str) {
         let error = GitHubMerge::default().merge(input).unwrap_err();

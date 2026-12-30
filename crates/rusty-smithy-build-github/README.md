@@ -13,7 +13,7 @@ from the Linux CLI, use `rusty-smithy fetch`, `plan` and `build` instead.
 
 Inspect the merged `GitHubConfig` before querying it. A project can choose
 its own registry. Without `github.repositories` the resolver uses
-`default=Jacoby6000/rusty-smithy-plugin-registry@db`. Explicit lists append
+`default=Smithplates/rusty-smithy-plugin-registry@main`. Explicit lists append
 across configs and replace that default. An empty combined list disables
 queries. For example, this fragment selects a single registry:
 
@@ -21,9 +21,10 @@ queries. For example, this fragment selects a single registry:
 {"github":{"repositories":[{"id":"team","repository":"Example/Registry","ref":"review/db"}]}}
 ```
 
-Bare refs are branches. You can also specify `refs/heads/...`,
-`refs/tags/...` or a full 40-digit commit SHA. Registry IDs, refs and
-tags are case-sensitive; repository names ignore ASCII case.
+Omitting `ref` selects `main`. Bare refs are branches. You can also specify
+`refs/heads/...`, `refs/tags/...` or a full 40-digit commit SHA. Registry
+IDs, refs and tags are case-sensitive; repository names ignore ASCII case.
+See [Migrate existing pins and caches](../../docs/github-releases.md#migrate-existing-pins-and-caches).
 
 The example lists indexed versions and reads one publisher's full package
 record if present. `example/tools` is a fixture name, not a live release.
@@ -207,8 +208,8 @@ execution approval.
 ## Contract fixtures
 
 `fixtures/` copies `examples/package.json` and `examples/rusty-smithy.json`
-byte for byte from the [v1 registry contract](https://github.com/Jacoby6000/rusty-smithy-plugin-registry/tree/e80954ce8aa51b2dfc8636f82498badb5398a29c).
+byte for byte from the [v1 registry contract](https://github.com/Smithplates/rusty-smithy-plugin-registry/tree/e80954ce8aa51b2dfc8636f82498badb5398a29c).
 `fixtures/catalog/` exercises two publishers and a withdrawal using
-[`indexes.generate`](https://github.com/Jacoby6000/rusty-smithy-plugin-registry/blob/e80954ce8aa51b2dfc8636f82498badb5398a29c/indexes.py)
+[`indexes.generate`](https://github.com/Smithplates/rusty-smithy-plugin-registry/blob/e80954ce8aa51b2dfc8636f82498badb5398a29c/indexes.py)
 with `fixtures.package` and `next_release`. These files are test inputs,
 not trusted registry receipts.
