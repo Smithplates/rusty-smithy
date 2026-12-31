@@ -27,10 +27,13 @@ jobs:
           git -c 'credential.helper=!f() { echo username=x-access-token; echo "password=$FORGEJO_TOKEN"; }; f' \
             fetch --tags origin '+refs/heads/*:refs/remotes/origin/*' "$FORGEJO_REF"
           git checkout --detach "$FORGEJO_SHA"
-      - name: Install formatting and lint tools
+      - name: Install the repository Rust toolchain
         run: |
-          timeout 300 rustup component add --toolchain "$RUST_VERSION" rustfmt clippy
-          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$FORGEJO_ENV"
+          unset RUSTUP_TOOLCHAIN
+          timeout 600 rustup toolchain install --no-self-update
+          toolchain=$(rustup show active-toolchain)
+          # Keep the checkout's selection when checks run outside it.
+          echo "RUSTUP_TOOLCHAIN=${toolchain%% *}" >> "$FORGEJO_ENV"
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Check generated registry client

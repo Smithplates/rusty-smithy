@@ -61,7 +61,7 @@ enum Destination {
     Asset,
 }
 
-fn destination(url: &str, accept: &str) -> Option<Destination> {
+fn destination(url: &str) -> Option<Destination> {
     let parsed = Url::parse(url).ok()?;
     // Reject ambiguous spellings before passing the URL to a second parser.
     if parsed.as_str() != url
@@ -73,9 +73,9 @@ fn destination(url: &str, accept: &str) -> Option<Destination> {
     {
         return None;
     }
-    match (parsed.host_str()?, accept) {
-        ("api.github.com", _) => Some(Destination::Api),
-        ("release-assets.githubusercontent.com" | "objects.githubusercontent.com", DOWNLOAD) => {
+    match parsed.host_str()? {
+        "api.github.com" => Some(Destination::Api),
+        "release-assets.githubusercontent.com" | "objects.githubusercontent.com" => {
             Some(Destination::Asset)
         }
         _ => None,
@@ -99,7 +99,9 @@ impl GitHub {
     }
 
     fn request(&self, url: &str, accept: &str) -> Result<Request<()>, String> {
-        let target = destination(url, accept).ok_or("untrusted GitHub URL")?;
+        let target = destination(url)
+            .filter(|target| *target == Destination::Api || accept == DOWNLOAD)
+            .ok_or("untrusted GitHub URL")?;
         let mut request = Request::get(url).header(ACCEPT, accept);
         if let (Destination::Api, Some(token)) = (target, &self.token) {
             let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
@@ -137,6 +139,30 @@ pub(crate) fn fetch(
     fetch_with_headers(transport, url, accept, limit).map(|(bytes, _)| bytes)
 }
 
+pub(crate) fn fetch_with_headers(
+    transport: &dyn Transport,
+    url: &str,
+    accept: &str,
+    limit: u64,
+) -> Result<(Vec<u8>, HeaderMap), String> {
+    fetch_response(transport, url, accept, limit, RedirectPolicy::ApiOnly)
+}
+
+pub(crate) fn download_release_asset(
+    transport: &dyn Transport,
+    url: &str,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    fetch_response(
+        transport,
+        url,
+        DOWNLOAD,
+        limit,
+        RedirectPolicy::ReleaseAsset,
+    )
+    .map(|(bytes, _)| bytes)
+}
+
 fn single_header(headers: &HeaderMap, name: HeaderName) -> Result<Option<&str>, String> {
     let mut values = headers.get_all(name).iter();
     let first = values.next();
@@ -168,13 +194,20 @@ fn content_length(headers: &HeaderMap, limit: u64) -> Result<Option<u64>, String
         .transpose()
 }
 
-pub(crate) fn fetch_with_headers(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RedirectPolicy {
+    ApiOnly,
+    ReleaseAsset,
+}
+
+fn fetch_response(
     transport: &dyn Transport,
     url: &str,
     accept: &str,
     limit: u64,
+    redirect_policy: RedirectPolicy,
 ) -> Result<(Vec<u8>, HeaderMap), String> {
-    if destination(url, accept) != Some(Destination::Api) {
+    if destination(url) != Some(Destination::Api) {
         return Err("untrusted GitHub API URL".into());
     }
     let mut current = url.to_owned();
@@ -216,7 +249,9 @@ pub(crate) fn fetch_with_headers(
                 }
                 single_header(&headers, LOCATION)?
                     .filter(|next| {
-                        !next.contains(',') && destination(next, accept) == Some(Destination::Asset)
+                        redirect_policy == RedirectPolicy::ReleaseAsset
+                            && !next.contains(',')
+                            && destination(next) == Some(Destination::Asset)
                     })
                     .ok_or("untrusted GitHub redirect")?
                     .clone_into(&mut current);
@@ -319,7 +354,7 @@ mod tests {
             (API, Ok(response(status, Some(url)))),
             (url, Ok(response(200, None))),
         ]);
-        assert_eq!(fetch(&script, API, DOWNLOAD, 4).unwrap(), b"data");
+        assert_eq!(download_release_asset(&script, API, 4).unwrap(), b"data");
     }
 
     #[test_case("http://api.github.com/x"; "plaintext")]
@@ -346,25 +381,34 @@ mod tests {
     #[test]
     fn rejects_direct_download_from_cdn() {
         assert_eq!(
-            fetch(&script([]), CDN, DOWNLOAD, 4).unwrap_err(),
+            download_release_asset(&script([]), CDN, 4).unwrap_err(),
             "untrusted GitHub API URL"
         );
     }
 
-    #[test_case(JSON, Some(CDN); "JSON")]
-    #[test_case("application/vnd.github.raw+json", Some(CDN); "raw blob")]
-    #[test_case(DOWNLOAD, None; "missing location")]
-    #[test_case(DOWNLOAD, Some(API); "return to API")]
-    #[test_case(DOWNLOAD, Some("/relative"); "relative")]
-    #[test_case(DOWNLOAD, Some("http://objects.githubusercontent.com/x"); "insecure")]
-    #[test_case(DOWNLOAD, Some("https://raw.githubusercontent.com/x"); "unrelated CDN")]
-    #[test_case(DOWNLOAD, Some("https://objects.githubusercontent.com/x,https://example.org"); "combined locations")]
-    #[test_case(DOWNLOAD, Some("https://objects.githubusercontent.com.evil.example/x?sig=secret"); "spoofed CDN")]
-    #[test_case(DOWNLOAD, Some("https://secret@release-assets.githubusercontent.com/x"); "embedded credentials")]
-    fn rejects_unsafe_redirects(accept: &str, location: Option<&str>) {
-        let script = script([(API, Ok(response(302, location)))]);
+    #[test_case(JSON; "JSON")]
+    #[test_case("application/vnd.github.raw+json"; "raw blob")]
+    #[test_case(DOWNLOAD; "octet stream API payload")]
+    fn rejects_api_redirects(accept: &str) {
+        let script = script([(API, Ok(response(302, Some(CDN))))]);
         assert_eq!(
             fetch(&script, API, accept, 4).unwrap_err(),
+            "untrusted GitHub redirect"
+        );
+    }
+
+    #[test_case(None; "missing location")]
+    #[test_case(Some(API); "return to API")]
+    #[test_case(Some("/relative"); "relative")]
+    #[test_case(Some("http://objects.githubusercontent.com/x"); "insecure")]
+    #[test_case(Some("https://raw.githubusercontent.com/x"); "unrelated CDN")]
+    #[test_case(Some("https://objects.githubusercontent.com/x,https://example.org"); "combined locations")]
+    #[test_case(Some("https://objects.githubusercontent.com.evil.example/x?sig=secret"); "spoofed CDN")]
+    #[test_case(Some("https://secret@release-assets.githubusercontent.com/x"); "embedded credentials")]
+    fn rejects_unsafe_release_redirects(location: Option<&str>) {
+        let script = script([(API, Ok(response(302, location)))]);
+        assert_eq!(
+            download_release_asset(&script, API, 4).unwrap_err(),
             "untrusted GitHub redirect"
         );
     }
@@ -377,7 +421,7 @@ mod tests {
             (OBJECTS, Ok(response(308, Some(CDN)))),
         ]);
         assert_eq!(
-            fetch(&script, API, DOWNLOAD, 4).unwrap_err(),
+            download_release_asset(&script, API, 4).unwrap_err(),
             "too many GitHub redirects"
         );
     }
@@ -392,7 +436,7 @@ mod tests {
         );
         let script = script([(API, Ok(reply))]);
         assert_eq!(
-            fetch(&script, API, DOWNLOAD, 4).unwrap_err(),
+            download_release_asset(&script, API, 4).unwrap_err(),
             "ambiguous GitHub response header"
         );
     }
@@ -412,7 +456,7 @@ mod tests {
         );
         let script = script([(API, Ok(reply))]);
         assert!(
-            fetch(&script, API, DOWNLOAD, 6)
+            download_release_asset(&script, API, 6)
                 .unwrap_err()
                 .contains(reason)
         );
@@ -452,7 +496,7 @@ mod tests {
         );
         let script = script([(API, Ok(reply))]);
         assert_eq!(
-            fetch(&script, API, DOWNLOAD, 4).unwrap_err(),
+            download_release_asset(&script, API, 4).unwrap_err(),
             format!("GitHub returned HTTP {status} with Retry-After")
         );
     }
@@ -466,7 +510,7 @@ mod tests {
             (CDN, Err(CDN.into())),
         ]);
         assert_eq!(
-            fetch(&script, API, DOWNLOAD, 4).unwrap_err(),
+            download_release_asset(&script, API, 4).unwrap_err(),
             "GitHub request failed"
         );
         assert!(script.0.borrow().is_empty());
@@ -486,7 +530,7 @@ mod tests {
         reply.body = Box::new(io::repeat(0).take(5).chain(Broken));
         let script = script([(API, Ok(reply))]);
         assert_eq!(
-            fetch(&script, API, DOWNLOAD, 4).unwrap_err(),
+            download_release_asset(&script, API, 4).unwrap_err(),
             "GitHub response exceeds size limit"
         );
     }
@@ -499,7 +543,7 @@ mod tests {
             (API, Ok(reply))
         });
         assert_eq!(
-            fetch(&script(replies), API, DOWNLOAD, 4).unwrap_err(),
+            download_release_asset(&script(replies), API, 4).unwrap_err(),
             "failed to read GitHub response"
         );
     }

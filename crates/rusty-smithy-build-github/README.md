@@ -207,22 +207,31 @@ execution approval.
 
 ## Regenerate the registry client
 
-The CLI compiles the [generated Rust client](src/client.rs). To change a
-GitHub route or `Accept` header, edit the [Smithy service](codegen/registry.smithy).
-From the workspace root, run:
+The CLI compiles the checked-in [request bindings](src/client/bindings.rs).
+The [adapter](src/client.rs) passes the modeled URL and `Accept` header to
+the resolver's [transport](src/transport.rs). Normal builds need no installed
+generator or async runtime.
+
+To change a route or media type, edit the [Smithy service](codegen/registry.smithy).
+From the workspace root, fetch dependencies once and regenerate offline:
 
 ```sh
-cargo run --locked -p rusty-smithy-smithplates --example registry_client
+cargo fetch --locked
+cargo run --frozen -p rusty-smithy-smithplates --example registry_client
+cargo run --frozen -p rusty-smithy-smithplates --example registry_client -- --check
 ```
 
-Commit the model and generated file together. CI appends `-- --check` to
-compare a fresh render with the committed file. Generation uses the pinned
-Smithplates provider and rustfmt. It makes no registry requests.
+The [example](../rusty-smithy-smithplates/examples/registry_client/main.rs)
+uses `smithplates-http-rust` with [bindingsOnly](codegen/smithy-build.json)
+and rustfmt. `--check` compares a fresh render with the committed file.
+Commit the model and generated file together.
 
 Keep `{reference+}` greedy. [GitHub refs](https://docs.github.com/en/rest/git/refs#get-a-reference)
-include slashes, as in `heads/feature/tools`. The [request template](codegen/request.askama)
-preserves those slashes, escapes `+` and emits Rust compile errors for unsupported
-bindings. The [resolver](src/tagged.rs) checks raw blob bytes against the Git tree.
+include slashes, as in `heads/feature/tools`. The bindings preserve those
+slashes and encode `+` as `%2B`. The [registry checks](../rusty-smithy-smithplates/examples/registry_client/contract.rs)
+require six GETs, HTTP 200, one defaulted `Accept` header and the expected
+document or blob payload. The resolver parses [strict JSON](src/json.rs)
+and checks [raw blob sizes and Git object IDs](src/tagged.rs).
 
 ## Contract fixtures
 
