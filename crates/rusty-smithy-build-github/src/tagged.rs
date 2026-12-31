@@ -3,36 +3,24 @@ use std::ops::RangeInclusive;
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 
-use crate::{MAX_METADATA, METADATA, Transport, api, is_hex, transport::fetch};
+use crate::{MAX_METADATA, METADATA, client::Repository, is_hex};
 
 /// Read the root manifest at the commit from the release snapshot.
-pub(crate) fn metadata(
-    transport: &dyn Transport,
-    root: &str,
-    commit: &str,
-) -> Result<Vec<u8>, String> {
-    let tree = commit_tree(transport, root, commit)?;
-    read_blob(transport, root, &tree, METADATA, 1..=MAX_METADATA)
+pub(crate) fn metadata(repository: &Repository<'_>, commit: &str) -> Result<Vec<u8>, String> {
+    let tree = commit_tree(repository, commit)?;
+    read_blob(repository, &tree, METADATA, 1..=MAX_METADATA)
 }
 
-pub(crate) fn commit_tree(
-    transport: &dyn Transport,
-    root: &str,
-    commit: &str,
-) -> Result<Value, String> {
-    let revision = api(transport, &format!("{root}/git/commits/{commit}"))?;
+pub(crate) fn commit_tree(repository: &Repository<'_>, commit: &str) -> Result<Value, String> {
+    let revision = repository.get_commit(commit)?;
     if revision["sha"] != commit {
         return Err("unexpected commit SHA".into());
     }
-    read_tree(transport, root, object_sha(&revision["tree"])?)
+    read_tree(repository, object_sha(&revision["tree"])?)
 }
 
-pub(crate) fn read_tree(
-    transport: &dyn Transport,
-    root: &str,
-    tree_id: &str,
-) -> Result<Value, String> {
-    let tree = api(transport, &format!("{root}/git/trees/{tree_id}"))?;
+pub(crate) fn read_tree(repository: &Repository<'_>, tree_id: &str) -> Result<Value, String> {
+    let tree = repository.get_tree(tree_id)?;
     if tree["sha"] != tree_id || tree["truncated"].as_bool() != Some(false) {
         return Err("incomplete or unexpected Git tree".into());
     }
@@ -40,19 +28,13 @@ pub(crate) fn read_tree(
 }
 
 pub(crate) fn read_blob(
-    transport: &dyn Transport,
-    root: &str,
+    repository: &Repository<'_>,
     tree: &Value,
     name: &str,
     sizes: RangeInclusive<u64>,
 ) -> Result<Vec<u8>, String> {
     let (blob, size) = metadata_blob(tree, name, sizes)?;
-    let raw = fetch(
-        transport,
-        &format!("{root}/git/blobs/{blob}"),
-        "application/vnd.github.raw+json",
-        size,
-    )?;
+    let raw = repository.get_blob(blob, size)?;
     if raw.len() as u64 != size {
         return Err("metadata blob size mismatch".into());
     }
@@ -76,12 +58,10 @@ fn object_sha(object: &Value) -> Result<&str, String> {
 
 /// Return the exact ref's tip and its peeled commit.
 pub(crate) fn resolve_ref(
-    transport: &dyn Transport,
-    root: &str,
+    repository: &Repository<'_>,
     name: &str,
 ) -> Result<(String, String), String> {
-    let encoded = name.replace('+', "%2B");
-    let mut reference = api(transport, &format!("{root}/git/ref/{encoded}"))?;
+    let mut reference = repository.get_reference(name)?;
     if reference["ref"] != format!("refs/{name}") {
         return Err("unexpected Git ref".into());
     }
@@ -92,7 +72,7 @@ pub(crate) fn resolve_ref(
         match object["type"].as_str() {
             Some("commit") => return Ok((tip, sha.to_owned())),
             Some("tag") if name.starts_with("tags/") => {
-                let annotated = api(transport, &format!("{root}/git/tags/{sha}"))?;
+                let annotated = repository.get_tag(sha)?;
                 if annotated["sha"] != sha {
                     return Err("unexpected annotated tag SHA".into());
                 }

@@ -1,0 +1,37 @@
+{% let raw = body.target == "smithy.api#Blob" %}
+pub(super) fn {{ function(op.name) }}(&self
+    {% for field in input.fields %}
+      {% if field.has_trait("smithy.api#httpLabel") && field.name != "owner" && field.name != "repo" %}
+        , {{ field.name }}: &str
+      {% endif %}
+    {% endfor %}
+    {% if raw %}, limit: u64{% endif %}
+) -> Result<{{ body.ty }}, String> {
+    let url = self.url({{ quote(path) }})
+    {% for field in input.fields %}
+      {% if field.has_trait("smithy.api#httpLabel") && field.name != "owner" && field.name != "repo" %}
+        {% if path.contains("+}") %}
+          .replace("{ {{- field.smithy_name -}} +}", &{{ field.name }}.replace('+', "%2B"))
+        {% else %}
+          .replace("{ {{- field.smithy_name -}} }", {{ field.name }})
+        {% endif %}
+      {% endif %}
+    {% endfor %};
+
+    {% for field in input.fields %}
+      {% if let Some(header) = field.get_trait("smithy.api#httpHeader") %}
+        {% if header.json == json_quote("Accept") %}
+          {% if let Some(default) = field.get_trait("smithy.api#default") %}
+            {% if let Some(value) = default.as_str() %}
+              let accept = {{ quote(value) }};
+            {% endif %}
+          {% endif %}
+        {% endif %}
+      {% endif %}
+    {% endfor %}
+    {% if raw %}
+    transport::fetch(self.transport, &url, accept, limit)
+    {% else %}
+    api(self.transport, &url, accept)
+    {% endif %}
+}

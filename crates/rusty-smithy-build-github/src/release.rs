@@ -7,6 +7,7 @@ use ureq::http::header::LINK;
 use crate::{
     AssetEvidence, Dependency, MAX_METADATA, METADATA, Manifest, Metadata, ReleasePin,
     ReviewedRelease, Status, Transport, api, api_with_headers,
+    client::Repository,
     records::{asset_url, digest, is_timestamp},
     tagged,
     transport::fetch,
@@ -14,6 +15,7 @@ use crate::{
 
 const MAX_ASSET: u64 = 256 * 1024 * 1024;
 const MAX_TOTAL: u64 = 512 * 1024 * 1024;
+const JSON_ACCEPT: &str = "application/vnd.github+json";
 
 /// The caller must make a trust decision before contacting GitHub.
 #[derive(Clone, Copy, Debug)]
@@ -285,6 +287,7 @@ fn inventory(
         let (rows, headers) = api_with_headers(
             transport,
             &format!("{release_url}/assets?per_page=100&page={page}"),
+            JSON_ACCEPT,
         )?;
         let rows = rows.as_array().ok_or("invalid GitHub asset list")?;
         if rows.len() > 100 || uploads.len() + rows.len() > 1000 {
@@ -338,7 +341,11 @@ fn snapshot(
     }
     let root = format!("https://api.github.com/repos/{repository}");
     let tag = request.tag.replace('+', "%2B");
-    let release = api(transport, &format!("{root}/releases/tags/{tag}"))?;
+    let release = api(
+        transport,
+        &format!("{root}/releases/tags/{tag}"),
+        JSON_ACCEPT,
+    )?;
     let release_id = positive_id(&release)?;
     let url = format!("{root}/releases/{release_id}");
     let published_at = release["published_at"]
@@ -353,7 +360,8 @@ fn snapshot(
     {
         return Err("expected the exact published release".into());
     }
-    let (tip, commit) = tagged::resolve_ref(transport, &root, &format!("tags/{}", request.tag))?;
+    let repo = Repository::new(transport, &repository)?;
+    let (tip, commit) = tagged::resolve_ref(&repo, &format!("tags/{}", request.tag))?;
     let mut uploads = inventory(transport, &repository, &url)?;
     let mut seen = BTreeSet::new();
     for asset in release["assets"]
@@ -418,8 +426,8 @@ impl Snapshot {
                 }
                 _ => {}
             }
-            let root = format!("https://api.github.com/repos/{}", self.repository);
-            let raw = tagged::metadata(transport, &root, &self.commit)?;
+            let repository = Repository::new(transport, &self.repository)?;
+            let raw = tagged::metadata(&repository, &self.commit)?;
             Ok((
                 Metadata::Tagged {
                     commit: self.commit.clone(),

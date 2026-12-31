@@ -1,0 +1,11 @@
+{
+  "shared": [
+    {
+      "id": "github.repository",
+      "artifactKind": "src",
+      "template": "client.askama",
+      "outputPath": "client.rs",
+      "binding": {"type": "service"}
+    }
+  ]
+}
