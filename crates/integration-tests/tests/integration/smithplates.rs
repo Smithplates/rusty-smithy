@@ -65,6 +65,8 @@ fn registry_request_follows_the_model(original: &str, changed: &str) {
 #[test_case(r#"@httpHeader("Accept")"#, r#"@httpHeader("X-GitHub-Api-Version")
     version: String = "2022-11-28"
     @httpHeader("Accept")"#, "Unsupported input header: GetBlob$version"; "additional request header")]
+#[test_case("{reference+}", "{reference}",
+    "GetReference must use {reference+} as a greedy URI label"; "ordinary reference label")]
 fn unsupported_registry_binding(from: &str, to: &str, message: &str) {
     let source = registry_client(|model| model.replace(from, to));
     assert!(

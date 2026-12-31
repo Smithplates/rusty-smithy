@@ -219,9 +219,10 @@ Commit the model and generated file together. CI appends `-- --check` to
 compare a fresh render with the committed file. Generation uses the pinned
 Smithplates provider and rustfmt. It makes no registry requests.
 
-The [HTTP template](codegen/client.askama) preserves slashes in Git refs and
-sends raw blobs through the [bounded transport](src/transport.rs). The
-[resolver](src/tagged.rs) checks the original bytes against the Git tree.
+Keep `{reference+}` greedy. [GitHub refs](https://docs.github.com/en/rest/git/refs#get-a-reference)
+include slashes, as in `heads/feature/tools`. The [request template](codegen/request.askama)
+preserves those slashes, escapes `+` and emits Rust compile errors for unsupported
+bindings. The [resolver](src/tagged.rs) checks raw blob bytes against the Git tree.
 
 ## Contract fixtures
 

@@ -4,7 +4,10 @@ compile_error!("{{ op.name }} must bind a required Document or Blob with @httpPa
 {% endif %}
 {# Smithplates validates that a URI has at most one greedy label. #}
 {% let greedy_reference = path.contains("{reference+}") %}
-{% if path.contains("+}") && !greedy_reference %}
+{# GitHub exact refs require the slash after heads/ or tags/. #}
+{% if op.name == "GetReference" && !greedy_reference %}
+compile_error!("{{ op.name }} must use {reference+} as a greedy URI label");
+{% else if path.contains("+}") && !greedy_reference %}
 compile_error!("{{ op.name }} only supports {reference+} as a greedy URI label");
 {% endif %}
 pub(super) fn {{ function(op.name) }}(&self
