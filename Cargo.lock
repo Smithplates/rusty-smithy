@@ -87,10 +87,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071ee5ebf2138e3ad180e0aacf6940c2cab5e6d8333741d9925c7bee2b153f39"
 dependencies = [
  "askama_parser",
+ "basic-toml",
+ "glob",
  "memchr",
  "proc-macro2",
  "quote",
  "rustc-hash",
+ "serde",
+ "serde_derive",
  "syn 3.0.10",
 ]
 
@@ -110,6 +114,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2c5ae75772275d268b03ab8bdccdd12117b6169ee23256942b34e46c9f476583"
 dependencies = [
  "rustc-hash",
+ "serde",
+ "serde_derive",
  "unicode-ident",
  "winnow",
 ]
@@ -131,6 +137,15 @@ name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
+name = "basic-toml"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba62675e8242a4c4e806d12f11d136e626e6c8361d6b829310732241652a178a"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "bitflags"
@@ -375,6 +390,12 @@ dependencies = [
  "r-efi",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "glob"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "hashbrown"
@@ -978,8 +999,10 @@ dependencies = [
  "rusty-smithy-build",
  "serde_json",
  "smithplates",
+ "smithplates-http-rust",
  "smithplates-traits",
  "tempfile",
+ "test-case",
 ]
 
 [[package]]
@@ -1079,6 +1102,69 @@ dependencies = [
  "serde_json",
  "smithplates-traits",
  "tempfile",
+]
+
+[[package]]
+name = "smithplates-codegen-assets"
+version = "0.1.0"
+source = "git+https://github.com/Smithplates/smithplates-codegen-core.git?rev=04f21b26d62fc2afb1b004db53d2ec7bda6b12f9#04f21b26d62fc2afb1b004db53d2ec7bda6b12f9"
+
+[[package]]
+name = "smithplates-codegen-core"
+version = "0.1.0"
+source = "git+https://github.com/Smithplates/smithplates-codegen-core.git?rev=04f21b26d62fc2afb1b004db53d2ec7bda6b12f9#04f21b26d62fc2afb1b004db53d2ec7bda6b12f9"
+dependencies = [
+ "askama",
+ "askama_parser",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "smithplates-http-core"
+version = "0.1.0"
+source = "git+https://github.com/Smithplates/smithplates-http-core.git?rev=e7337acff04db993b91aa7af90d889414c7a7397#e7337acff04db993b91aa7af90d889414c7a7397"
+dependencies = [
+ "serde_json",
+ "smithplates-codegen-core",
+ "smithplates-http-traits",
+]
+
+[[package]]
+name = "smithplates-http-rust"
+version = "0.1.0"
+source = "git+https://github.com/Smithplates/smithplates-http-rust.git?rev=3fef925b42adaa6fa2f2885f4267522730a7df6f#3fef925b42adaa6fa2f2885f4267522730a7df6f"
+dependencies = [
+ "askama",
+ "serde_json",
+ "smithplates-codegen-assets",
+ "smithplates-http-core",
+ "smithplates-http-rust-reqwest",
+ "smithplates-http-rust-ureq",
+]
+
+[[package]]
+name = "smithplates-http-rust-reqwest"
+version = "0.1.0"
+source = "git+https://github.com/Smithplates/smithplates-http-rust.git?rev=3fef925b42adaa6fa2f2885f4267522730a7df6f#3fef925b42adaa6fa2f2885f4267522730a7df6f"
+dependencies = [
+ "askama",
+ "serde_json",
+ "smithplates-http-core",
+]
+
+[[package]]
+name = "smithplates-http-rust-ureq"
+version = "0.1.0"
+source = "git+https://github.com/Smithplates/smithplates-http-rust.git?rev=3fef925b42adaa6fa2f2885f4267522730a7df6f#3fef925b42adaa6fa2f2885f4267522730a7df6f"
+
+[[package]]
+name = "smithplates-http-traits"
+version = "0.1.0"
+source = "git+https://github.com/Smithplates/smithplates-http-core.git?rev=e7337acff04db993b91aa7af90d889414c7a7397#e7337acff04db993b91aa7af90d889414c7a7397"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

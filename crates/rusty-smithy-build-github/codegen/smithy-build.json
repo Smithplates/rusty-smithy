@@ -1,13 +1,18 @@
 {
   "version": "1.0",
   "sources": ["registry.smithy"],
-  "plugins": {
-    "smithplates": {
-      "rust": {
-        "enableExternalTemplates": true,
-        "http": {
-          "client": {"templateDirectory": "codegen"},
-          "outputs": [{"sourceOutputDir": "src", "testOutputDir": "tests"}]
+  "projections": {
+    "registry": {
+      "transforms": [{"name": "flattenAndRemoveMixins"}],
+      "plugins": {
+        "smithplates-http-rust": {
+          "rust": {
+            "http": {
+              "rootNamespace": "",
+              "client": {"bindingsOnly": true},
+              "outputs": [{"sourceOutputDir": "src/client", "testOutputDir": "tests"}]
+            }
+          }
         }
       }
     }

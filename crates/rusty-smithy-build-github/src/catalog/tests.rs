@@ -110,6 +110,30 @@ fn default_pins_one_commit_for_both_publishers() {
 }
 
 #[test]
+fn rejects_registry_replacement_during_refresh() {
+    struct Replaced(Git, Git);
+
+    impl Transport for Replaced {
+        fn get(&self, url: &str, accept: &str) -> Result<Response, String> {
+            if self.0.calls.borrow().is_empty() {
+                self.0.get(url, accept)
+            } else {
+                self.1.get(url, accept)
+            }
+        }
+    }
+
+    let mut replacement = Git::default();
+    replacement.catalog(DEFAULT, 43, FIRST, NAMES, ROWS, TOOLS);
+    let git = Replaced(Git::standard(), replacement);
+    let error = Catalog::online(&GitHubConfig::default(), &git).unwrap_err();
+    assert!(
+        error.ends_with("registry identity changed during refresh"),
+        "{error}"
+    );
+}
+
+#[test]
 fn empty_replacement_disables_default_without_io() {
     let git = Git::default();
     let catalog = Catalog::online(&config(vec![]), &git).unwrap();

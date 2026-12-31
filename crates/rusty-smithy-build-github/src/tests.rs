@@ -144,6 +144,56 @@ impl Transport for Fixture {
 }
 
 #[test]
+fn registry_repository_request() {
+    let fixture = Fixture::new();
+    let repo = client::Repository::new(&fixture, REQUEST.repository).unwrap();
+    assert_eq!(repo.get_repository().unwrap(), fixture.routes[""]);
+}
+
+#[test_case("heads/../private"; "parent segment")]
+#[test_case("tags/private//tip"; "empty segment")]
+fn registry_reference_fails_before_transport(reference: &str) {
+    let fixture = Fixture::new();
+    let repo = client::Repository::new(&fixture, REQUEST.repository).unwrap();
+    assert_eq!(
+        repo.get_reference(reference).unwrap_err(),
+        "invalid GitHub request"
+    );
+}
+
+#[test_case(|repo| repo.get_reference("heads/main"), "/git/ref/heads/main"; "branch")]
+#[test_case(|repo| repo.get_reference("tags/A+B/C+D"), "/git/ref/tags/A%2BB/C%2BD"; "nested tag with plus signs")]
+#[test_case(|repo| repo.get_object(client::get_tag, "abc"), "/git/tags/abc"; "annotated tag")]
+#[test_case(|repo| repo.get_object(client::get_commit, "abc"), "/git/commits/abc"; "commit")]
+#[test_case(|repo| repo.get_object(client::get_tree, "abc"), "/git/trees/abc"; "tree")]
+fn registry_json_request(
+    request: fn(&client::Repository<'_>) -> Result<Value, String>,
+    path: &str,
+) {
+    let mut fixture = Fixture::new();
+    let expected = json!({"path": path});
+    fixture.routes = BTreeMap::from([(path.to_owned(), expected.clone())]);
+    let repo = client::Repository::new(&fixture, REQUEST.repository).unwrap();
+    assert_eq!(request(&repo).unwrap(), expected);
+}
+
+#[test_case(4, None; "exact binary payload")]
+#[test_case(3, Some("GitHub response exceeds size limit"); "one excess byte")]
+fn registry_blob_request(limit: u64, error: Option<&str>) {
+    let mut fixture = Fixture::new();
+    let raw = b"\0\xff\r\n";
+    drop(fixture.bytes.insert("/git/blobs/abc".into(), raw.to_vec()));
+    let repo = client::Repository::new(&fixture, REQUEST.repository).unwrap();
+    let result = repo.get_blob("abc", limit);
+    if let Some(error) = error {
+        assert_eq!(result.unwrap_err(), error);
+    } else {
+        assert_eq!(result.unwrap(), raw);
+    }
+    assert_eq!(*fixture.downloads.borrow(), ["/git/blobs/abc"]);
+}
+
+#[test]
 fn reviewed_shared_executable_and_model_replay() {
     let package = parse_package(HISTORY.as_bytes()).unwrap();
     let request = reviewed(&package);

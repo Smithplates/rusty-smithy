@@ -3,7 +3,11 @@ use std::ops::RangeInclusive;
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 
-use crate::{MAX_METADATA, METADATA, client::Repository, is_hex};
+use crate::{
+    MAX_METADATA, METADATA,
+    client::{self, Repository},
+    is_hex,
+};
 
 /// Read the root manifest at the commit from the release snapshot.
 pub(crate) fn metadata(repository: &Repository<'_>, commit: &str) -> Result<Vec<u8>, String> {
@@ -12,7 +16,7 @@ pub(crate) fn metadata(repository: &Repository<'_>, commit: &str) -> Result<Vec<
 }
 
 pub(crate) fn commit_tree(repository: &Repository<'_>, commit: &str) -> Result<Value, String> {
-    let revision = repository.get_commit(commit)?;
+    let revision = repository.get_object(client::get_commit, commit)?;
     if revision["sha"] != commit {
         return Err("unexpected commit SHA".into());
     }
@@ -20,7 +24,7 @@ pub(crate) fn commit_tree(repository: &Repository<'_>, commit: &str) -> Result<V
 }
 
 pub(crate) fn read_tree(repository: &Repository<'_>, tree_id: &str) -> Result<Value, String> {
-    let tree = repository.get_tree(tree_id)?;
+    let tree = repository.get_object(client::get_tree, tree_id)?;
     if tree["sha"] != tree_id || tree["truncated"].as_bool() != Some(false) {
         return Err("incomplete or unexpected Git tree".into());
     }
@@ -72,7 +76,7 @@ pub(crate) fn resolve_ref(
         match object["type"].as_str() {
             Some("commit") => return Ok((tip, sha.to_owned())),
             Some("tag") if name.starts_with("tags/") => {
-                let annotated = repository.get_tag(sha)?;
+                let annotated = repository.get_object(client::get_tag, sha)?;
                 if annotated["sha"] != sha {
                     return Err("unexpected annotated tag SHA".into());
                 }
