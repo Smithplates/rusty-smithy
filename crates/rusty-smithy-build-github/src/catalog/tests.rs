@@ -1,5 +1,4 @@
 use std::cell::RefCell;
-use std::io;
 
 use serde_json::{Value, json};
 use test_case::test_case;
@@ -240,6 +239,34 @@ fn exact_ref(requested: &str, endpoint: &str, reference: &str) {
     );
 }
 
+#[test_case(SECOND, None; "peels slash separated tag with plus signs")]
+#[test_case(FIRST, Some("unexpected annotated tag SHA"); "rejects wrong tag sha")]
+fn exact_annotated_ref(tag_sha: &str, error: Option<&str>) {
+    let mut git = Git::standard();
+    let root = format!("https://api.github.com/repos/{DEFAULT}");
+    let reference = "refs/tags/A+B/C+D";
+    git.responses.json.extend([
+        (
+            format!("{root}/git/ref/tags/A%2BB/C%2BD"),
+            json!({"ref":reference,"object":{"type":"tag","sha":SECOND}}),
+        ),
+        (
+            format!("{root}/git/tags/{SECOND}"),
+            json!({"sha":tag_sha,"object":{"type":"commit","sha":FIRST}}),
+        ),
+    ]);
+    let cfg = config(vec![registry("team", DEFAULT, reference)]);
+    let catalog = Catalog::online(&cfg, &git);
+    if let Some(error) = error {
+        assert_eq!(
+            catalog.unwrap_err(),
+            format!("registry team ({DEFAULT}@{reference}): {error}")
+        );
+    } else {
+        assert_eq!(catalog.unwrap().snapshots()[0].source.commit, FIRST);
+    }
+}
+
 #[test]
 fn full_commit_skips_ref_lookup() {
     let git = Git::standard();
@@ -259,6 +286,8 @@ fn full_commit_skips_ref_lookup() {
 #[test_case("tree","/tree/0/size",json!(MAX_JSON+1),"blob size"; "oversized list")]
 #[test_case("tree","/tree/1/mode",json!("120000"),"regular"; "symlink")]
 #[test_case("tree","/truncated",json!(true),"incomplete"; "truncated tree")]
+#[test_case("tree","/sha",json!(SECOND),"unexpected Git tree"; "wrong tree sha")]
+#[test_case("commit","/sha",json!(SECOND),"unexpected commit SHA"; "wrong commit sha")]
 #[test_case("repo","/full_name",json!("new/catalog"),"identity"; "registry rename")]
 #[test_case("ref","/ref",json!("refs/heads/MAIN"),"unexpected Git ref"; "case mismatch")]
 fn invalid_snapshot(kind: &str, path: &str, value: Value, message: &str) {
@@ -266,6 +295,7 @@ fn invalid_snapshot(kind: &str, path: &str, value: Value, message: &str) {
     let root = format!("https://api.github.com/repos/{DEFAULT}");
     let url = match kind {
         "tree" => format!("{root}/git/trees/{}", "d".repeat(40)),
+        "commit" => format!("{root}/git/commits/{FIRST}"),
         "ref" => format!("{root}/git/ref/heads/main"),
         _ => root,
     };
@@ -279,22 +309,23 @@ fn invalid_snapshot(kind: &str, path: &str, value: Value, message: &str) {
     assert!(error.contains(message), "{error}");
 }
 
-#[test]
-fn throttling_never_falls_back() {
-    struct Throttled;
-    impl Transport for Throttled {
+#[test_case(429, b"", "HTTP 429"; "throttling never falls back")]
+#[test_case(200, br#"{"id":1,"id":2}"#, "invalid GitHub JSON"; "duplicate repository id")]
+fn rejects_repository_response(status: u16, body: &'static [u8], message: &str) {
+    struct Reply(u16, &'static [u8]);
+    impl Transport for Reply {
         fn get(&self, _: &str, _: &str) -> Result<Response, String> {
             Ok(Response {
-                status: 429,
+                status: self.0,
                 headers: HeaderMap::new(),
-                body: Box::new(io::empty()),
+                body: Box::new(self.1),
             })
         }
     }
     assert!(
-        Catalog::online(&GitHubConfig::default(), &Throttled)
+        Catalog::online(&GitHubConfig::default(), &Reply(status, body))
             .unwrap_err()
-            .contains("HTTP 429")
+            .contains(message)
     );
 }
 

@@ -205,6 +205,25 @@ Retain the guards through assembly. These copies are not executable.
 Generation still needs verified assets for the exact host and separate
 execution approval.
 
+## Regenerate the registry client
+
+The CLI compiles the [generated Rust client](src/client.rs). To change a
+GitHub route or `Accept` header, edit the [Smithy service](codegen/registry.smithy).
+From the workspace root, run:
+
+```sh
+cargo run --locked -p rusty-smithy-smithplates --example registry_client
+```
+
+Commit the model and generated file together. CI appends `-- --check` to
+compare a fresh render with the committed file. Generation uses the pinned
+Smithplates provider and rustfmt. It makes no registry requests.
+
+Keep `{reference+}` greedy. [GitHub refs](https://docs.github.com/en/rest/git/refs#get-a-reference)
+include slashes, as in `heads/feature/tools`. The [request template](codegen/request.askama)
+preserves those slashes, escapes `+` and emits Rust compile errors for unsupported
+bindings. The [resolver](src/tagged.rs) checks raw blob bytes against the Git tree.
+
 ## Contract fixtures
 
 `fixtures/` copies `examples/package.json` and `examples/rusty-smithy.json`

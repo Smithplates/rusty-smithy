@@ -33,6 +33,8 @@ jobs:
           echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$FORGEJO_ENV"
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Check generated registry client
+        run: cargo run --locked -p rusty-smithy-smithplates --example registry_client -- --check
       - name: Reject new exact structural duplicates
         env:
           BASE: ${{ forgejo.event.pull_request.base.sha || forgejo.event.before }}

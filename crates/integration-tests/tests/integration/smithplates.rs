@@ -20,12 +20,74 @@ fn catalog(output: &Path, configure: impl FnOnce(&mut BuildConfig)) -> (SmithyBu
     config.output_directory = Some(output.to_owned());
     config.plugins.clear();
     configure(&mut config);
+    with_smithplates(config)
+}
+
+fn with_smithplates(mut config: BuildConfig) -> (SmithyBuild, TempDir) {
     let traits = import_traits(&mut config).unwrap();
     let mut build = SmithyBuild::new(config);
     build
         .try_register_plugin("rusty-smithy-smithplates", Smithplates)
         .unwrap();
     (build, traits)
+}
+
+fn registry_client(edit: impl FnOnce(&str) -> String) -> String {
+    let templates =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../rusty-smithy-build-github/codegen");
+    let mut config = BuildConfig::load(&templates.join("smithy-build.json")).unwrap();
+    let model = fs::read_to_string(&config.sources[0]).unwrap();
+    let project = tempfile::tempdir().unwrap();
+    config.sources[0] = project.path().join("registry.smithy");
+    fs::write(&config.sources[0], edit(&model)).unwrap();
+    config.output_directory = Some(project.path().join("out"));
+    let settings = config.plugins.get_mut("smithplates").unwrap();
+    settings["rust"]["http"]["client"]["templateDirectory"] = json!(templates);
+    let (mut build, _traits) = with_smithplates(config);
+    build.plugin = Some("smithplates".into());
+    let result = build.build().unwrap();
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    let files = &result.artifacts["source"]["smithplates"];
+    assert_eq!(files.len(), 1);
+    fs::read_to_string(files.first().unwrap()).unwrap()
+}
+
+#[test_case("/git/commits/{sha}", "/git/changes/{sha}"; "commit route")]
+#[test_case("application/vnd.github.raw+json", "application/octet-stream"; "blob media type")]
+fn registry_request_follows_the_model(original: &str, changed: &str) {
+    let source = registry_client(|model| model.replace(original, changed));
+    assert!(source.contains(changed));
+    assert!(!source.contains(original));
+}
+
+#[test_case("@httpPayload\n        body: Blob", "body: Blob",
+    "GetBlob must bind a required Document or Blob with @httpPayload"; "unbound blob")]
+#[test_case(r#"@httpHeader("Accept")"#, r#"@httpHeader("X-GitHub-Api-Version")
+    version: String = "2022-11-28"
+    @httpHeader("Accept")"#, "Unsupported input header: GetBlob$version"; "additional request header")]
+#[test_case("{reference+}", "{reference}",
+    "GetReference must use {reference+} as a greedy URI label"; "ordinary reference label")]
+fn unsupported_registry_binding(from: &str, to: &str, message: &str) {
+    let source = registry_client(|model| model.replace(from, to));
+    assert!(
+        source.contains(&format!("compile_error!(\"{message}\")")),
+        "{source}"
+    );
+}
+
+#[test]
+fn mixed_registry_path_labels() {
+    let source = registry_client(|model| {
+        model
+            .replace("{reference+}", "{scope}/{reference+}")
+            .replace(
+                "reference: String",
+                "scope: String\n        @required @httpLabel reference: String",
+            )
+    });
+    assert!(!source.contains("compile_error!"), "{source}");
+    assert!(source.contains(r#".replace("{scope}", scope)"#), "{source}");
+    assert!(source.contains(r#".replace("{reference+}","#), "{source}");
 }
 
 #[test]

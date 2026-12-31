@@ -11,7 +11,9 @@ use rusty_smithy_build_config::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{MAX_JSON, ReviewedPackage, Transport, repository_identity, tagged};
+use crate::{
+    MAX_JSON, ReviewedPackage, Transport, client::Repository, repository_identity, tagged,
+};
 
 #[cfg(target_os = "linux")]
 pub use cache::CatalogCache;
@@ -107,27 +109,17 @@ fn configured<T>(
         .collect()
 }
 
-fn resolve(transport: &dyn Transport, registry: &GitHubRegistry) -> Result<Source, String> {
-    let (repository, repository_id) = repository_identity(transport, &registry.repository)?;
-    let root = format!("https://api.github.com/repos/{repository}");
-    let requested = registry.git_ref.as_str();
-    let commit = if requested.len() == 40 && requested.bytes().all(|b| b.is_ascii_hexdigit()) {
-        requested.to_ascii_lowercase()
+fn resolve_commit(repository: &Repository<'_>, requested: &str) -> Result<String, String> {
+    if requested.len() == 40 && requested.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(requested.to_ascii_lowercase())
     } else if let Some(name) = requested.strip_prefix("refs/") {
         if !name.starts_with("heads/") && !name.starts_with("tags/") {
             return Err("expected refs/heads/ or refs/tags/".into());
         }
-        tagged::resolve_ref(transport, &root, name)?.1
+        Ok(tagged::resolve_ref(repository, name)?.1)
     } else {
-        tagged::resolve_ref(transport, &root, &format!("heads/{requested}"))?.1
-    };
-    Ok(Source {
-        id: registry.id.clone(),
-        repository,
-        repository_id,
-        git_ref: requested.into(),
-        commit,
-    })
+        Ok(tagged::resolve_ref(repository, &format!("heads/{requested}"))?.1)
+    }
 }
 
 struct Indexes {
@@ -140,13 +132,14 @@ impl Snapshot {
         transport: &dyn Transport,
         registry: &GitHubRegistry,
     ) -> Result<(Self, Indexes), String> {
-        let source = resolve(transport, registry)?;
-        let root = format!("https://api.github.com/repos/{}", source.repository);
-        let tree = tagged::commit_tree(transport, &root, &source.commit)?;
-        let db = tagged::read_tree(transport, &root, tagged::directory(&tree, "plugin_db")?)?;
+        let (repository, repository_id) = repository_identity(transport, &registry.repository)?;
+        let repo = Repository::new(transport, &repository)?;
+        let commit = resolve_commit(&repo, &registry.git_ref)?;
+        let tree = tagged::commit_tree(&repo, &commit)?;
+        let db = tagged::read_tree(&repo, tagged::directory(&tree, "plugin_db")?)?;
         let indexes = Indexes {
-            list: tagged::read_blob(transport, &root, &db, LIST, 0..=MAX_JSON)?,
-            search: tagged::read_blob(transport, &root, &db, SEARCH, 1..=MAX_JSON)?,
+            list: tagged::read_blob(&repo, &db, LIST, 0..=MAX_JSON)?,
+            search: tagged::read_blob(&repo, &db, SEARCH, 1..=MAX_JSON)?,
         };
         let releases = search::indexes(&indexes.list, &indexes.search)?;
         let packages_tree = if releases.is_empty() {
@@ -154,11 +147,16 @@ impl Snapshot {
         } else {
             Some(tagged::directory(&db, "packages")?.to_owned())
         };
-        if repository_identity(transport, &source.repository)?
-            != (source.repository.clone(), source.repository_id)
-        {
+        if repository_identity(transport, &repository)? != (repository.clone(), repository_id) {
             return Err("registry identity changed during refresh".into());
         }
+        let source = Source {
+            id: registry.id.clone(),
+            repository,
+            repository_id,
+            git_ref: registry.git_ref.clone(),
+            commit,
+        };
         Ok((
             Self {
                 source,
@@ -171,22 +169,15 @@ impl Snapshot {
 
     fn fetch_package(&self, transport: &dyn Transport, key: &str) -> Result<Vec<u8>, String> {
         let (owner, repo) = key.split_once('/').ok_or("invalid package name")?;
-        let root = format!("https://api.github.com/repos/{}", self.source.repository);
+        let repository = Repository::new(transport, &self.source.repository)?;
         let packages = tagged::read_tree(
-            transport,
-            &root,
+            &repository,
             self.packages_tree
                 .as_deref()
                 .ok_or("missing packages tree")?,
         )?;
-        let tree = tagged::read_tree(transport, &root, tagged::directory(&packages, owner)?)?;
-        tagged::read_blob(
-            transport,
-            &root,
-            &tree,
-            &format!("{repo}.json"),
-            1..=MAX_JSON,
-        )
+        let tree = tagged::read_tree(&repository, tagged::directory(&packages, owner)?)?;
+        tagged::read_blob(&repository, &tree, &format!("{repo}.json"), 1..=MAX_JSON)
     }
 }
 
