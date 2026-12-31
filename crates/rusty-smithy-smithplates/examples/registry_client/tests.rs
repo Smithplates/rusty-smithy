@@ -1,3 +1,4 @@
+use rusty_smithy_build::{ProjectionConfig, TransformConfig};
 use serde_json::{Value, json};
 use test_case::test_case;
 
@@ -10,9 +11,12 @@ fn registry_config() -> BuildConfig {
     BuildConfig::load(&github().join("codegen/smithy-build.json")).unwrap()
 }
 
+fn projection(config: &mut BuildConfig) -> &mut ProjectionConfig {
+    config.projections.get_mut(PROJECTION).unwrap()
+}
+
 fn settings(config: &mut BuildConfig) -> &mut Value {
-    let projection = config.projections.get_mut(PROJECTION).unwrap();
-    projection.plugins.get_mut(PROVIDER).unwrap()
+    projection(config).plugins.get_mut(PROVIDER).unwrap()
 }
 
 fn edited(project: &Path, edit: impl FnOnce(&str) -> String) -> BuildConfig {
@@ -39,6 +43,8 @@ fn assert_rejected_before_publication(config: BuildConfig, message: &str) {
     @httpHeader("Accept")"#, "unsupported input binding: GetRepository$version"; "additional request header")]
 #[test_case("structure GetObjectInput", r#"@smithplates.codegen.http#httpStaticHeader(name: "X-Extra", value: "1")
 structure GetObjectInput"#, "unsupported static request header"; "static request header")]
+#[test_case("structure JsonAccept", r#"@smithplates.codegen.http#httpStaticHeader(name: "X-Extra", value: "1")
+structure JsonAccept"#, "unsupported static request header"; "flattened static request header")]
 #[test_case(r#" = "application/vnd.github+json""#, "", "string default for Accept"; "no header default")]
 #[test_case("application/vnd.github.raw+json", " ", "string default for Accept"; "blank header default")]
 #[test_case(r#"method: "GET""#, r#"method: "POST""#, "requires GET"; "wrong method")]
@@ -66,6 +72,68 @@ fn rejects_misdirected_registry_service(marker: &str, message: &str) {
         format!("{model}{OTHER_SERVICE}")
     });
     assert_rejected_before_publication(config, message);
+}
+
+#[test]
+fn rejects_repository_resource_before_publication() {
+    let project = tempfile::tempdir().unwrap();
+    let mut config = edited(project.path(), |model| {
+        format!("{model}{OTHER_SERVICE}")
+            .replace(
+                "service Repository {\n    version: \"1\"",
+                "resource Repository {",
+            )
+            .replace("@httpService", "@Api")
+            + "\n@trait structure Api {}\n"
+    });
+    // A renamed trait can mark a resource as well as a service.
+    projection(&mut config).transforms.push(TransformConfig {
+        name: "renameShapes".into(),
+        args: json!({"renamed": {
+            "smithplates.codegen.http#httpService": "smithplates.codegen.http#Unused",
+            "rusty.smithy.github#Api": "smithplates.codegen.http#httpService"
+        }}),
+    });
+    assert_rejected_before_publication(config, "Repository must be a service");
+}
+
+#[test_case("service Repository", "@mixin\nservice Repository", OTHER_SERVICE; "repository mixin leaves only get commit")]
+#[test_case("structure GetObjectInput", r#"@mixin
+@smithplates.codegen.http#httpStaticHeader(name: "X-Extra", value: "1")
+structure Extra {}
+structure GetObjectInput with [Extra]"#, ""; "inherited static request header")]
+fn rejects_retained_mixins_before_publication(from: &str, to: &str, extra: &str) {
+    let project = tempfile::tempdir().unwrap();
+    let mut config = edited(project.path(), |model| {
+        // Inline the ordinary inputs so the unflattened model still has all required bindings.
+        let (service, _) = model.split_once("@mixin").unwrap();
+        let (_, requests) = model.split_once("structure GetObjectInput").unwrap();
+        let path = r#"
+            @httpHeader("Accept") accept: String = "application/vnd.github+json"
+            @required @httpLabel owner: String
+            @required @httpLabel repo: String
+        "#;
+        let object = format!("{{{path}@required @httpLabel sha: String}}");
+        format!("{service}structure GetObjectInput{requests}{extra}")
+            .replace("with [JsonAccept, RepositoryPath] {", &format!("{{{path}"))
+            .replace("with [JsonAccept, ObjectPath] {}", &object)
+            .replace(
+                "with [RawAccept, ObjectPath] {}",
+                &object.replace("github+", "github.raw+"),
+            )
+            .replace(from, to)
+    });
+    projection(&mut config).transforms.clear();
+    assert_rejected_before_publication(config, "flattenAndRemoveMixins");
+}
+
+#[test]
+fn rejects_projected_mixin_references_without_declarations() {
+    let model = json!({"shapes": {
+        "example#Input": {"type": "structure", "mixins": [{"target": "example#Extra"}]}
+    }});
+    let error = contract::validate(&model).unwrap_err();
+    assert!(error.contains("flattenAndRemoveMixins"), "{error}");
 }
 
 #[test_case("http", "tags", "repositories", "rust.http.outputs[0].tags"; "repository tag")]
@@ -153,6 +221,7 @@ fn edited_requests_compile_and_run_without_a_transport(edit: fn(&str) -> String,
         use bindings::*;
 
         fn main() {{
+            let _ = (get_repository, get_reference, get_tag, get_commit, get_tree, get_blob);
             let base = "https://api.example.com";
             {assertions}
         }}

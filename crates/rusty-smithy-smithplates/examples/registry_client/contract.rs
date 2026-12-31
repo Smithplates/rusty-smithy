@@ -50,10 +50,20 @@ fn validate_keys(value: &Value, path: &str, allowed: &[&str]) -> Result<(), Stri
     Ok(())
 }
 
-// The registry projection flattens mixins before we inspect the effective bindings.
 pub(super) fn validate(model: &Value) -> Result<(), String> {
     let shapes = &model["shapes"];
+    // Smithplates skips mixin services and resolves inherited bindings during generation.
+    for (id, shape) in shapes.as_object().ok_or("missing registry shapes")? {
+        if shape.get("mixins").is_some() || shape["traits"].get("smithy.api#mixin").is_some() {
+            return Err(format!(
+                "{id}: registry projection requires flattenAndRemoveMixins"
+            ));
+        }
+    }
     let service = &shapes["rusty.smithy.github#Repository"];
+    if service["type"] != "service" {
+        return Err("Repository must be a service".into());
+    }
     if service["traits"]
         .get("smithplates.codegen.http#httpService")
         .is_none()
