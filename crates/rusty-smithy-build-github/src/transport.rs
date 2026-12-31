@@ -194,7 +194,7 @@ fn content_length(headers: &HeaderMap, limit: u64) -> Result<Option<u64>, String
         .transpose()
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum RedirectPolicy {
     ApiOnly,
     ReleaseAsset,

@@ -2,6 +2,9 @@ use test_case::test_case;
 
 use super::*;
 
+const OTHER_SERVICE: &str =
+    "\n@httpService\nservice Other { version: \"1\", operations: [GetCommit] }\n";
+
 fn edited(project: &Path, edit: impl FnOnce(&str) -> String) -> BuildConfig {
     let mut config = BuildConfig::load(&github().join("codegen/smithy-build.json")).unwrap();
     let model = fs::read_to_string(&config.sources[0]).unwrap();
@@ -37,15 +40,28 @@ fn unsupported_registry_binding(from: &str, to: &str, message: &str) {
     assert!(!output.join(PROJECTION).join(PROVIDER).exists());
 }
 
+#[test_case("", "Repository requires smithplates.codegen.http#httpService"; "marker moved to another service")]
+#[test_case("@httpService\n", "requires exactly one selected service"; "second marked service")]
+fn rejects_misdirected_registry_service(marker: &str, message: &str) {
+    let project = tempfile::tempdir().unwrap();
+    let config = edited(project.path(), |model| {
+        let model = model.replace(
+            "@httpService\nservice Repository",
+            &format!("{marker}service Repository"),
+        );
+        format!("{model}{OTHER_SERVICE}")
+    });
+    let output = project.path().join("out");
+    let error = generate(config, &output).unwrap_err().to_string();
+    assert!(error.contains(message), "{error}");
+    assert!(!output.join(PROJECTION).join(PROVIDER).exists());
+}
+
 #[test_case("tags", "repositories"; "repository tag")]
 #[test_case("services", "Other"; "different service")]
 fn rejects_registry_output_selector(key: &str, value: &str) {
     let project = tempfile::tempdir().unwrap();
-    let mut config = edited(project.path(), |model| {
-        format!(
-            "{model}\n@httpService\nservice Other {{ version: \"1\", operations: [GetCommit] }}"
-        )
-    });
+    let mut config = edited(project.path(), |model| format!("{model}{OTHER_SERVICE}"));
     let projection = config.projections.get_mut(PROJECTION).unwrap();
     let settings = projection.plugins.get_mut(PROVIDER).unwrap();
     settings["rust"]["http"]["outputs"][0][key] = serde_json::json!([value]);

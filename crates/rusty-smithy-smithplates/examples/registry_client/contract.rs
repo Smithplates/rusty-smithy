@@ -31,6 +31,12 @@ pub(super) fn validate_output_selection(settings: &Value) -> Result<(), String> 
 pub(super) fn validate(model: &Value) -> Result<(), String> {
     let shapes = &model["shapes"];
     let service = &shapes["rusty.smithy.github#Repository"];
+    if service["traits"]
+        .get("smithplates.codegen.http#httpService")
+        .is_none()
+    {
+        return Err("Repository requires smithplates.codegen.http#httpService".into());
+    }
     let operations = service["operations"]
         .as_array()
         .ok_or("missing Repository operations")?;
