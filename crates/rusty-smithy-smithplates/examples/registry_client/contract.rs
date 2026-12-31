@@ -2,13 +2,15 @@
 
 use serde_json::{Value, json};
 
-const OPERATIONS: [&str; 6] = [
-    "GetRepository",
-    "GetReference",
-    "GetTag",
-    "GetCommit",
-    "GetTree",
-    "GetBlob",
+const NAMESPACE: &str = "rusty.smithy.github";
+// Input structures and extra labels used by the resolver's client.rs.
+const OPERATIONS: [(&str, &str, Option<&str>); 6] = [
+    ("GetRepository", "GetRepositoryInput", None),
+    ("GetReference", "GetReferenceInput", Some("reference")),
+    ("GetTag", "GetObjectInput", Some("sha")),
+    ("GetCommit", "GetObjectInput", Some("sha")),
+    ("GetTree", "GetObjectInput", Some("sha")),
+    ("GetBlob", "GetBlobInput", Some("sha")),
 ];
 
 pub(super) fn validate_output_selection(settings: &Value) -> Result<(), String> {
@@ -60,7 +62,7 @@ pub(super) fn validate(model: &Value) -> Result<(), String> {
             ));
         }
     }
-    let service = &shapes["rusty.smithy.github#Repository"];
+    let service = &shapes[format!("{NAMESPACE}#Repository")];
     if service["type"] != "service" {
         return Err("Repository must be a service".into());
     }
@@ -80,8 +82,8 @@ pub(super) fn validate(model: &Value) -> Result<(), String> {
     {
         return Err("expected six registry operations".into());
     }
-    for name in OPERATIONS {
-        let id = format!("rusty.smithy.github#{name}");
+    for (name, input_name, extra_label) in OPERATIONS {
+        let id = format!("{NAMESPACE}#{name}");
         if !operations.iter().any(|op| op["target"] == id) {
             return Err(format!("missing registry operation {name}"));
         }
@@ -98,19 +100,21 @@ pub(super) fn validate(model: &Value) -> Result<(), String> {
         } else if uri.contains("+}") {
             return Err(format!("{name} does not support greedy URI labels"));
         }
-        let structure = |side: &str| {
-            operation[side]["target"]
-                .as_str()
-                .map(|target| &shapes[target])
-                .ok_or_else(|| format!("missing {name} {side}"))
-        };
-        validate_input(name, structure("input")?)?;
-        validate_output(name, structure("output")?)?;
+        let input_id = format!("{NAMESPACE}#{input_name}");
+        let input = &shapes[&input_id];
+        if operation["input"]["target"] != input_id || input["type"] != "structure" {
+            return Err(format!("{name} requires input structure {input_id}"));
+        }
+        validate_input(name, input, extra_label)?;
+        let output_id = operation["output"]["target"]
+            .as_str()
+            .ok_or_else(|| format!("missing {name} output"))?;
+        validate_output(name, &shapes[output_id])?;
     }
     Ok(())
 }
 
-fn validate_input(name: &str, input: &Value) -> Result<(), String> {
+fn validate_input(name: &str, input: &Value, extra_label: Option<&str>) -> Result<(), String> {
     if input["traits"]
         .get("smithplates.codegen.http#httpStaticHeader")
         .is_some()
@@ -132,18 +136,30 @@ fn validate_input(name: &str, input: &Value) -> Result<(), String> {
     {
         return Err(format!("{name} requires a string default for Accept"));
     }
+    if traits.get("smithy.api#required").is_some() {
+        return Err(format!("{name} requires optional Accept"));
+    }
+    let labels = ["owner", "repo"];
     for (field, member) in members {
         if field == "accept" {
             continue;
         }
         let traits = &member["traits"];
-        if traits.get("smithy.api#httpHeader").is_some()
+        if (!labels.contains(&field.as_str()) && extra_label != Some(field.as_str()))
+            || traits.get("smithy.api#httpHeader").is_some()
             || traits.get("smithy.api#httpLabel").is_none()
             || traits.get("smithy.api#required").is_none()
             || member["target"] != "smithy.api#String"
         {
             return Err(format!("unsupported input binding: {name}${field}"));
         }
+    }
+    if let Some(field) = labels
+        .into_iter()
+        .chain(extra_label)
+        .find(|field| !members.contains_key(*field))
+    {
+        return Err(format!("missing input binding: {name}${field}"));
     }
     Ok(())
 }

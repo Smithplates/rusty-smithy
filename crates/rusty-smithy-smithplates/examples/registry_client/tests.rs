@@ -54,10 +54,33 @@ structure JsonAccept"#, "unsupported static request header"; "flattened static r
 #[test_case("body: Blob", "body: Document", "GetBlob requires one required smithy.api#Blob"; "blob as json")]
 #[test_case("body: Document", "body: Blob", "GetRepository requires one required smithy.api#Document"; "json as blob")]
 #[test_case("GetTree, GetBlob]", "GetTree]", "expected six registry operations"; "missing operation")]
+#[test_case("GetObjectInput", "GitObjectLookupInput", "GetTag requires input structure rusty.smithy.github#GetObjectInput"; "renamed object input")]
+#[test_case("operation GetTree {\n    input: GetObjectInput",
+    "operation GetTree {\n    input := with [JsonAccept, ObjectPath] {}",
+    "GetTree requires input structure rusty.smithy.github#GetObjectInput"; "dedicated tree input")]
+#[test_case("sha", "objectId", "unsupported input binding: GetTag$objectId"; "renamed sha label")]
+#[test_case(r#"@httpHeader("Accept")"#, r#"@required @httpHeader("Accept")"#,
+    "GetRepository requires optional Accept"; "required accept with default")]
 fn unsupported_registry_binding(from: &str, to: &str, message: &str) {
+    rejects_edited_registry_model(|model| model.replace(from, to), message);
+}
+
+#[test_case(
+    |model: &str| model.replace("{reference+}", "{scope}/{reference+}").replace(
+        "reference: String",
+        "scope: String\n        @required @httpLabel reference: String",
+    ),
+    "unsupported input binding: GetReference$scope"; "additional reference label"
+)]
+#[test_case(
+    |model: &str| model.replace("/{owner}", "/owner").replace(
+        "    @required\n    @httpLabel\n    owner: String\n\n", "",
+    ),
+    "missing input binding: GetRepository$owner"; "removed owner member"
+)]
+fn rejects_edited_registry_model(edit: impl FnOnce(&str) -> String, message: &str) {
     let project = tempfile::tempdir().unwrap();
-    let config = edited(project.path(), |model| model.replace(from, to));
-    assert_rejected_before_publication(config, message);
+    assert_rejected_before_publication(edited(project.path(), edit), message);
 }
 
 #[test_case("", "Repository requires smithplates.codegen.http#httpService"; "marker moved to another service")]
@@ -198,16 +221,17 @@ fn rejects_a_different_manifest() {
     "#; "blob media type"
 )]
 #[test_case(
-    |model| model.replace("{reference+}", "{scope}/{reference+}").replace(
-        "reference: String",
-        "scope: String\n        @required @httpLabel reference: String",
-    ),
+    |model| model.replace("/git/ref/{reference+}", "/git/refs/{reference+}"),
     r#"
-        let reference = get_reference(base, &GetReferenceInput {
-            owner: "team".into(), repo: "sdk".into(), accept: None,
-            scope: "a/b".into(), reference: "heads/A+B/C+D".into(),
+        let repository = get_repository(base, &GetRepositoryInput {
+            owner: "a/b".into(), repo: "sdk".into(), accept: None,
         }).unwrap();
-        assert_eq!(reference.url, "https://api.example.com/repos/team/sdk/git/ref/a%2Fb/heads/A%2BB/C%2BD");
+        assert_eq!(repository.url, "https://api.example.com/repos/a%2Fb/sdk");
+        let reference = get_reference(base, &GetReferenceInput {
+            owner: "a/b".into(), repo: "sdk".into(), reference: "heads/A+B/C+D".into(),
+            accept: None,
+        }).unwrap();
+        assert_eq!(reference.url, "https://api.example.com/repos/a%2Fb/sdk/git/refs/heads/A%2BB/C%2BD");
     "#; "ordinary and greedy labels"
 )]
 fn edited_requests_compile_and_run_without_a_transport(edit: fn(&str) -> String, assertions: &str) {

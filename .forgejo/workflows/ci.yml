@@ -30,7 +30,7 @@ jobs:
       - name: Install the repository Rust toolchain
         run: |
           unset RUSTUP_TOOLCHAIN
-          timeout 300 rustup toolchain install --no-self-update
+          timeout 600 rustup toolchain install --no-self-update
           toolchain=$(rustup show active-toolchain)
           # Keep the checkout's selection when checks run outside it.
           echo "RUSTUP_TOOLCHAIN=${toolchain%% *}" >> "$FORGEJO_ENV"
