@@ -37,6 +37,29 @@ fn unsupported_registry_binding(from: &str, to: &str, message: &str) {
     assert!(!output.join(PROJECTION).join(PROVIDER).exists());
 }
 
+#[test_case("tags", "repositories"; "repository tag")]
+#[test_case("services", "Other"; "different service")]
+fn rejects_registry_output_selector(key: &str, value: &str) {
+    let project = tempfile::tempdir().unwrap();
+    let mut config = edited(project.path(), |model| {
+        format!(
+            "{model}\n@httpService\nservice Other {{ version: \"1\", operations: [GetCommit] }}"
+        )
+    });
+    let projection = config.projections.get_mut(PROJECTION).unwrap();
+    let settings = projection.plugins.get_mut(PROVIDER).unwrap();
+    settings["rust"]["http"]["outputs"][0][key] = serde_json::json!([value]);
+    let output = project.path().join("out");
+    let error = generate(config, &output).unwrap_err().to_string();
+    assert!(
+        error.contains(&format!(
+            "registry bindings do not support output {key} selectors"
+        )),
+        "{error}"
+    );
+    assert!(!output.join(PROJECTION).join(PROVIDER).exists());
+}
+
 #[test]
 fn rejects_a_different_manifest() {
     let project = tempfile::tempdir().unwrap();

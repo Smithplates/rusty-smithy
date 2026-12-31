@@ -27,6 +27,7 @@ impl SmithyBuildPlugin for RegistryBindings {
     fn execute(&self, ctx: &mut PluginContext<'_>) -> Result<(), String> {
         let model = ctx.projected_document()?;
         contract::validate(model)?;
+        contract::validate_output_selection(ctx.settings)?;
         let generation = smithplates_http_rust::generate(model, ctx.settings, ctx.root)
             .map_err(|error| error.to_string())?;
         for warning in generation.warnings {

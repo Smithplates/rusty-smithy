@@ -11,6 +11,22 @@ const OPERATIONS: [&str; 6] = [
     "GetBlob",
 ];
 
+pub(super) fn validate_output_selection(settings: &Value) -> Result<(), String> {
+    let outputs = settings["rust"]["http"]["outputs"].as_array();
+    for (index, output) in outputs.into_iter().flatten().enumerate() {
+        // The provider selects services and operations after the model contract is checked.
+        if let Some(key) = ["services", "tags"]
+            .into_iter()
+            .find(|key| output.get(*key).is_some())
+        {
+            return Err(format!(
+                "registry bindings do not support output {key} selectors (rust.http.outputs[{index}])"
+            ));
+        }
+    }
+    Ok(())
+}
+
 // The registry projection flattens mixins before we inspect the effective bindings.
 pub(super) fn validate(model: &Value) -> Result<(), String> {
     let shapes = &model["shapes"];

@@ -10,7 +10,7 @@ use crate::{
     client::Repository,
     records::{asset_url, digest, is_timestamp},
     tagged,
-    transport::fetch,
+    transport::download_release_asset,
 };
 
 const MAX_ASSET: u64 = 256 * 1024 * 1024;
@@ -410,7 +410,11 @@ impl Snapshot {
                     return Err("metadata upload changed".into());
                 }
             }
-            let raw = download(transport, &asset_url(&self.repository, file.id), file.size)?;
+            let raw = download_release_asset(
+                transport,
+                &asset_url(&self.repository, file.id),
+                file.size,
+            )?;
             let evidence = file.evidence(&self.repository, METADATA, &digest(&raw))?;
             if raw.len() as u64 != file.size {
                 return Err("truncated metadata upload".into());
@@ -438,10 +442,6 @@ impl Snapshot {
             ))
         }
     }
-}
-
-fn download(transport: &dyn Transport, url: &str, size: u64) -> Result<Vec<u8>, String> {
-    fetch(transport, url, "application/octet-stream", size)
 }
 
 /// Resolve one release and verify the models and host executables without running them.
@@ -477,7 +477,7 @@ pub fn resolve(
     };
     let mut downloads = BTreeMap::from([(METADATA.to_owned(), raw)]);
     for file in pin.required_assets(request)? {
-        let bytes = download(transport, &file.url, file.size)?;
+        let bytes = download_release_asset(transport, &file.url, file.size)?;
         verify(file, &bytes)?;
         drop(downloads.insert(file.asset.clone(), bytes));
     }
