@@ -31,10 +31,18 @@ impl<'a> {{ service.name }}<'a> {
       {% if let Some(path) = uri.as_str() %}
         {% if let Some(input) = op.input %}
           {% if let Some(output) = op.output %}
-            {% for body in output.fields %}
-              {% include "request.askama" %}
-            {% endfor %}
+            {% if output.fields.len() == 1 %}
+              {% for body in output.fields %}
+                {% include "request.askama" %}
+              {% endfor %}
+            {% else %}
+              compile_error!("{{ op.name }} must have exactly one output member");
+            {% endif %}
+          {% else %}
+            compile_error!("{{ op.name }} requires an output structure");
           {% endif %}
+        {% else %}
+          compile_error!("{{ op.name }} requires an input structure");
         {% endif %}
       {% endif %}
     {% endif %}

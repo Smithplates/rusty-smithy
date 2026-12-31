@@ -1,7 +1,15 @@
 {% let raw = body.target == "smithy.api#Blob" %}
+{% if !body.has_trait("smithy.api#httpPayload") || body.optional || (!raw && body.target != "smithy.api#Document") %}
+compile_error!("{{ op.name }} must bind a required Document or Blob with @httpPayload");
+{% endif %}
+{# Smithplates validates that a URI has at most one greedy label. #}
+{% let greedy_reference = path.contains("{reference+}") %}
+{% if path.contains("+}") && !greedy_reference %}
+compile_error!("{{ op.name }} only supports {reference+} as a greedy URI label");
+{% endif %}
 pub(super) fn {{ function(op.name) }}(&self
     {% for field in input.fields %}
-      {% if field.has_trait("smithy.api#httpLabel") && field.name != "owner" && field.name != "repo" %}
+      {% if field.has_trait("smithy.api#httpLabel") && field.smithy_name != "owner" && field.smithy_name != "repo" %}
         , {{ field.name }}: &str
       {% endif %}
     {% endfor %}
@@ -9,8 +17,8 @@ pub(super) fn {{ function(op.name) }}(&self
 ) -> Result<{{ body.ty }}, String> {
     let url = self.url({{ quote(path) }})
     {% for field in input.fields %}
-      {% if field.has_trait("smithy.api#httpLabel") && field.name != "owner" && field.name != "repo" %}
-        {% if path.contains("+}") %}
+      {% if field.has_trait("smithy.api#httpLabel") && field.smithy_name != "owner" && field.smithy_name != "repo" %}
+        {% if greedy_reference && field.smithy_name == "reference" %}
           .replace("{ {{- field.smithy_name -}} +}", &{{ field.name }}.replace('+', "%2B"))
         {% else %}
           .replace("{ {{- field.smithy_name -}} }", {{ field.name }})
@@ -19,14 +27,26 @@ pub(super) fn {{ function(op.name) }}(&self
     {% endfor %};
 
     {% for field in input.fields %}
-      {% if let Some(header) = field.get_trait("smithy.api#httpHeader") %}
-        {% if header.json == json_quote("Accept") %}
-          {% if let Some(default) = field.get_trait("smithy.api#default") %}
-            {% if let Some(value) = default.as_str() %}
-              let accept = {{ quote(value) }};
-            {% endif %}
-          {% endif %}
+      {% if field.has_trait("smithy.api#httpLabel") %}
+        {% if field.target != "smithy.api#String" || field.optional %}
+          compile_error!("{{ op.name }}${{ field.smithy_name }} must be a required String URI label");
+        {% else if field.name == "accept" %}
+          compile_error!("{{ op.name }}${{ field.smithy_name }} conflicts with the generated Accept header");
         {% endif %}
+      {% else if let Some(header) = field.get_trait("smithy.api#httpHeader") %}
+        {% if header.json != json_quote("Accept") || field.target != "smithy.api#String" %}
+          compile_error!("Unsupported input header: {{ op.name }}${{ field.smithy_name }}");
+        {% else if let Some(default) = field.get_trait("smithy.api#default") %}
+          {% if let Some(value) = default.as_str() %}
+            let accept = {{ quote(value) }};
+          {% else %}
+            compile_error!("{{ op.name }} expects a string for Accept");
+          {% endif %}
+        {% else %}
+          compile_error!("{{ op.name }} requires a string default for Accept");
+        {% endif %}
+      {% else %}
+        compile_error!("Unsupported input binding: {{ op.name }}${{ field.smithy_name }}");
       {% endif %}
     {% endfor %}
     {% if raw %}
