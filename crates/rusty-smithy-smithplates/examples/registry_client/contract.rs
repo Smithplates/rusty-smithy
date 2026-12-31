@@ -1,6 +1,6 @@
 //! The resolver can send one Accept header and read either strict JSON or a bounded blob.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const OPERATIONS: [&str; 6] = [
     "GetRepository",
@@ -12,17 +12,40 @@ const OPERATIONS: [&str; 6] = [
 ];
 
 pub(super) fn validate_output_selection(settings: &Value) -> Result<(), String> {
-    let outputs = settings["rust"]["http"]["outputs"].as_array();
-    for (index, output) in outputs.into_iter().flatten().enumerate() {
-        // The provider selects services and operations after the model contract is checked.
-        if let Some(key) = ["services", "tags"]
-            .into_iter()
-            .find(|key| output.get(*key).is_some())
-        {
-            return Err(format!(
-                "registry bindings do not support output {key} selectors (rust.http.outputs[{index}])"
-            ));
-        }
+    // The provider folds feature names before applying service and tag selectors.
+    let rust = &settings["rust"];
+    let http = &rust["http"];
+    validate_keys(settings, super::PROVIDER, &["rust"])?;
+    validate_keys(rust, "rust", &["http"])?;
+    validate_keys(http, "rust.http", &["rootNamespace", "client", "outputs"])?;
+    if http["client"] != json!({"bindingsOnly": true}) {
+        return Err(
+            r#"registry bindings require the built-in rust.http.client {"bindingsOnly":true}"#
+                .into(),
+        );
+    }
+    let outputs = http["outputs"]
+        .as_array()
+        .ok_or("missing rust.http.outputs")?;
+    for (index, output) in outputs.iter().enumerate() {
+        validate_keys(
+            output,
+            &format!("rust.http.outputs[{index}]"),
+            &["sourceOutputDir", "testOutputDir"],
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_keys(value: &Value, path: &str, allowed: &[&str]) -> Result<(), String> {
+    let fields = value
+        .as_object()
+        .ok_or_else(|| format!("{path} must be an object"))?;
+    if let Some(key) = fields.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(format!(
+            "unsupported registry setting {path}.{key}; expected {}",
+            allowed.join(", ")
+        ));
     }
     Ok(())
 }

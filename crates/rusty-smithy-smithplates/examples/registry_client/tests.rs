@@ -1,3 +1,4 @@
+use serde_json::{Value, json};
 use test_case::test_case;
 
 use super::*;
@@ -5,14 +6,30 @@ use super::*;
 const OTHER_SERVICE: &str =
     "\n@httpService\nservice Other { version: \"1\", operations: [GetCommit] }\n";
 
+fn registry_config() -> BuildConfig {
+    BuildConfig::load(&github().join("codegen/smithy-build.json")).unwrap()
+}
+
+fn settings(config: &mut BuildConfig) -> &mut Value {
+    let projection = config.projections.get_mut(PROJECTION).unwrap();
+    projection.plugins.get_mut(PROVIDER).unwrap()
+}
+
 fn edited(project: &Path, edit: impl FnOnce(&str) -> String) -> BuildConfig {
-    let mut config = BuildConfig::load(&github().join("codegen/smithy-build.json")).unwrap();
+    let mut config = registry_config();
     let model = fs::read_to_string(&config.sources[0]).unwrap();
     let changed = edit(&model);
     assert_ne!(changed, model);
     config.sources[0] = project.join("registry.smithy");
     fs::write(&config.sources[0], changed).unwrap();
     config
+}
+
+fn assert_rejected_before_publication(config: BuildConfig, message: &str) {
+    let output = tempfile::tempdir().unwrap();
+    let error = generate(config, output.path()).unwrap_err().to_string();
+    assert!(error.contains(message), "{error}");
+    assert!(!output.path().join(PROJECTION).join(PROVIDER).exists());
 }
 
 #[test_case("{reference+}", "{reference}", "GetReference must use {reference+}"; "ordinary reference")]
@@ -34,10 +51,7 @@ structure GetObjectInput"#, "unsupported static request header"; "static request
 fn unsupported_registry_binding(from: &str, to: &str, message: &str) {
     let project = tempfile::tempdir().unwrap();
     let config = edited(project.path(), |model| model.replace(from, to));
-    let output = project.path().join("out");
-    let error = generate(config, &output).unwrap_err().to_string();
-    assert!(error.contains(message), "{error}");
-    assert!(!output.join(PROJECTION).join(PROVIDER).exists());
+    assert_rejected_before_publication(config, message);
 }
 
 #[test_case("", "Repository requires smithplates.codegen.http#httpService"; "marker moved to another service")]
@@ -51,38 +65,46 @@ fn rejects_misdirected_registry_service(marker: &str, message: &str) {
         );
         format!("{model}{OTHER_SERVICE}")
     });
-    let output = project.path().join("out");
-    let error = generate(config, &output).unwrap_err().to_string();
-    assert!(error.contains(message), "{error}");
-    assert!(!output.join(PROJECTION).join(PROVIDER).exists());
+    assert_rejected_before_publication(config, message);
 }
 
-#[test_case("tags", "repositories"; "repository tag")]
-#[test_case("services", "Other"; "different service")]
-fn rejects_registry_output_selector(key: &str, value: &str) {
+#[test_case("http", "tags", "repositories", "rust.http.outputs[0].tags"; "repository tag")]
+#[test_case("http", "services", "Other", "rust.http.outputs[0].services"; "different service")]
+#[test_case("HTTP", "tags", "repositories", "rust.HTTP"; "uppercase HTTP with repository tag")]
+#[test_case("Http", "services", "Other", "rust.Http"; "mixed case Http with different service")]
+fn rejects_registry_output_selector(feature: &str, key: &str, value: &str, setting: &str) {
     let project = tempfile::tempdir().unwrap();
     let mut config = edited(project.path(), |model| format!("{model}{OTHER_SERVICE}"));
-    let projection = config.projections.get_mut(PROJECTION).unwrap();
-    let settings = projection.plugins.get_mut(PROVIDER).unwrap();
-    settings["rust"]["http"]["outputs"][0][key] = serde_json::json!([value]);
-    let output = project.path().join("out");
-    let error = generate(config, &output).unwrap_err().to_string();
-    assert!(
-        error.contains(&format!(
-            "registry bindings do not support output {key} selectors"
-        )),
-        "{error}"
-    );
-    assert!(!output.join(PROJECTION).join(PROVIDER).exists());
+    let rust = &mut settings(&mut config)["rust"];
+    let mut http = rust.as_object_mut().unwrap().remove("http").unwrap();
+    http["outputs"][0][key] = json!([value]);
+    rust[feature] = http;
+    assert_rejected_before_publication(config, &format!("unsupported registry setting {setting}"));
+}
+
+#[test_case("enableExternalTemplates", json!(true); "enable external templates")]
+#[test_case("templateSourcesDirectory", json!("templates"); "external template sources")]
+fn rejects_external_templates(key: &str, value: Value) {
+    let mut config = registry_config();
+    settings(&mut config)["rust"][key] = value;
+    assert_rejected_before_publication(config, &format!("unsupported registry setting rust.{key}"));
+}
+
+#[test_case(json!({}); "default client")]
+#[test_case(json!({"bindingsOnly": false}); "bindings disabled")]
+#[test_case(json!({"bindingsOnly": true, "templateDirectory": "classpath:custom"}); "replacement templates")]
+#[test_case(json!({"bindingsOnly": true, "additionalTemplatesDirectory": "classpath:extra"}); "additional templates")]
+fn requires_builtin_bindings_client(client: Value) {
+    let mut config = registry_config();
+    settings(&mut config)["rust"]["http"]["client"] = client;
+    assert_rejected_before_publication(config, "require the built-in rust.http.client");
 }
 
 #[test]
 fn rejects_a_different_manifest() {
     let project = tempfile::tempdir().unwrap();
-    let mut config = BuildConfig::load(&github().join("codegen/smithy-build.json")).unwrap();
-    let projection = config.projections.get_mut(PROJECTION).unwrap();
-    let settings = projection.plugins.get_mut(PROVIDER).unwrap();
-    settings["rust"]["http"]["rootNamespace"] = "other".into();
+    let mut config = registry_config();
+    settings(&mut config)["rust"]["http"]["rootNamespace"] = "other".into();
     let error = generate(config, project.path()).unwrap_err().to_string();
     assert!(error.contains("unexpected registry bindings"), "{error}");
 }
