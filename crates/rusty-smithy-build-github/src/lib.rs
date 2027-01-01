@@ -2,6 +2,7 @@
 
 pub mod catalog;
 mod client;
+mod documentation;
 mod json;
 mod manifest;
 mod records;
@@ -10,6 +11,7 @@ mod release_set;
 mod tagged;
 mod transport;
 
+pub use documentation::{Docs, DocsFile, PluginDocs};
 pub use manifest::{Asset, Dependency, Manifest, Plugin};
 pub use records::{
     AssetEvidence, Metadata, ReleasePin, ReviewedPackage, ReviewedRelease, Status, parse_package,

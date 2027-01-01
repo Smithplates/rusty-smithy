@@ -404,6 +404,56 @@ fn package_must_match_entire_projection(path: &str, value: Value) {
     assert!(search::package(&serde_json::to_vec(&package).unwrap(), &rows[..2]).is_err());
 }
 
+#[test_case("1.2.4", 0; "one plugin at tagged commit")]
+#[test_case("1.2.3", 1; "two plugins with uploaded manifest")]
+fn exact_version_selects_reviewed_docs(version: &str, index: usize) {
+    let rows = ROWS
+        .replacen("tools-v1.2.4", "build-2", 1)
+        .replacen("tools-v1.2.3", "build-1", 1);
+    let mut package: Value = serde_json::from_str(TOOLS).unwrap();
+    let current = &mut package["releases"][0];
+    current["tag"] = json!("build-2");
+    current["manifest"]["plugins"][0]["docsDir"] = json!("docs/report/");
+    current["metadata"] = json!({"commit": SECOND});
+    crate::tests::refresh_manifest_digest(current);
+    current["docs"] = json!({
+        "sourceCommit": SECOND,
+        "plugins": {"report": {"files": [{"path":"index.md","size":2,"sha256":"b".repeat(64)}]}}
+    });
+    let previous = &mut package["releases"][1];
+    previous["tag"] = json!("build-1");
+    previous["manifest"]["plugins"][0]["docsDir"] = json!("guides/report");
+    previous["manifest"]["plugins"][1]["docsDir"] = json!("guides/check");
+    crate::tests::refresh_manifest_digest(previous);
+    let inventory = json!({"files": [{"path":"index.md","size":1,"sha256":"a".repeat(64)}]});
+    previous["docs"] = json!({
+        "sourceCommit": FIRST,
+        "plugins": {"report": inventory, "check-service": inventory}
+    });
+    let mut git = Git::default();
+    git.catalog(DEFAULT, 42, FIRST, NAMES, &rows, &package.to_string());
+    let catalog = Catalog::online(&GitHubConfig::default(), &git).unwrap();
+    let record = catalog.package("example/tools", None).unwrap().unwrap();
+    let release = record.package.release_by_version(version).unwrap();
+    let expected = &package["releases"][index];
+    assert_eq!(expected["tag"], release.pin().tag);
+    assert_eq!(
+        expected["docs"],
+        serde_json::to_value(release.docs().unwrap()).unwrap()
+    );
+    release
+        .pin()
+        .validate_metadata(&serde_json::to_vec(&expected["manifest"]).unwrap())
+        .unwrap();
+    assert!(
+        record
+            .package
+            .release_by_version(&release.pin().tag)
+            .is_none()
+    );
+    assert!(record.package.release_by_version("1.2").is_none());
+}
+
 #[test_case("/releases"; "release order")]
 #[test_case("/releases/0/assets"; "asset order")]
 fn generated_package_requires_canonical_order(path: &str) {
