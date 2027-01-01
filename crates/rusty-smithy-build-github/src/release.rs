@@ -362,6 +362,13 @@ fn snapshot(
     }
     let repo = Repository::new(transport, &repository)?;
     let (tip, commit) = tagged::resolve_ref(&repo, &format!("tags/{}", request.tag))?;
+    if let ReleaseTrust::Reviewed(review) = request.trust
+        && review
+            .docs()
+            .is_some_and(|docs| docs.source_commit != commit)
+    {
+        return Err("tag does not match the reviewed docs sourceCommit".into());
+    }
     let mut uploads = inventory(transport, &repository, &url)?;
     let mut seen = BTreeSet::new();
     for asset in release["assets"]

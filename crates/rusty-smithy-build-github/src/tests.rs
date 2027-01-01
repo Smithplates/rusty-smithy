@@ -7,6 +7,8 @@ use test_case::test_case;
 
 use super::*;
 
+mod documentation;
+
 const HISTORY: &str = include_str!("../fixtures/package.json");
 const MANIFEST: &[u8] = include_bytes!("../fixtures/rusty-smithy.json");
 const ROOT: &str = "https://api.github.com/repos/example/tools";
@@ -28,6 +30,12 @@ fn reviewed(package: &ReviewedPackage) -> ReleaseRequest<'_> {
         trust: ReleaseTrust::Reviewed(package.release(REQUEST.tag).unwrap()),
         ..REQUEST
     }
+}
+
+pub(crate) fn refresh_manifest_digest(entry: &mut Value) {
+    let raw = serde_json::to_vec(&entry["manifest"]).unwrap();
+    entry["metadata"]["size"] = json!(raw.len());
+    entry["metadata"]["sha256"] = json!(records::digest(&raw));
 }
 
 struct Fixture {

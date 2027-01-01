@@ -146,6 +146,28 @@ the regular root blob at that commit; a broken upload fails. It verifies
 the Git blob ID and uses SHA-256 for pins from either source. Manifests
 must be JSON without comments, duplicate keys or environment expansion.
 
+### Reviewed plugin documentation
+
+`plugins[].docsDir` names a directory at the release tag's peeled commit,
+even for an uploaded manifest. For example, `"docsDir": "docs/report/"`
+selects `docs/report/index.md` as the landing page. The package's optional
+HTTPS `documentation` link is independent. Publishers who opt in confirm
+permission to redistribute the Markdown and images with attribution.
+Reviewers check that permission, the authors and the license.
+
+Use `package.release_by_version("1.2.3")` for an exact manifest version
+or `package.release("build-1")` for an exact tag. Check `release.status()`
+before use. `release.docs()` exposes the reviewed commit and each opted-in
+plugin's file paths, byte counts and SHA-256 digests. Paths are relative
+to `docsDir`. The release limit is 128 files and 8 MiB across plugins,
+with up to 512 KiB per Markdown file and 2 MiB per image.
+
+The resolver checks the reviewed commit against the tag. It keeps `docsDir`
+in the pinned manifest and the inventory in the package record. It never
+downloads documentation files or adds them to the executable and model set.
+
+### Download limits and replay
+
 Limits are 8 MiB per API JSON response or package record, 256 KiB for
 metadata, 1,000 release assets, 256 MiB per selected payload and 512 MiB
 of payloads per call. HTTPS allows 60 seconds per request, two transient

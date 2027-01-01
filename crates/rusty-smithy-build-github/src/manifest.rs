@@ -4,7 +4,7 @@ use rusty_smithy_build_config::{is_github_device_name, validate_github_coordinat
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
-use crate::{MAX_METADATA, METADATA, json};
+use crate::{MAX_METADATA, METADATA, documentation, json};
 
 /// Exact prerequisite. Consumers must explicitly declare each prerequisite.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -32,6 +32,14 @@ pub struct Asset {
 pub struct Plugin {
     /// Base plugin ID.
     pub name: String,
+    /// Documentation directory relative to the tagged repository root, preserving a trailing slash.
+    #[serde(
+        rename = "docsDir",
+        default,
+        deserialize_with = "documentation::deserialize_directory",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub docs_dir: Option<String>,
     /// Invocation protocol.
     pub protocol: String,
     /// Literal arguments and whole-argument placeholders.
@@ -246,6 +254,7 @@ impl Manifest {
         {
             return Err("invalid v1 package information".into());
         }
+        documentation::validate_declarations(self)?;
         let mut seen = BTreeSet::from([repository.to_ascii_lowercase()]);
         for dependency in self.dependencies.iter().flatten() {
             validate_github_coordinate(&dependency.repository, &dependency.tag)?;

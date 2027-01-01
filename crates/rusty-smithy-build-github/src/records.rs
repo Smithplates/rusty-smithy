@@ -5,7 +5,7 @@ use rusty_smithy_build_config::validate_github_coordinate;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use sha2::{Digest, Sha256};
 
-use crate::{MAX_JSON, MAX_METADATA, METADATA, Manifest, is_hex, json};
+use crate::{Docs, MAX_JSON, MAX_METADATA, METADATA, Manifest, documentation, is_hex, json};
 
 /// Evidence for one uploaded GitHub release file, including unselected targets.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -177,6 +177,7 @@ pub enum Status {
 #[derive(Clone, Debug)]
 pub struct ReviewedRelease {
     pin: ReleasePin,
+    docs: Option<Docs>,
     status: Status,
     advisory: Option<String>,
     notes: Option<String>,
@@ -187,6 +188,11 @@ impl ReviewedRelease {
     #[must_use]
     pub fn pin(&self) -> &ReleasePin {
         &self.pin
+    }
+    /// Reviewed documentation inventory, separate from the executable and model pin.
+    #[must_use]
+    pub fn docs(&self) -> Option<&Docs> {
+        self.docs.as_ref()
     }
     /// Availability in this snapshot.
     #[must_use]
@@ -222,6 +228,14 @@ impl ReviewedPackage {
     pub fn release(&self, tag: &str) -> Option<&ReviewedRelease> {
         self.releases.iter().find(|r| r.pin.tag == tag)
     }
+
+    /// Look up an exact manifest version, independent of tag spelling and availability.
+    #[must_use]
+    pub fn release_by_version(&self, version: &str) -> Option<&ReviewedRelease> {
+        self.releases
+            .iter()
+            .find(|r| r.pin.manifest.version == version)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -246,6 +260,8 @@ struct Entry {
     release_notes: Option<String>,
     metadata: Metadata,
     manifest: Manifest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    docs: Option<Docs>,
     assets: Vec<AssetEvidence>,
 }
 
@@ -293,8 +309,10 @@ pub(crate) fn parse_history(raw: &[u8], generated: bool) -> Result<ReviewedPacka
             assets: entry.assets,
         };
         pin.validate(&mut ids)?;
+        documentation::validate_evidence(&pin, entry.docs.as_ref())?;
         reviewed.push(ReviewedRelease {
             pin,
+            docs: entry.docs,
             status: entry.status,
             advisory: entry.advisory,
             notes: entry.release_notes,
