@@ -255,6 +255,43 @@ fn invalid_inventory(paths: &[&str], message: &str) {
     assert!(error.contains(message), "{error}");
 }
 
+#[test_case("docs", "docs/", json!([file("a.md", 1), file("index.md", 1)]), json!([file("a.md", 1), file("index.md", 1)]), true; "shared directory agrees")]
+#[test_case("docs", "docs/", json!([file("a.md", 1), file("index.md", 1)]), json!([file("index.md", 1)]), false; "shared directory omits file")]
+#[test_case("docs", "docs/", json!([file("index.md", 1)]), json!([file("index.md", 2)]), false; "shared file size differs")]
+#[test_case("docs", "docs/", json!([file("index.md", 1)]), json!([{"path": "index.md", "size": 1, "sha256": "c".repeat(64)}]), false; "shared file digest differs")]
+#[test_case("docs", "docs/sub/", json!([file("index.md", 1), file("sub/index.md", 2), file("sub/page.md", 3), file("submarine.md", 4)]), json!([file("index.md", 2), file("page.md", 3)]), true; "complete nested subtree")]
+#[test_case("docs", "docs/sub", json!([file("index.md", 1)]), json!([file("index.md", 1)]), false; "parent omits nested subtree")]
+#[test_case("docs", "docs/sub", json!([file("index.md", 1), file("sub/index.md", 1), file("sub/page.md", 1)]), json!([file("index.md", 1)]), false; "nested inventory omits parent file")]
+#[test_case("docs", "docs/sub", json!([file("index.md", 1), file("sub/index.md", 1)]), json!([file("index.md", 2)]), false; "nested file size differs")]
+#[test_case("docs", "docs/sub", json!([file("index.md", 1), file("sub/index.md", 1)]), json!([{"path": "index.md", "size": 1, "sha256": "c".repeat(64)}]), false; "nested file digest differs")]
+#[test_case("docs", "docs/sub", json!([file("index.md", 1), file("sub/Page.md", 1), file("sub/index.md", 1)]), json!([file("index.md", 1), file("page.md", 1)]), false; "nested file spelling differs")]
+#[test_case("docs", "docs/sub", json!([file("Sub/index.md", 1), file("index.md", 1)]), json!([file("index.md", 1)]), false; "nested directory spelling differs")]
+#[test_case("docs", "docs/sub.png", json!([file("index.md", 1), file("sub.png", 1)]), json!([file("index.md", 1)]), false; "nested directory is a file")]
+#[test_case("docs", "docs/sub.png/deeper", json!([file("index.md", 1), file("sub.png", 1)]), json!([file("index.md", 1)]), false; "ancestor of nested directory is a file")]
+#[test_case("docs", "docs-extra", json!([file("index.md", 1)]), json!([file("index.md", 2)]), true; "directory prefix without component boundary")]
+fn overlapping_inventories(
+    report_dir: &str,
+    check_dir: &str,
+    report_files: Value,
+    check_files: Value,
+    valid: bool,
+) {
+    let mut package = record();
+    let entry = &mut package["releases"][0];
+    entry["manifest"]["plugins"][0]["docsDir"] = json!(report_dir);
+    entry["manifest"]["plugins"][1]["docsDir"] = json!(check_dir);
+    refresh_manifest_digest(entry);
+    entry["docs"]["plugins"]["report"]["files"] = report_files;
+    entry["docs"]["plugins"]["check-service"]["files"] = check_files;
+    let result = parse(&package);
+    if valid {
+        assert!(result.is_ok(), "{result:?}");
+    } else {
+        let error = result.unwrap_err();
+        assert!(error.contains("overlapping docs inventories"), "{error}");
+    }
+}
+
 #[test_case(2 * 1024 * 1024, true; "maximum image")]
 #[test_case(2 * 1024 * 1024 + 1, false; "one excess byte")]
 fn permitted_file_types_and_sizes(size: u64, valid: bool) {
@@ -281,15 +318,21 @@ fn permitted_file_types_and_sizes(size: u64, valid: bool) {
     }
 }
 
-#[test_case(127, None; "128 files across plugins")]
-#[test_case(128, Some("128 files"); "129 files across plugins")]
-fn release_file_limit(extra: usize, error: Option<&str>) {
+#[test_case("docs/check", 127, None; "128 files across plugins")]
+#[test_case("docs/check", 128, Some("128 files"); "129 files across plugins")]
+#[test_case("docs/report", 64, None; "128 files from shared directory")]
+#[test_case("docs/report", 65, Some("128 files"); "130 files from shared directory")]
+fn release_file_limit(check_dir: &str, file_count: usize, error: Option<&str>) {
     let mut package = record();
     let entry = &mut package["releases"][0];
-    entry["manifest"]["plugins"][1]["docsDir"] = json!("docs/check");
+    entry["manifest"]["plugins"][1]["docsDir"] = json!(check_dir);
     let mut files = vec![file("index.md", 1)];
-    files.extend((1..extra).map(|n| file(&format!("page-{n:03}.md"), 1)));
-    entry["docs"]["plugins"]["check-service"] = json!({"files": files});
+    files.extend((1..file_count).map(|n| file(&format!("page-{n:03}.md"), 1)));
+    let inventory = json!({"files": files});
+    if check_dir == "docs/report" {
+        entry["docs"]["plugins"]["report"] = inventory.clone();
+    }
+    entry["docs"]["plugins"]["check-service"] = inventory;
     let result = parse(&package);
     if let Some(message) = error {
         assert!(result.unwrap_err().contains(message));
@@ -298,12 +341,14 @@ fn release_file_limit(extra: usize, error: Option<&str>) {
     }
 }
 
-#[test_case(0, true; "8 MiB across plugins")]
-#[test_case(1, false; "one excess byte across plugins")]
-fn release_size_limit(excess: u64, valid: bool) {
+#[test_case("docs/check", 0, 0; "8 MiB across plugins")]
+#[test_case("docs/check", 0, 1; "one excess byte across plugins")]
+#[test_case("docs/report", 0, 0; "8 MiB from shared directory")]
+#[test_case("docs/report", 1, 1; "two excess bytes from shared directory")]
+fn release_size_limit(check_dir: &str, report_excess: u64, check_excess: u64) {
     let mut package = record();
     let entry = &mut package["releases"][0];
-    entry["manifest"]["plugins"][1]["docsDir"] = json!("docs/check");
+    entry["manifest"]["plugins"][1]["docsDir"] = json!(check_dir);
     let inventory = json!({"files": [
         file("index.md", 512 * 1024),
         file("one.png", 2 * 1024 * 1024),
@@ -311,9 +356,11 @@ fn release_size_limit(excess: u64, valid: bool) {
     ]});
     entry["docs"]["plugins"]["report"] = inventory.clone();
     entry["docs"]["plugins"]["check-service"] = inventory;
-    entry["docs"]["plugins"]["check-service"]["files"][2]["size"] = json!(1536 * 1024 + excess);
+    entry["docs"]["plugins"]["report"]["files"][2]["size"] = json!(1536 * 1024 + report_excess);
+    entry["docs"]["plugins"]["check-service"]["files"][2]["size"] =
+        json!(1536 * 1024 + check_excess);
     let result = parse(&package);
-    if valid {
+    if report_excess + check_excess == 0 {
         assert!(result.is_ok());
     } else {
         assert_eq!(result.unwrap_err(), "release docs exceed 8 MiB");

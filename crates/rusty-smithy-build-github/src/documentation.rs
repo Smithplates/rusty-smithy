@@ -172,13 +172,50 @@ impl PluginDocs {
     }
 }
 
+fn validate_overlaps(mut inventories: Vec<(&str, &str, &PluginDocs)>) -> Result<(), String> {
+    // An ancestor sorts before its descendants. Compare both inventories in
+    // their existing file order after projecting the ancestor onto the subtree.
+    inventories.sort_unstable_by_key(|&(path, _, _)| path);
+    for (index, &(path, name, plugin)) in inventories.iter().enumerate() {
+        let directory_prefix = format!("{path}/");
+        for &(outer_path, outer_name, outer_plugin) in &inventories[..index] {
+            let Some(prefix) = directory_prefix
+                .strip_prefix(outer_path)
+                .and_then(|suffix| suffix.strip_prefix('/'))
+            else {
+                continue;
+            };
+            let subtree = outer_plugin.files.iter().filter_map(|file| {
+                let path = file.path.strip_prefix(prefix)?;
+                Some((path, file.size, file.sha256.as_str()))
+            });
+            let files = plugin
+                .files
+                .iter()
+                .map(|file| (file.path.as_str(), file.size, file.sha256.as_str()));
+            if !subtree.eq(files) {
+                return Err(format!(
+                    "overlapping docs inventories for {outer_name} ({outer_path}) and {name} ({path}) disagree"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_evidence(pin: &ReleasePin, docs: Option<&Docs>) -> Result<(), String> {
-    let expected: BTreeSet<_> = declarations(&pin.manifest).map(|(name, _)| name).collect();
+    let expected: BTreeMap<_, _> = declarations(&pin.manifest).collect();
     if expected.is_empty() && docs.is_none() {
         return Ok(());
     }
     let docs = docs.ok_or("missing docs for plugins with docsDir")?;
-    if expected.is_empty() || !docs.plugins.keys().map(String::as_str).eq(expected) {
+    if expected.is_empty()
+        || !docs
+            .plugins
+            .keys()
+            .map(String::as_str)
+            .eq(expected.keys().copied())
+    {
         return Err("docs must cover exactly the plugins with docsDir".into());
     }
     if !is_hex(&docs.source_commit, 40)
@@ -188,7 +225,8 @@ pub(crate) fn validate_evidence(pin: &ReleasePin, docs: Option<&Docs>) -> Result
     }
     let mut files = 0;
     let mut size = 0;
-    for (name, plugin) in &docs.plugins {
+    let mut inventories = Vec::new();
+    for ((name, raw), plugin) in expected.into_iter().zip(docs.plugins.values()) {
         files += plugin.files.len();
         if files > MAX_FILES {
             return Err("release docs exceed 128 files".into());
@@ -199,6 +237,7 @@ pub(crate) fn validate_evidence(pin: &ReleasePin, docs: Option<&Docs>) -> Result
         if size > MAX_TOTAL {
             return Err("release docs exceed 8 MiB".into());
         }
+        inventories.push((directory(raw)?, name, plugin));
     }
-    Ok(())
+    validate_overlaps(inventories)
 }
